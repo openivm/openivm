@@ -99,6 +99,7 @@ struct DeltaViewModel {
 	idx_t max_table_index = 0;
 	string full_outer_join_cols;
 	GroupRecomputeAffectedMode group_recompute_affected_mode = GroupRecomputeAffectedMode::SOURCE_DELTA;
+	string group_recompute_source_key;
 	RefreshMetadata::DistinctAuxMeta distinct_aux;
 	RefreshMetadata::CountDistinctAuxMeta count_distinct_aux;
 	FilteredGroupCountAuxRequirement filtered_group_count_aux;

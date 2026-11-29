@@ -2032,7 +2032,8 @@ static bool IsKeyReference(const Expression &expr, const vector<ColumnBinding> &
 }
 
 static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const CreateMVPlanFacts &facts,
-                                                     const string &key, TableCatalogEntry *&source, idx_t depth = 0) {
+                                                     const string &key, TableCatalogEntry *&source, idx_t depth = 0,
+                                                     bool grouped_distinct = false) {
 	if (depth > 64) {
 		return {};
 	}
@@ -2059,7 +2060,7 @@ static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const 
 		if (def == facts.cte_defs_by_index.end()) {
 			return {};
 		}
-		auto keys = DirectSourceKeyBindings(*def->second, facts, key, source, depth + 1);
+		auto keys = DirectSourceKeyBindings(*def->second, facts, key, source, depth + 1, grouped_distinct);
 		auto outputs = def->second->GetColumnBindings();
 		for (idx_t i = 0; i < bindings.size() && i < outputs.size(); i++) {
 			if (HasKeyBinding(keys, outputs[i])) {
@@ -2069,16 +2070,33 @@ static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const 
 		return result;
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && op.children.size() == 2) {
-		return DirectSourceKeyBindings(*op.children[1], facts, key, source, depth + 1);
+		return DirectSourceKeyBindings(*op.children[1], facts, key, source, depth + 1, grouped_distinct);
 	}
 	if (op.children.empty()) {
 		return {};
 	}
-	auto left = DirectSourceKeyBindings(*op.children[0], facts, key, source, depth + 1);
+	auto left = DirectSourceKeyBindings(*op.children[0], facts, key, source, depth + 1, grouped_distinct);
 	if (left.empty()) {
 		return {};
 	}
-	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && op.children.size() == 2) {
+	if (grouped_distinct && op.type == LogicalOperatorType::LOGICAL_UNION && op.Cast<LogicalSetOperation>().setop_all) {
+		auto outputs = op.children[0]->GetColumnBindings();
+		for (idx_t i = 0; i < bindings.size(); i++) {
+			if (HasKeyBinding(left, outputs[i])) {
+				result.push_back(bindings[i]);
+			}
+		}
+		for (idx_t arm = 1; arm < op.children.size() && !result.empty(); arm++) {
+			TableCatalogEntry *arm_source = nullptr;
+			auto keys = DirectSourceKeyBindings(*op.children[arm], facts, key, arm_source, depth + 1, true);
+			auto arm_outputs = op.children[arm]->GetColumnBindings();
+			result.erase(std::remove_if(result.begin(), result.end(), [&](const ColumnBinding &binding) {
+				return !HasKeyBinding(keys, arm_outputs[binding.column_index]);
+			}), result.end());
+		}
+		return result;
+	}
+	if (!grouped_distinct && op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && op.children.size() == 2) {
 		auto &join = op.Cast<LogicalComparisonJoin>();
 		if (join.join_type != JoinType::INNER) {
 			return {};
@@ -2106,6 +2124,13 @@ static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const 
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		return left;
 	}
+	if (grouped_distinct && op.type == LogicalOperatorType::LOGICAL_DISTINCT) {
+		auto &distinct = op.Cast<LogicalDistinct>();
+		if (distinct.distinct_type == DistinctType::DISTINCT && !distinct.order_by) {
+			// Plain DISTINCT groups by its whole input row, including the partition key.
+			return left;
+		}
+	}
 	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
 		auto &projection = op.Cast<LogicalProjection>();
 		for (idx_t i = 0; i < projection.expressions.size(); i++) {
@@ -2131,6 +2156,32 @@ static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const 
 string DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names) {
 	if (!facts.root) {
 		return "";
+	}
+
+	pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts, const vector<string> &output_names) {
+		if (!facts.root || facts.gets_by_index.empty()) {
+			return {};
+		}
+		auto *root = facts.root;
+		if (root->type == LogicalOperatorType::LOGICAL_CREATE_TABLE && root->children.size() == 1) {
+			root = root->children[0].get();
+		}
+		auto outputs = root->GetColumnBindings();
+		auto &scan = *facts.gets_by_index.begin()->second;
+		for (auto &binding : scan.GetColumnBindings()) {
+			string column;
+			if (!GetLogicalGetColumnName(scan, binding.column_index, column)) {
+				continue;
+			}
+			TableCatalogEntry *source = nullptr;
+			auto keys = DirectSourceKeyBindings(*root, facts, column, source, 0, true);
+			for (idx_t i = 0; i < outputs.size() && i < output_names.size(); i++) {
+				if (!IncrementalTableNames::IsInternalColumn(output_names[i]) && HasKeyBinding(keys, outputs[i])) {
+					return {output_names[i], column};
+				}
+			}
+		}
+		return {};
 	}
 	auto *root = facts.root;
 	if (root->type == LogicalOperatorType::LOGICAL_CREATE_TABLE && root->children.size() == 1) {

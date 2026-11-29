@@ -1526,7 +1526,9 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			if (!affected_subquery.empty()) {
 				affected_subquery += "\n  UNION\n  ";
 			}
-			affected_subquery += "SELECT DISTINCT " + group_csv + " FROM " + delta_subselect + " openivm_source_keys";
+			auto source_key = spec.source_key.empty() ? group_csv : SqlUtils::QuoteIdentifier(spec.source_key);
+			auto key_projection = spec.source_key.empty() ? group_csv : source_key + " AS " + group_csv;
+			affected_subquery += "SELECT DISTINCT " + key_projection + " FROM " + delta_subselect + " openivm_source_keys";
 			// The key-locality proof allows restriction of every source occurrence,
 			// including below aggregates; do not rely on backend semi-join pushdown.
 			const string &source_full = spec.source_sql;
@@ -1534,10 +1536,15 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			if (source_ref.empty()) {
 				source_ref = SqlUtils::FindTableReference(view_query_sql, SqlUtils::QuoteIdentifier(base));
 			}
-			D_ASSERT(!source_ref.empty());
+			if (source_ref.empty()) {
+				throw InternalException("Missing group-recompute source %s in %s", source_full, view_name);
+			}
+			auto source_match = spec.source_key.empty()
+			                        ? SqlUtils::BuildNullSafeMatch(group_columns, "openivm_aff", "openivm_src")
+			                        : "openivm_aff." + group_csv + " IS NOT DISTINCT FROM openivm_src." + source_key;
 			string restricted_source = "(SELECT * FROM " + source_ref + " AS openivm_src WHERE EXISTS (SELECT 1 FROM " +
 			                           affected_temp_table + " AS openivm_aff WHERE " +
-			                           SqlUtils::BuildNullSafeMatch(group_columns, "openivm_aff", "openivm_src") + "))";
+			                           source_match + "))";
 			recompute_query = SqlUtils::ReplaceTableReferences(recompute_query, source_ref, restricted_source);
 			continue;
 		}

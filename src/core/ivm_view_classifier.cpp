@@ -412,10 +412,15 @@ static void SelectRefreshType(DeltaViewModel &model, const PlanAnalysis &analysi
 		model.type = model.group_columns.empty() ? RefreshType::FULL_REFRESH : RefreshType::GROUP_RECOMPUTE;
 	} else if (analysis.found_distinct && !analysis.found_union_distinct && model.distinct_at_top &&
 	           analysis.found_aggregation) {
-		// DISTINCT over multiple aggregate result rows is a second non-linear
-		// aggregation level. The outer DISTINCT key is an aggregate value, not
-		// a source group key that affected-group recompute can recover.
 		model.type = RefreshType::FULL_REFRESH;
+		if (!input.stored_query_has_top_k) {
+			auto partition = DeriveGroupedDistinctPartition(*input.facts, *input.output_names);
+			if (!partition.first.empty()) {
+				model.type = RefreshType::GROUP_RECOMPUTE;
+				model.group_columns = {partition.first};
+				model.group_recompute_source_key = partition.second;
+			}
+		}
 	} else if (analysis.found_count_distinct && !model.group_columns.empty()) {
 		model.type =
 		    input.count_distinct_aux_candidate ? RefreshType::COUNT_DISTINCT_INCREMENTAL : RefreshType::GROUP_RECOMPUTE;
@@ -454,6 +459,10 @@ static void SelectRefreshType(DeltaViewModel &model, const PlanAnalysis &analysi
 }
 
 static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaViewModelInput &input) {
+	if (!model.group_recompute_source_key.empty()) {
+		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS;
+		return;
+	}
 	if (model.type != RefreshType::GROUP_RECOMPUTE || input.facts->analysis.found_distinct_on) {
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::SOURCE_DELTA;
 		return;

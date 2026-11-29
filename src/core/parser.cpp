@@ -998,6 +998,9 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	bool has_minmax_metadata = view_model.has_minmax_metadata;
 	auto group_recompute_affected_mode = view_model.group_recompute_affected_mode;
 	auto group_recompute_source_occurrences = BuildGroupRecomputeSourceOccurrences(facts);
+	for (auto &source : group_recompute_source_occurrences) {
+		source.source_key = view_model.group_recompute_source_key;
+	}
 	string full_outer_join_cols = std::move(view_model.full_outer_join_cols);
 
 	if (view_model.warn_unsupported_incremental) {

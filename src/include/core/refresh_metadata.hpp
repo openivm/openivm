@@ -324,6 +324,7 @@ public:
 	struct GroupRecomputeSourceOccurrence {
 		string table_name;
 		idx_t count = 0;
+		string source_key;
 	};
 
 	GroupRecomputeAffectedMode GetGroupRecomputeAffectedMode(const string &view_name);

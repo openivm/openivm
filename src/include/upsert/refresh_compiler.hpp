@@ -29,6 +29,7 @@ struct GroupRecomputeDeltaSpec {
 	string ducklake_schema;
 	int64_t last_snapshot_id = -1;
 	int64_t current_snapshot_id = -1;
+	string source_key;
 };
 
 struct WindowPartitionDeltaSpec {

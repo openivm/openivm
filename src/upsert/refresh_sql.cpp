@@ -364,6 +364,7 @@ ApplyGroupRecomputeSourceOccurrences(vector<GroupRecomputeDeltaSpec> &delta_spec
 			if (StringUtil::CIEquals(spec.source_sql, occurrence.table_name) ||
 			    StringUtil::CIEquals(spec.base_table, occurrence.table_name)) {
 				spec.source_occurrences = occurrence.count == 0 ? 1 : occurrence.count;
+				spec.source_key = occurrence.source_key;
 				break;
 			}
 		}
@@ -1558,9 +1559,13 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			OPENIVM_DEBUG_PRINT("[UPSERT] GROUP_RECOMPUTE has no active deltas after filtering\n");
 			break;
 		}
+		auto affected_mode = metadata.GetGroupRecomputeAffectedMode(view_name);
+		if (affected_mode == GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS) {
+			// Scope even unchanged UNION arms to the keys discovered on the active arms.
+			group_recompute_sources = delta_table_names;
+		}
 		auto delta_specs = build_group_recompute_specs();
 		ApplyGroupRecomputeSourceOccurrences(delta_specs, metadata.GetGroupRecomputeSourceOccurrences(view_name));
-		auto affected_mode = metadata.GetGroupRecomputeAffectedMode(view_name);
 		string unmatched_groups;
 		if (source_has_full_outer) {
 			unmatched_groups = BuildFullOuterUnmatchedGroups(metadata, view_name, delta_table_names, group_cols,

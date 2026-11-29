@@ -177,6 +177,7 @@ bool BuildProjectionKeyLineage(const CreateMVPlanFacts &facts, const vector<stri
 /// A same-named source/output key for a single-source, key-local plan; empty if
 /// unproven.
 string DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names);
+pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts, const vector<string> &output_names);
 bool BuildLeftJoinKeySource(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinKeySource &out);
 bool BuildLeftJoinNullableSources(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinNullableSources &out);
 bool PlanNeedsOriginalSqlForLpts(const CreateMVPlanFacts &facts);

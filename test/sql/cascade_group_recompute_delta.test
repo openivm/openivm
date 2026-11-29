@@ -97,6 +97,76 @@ WHERE stmt_kind = 'data';
 
 # ASOF GROUP_RECOMPUTE block moved to cascade_group_recompute_delta_asof.test.
 
+statement ok
+CREATE TABLE peak_a(item INT, tag VARCHAR, observed INT, v INT);
+
+statement ok
+CREATE TABLE peak_b AS SELECT * FROM peak_a;
+
+statement ok
+INSERT INTO peak_a VALUES (1,'x',1,2), (1,'x',1,5), (2,'x',2,5), (3,'y',1,20);
+
+statement ok
+INSERT INTO peak_b VALUES (4,'z',1,8), (5,'z',1,8);
+
+statement ok
+CREATE MATERIALIZED VIEW scoped_peaks AS
+WITH u AS (SELECT * FROM peak_a WHERE tag IN ('x','y') UNION ALL SELECT * FROM peak_b WHERE tag='z'),
+g AS (SELECT tag, observed, MAX(v) AS peak FROM u GROUP BY item, tag, observed)
+SELECT DISTINCT tag AS target_type, peak FROM g;
+
+statement ok
+CREATE VIEW expected_peaks AS
+SELECT DISTINCT tag AS target_type, MAX(v) AS peak
+FROM (SELECT * FROM peak_a WHERE tag IN ('x','y') UNION ALL SELECT * FROM peak_b WHERE tag='z') u
+GROUP BY item, tag, observed;
+
+query TI
+SELECT min(refresh_type_name), (contains(string_agg(sql,' '), 'openivm_source_keys')
+  AND contains(string_agg(sql,' '), 'AS openivm_src WHERE EXISTS'))::INT
+FROM openivm_compile_with_facts('scoped_peaks','{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}');
+----
+GROUP_RECOMPUTE	1
+
+statement ok
+CREATE VIEW peak_diff AS
+(SELECT * FROM expected_peaks EXCEPT ALL SELECT * FROM scoped_peaks)
+UNION ALL (SELECT * FROM scoped_peaks EXCEPT ALL SELECT * FROM expected_peaks);
+
+statement ok
+DELETE FROM peak_a WHERE item=1 AND v=5;
+
+statement ok
+UPDATE peak_a SET tag='y' WHERE item=2;
+
+statement ok
+INSERT INTO peak_a VALUES (6,'x',3,2), (6,'x',3,10);
+
+statement ok
+PRAGMA refresh('scoped_peaks');
+
+query I
+SELECT COUNT(*) FROM peak_diff;
+----
+0
+
+statement ok
+UPDATE peak_a SET v=2 WHERE item=6 AND v=10;
+
+statement ok
+UPDATE peak_b SET v=11 WHERE item=4;
+
+statement ok
+DELETE FROM peak_b WHERE item=5;
+
+statement ok
+PRAGMA refresh('scoped_peaks');
+
+query I
+SELECT COUNT(*) FROM peak_diff;
+----
+0
+
 # Direct source keys: latest rows per ID, including ties and duplicate bags.
 statement ok
 CREATE TABLE cgr_history (id INTEGER, ts INTEGER, payload INTEGER);
