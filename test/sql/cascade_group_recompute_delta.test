@@ -148,8 +148,8 @@ SELECT (SELECT COUNT(*) FROM (FROM having_scores EXCEPT ALL FROM expected_having
 
 query TT
 SELECT min(refresh_type_name), max(refresh_type_name) FROM (
-  SELECT refresh_type_name FROM openivm_compile_with_facts('filtered_scores','{"compile_only":true}')
-  UNION ALL SELECT refresh_type_name FROM openivm_compile_with_facts('having_scores','{"compile_only":true}')
+  SELECT refresh_type_name FROM openivm_compile_with_facts('filtered_scores','{"target_dialect":"duckdb","compile_only":true}')
+  UNION ALL SELECT refresh_type_name FROM openivm_compile_with_facts('having_scores','{"target_dialect":"duckdb","compile_only":true}')
 );
 ----
 GROUP_RECOMPUTE	GROUP_RECOMPUTE
@@ -194,10 +194,10 @@ statement ok
 CREATE MATERIALIZED VIEW only_max AS SELECT DISTINCT MAX(v) m FROM scores GROUP BY item;
 
 query IIII
-SELECT (SELECT min(refresh_type) FROM openivm_compile_with_facts('mixed_names','{"compile_only":true}')),
-       (SELECT min(refresh_type) FROM openivm_compile_with_facts('fixed_tag','{"compile_only":true}')),
-       (SELECT min(refresh_type) FROM openivm_compile_with_facts('folded_tag','{"compile_only":true}')),
-       (SELECT min(refresh_type) FROM openivm_compile_with_facts('only_max','{"compile_only":true}'));
+SELECT (SELECT min(refresh_type) FROM openivm_compile_with_facts('mixed_names','{"target_dialect":"duckdb","compile_only":true}')),
+       (SELECT min(refresh_type) FROM openivm_compile_with_facts('fixed_tag','{"target_dialect":"duckdb","compile_only":true}')),
+       (SELECT min(refresh_type) FROM openivm_compile_with_facts('folded_tag','{"target_dialect":"duckdb","compile_only":true}')),
+       (SELECT min(refresh_type) FROM openivm_compile_with_facts('only_max','{"target_dialect":"duckdb","compile_only":true}'));
 ----
 3	3	3	3
 
