@@ -2157,7 +2157,7 @@ static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const 
 
 pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts,
                                                     const vector<string> &output_names) {
-	if (!facts.root || facts.gets_by_index.empty()) {
+	if (!facts.root || facts.source_occurrences.empty()) {
 		return {};
 	}
 
@@ -2166,7 +2166,9 @@ pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &fac
 		root = root->children[0].get();
 	}
 	auto outputs = root->GetColumnBindings();
-	auto &scan = *facts.gets_by_index.begin()->second;
+	auto &scan = *facts.gets_by_index.at(facts.source_occurrences.front().table_index);
+	idx_t first_output = MinValue<idx_t>(outputs.size(), output_names.size());
+	pair<string, string> partition;
 	for (auto &binding : scan.GetColumnBindings()) {
 		string column;
 		if (!GetLogicalGetColumnName(scan, binding.column_index, column)) {
@@ -2174,13 +2176,15 @@ pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &fac
 		}
 		TableCatalogEntry *source = nullptr;
 		auto keys = DirectSourceKeyBindings(*root, facts, column, source, 0, true);
-		for (idx_t i = 0; i < outputs.size() && i < output_names.size(); i++) {
+		for (idx_t i = 0; i < first_output; i++) {
 			if (!IncrementalTableNames::IsInternalColumn(output_names[i]) && HasKeyBinding(keys, outputs[i])) {
-				return {output_names[i], column};
+				first_output = i;
+				partition = {output_names[i], column};
+				break;
 			}
 		}
 	}
-	return {};
+	return partition;
 }
 
 string DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names) {

@@ -396,6 +396,19 @@ static void SelectRefreshType(DeltaViewModel &model, const PlanAnalysis &analysi
 		model.type = model.group_columns.empty() ? RefreshType::FULL_REFRESH : RefreshType::GROUP_RECOMPUTE;
 	} else if (analysis.found_semi_anti_join && !analysis.found_aggregation) {
 		model.type = semi_anti_stateful ? RefreshType::SEMI_ANTI_RECOMPUTE : RefreshType::FULL_REFRESH;
+	} else if (analysis.found_distinct && !analysis.found_union_distinct && model.distinct_at_top &&
+	           analysis.found_aggregation) {
+		// A retained HAVING/filter changes membership, not the partition. Never discover
+		// affected keys by evaluating its aggregate on the source delta alone.
+		model.type = RefreshType::FULL_REFRESH;
+		if (!input.stored_query_has_top_k) {
+			auto partition = DeriveGroupedDistinctPartition(*input.facts, *input.output_names);
+			if (!partition.first.empty()) {
+				model.type = RefreshType::GROUP_RECOMPUTE;
+				model.group_columns = {partition.first};
+				model.group_recompute_source_key = partition.second;
+			}
+		}
 	} else if ((analysis.found_retained_aggregate_filter ||
 	            (input.stored_query_retains_aggregate_filter && analysis.found_aggregation)) &&
 	           !model.group_columns.empty()) {
@@ -410,17 +423,6 @@ static void SelectRefreshType(DeltaViewModel &model, const PlanAnalysis &analysi
 		model.type = analysis.found_minmax ? RefreshType::SIMPLE_AGGREGATE : RefreshType::FULL_REFRESH;
 	} else if (input.has_computed_sum_aggregate_projection) {
 		model.type = model.group_columns.empty() ? RefreshType::FULL_REFRESH : RefreshType::GROUP_RECOMPUTE;
-	} else if (analysis.found_distinct && !analysis.found_union_distinct && model.distinct_at_top &&
-	           analysis.found_aggregation) {
-		model.type = RefreshType::FULL_REFRESH;
-		if (!input.stored_query_has_top_k) {
-			auto partition = DeriveGroupedDistinctPartition(*input.facts, *input.output_names);
-			if (!partition.first.empty()) {
-				model.type = RefreshType::GROUP_RECOMPUTE;
-				model.group_columns = {partition.first};
-				model.group_recompute_source_key = partition.second;
-			}
-		}
 	} else if (analysis.found_count_distinct && !model.group_columns.empty()) {
 		model.type =
 		    input.count_distinct_aux_candidate ? RefreshType::COUNT_DISTINCT_INCREMENTAL : RefreshType::GROUP_RECOMPUTE;

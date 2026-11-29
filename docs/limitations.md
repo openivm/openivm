@@ -18,7 +18,7 @@ anything it flags as `incremental_compatible = false` routes to `RefreshType::FU
 | Aggregates not in `SUPPORTED_AGGREGATES` (STRING_AGG, LISTAGG, GROUP_CONCAT, MEDIAN, percentiles, APPROX_*, QUANTILE_*, ANY_VALUE, …) | Order-dependent, holistic, or non-decomposable; no known delta formula. Supported set: `count_star`, `count`, `sum`, `min`, `max`, `avg`, `list`, `stddev`, `stddev_samp`, `stddev_pop`, `variance`, `var_samp`, `var_pop`, `bool_and`, `bool_or`, `arg_min`, and `arg_max`. |
 | Correlation / regression aggregates: `CORR`, `COVAR_POP`, `COVAR_SAMP`, `REGR_*` (`REGR_AVGX`, `REGR_AVGY`, `REGR_COUNT`, `REGR_INTERCEPT`, `REGR_R2`, `REGR_SLOPE`, `REGR_SXX`, `REGR_SXY`, `REGR_SYY`) | LPTS does not round-trip these aggregates back to SQL, so the delta plan can't be serialised. Routed to FULL_REFRESH. |
 | `HAVING` referencing `IS NULL` / `IS NOT NULL` / a `BOUND_AGGREGATE` directly | Detected by the HAVING rewriter; treated as group-recompute (same path as other partial-recompute HAVING views). |
-| `SELECT DISTINCT` over aggregate results | The DISTINCT key is an aggregate value, not a source key that affected-group recompute can recover (`SelectRefreshType`). |
+| `SELECT DISTINCT` over aggregate results without a proven source partition | A projected aggregate value alone cannot identify affected groups. A visible key that survives grouping and DISTINCT, including across compatible `UNION ALL` arms, allows [affected-partition refresh](operators/distinct.md#limitations). |
 | Aggregates over `SEMI`/`ANTI` joins without visible group keys | No affected key can be derived. With group keys they use `GROUP_RECOMPUTE`. |
 
 ### Operators

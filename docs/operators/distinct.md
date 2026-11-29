@@ -120,7 +120,7 @@ winner still removes the old visible row. Unchanged keys remain in storage.
 
 - `DISTINCT` adds a hidden column to the MV table. This is invisible to `SELECT *` but present in the physical storage.
 - A redundant `DISTINCT` is dropped when its output is exactly the `GROUP BY` keys, or when its input is a scalar aggregate.
-- For `SELECT DISTINCT region, MAX(amount) FROM sales GROUP BY product, region`, refresh replaces the regions touched by either image of a source change. All products in each affected region participate, so two products with the same maximum still publish one row. The region key may be renamed at the output; across `UNION ALL` inputs it must trace to the same source column name on every arm. Without a proven output partition (for example, `SELECT DISTINCT MAX(amount) FROM sales GROUP BY product`), this path cannot be used.
+- For `SELECT DISTINCT region, MAX(amount) FROM sales GROUP BY product, region`, refresh replaces the regions touched by either image of a source change. All products in each affected region participate, so two products with the same maximum still publish one row. The region key may be renamed at the output; across `UNION ALL` inputs it must trace to the same source column name on every arm. A join, cast, or computed expression on the key prevents this proof. Without a proven output partition (for example, `SELECT DISTINCT MAX(amount) FROM sales GROUP BY product`), this grouped DISTINCT strategy falls back to `FULL_REFRESH`.
 
 ## DISTINCT inside a larger query
 

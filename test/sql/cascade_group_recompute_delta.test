@@ -98,6 +98,110 @@ WHERE stmt_kind = 'data';
 # ASOF GROUP_RECOMPUTE block moved to cascade_group_recompute_delta_asof.test.
 
 statement ok
+CREATE TABLE scores(item INT, tag VARCHAR, v INT);
+
+statement ok
+INSERT INTO scores VALUES (2,'x',6), (3,'y',9), (4,'z',8), (4,'z',7);
+
+statement ok
+CREATE MATERIALIZED VIEW filtered_scores AS
+SELECT DISTINCT tag, m FROM (SELECT item, tag, MAX(v) m FROM scores GROUP BY item, tag) WHERE m > 3;
+
+statement ok
+CREATE MATERIALIZED VIEW having_scores AS
+SELECT DISTINCT tag, MAX(v) m FROM scores GROUP BY item, tag HAVING COUNT(*) > 1;
+
+statement ok
+CREATE VIEW expected_filtered AS
+SELECT DISTINCT tag, m FROM (SELECT item, tag, MAX(v) m FROM scores GROUP BY item, tag) WHERE m > 3;
+
+statement ok
+CREATE VIEW expected_having AS
+SELECT DISTINCT tag, MAX(v) m FROM scores GROUP BY item, tag HAVING COUNT(*) > 1;
+
+statement ok
+INSERT INTO scores VALUES (2,'x',10),(3,'y',4);
+
+statement ok
+DELETE FROM scores WHERE tag='z' AND v=8;
+
+statement ok
+UPDATE scores SET v=2 WHERE tag='z';
+
+statement ok
+PRAGMA refresh('filtered_scores');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM filtered_scores EXCEPT ALL FROM expected_filtered)),
+       (SELECT COUNT(*) FROM (FROM expected_filtered EXCEPT ALL FROM filtered_scores));
+----
+0	0
+
+statement ok
+PRAGMA refresh('having_scores');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM having_scores EXCEPT ALL FROM expected_having)),
+       (SELECT COUNT(*) FROM (FROM expected_having EXCEPT ALL FROM having_scores));
+----
+0	0
+
+query TT
+SELECT min(refresh_type_name), max(refresh_type_name) FROM (
+  SELECT refresh_type_name FROM openivm_compile_with_facts('filtered_scores','{"compile_only":true}')
+  UNION ALL SELECT refresh_type_name FROM openivm_compile_with_facts('having_scores','{"compile_only":true}')
+);
+----
+GROUP_RECOMPUTE	GROUP_RECOMPUTE
+
+# Mixed qualification of one source in two UNION arms must leave untouched tags alone.
+statement ok
+CREATE MATERIALIZED VIEW mixed_refs AS SELECT DISTINCT tag, MAX(v) m FROM (
+  SELECT * FROM memory.main.scores UNION ALL SELECT * FROM main.scores UNION ALL SELECT * FROM scores
+) u GROUP BY item,tag;
+
+statement ok
+INSERT INTO scores VALUES (2,'x',12), (2,'x',13);
+
+statement ok
+DELETE FROM scores WHERE tag='x' AND v=13;
+
+statement ok
+PRAGMA refresh('mixed_refs');
+
+query II
+WITH expected AS (SELECT DISTINCT tag, MAX(v) m FROM scores GROUP BY item,tag)
+SELECT (SELECT COUNT(*) FROM (FROM mixed_refs EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM mixed_refs));
+----
+0	0
+
+statement ok
+CREATE TABLE other_scores(item INT, label VARCHAR, v INT);
+
+statement ok
+CREATE MATERIALIZED VIEW mixed_names AS SELECT DISTINCT tag, MAX(v) m
+FROM (SELECT * FROM scores UNION ALL SELECT * FROM other_scores) u GROUP BY item,tag;
+
+statement ok
+CREATE MATERIALIZED VIEW fixed_tag AS SELECT DISTINCT tag, MAX(v) m
+FROM (SELECT * FROM scores UNION ALL SELECT item,'k' AS tag,v FROM scores) u GROUP BY item,tag;
+
+statement ok
+CREATE MATERIALIZED VIEW folded_tag AS SELECT DISTINCT upper(tag), MAX(v) m FROM scores GROUP BY item,tag;
+
+statement ok
+CREATE MATERIALIZED VIEW only_max AS SELECT DISTINCT MAX(v) m FROM scores GROUP BY item;
+
+query IIII
+SELECT (SELECT min(refresh_type) FROM openivm_compile_with_facts('mixed_names','{"compile_only":true}')),
+       (SELECT min(refresh_type) FROM openivm_compile_with_facts('fixed_tag','{"compile_only":true}')),
+       (SELECT min(refresh_type) FROM openivm_compile_with_facts('folded_tag','{"compile_only":true}')),
+       (SELECT min(refresh_type) FROM openivm_compile_with_facts('only_max','{"compile_only":true}'));
+----
+3	3	3	3
+
+statement ok
 CREATE TABLE peak_a(item INT, tag VARCHAR, observed INT, v INT);
 
 statement ok
