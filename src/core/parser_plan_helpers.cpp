@@ -2090,9 +2090,11 @@ static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const 
 			TableCatalogEntry *arm_source = nullptr;
 			auto keys = DirectSourceKeyBindings(*op.children[arm], facts, key, arm_source, depth + 1, true);
 			auto arm_outputs = op.children[arm]->GetColumnBindings();
-			result.erase(std::remove_if(result.begin(), result.end(), [&](const ColumnBinding &binding) {
-				return !HasKeyBinding(keys, arm_outputs[binding.column_index]);
-			}), result.end());
+			result.erase(std::remove_if(result.begin(), result.end(),
+			                            [&](const ColumnBinding &binding) {
+				                            return !HasKeyBinding(keys, arm_outputs[binding.column_index]);
+			                            }),
+			             result.end());
 		}
 		return result;
 	}
@@ -2153,35 +2155,37 @@ static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const 
 	return result;
 }
 
+pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts,
+                                                    const vector<string> &output_names) {
+	if (!facts.root || facts.gets_by_index.empty()) {
+		return {};
+	}
+
+	auto *root = facts.root;
+	if (root->type == LogicalOperatorType::LOGICAL_CREATE_TABLE && root->children.size() == 1) {
+		root = root->children[0].get();
+	}
+	auto outputs = root->GetColumnBindings();
+	auto &scan = *facts.gets_by_index.begin()->second;
+	for (auto &binding : scan.GetColumnBindings()) {
+		string column;
+		if (!GetLogicalGetColumnName(scan, binding.column_index, column)) {
+			continue;
+		}
+		TableCatalogEntry *source = nullptr;
+		auto keys = DirectSourceKeyBindings(*root, facts, column, source, 0, true);
+		for (idx_t i = 0; i < outputs.size() && i < output_names.size(); i++) {
+			if (!IncrementalTableNames::IsInternalColumn(output_names[i]) && HasKeyBinding(keys, outputs[i])) {
+				return {output_names[i], column};
+			}
+		}
+	}
+	return {};
+}
+
 string DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names) {
 	if (!facts.root) {
 		return "";
-	}
-
-	pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts, const vector<string> &output_names) {
-		if (!facts.root || facts.gets_by_index.empty()) {
-			return {};
-		}
-		auto *root = facts.root;
-		if (root->type == LogicalOperatorType::LOGICAL_CREATE_TABLE && root->children.size() == 1) {
-			root = root->children[0].get();
-		}
-		auto outputs = root->GetColumnBindings();
-		auto &scan = *facts.gets_by_index.begin()->second;
-		for (auto &binding : scan.GetColumnBindings()) {
-			string column;
-			if (!GetLogicalGetColumnName(scan, binding.column_index, column)) {
-				continue;
-			}
-			TableCatalogEntry *source = nullptr;
-			auto keys = DirectSourceKeyBindings(*root, facts, column, source, 0, true);
-			for (idx_t i = 0; i < outputs.size() && i < output_names.size(); i++) {
-				if (!IncrementalTableNames::IsInternalColumn(output_names[i]) && HasKeyBinding(keys, outputs[i])) {
-					return {output_names[i], column};
-				}
-			}
-		}
-		return {};
 	}
 	auto *root = facts.root;
 	if (root->type == LogicalOperatorType::LOGICAL_CREATE_TABLE && root->children.size() == 1) {

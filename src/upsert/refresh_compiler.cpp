@@ -1528,7 +1528,8 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			}
 			auto source_key = spec.source_key.empty() ? group_csv : SqlUtils::QuoteIdentifier(spec.source_key);
 			auto key_projection = spec.source_key.empty() ? group_csv : source_key + " AS " + group_csv;
-			affected_subquery += "SELECT DISTINCT " + key_projection + " FROM " + delta_subselect + " openivm_source_keys";
+			affected_subquery +=
+			    "SELECT DISTINCT " + key_projection + " FROM " + delta_subselect + " openivm_source_keys";
 			// The key-locality proof allows restriction of every source occurrence,
 			// including below aggregates; do not rely on backend semi-join pushdown.
 			const string &source_full = spec.source_sql;
@@ -1543,8 +1544,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			                        ? SqlUtils::BuildNullSafeMatch(group_columns, "openivm_aff", "openivm_src")
 			                        : "openivm_aff." + group_csv + " IS NOT DISTINCT FROM openivm_src." + source_key;
 			string restricted_source = "(SELECT * FROM " + source_ref + " AS openivm_src WHERE EXISTS (SELECT 1 FROM " +
-			                           affected_temp_table + " AS openivm_aff WHERE " +
-			                           source_match + "))";
+			                           affected_temp_table + " AS openivm_aff WHERE " + source_match + "))";
 			recompute_query = SqlUtils::ReplaceTableReferences(recompute_query, source_ref, restricted_source);
 			continue;
 		}
