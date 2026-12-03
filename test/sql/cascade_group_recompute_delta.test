@@ -92,7 +92,7 @@ CREATE MATERIALIZED VIEW cgr_union_fp AS SELECT SIGNBIT(x) AS negative FROM (
 );
 
 query I
-SELECT COUNT(*) FROM openivm_compile_with_facts('cgr_union_fp', '{"compile_only":true}')
+SELECT COUNT(*) FROM openivm_compile_with_facts('cgr_union_fp', '{"target_dialect":"duckdb","compile_only":true}')
 WHERE contains(sql, 'openivm_union_delta_keys');
 ----
 0
