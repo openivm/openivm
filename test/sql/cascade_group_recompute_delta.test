@@ -75,6 +75,29 @@ SELECT
 0	0
 
 statement ok
+CREATE TABLE cgr_union_fp_left (x DOUBLE);
+
+statement ok
+CREATE TABLE cgr_union_fp_right (x DOUBLE);
+
+statement ok
+INSERT INTO cgr_union_fp_left VALUES (0.0);
+
+statement ok
+INSERT INTO cgr_union_fp_right VALUES ('-0.0'::DOUBLE);
+
+statement ok
+CREATE MATERIALIZED VIEW cgr_union_fp AS SELECT SIGNBIT(x) AS negative FROM (
+    SELECT x FROM cgr_union_fp_left UNION SELECT x FROM cgr_union_fp_right
+);
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('cgr_union_fp', '{"compile_only":true}')
+WHERE contains(sql, 'openivm_union_delta_keys');
+----
+0
+
+statement ok
 CREATE TABLE cgr_items (id INT, warehouse INT, district INT, item INT, amount INT);
 
 statement ok

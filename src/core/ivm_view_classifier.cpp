@@ -3,14 +3,17 @@
 #include "core/ivm_delta_model.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/plan_rewrite.hpp"
+#include "core/sql_utils.hpp"
 #include "core/vector_utils.hpp"
 #include "rules/column_hider.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_set_operation.hpp"
 
 #include <algorithm>
 #include <unordered_set>
@@ -471,8 +474,22 @@ static bool IsRowLocalUnionTree(const LogicalOperator &op) {
 		break;
 	case LogicalOperatorType::LOGICAL_PROJECTION:
 	case LogicalOperatorType::LOGICAL_FILTER:
+		break;
 	case LogicalOperatorType::LOGICAL_DISTINCT:
 	case LogicalOperatorType::LOGICAL_UNION:
+		if (op.type == LogicalOperatorType::LOGICAL_UNION && op.Cast<LogicalSetOperation>().setop_all) {
+			break;
+		}
+		// If equal rows can have different representations, deleting a representative can
+		// produce a key from an unchanged arm that the deleted row alone cannot discover.
+		if (op.types.empty() || std::any_of(op.types.begin(), op.types.end(), [](const LogicalType &type) {
+			    return SqlUtils::EqualityCanHideValueIdentity(type) ||
+			           TypeVisitor::Contains(type, [](const LogicalType &child) {
+				           return child.id() == LogicalTypeId::VARCHAR && !StringType::GetCollation(child).empty();
+			           });
+		    })) {
+			return false;
+		}
 		break;
 	default:
 		return false;
@@ -501,9 +518,12 @@ static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaV
 		root = root->children[0].get();
 	}
 	if (facts.analysis.found_union_distinct && !facts.analysis.found_aggregation && !input.stored_query_has_top_k &&
-	    !input.has_ducklake_source && root && IsRowLocalUnionTree(*root)) {
-		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::UNION_DELTA_KEYS;
-		return;
+	    !input.has_ducklake_source && root) {
+		root->ResolveOperatorTypes();
+		if (IsRowLocalUnionTree(*root)) {
+			model.group_recompute_affected_mode = GroupRecomputeAffectedMode::UNION_DELTA_KEYS;
+			return;
+		}
 	}
 
 	bool aggregate_filter_join = input.stored_query_has_aggregate_filter && input.facts->analysis.found_join;

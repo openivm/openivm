@@ -6,7 +6,9 @@ For `UNION DISTINCT` trees made up of tracked scans, deterministic projections
 and filters, and unions, group recompute discovers affected keys by evaluating
 the tree once over every input's signed delta images. It still repairs those
 keys from all current inputs: an unchanged arm may contain another copy of a
-changed row, and distinct rows may project to the same output key.
+changed row, and distinct rows may project to the same output key. Queries
+whose set keys have equality that can hide distinct representations (such as
+floating-point signed zero or collated strings) retain ordinary discovery.
 
 ## Example
 

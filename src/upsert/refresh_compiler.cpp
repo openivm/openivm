@@ -8,6 +8,7 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
@@ -1495,7 +1496,8 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	if (affected_mode == GroupRecomputeAffectedMode::UNION_DELTA_KEYS) {
 		// In a row-local UNION tree, any changed output key comes from an old or new delta image.
 		// Current rows of every arm still participate in repairing affected keys.
-		if (affected_query_sql.empty() && additional_affected_groups.empty()) {
+		if (affected_query_sql.empty() && additional_affected_groups.empty() &&
+		    Settings::Get<DefaultCollationSetting>(context).empty()) {
 			auto affected_keys = BuildUnionDeltaAffectedKeys(view_query_sql, group_csv, delta_table_specs);
 			if (!affected_keys.empty()) {
 				if (emit_cascade_delta) {
