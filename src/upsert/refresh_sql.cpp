@@ -1563,6 +1563,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		if (affected_mode == GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS) {
 			// Scope even unchanged UNION arms to the keys discovered on the active arms.
 			group_recompute_sources = delta_table_names;
+		} else if (affected_mode == GroupRecomputeAffectedMode::UNION_DELTA_KEYS) {
+			// Discovery replaces every current scan, including those with an empty delta.
+			group_recompute_sources = delta_table_names;
 		}
 		auto delta_specs = build_group_recompute_specs();
 		ApplyGroupRecomputeSourceOccurrences(delta_specs, metadata.GetGroupRecomputeSourceOccurrences(view_name));

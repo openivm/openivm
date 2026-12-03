@@ -162,7 +162,8 @@ enum class GroupRecomputeAffectedMode : uint8_t {
 	SOURCE_DELTA,
 	SOURCE_DELTA_RELAX_AGGREGATE_FILTER,
 	CURRENT_DIFF,
-	DIRECT_SOURCE_KEYS
+	DIRECT_SOURCE_KEYS,
+	UNION_DELTA_KEYS
 };
 
 inline const char *RefreshTypeName(RefreshType type) {
@@ -204,6 +205,8 @@ inline const char *GroupRecomputeAffectedModeName(GroupRecomputeAffectedMode mod
 		return "current_diff";
 	case GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS:
 		return "direct_source_keys";
+	case GroupRecomputeAffectedMode::UNION_DELTA_KEYS:
+		return "union_delta_keys";
 	default:
 		return "current_diff";
 	}

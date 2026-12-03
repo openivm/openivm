@@ -1900,6 +1900,9 @@ GroupRecomputeAffectedMode RefreshMetadata::GetGroupRecomputeAffectedMode(const 
 	if (StringUtil::CIEquals(mode, GroupRecomputeAffectedModeName(GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS))) {
 		return GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS;
 	}
+	if (StringUtil::CIEquals(mode, GroupRecomputeAffectedModeName(GroupRecomputeAffectedMode::UNION_DELTA_KEYS))) {
+		return GroupRecomputeAffectedMode::UNION_DELTA_KEYS;
+	}
 	if (StringUtil::CIEquals(mode, GroupRecomputeAffectedModeName(GroupRecomputeAffectedMode::SOURCE_DELTA))) {
 		return GroupRecomputeAffectedMode::SOURCE_DELTA;
 	}

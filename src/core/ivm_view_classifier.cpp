@@ -9,8 +9,10 @@
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 
+#include <algorithm>
 #include <unordered_set>
 
 namespace duckdb {
@@ -460,6 +462,30 @@ static void SelectRefreshType(DeltaViewModel &model, const PlanAnalysis &analysi
 	}
 }
 
+static bool IsRowLocalUnionTree(const LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_GET:
+		if (op.Cast<LogicalGet>().GetTable().get() == nullptr || !op.children.empty()) {
+			return false;
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+	case LogicalOperatorType::LOGICAL_UNION:
+		break;
+	default:
+		return false;
+	}
+	for (auto &expr : op.expressions) {
+		if (!expr->IsConsistent() || expr->HasSubquery()) {
+			return false;
+		}
+	}
+	return std::all_of(op.children.begin(), op.children.end(),
+	                   [](const auto &child) { return IsRowLocalUnionTree(*child); });
+}
+
 static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaViewModelInput &input) {
 	if (!model.group_recompute_source_key.empty()) {
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS;
@@ -469,6 +495,17 @@ static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaV
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::SOURCE_DELTA;
 		return;
 	}
+	auto &facts = *input.facts;
+	auto *root = facts.root;
+	if (root && root->type == LogicalOperatorType::LOGICAL_CREATE_TABLE && root->children.size() == 1) {
+		root = root->children[0].get();
+	}
+	if (facts.analysis.found_union_distinct && !facts.analysis.found_aggregation && !input.stored_query_has_top_k &&
+	    !input.has_ducklake_source && root && IsRowLocalUnionTree(*root)) {
+		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::UNION_DELTA_KEYS;
+		return;
+	}
+
 	bool aggregate_filter_join = input.stored_query_has_aggregate_filter && input.facts->analysis.found_join;
 	if (input.facts->analysis.found_asof_join || input.stored_query_has_top_k || aggregate_filter_join ||
 	    (input.stored_query_has_aggregate_filter && input.has_ducklake_source)) {

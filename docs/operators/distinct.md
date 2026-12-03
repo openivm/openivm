@@ -2,6 +2,12 @@
 
 > Linearity: **NON_LINEAR** (DBSP `δ` operator — drops duplicates; group-recompute via COUNT(*) sentinel). ([what does this mean?](../internals/linearity.md))
 
+For `UNION DISTINCT` trees made up of tracked scans, deterministic projections
+and filters, and unions, group recompute discovers affected keys by evaluating
+the tree once over every input's signed delta images. It still repairs those
+keys from all current inputs: an unchanged arm may contain another copy of a
+changed row, and distinct rows may project to the same output key.
+
 ## Example
 
 ```sql
