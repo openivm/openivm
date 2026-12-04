@@ -8,6 +8,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/qualified_name.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "rules/column_hider.hpp"
 
@@ -253,26 +254,32 @@ BuildLinearAffectedKeysSQL(RefreshMetadata &metadata, ClientContext &context, co
 		}
 		covered_sources.insert(ResolveDeltaMetadataKey(metadata, view_name, op.source, delta_table_names));
 	}
-	auto count_sources = [&](const string &sql, case_insensitive_map_t<idx_t> &counts) {
+	auto parse_scope = [&](const string &sql) -> unique_ptr<SelectStatement> {
 		Parser parser(context);
 		try {
 			parser.ParseQuery(sql);
 		} catch (const ParserException &ex) {
 			OPENIVM_DEBUG_PRINT("[LINEAR WINDOW] could not parse scope: %s\n", ex.what());
-			return false;
+			return nullptr;
 		}
 		if (parser.statements.size() != 1 || parser.statements.front()->type != StatementType::SELECT_STATEMENT) {
-			return false;
+			return nullptr;
 		}
-		SqlUtils::VisitSourceReferences(*parser.statements.front(),
+		return unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements.front()));
+	};
+	auto original_query = parse_scope(view_query_sql);
+	auto delta_query = parse_scope(scoped);
+	if (!original_query || !delta_query) {
+		return decline(LineageAffectedKeysResult::UNSAFE, "expected one parseable SELECT per scope");
+	}
+	auto count_sources = [](SelectStatement &statement, case_insensitive_map_t<idx_t> &counts) {
+		SqlUtils::VisitSourceReferences(statement,
 		                                [&](BaseTableRef &ref) { counts[ref.Table().GetIdentifierName()]++; });
-		return true;
 	};
 	case_insensitive_map_t<idx_t> original_sources;
 	case_insensitive_map_t<idx_t> scoped_sources;
-	if (!count_sources(view_query_sql, original_sources) || !count_sources(scoped, scoped_sources)) {
-		return decline(LineageAffectedKeysResult::UNSAFE, "expected one parseable SELECT per scope");
-	}
+	count_sources(*original_query, original_sources);
+	count_sources(*delta_query, scoped_sources);
 	for (auto &entry : replaced_tables) {
 		if (scoped_sources.count(entry.first)) {
 			return decline(LineageAffectedKeysResult::UNSAFE,
@@ -290,6 +297,12 @@ BuildLinearAffectedKeysSQL(RefreshMetadata &metadata, ClientContext &context, co
 	}
 	if (covered_sources.empty()) {
 		return decline(LineageAffectedKeysResult::UNAVAILABLE, "no covered sources");
+	}
+	// Every nonempty partition contributes its key after the row-1-preserving filters.
+	// Give every delta row rank 1 and let DISTINCT remove the duplicate keys.
+	if (SqlUtils::ReplaceWindowRankForKeyDiscovery(*delta_query)) {
+		scoped = delta_query->ToString();
+		OPENIVM_DEBUG_PRINT("[LINEAR WINDOW] deriving affected keys without ranking for '%s'\n", view_name.c_str());
 	}
 	affected_keys_sql =
 	    "SELECT DISTINCT " + SqlUtils::QuoteIdentifier(key_col) + " FROM (" + scoped + ") openivm_changed_partitions";

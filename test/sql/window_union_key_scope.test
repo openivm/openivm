@@ -83,15 +83,29 @@ LIMIT 1;
 ----
 WINDOW_PARTITION
 
-query III
+query IIII
 SELECT count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%'
                           AND sql LIKE '%openivm_delta_uks_east%'
-                          AND sql LIKE '%openivm_delta_uks_west%'),
+                          AND sql LIKE '%openivm_delta_uks_west%'
+                          AND NOT contains(lower(sql), 'row_number()')),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_new_%'
+                          AND contains(lower(sql), 'row_number()')),
        count(*) FILTER (WHERE regexp_full_match(trim(sql), 'DELETE FROM \S*openivm_data_\S+;?')),
        count(*) FILTER (WHERE sql LIKE '%DELETE FROM %openivm_data_%WHERE EXISTS (SELECT 1 FROM openivm_affected_%')
 FROM openivm_compile_with_facts('uks_mv', '{"target_dialect":"duckdb","compile_only":true,"force_view_delta_cascade":true}');
 ----
-1	0	1
+1	1	0	1
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%'
+                          AND sql LIKE '%openivm_delta_uks_east%'
+                          AND sql LIKE '%openivm_delta_uks_west%'
+                          AND NOT contains(lower(sql), 'row_number()')),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_new_%'
+                          AND contains(lower(sql), 'row_number()'))
+FROM openivm_compile_with_facts('uks_mv', '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}');
+----
+1	1
 
 query I
 SELECT d FROM uks_diff;

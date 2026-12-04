@@ -42,6 +42,8 @@ public:
 	static void VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback);
 	static void RewriteSourceReferences(SQLStatement &statement,
 	                                    const std::function<void(unique_ptr<TableRef> &)> &callback);
+	// Call only after proving the partition key is unchanged by ranking and row 1 survives all filters.
+	static bool ReplaceWindowRankForKeyDiscovery(SelectStatement &statement);
 	// Whether any query node of the SELECT has a LIMIT, OFFSET or LIMIT PERCENT; true when it does not parse.
 	static bool HasRowLimit(const string &query_sql);
 	static void WriteFile(const string &filename, bool append, const string &compiled_query);

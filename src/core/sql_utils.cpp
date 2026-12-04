@@ -10,6 +10,7 @@
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -284,6 +285,42 @@ void SqlUtils::RewriteSourceReferences(SQLStatement &statement,
 
 void SqlUtils::VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback) {
 	RewriteSourceReferences(statement, [&](unique_ptr<TableRef> &ref) { callback(ref->Cast<BaseTableRef>()); });
+}
+
+bool SqlUtils::ReplaceWindowRankForKeyDiscovery(SelectStatement &statement) {
+	unique_ptr<ParsedExpression> *rank = nullptr;
+	idx_t windows = 0;
+	bool preserves_rank_name = false;
+	unordered_map<const QueryNode *, idx_t> cte_alias_counts;
+	const std::function<void(unique_ptr<TableRef> &)> ignore_refs = [](unique_ptr<TableRef> &) {
+	};
+	const std::function<void(QueryNode &)> find_rank = [&](QueryNode &node) {
+		for (auto &cte : node.cte_map.map) {
+			cte_alias_counts.emplace(cte.second->query_node.get(), cte.second->aliases.size());
+		}
+		if (node.type != QueryNodeType::SELECT_NODE) {
+			return;
+		}
+		auto &select_list = node.Cast<SelectNode>().select_list;
+		for (idx_t i = 0; i < select_list.size(); i++) {
+			auto &expr = select_list[i];
+			ParsedExpressionIterator::VisitExpressionClass(*expr, ExpressionClass::WINDOW,
+			                                               [&](const ParsedExpression &) { windows++; });
+			if (expr->GetExpressionType() == ExpressionType::WINDOW_ROW_NUMBER) {
+				auto cte = cte_alias_counts.find(&node);
+				preserves_rank_name = !expr->GetAlias().empty() || (cte != cte_alias_counts.end() && i < cte->second);
+				rank = &expr;
+			}
+		}
+	};
+	SourceVisitStatement(statement, SourceRefVisitor {ignore_refs, {}, &find_rank});
+	if (!rank || windows != 1 || !preserves_rank_name) {
+		return false;
+	}
+	auto first_rank = ConstantExpression::FromValue(Value::BIGINT(1));
+	first_rank->SetAlias((*rank)->GetAlias());
+	*rank = std::move(first_rank);
+	return true;
 }
 
 bool SqlUtils::HasRowLimit(const string &query_sql) {
