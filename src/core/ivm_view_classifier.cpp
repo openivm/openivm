@@ -491,7 +491,15 @@ static void AbstractRowLocalSparkMarkers(unique_ptr<Expression> &expr) {
 	}
 }
 
-static bool IsRowLocalUnionTree(const LogicalOperator &op, bool spark_expression_markers) {
+static bool UnionEqualityCanHideIdentity(const LogicalType &type) {
+	return SqlUtils::EqualityCanHideValueIdentity(type) ||
+	       TypeVisitor::Contains(type, [](const LogicalType &child) {
+		       return child.id() == LogicalTypeId::VARCHAR && !StringType::GetCollation(child).empty();
+	       });
+}
+
+static bool IsRowLocalUnionTree(const LogicalOperator &op, bool spark_expression_markers,
+                               bool check_whole_tuple = true) {
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_GET:
 		if (op.Cast<LogicalGet>().GetTable().get() == nullptr || !op.children.empty()) {
@@ -508,12 +516,8 @@ static bool IsRowLocalUnionTree(const LogicalOperator &op, bool spark_expression
 		}
 		// If equal rows can have different representations, deleting a representative can
 		// produce a key from an unchanged arm that the deleted row alone cannot discover.
-		if (op.types.empty() || std::any_of(op.types.begin(), op.types.end(), [](const LogicalType &type) {
-			    return SqlUtils::EqualityCanHideValueIdentity(type) ||
-			           TypeVisitor::Contains(type, [](const LogicalType &child) {
-				           return child.id() == LogicalTypeId::VARCHAR && !StringType::GetCollation(child).empty();
-			           });
-		    })) {
+		if (op.types.empty() ||
+		    (check_whole_tuple && std::any_of(op.types.begin(), op.types.end(), UnionEqualityCanHideIdentity))) {
 			return false;
 		}
 		break;
@@ -535,8 +539,61 @@ static bool IsRowLocalUnionTree(const LogicalOperator &op, bool spark_expression
 			}
 		}
 	}
+	return std::all_of(op.children.begin(), op.children.end(), [&](const auto &child) {
+		return IsRowLocalUnionTree(*child, spark_expression_markers, check_whole_tuple);
+	});
+}
+
+static bool CollectUnionKeyInputs(const Expression &expr, const vector<ColumnBinding> &bindings,
+                                  unordered_set<idx_t> &inputs) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &column = expr.Cast<BoundColumnRefExpression>();
+		auto match = std::find(bindings.begin(), bindings.end(), column.Binding());
+		if (column.Depth() != 0 || match == bindings.end()) {
+			return false;
+		}
+		inputs.insert(match - bindings.begin());
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		return false;
+	}
+	bool valid = true;
+	ExpressionIterator::EnumerateChildren(
+	    expr, [&](const Expression &child) { valid = valid && CollectUnionKeyInputs(child, bindings, inputs); });
+	return valid;
+}
+
+// A change of UNION representative can affect the payload without changing a key
+// derived from representation-insensitive columns. Replace the entire key group.
+static bool IsRepresentationSafeUnionKey(LogicalOperator &op, const unordered_set<idx_t> &keys) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		return true;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && op.children.size() == 1) {
+		auto bindings = op.children[0]->GetColumnBindings();
+		unordered_set<idx_t> inputs;
+		for (auto key : keys) {
+			if (key >= op.expressions.size() || !CollectUnionKeyInputs(*op.expressions[key], bindings, inputs)) {
+				return false;
+			}
+		}
+		return IsRepresentationSafeUnionKey(*op.children[0], inputs);
+	}
+	// A filter on a payload below the final projection could distinguish two
+	// SQL-equal representations and hide a changed row from discovery.
+	if (op.type != LogicalOperatorType::LOGICAL_UNION && op.type != LogicalOperatorType::LOGICAL_DISTINCT) {
+		return false;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_DISTINCT || !op.Cast<LogicalSetOperation>().setop_all) {
+		for (auto key : keys) {
+			if (key >= op.types.size() || UnionEqualityCanHideIdentity(op.types[key])) {
+				return false;
+			}
+		}
+	}
 	return std::all_of(op.children.begin(), op.children.end(),
-	                   [&](const auto &child) { return IsRowLocalUnionTree(*child, spark_expression_markers); });
+	                   [&](auto &child) { return IsRepresentationSafeUnionKey(*child, keys); });
 }
 
 static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaViewModelInput &input) {
@@ -556,6 +613,15 @@ static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaV
 	if (facts.analysis.found_union_distinct && !facts.analysis.found_aggregation && !input.stored_query_has_top_k &&
 	    !input.has_ducklake_source && root) {
 		root->ResolveOperatorTypes();
+		if (input.spark_expression_markers && model.group_columns.size() > 1 && !root->types.empty() &&
+		    root->types[0].id() == LogicalTypeId::VARCHAR && !UnionEqualityCanHideIdentity(root->types[0]) &&
+		    model.group_columns.front() == input.output_names->front() &&
+		    IsRowLocalUnionTree(*root, true, /*check_whole_tuple=*/false) &&
+		    IsRepresentationSafeUnionKey(*root, {0})) {
+			model.group_columns.resize(1);
+			model.group_recompute_affected_mode = GroupRecomputeAffectedMode::UNION_DELTA_KEYS;
+			return;
+		}
 		if (IsRowLocalUnionTree(*root, input.spark_expression_markers)) {
 			model.group_recompute_affected_mode = GroupRecomputeAffectedMode::UNION_DELTA_KEYS;
 			return;

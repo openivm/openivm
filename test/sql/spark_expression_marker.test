@@ -75,6 +75,36 @@ statement ok
 CREATE TABLE marker_other (id INTEGER, txt VARCHAR);
 
 statement ok
+CREATE TABLE marker_double_left (id VARCHAR, x DOUBLE);
+
+statement ok
+CREATE TABLE marker_double_right (id VARCHAR, x DOUBLE);
+
+statement ok
+CREATE MATERIALIZED VIEW marker_union_text_repair AS
+SELECT lower(id) AS repair_id, SIGNBIT(x) AS negative
+FROM (SELECT id, x FROM marker_double_left UNION SELECT id, x FROM marker_double_right);
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('marker_union_text_repair',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, 'openivm_union_delta_keys');
+----
+1
+
+statement ok
+CREATE MATERIALIZED VIEW marker_union_float_repair AS
+SELECT CASE WHEN SIGNBIT(x) THEN 'negative' ELSE 'positive' END AS repair_id, id
+FROM (SELECT id, x FROM marker_double_left UNION SELECT id, x FROM marker_double_right);
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('marker_union_float_repair',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, 'openivm_union_delta_keys');
+----
+0
+
+statement ok
 CREATE MATERIALIZED VIEW marker_union_row_local AS
 SELECT CASE WHEN __openivm_spark_expression('__openivm_row_local_expr_probe_0__', NULL::BOOLEAN, txt)
             THEN lower(txt) ELSE txt END AS label
