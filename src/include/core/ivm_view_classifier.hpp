@@ -80,6 +80,7 @@ struct DeltaViewModelInput {
 	bool has_computed_sum_aggregate_projection = false;
 	bool has_top_level_redundant_distinct = false;
 	bool has_ducklake_source = false;
+	bool spark_expression_markers = false;
 };
 
 struct DeltaViewModel {

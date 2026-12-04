@@ -4,11 +4,15 @@
 #include "core/openivm_debug.hpp"
 #include "core/plan_rewrite.hpp"
 #include "core/sql_utils.hpp"
+#include "core/spark_expression_marker.hpp"
 #include "core/vector_utils.hpp"
 #include "rules/column_hider.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -465,7 +469,29 @@ static void SelectRefreshType(DeltaViewModel &model, const PlanAnalysis &analysi
 	}
 }
 
-static bool IsRowLocalUnionTree(const LogicalOperator &op) {
+// Abstract only explicitly proven row-local Spark placeholders on the proof copy.
+// The executable tree keeps its original marker volatility and arguments.
+static void AbstractRowLocalSparkMarkers(unique_ptr<Expression> &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, AbstractRowLocalSparkMarkers);
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return;
+	}
+	auto &function = expr->Cast<BoundFunctionExpression>();
+	const auto &arguments = function.GetChildren();
+	if (!IsSparkExpressionMarker(function) || arguments.empty() ||
+	    arguments[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return;
+	}
+	auto &id = arguments[0]->Cast<BoundConstantExpression>().GetValue();
+	if (id.IsNull() || !StringUtil::StartsWith(id.GetValue<string>(), "__openivm_row_local_expr_")) {
+		return;
+	}
+	if (std::all_of(arguments.begin(), arguments.end(), [](const auto &arg) { return arg->IsConsistent(); })) {
+		expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
+	}
+}
+
+static bool IsRowLocalUnionTree(const LogicalOperator &op, bool spark_expression_markers) {
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_GET:
 		if (op.Cast<LogicalGet>().GetTable().get() == nullptr || !op.children.empty()) {
@@ -495,12 +521,22 @@ static bool IsRowLocalUnionTree(const LogicalOperator &op) {
 		return false;
 	}
 	for (auto &expr : op.expressions) {
-		if (!expr->IsConsistent() || expr->HasSubquery()) {
+		if (expr->HasSubquery()) {
 			return false;
+		}
+		if (!expr->IsConsistent()) {
+			if (!spark_expression_markers) {
+				return false;
+			}
+			auto proof = expr->Copy();
+			AbstractRowLocalSparkMarkers(proof);
+			if (!proof->IsConsistent()) {
+				return false;
+			}
 		}
 	}
 	return std::all_of(op.children.begin(), op.children.end(),
-	                   [](const auto &child) { return IsRowLocalUnionTree(*child); });
+	                   [&](const auto &child) { return IsRowLocalUnionTree(*child, spark_expression_markers); });
 }
 
 static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaViewModelInput &input) {
@@ -520,7 +556,7 @@ static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaV
 	if (facts.analysis.found_union_distinct && !facts.analysis.found_aggregation && !input.stored_query_has_top_k &&
 	    !input.has_ducklake_source && root) {
 		root->ResolveOperatorTypes();
-		if (IsRowLocalUnionTree(*root)) {
+		if (IsRowLocalUnionTree(*root, input.spark_expression_markers)) {
 			model.group_recompute_affected_mode = GroupRecomputeAffectedMode::UNION_DELTA_KEYS;
 			return;
 		}

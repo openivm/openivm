@@ -709,6 +709,12 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	model_input.has_computed_sum_aggregate_projection = has_computed_sum_aggregate_projection;
 	model_input.has_top_level_redundant_distinct = facts.has_top_level_redundant_distinct;
 	model_input.has_ducklake_source = HasDuckLakeSourceForModel(facts, table_names, target_is_ducklake);
+	if (facts.analysis.found_union_distinct) {
+		Value spark_markers;
+		model_input.spark_expression_markers =
+		    context.TryGetCurrentSetting("openivm_spark_expression_markers", spark_markers) &&
+		    !spark_markers.IsNull() && spark_markers.GetValue<bool>();
+	}
 	const bool distinct_at_top = IsDistinctAtTop(facts, output_names) && !facts.has_top_level_redundant_distinct;
 
 	// Populated by ExtractInnerDistinct when classified as DISTINCT_INCREMENTAL.
