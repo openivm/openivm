@@ -1125,7 +1125,7 @@ static bool IsHiddenAggregateAlias(const string &alias) {
 	       alias.find(openivm::SUM_COUNT_COL_PREFIX) == 0;
 }
 
-void InjectDerivedAggregateInputs(unique_ptr<LogicalOperator> &plan) {
+void InjectDerivedAggregateInputs(unique_ptr<LogicalOperator> &plan, bool spark_expression_markers) {
 	auto spine = FindAggregateOutputSpine(plan.get());
 	auto *aggregate = SpineAggregate(spine);
 	if (!aggregate || spine.projections.empty()) {
@@ -1142,10 +1142,13 @@ void InjectDerivedAggregateInputs(unique_ptr<LogicalOperator> &plan) {
 	for (auto binding : inputs) {
 		auto &expression = aggregate->expressions[binding.column_index]->Cast<BoundAggregateExpression>();
 		const auto &name = expression.Function().GetName().GetIdentifierName();
-		if (expression.IsDistinct() || (name != "count_star" && name != "count" && name != "sum")) {
+		// The Spark compiler can merge integral extrema on append-only batches and
+		// repair affected groups when a retraction could remove an extremum.
+		const bool spark_extremum =
+		    spark_expression_markers && (name == "min" || name == "max") && expression.GetReturnType().IsIntegral();
+		if (expression.IsDistinct() || (name != "count_star" && name != "count" && name != "sum" && !spark_extremum)) {
 			continue;
 		}
-		// A projected expression is not additive, but its SUM/COUNT inputs are.
 		// Reuse published raw inputs; retain hidden state only when a projection consumes them.
 		string alias = name == "count_star" ? string(openivm::COUNT_STAR_COL)
 		                                    : "openivm_aggregate_input_" + to_string(binding.column_index.GetIndex());

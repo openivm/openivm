@@ -166,4 +166,40 @@ WHERE refresh_type_name != 'FULL_REFRESH';
 0
 
 statement ok
+CREATE TABLE marker_extrema_input(k BIGINT, state BIGINT, n BIGINT);
+
+statement ok
+CREATE MATERIALIZED VIEW marker_extrema_spark AS
+SELECT k, CASE WHEN MIN(state) = MAX(state) THEN SUM(n) ELSE COUNT(*) END AS result
+FROM marker_extrema_input GROUP BY k;
+
+# Append-only Spark refreshes keep the extrema required by the projected expression.
+query I
+SELECT count(*) FROM openivm_compile_with_facts('marker_extrema_spark',
+    '{"target_dialect":"spark","compile_only":true,"assume_insert_only":true}')
+WHERE refresh_type_name = 'AGGREGATE_GROUP'
+    AND contains(lower(sql), 'least(') AND contains(lower(sql), 'greatest(');
+----
+1
+
+# A mixed change still repairs affected groups from the current input.
+query I
+SELECT count(*) FROM openivm_compile_with_facts('marker_extrema_spark',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true,"delta_shape":{"marker_extrema_input":"GENERAL"}}')
+WHERE stmt_order = 1 AND contains(lower(sql), 'openivm_affected_');
+----
+1
+
+statement ok
 SET SESSION openivm_spark_expression_markers = false;
+
+statement ok
+CREATE MATERIALIZED VIEW marker_extrema_native AS
+SELECT k, CASE WHEN MIN(state) = MAX(state) THEN SUM(n) ELSE COUNT(*) END AS result
+FROM marker_extrema_input GROUP BY k;
+
+query T
+SELECT DISTINCT refresh_type_name FROM openivm_compile_with_facts('marker_extrema_native',
+    '{"target_dialect":"duckdb","compile_only":true,"assume_insert_only":true}');
+----
+GROUP_RECOMPUTE

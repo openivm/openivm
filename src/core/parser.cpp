@@ -462,6 +462,10 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	vector<RefreshMetadata::FullOuterScope> full_outer_scopes;
 	bool has_computed_sum_aggregate_projection = false;
 	bool has_query_dependent_binding = false;
+	Value spark_markers;
+	const bool spark_expression_markers =
+	    context.TryGetCurrentSetting("openivm_spark_expression_markers", spark_markers) && !spark_markers.IsNull() &&
+	    spark_markers.GetValue<bool>();
 	{
 		auto select_parse_plan_start = create_profile_now();
 		Planner select_planner(context);
@@ -492,7 +496,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		stored_query_has_top_k = TotalizeTopKOrders(*select_plan);
 		RewriteNonFiniteSumInputs(context, *select_planner.binder, select_plan);
 		// HAVING must reuse these state bindings without replacing their semantic aliases.
-		InjectDerivedAggregateInputs(select_plan);
+		InjectDerivedAggregateInputs(select_plan, spark_expression_markers);
 		output_names = PrepareOutputNames(select_plan.get(), select_output_names);
 		// Strip HAVING filter from plan — data table stores all groups.
 		// The predicate is extracted as SQL (using output aliases) for the VIEW WHERE clause.
@@ -709,12 +713,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	model_input.has_computed_sum_aggregate_projection = has_computed_sum_aggregate_projection;
 	model_input.has_top_level_redundant_distinct = facts.has_top_level_redundant_distinct;
 	model_input.has_ducklake_source = HasDuckLakeSourceForModel(facts, table_names, target_is_ducklake);
-	if (facts.analysis.found_union_distinct) {
-		Value spark_markers;
-		model_input.spark_expression_markers =
-		    context.TryGetCurrentSetting("openivm_spark_expression_markers", spark_markers) &&
-		    !spark_markers.IsNull() && spark_markers.GetValue<bool>();
-	}
+	model_input.spark_expression_markers = facts.analysis.found_union_distinct && spark_expression_markers;
 	const bool distinct_at_top = IsDistinctAtTop(facts, output_names) && !facts.has_top_level_redundant_distinct;
 
 	// Populated by ExtractInnerDistinct when classified as DISTINCT_INCREMENTAL.

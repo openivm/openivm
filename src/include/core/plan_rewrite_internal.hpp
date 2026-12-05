@@ -32,7 +32,7 @@ unique_ptr<Expression> MakeNegativeZeroExpression(ClientContext &context, Optimi
                                                   unique_ptr<Expression> argument);
 void InjectGroupSignCounts(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan);
 void InjectSumNonNullCounts(ClientContext &context, unique_ptr<LogicalOperator> &plan);
-void InjectDerivedAggregateInputs(unique_ptr<LogicalOperator> &plan);
+void InjectDerivedAggregateInputs(unique_ptr<LogicalOperator> &plan, bool spark_expression_markers);
 bool RewriteSafeSemiAntiDelimGets(ClientContext &context, unique_ptr<LogicalOperator> &plan);
 
 } // namespace duckdb
