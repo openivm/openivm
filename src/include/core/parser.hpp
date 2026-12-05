@@ -32,18 +32,24 @@ struct MaterializedViewParserExtensionInfo : ParserExtensionInfo {
 
 class MaterializedViewParserExtension : public ParserExtension {
 public:
-	explicit MaterializedViewParserExtension() {
-		parse_function = ParseFunction;
-		plan_function = PlanFunction;
+	explicit MaterializedViewParserExtension(parse_function_t parser, plan_function_t planner) {
+		parse_function = parser;
+		plan_function = planner;
 		parser_override = OverrideFunction;
 		parser_info = make_shared_ptr<MaterializedViewParserExtensionInfo>();
 	}
 
-	static ParserExtensionParseResult ParseFunction(ParserExtensionInfo *info, const vector<SimpleToken> &tokens);
+	static ParserExtensionParseResult ParseCreateFunction(ParserExtensionInfo *info, const vector<SimpleToken> &tokens);
+	static ParserExtensionParseResult ParseAlterFunction(ParserExtensionInfo *info, const vector<SimpleToken> &tokens);
 	static ParserOverrideResult OverrideFunction(ParserExtensionInfo *info, const string &query,
 	                                             ParserOptions &options);
-	static ParserExtensionPlanResult PlanFunction(ParserExtensionInfo *info, ClientContext &context,
-	                                              unique_ptr<ParserExtensionParseData> parse_data);
+	static ParserExtensionPlanResult PlanCreateFunction(ParserExtensionInfo *info, ClientContext &context,
+	                                                    unique_ptr<ParserExtensionParseData> parse_data);
+	static ParserExtensionPlanResult PlanAlterFunction(ParserExtensionInfo *info, ClientContext &context,
+	                                                   unique_ptr<ParserExtensionParseData> parse_data);
+
+private:
+	static ParserExtensionParseResult ParseFunction(ParserExtensionInfo *info, const vector<SimpleToken> &tokens);
 };
 
 void RegisterMaterializedViewGrammar(DatabaseInstance &db);

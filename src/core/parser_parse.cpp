@@ -58,67 +58,87 @@ static arena_ptr<TransformResultValue> TransformRefreshManual(PEGTransformer &tr
 	return transformer.MakeResult<int64_t>(-1);
 }
 
-static arena_ptr<TransformResultValue> TransformMaterializedView(PEGTransformer &transformer, ParseResult &result) {
+static arena_ptr<TransformResultValue> TransformCreateMaterializedView(PEGTransformer &transformer,
+                                                                       ParseResult &result) {
 	if (!MaterializedViewGrammarEnabled(transformer.options)) {
 		throw ParserException("Syntax error at or near MATERIALIZED");
 	}
+
 	auto &list = result.Cast<ListParseResult>();
-	bool create = result.Name() == "OpenIVMCreate";
-	auto target = transformer.Transform<QualifiedName>(list.GetChild(create ? 4 : 3));
+	auto target = transformer.Transform<QualifiedName>(list.GetChild(4));
 	int64_t refresh_interval = -1;
-	unique_ptr<SQLStatement> statement;
+
 	bool is_replace = false;
-	string query;
-	if (create) {
-		transformer.TransformOptional(list, 1, is_replace);
-		transformer.TransformOptional(list, 5, refresh_interval);
-		auto select = transformer.Transform<unique_ptr<SelectStatement>>(list.GetChild(7));
-		// A top-level side-effecting CTE executes when the initial data table is
-		// created, but DuckDB cannot bind it inside OpenIVM's refresh query. DuckDB
-		// rejects nested side-effecting CTEs itself. Reject this one before execution.
-		for (const auto &cte : select->node->cte_map.map) {
-			auto type = cte.second->query_node->type;
-			if (type == QueryNodeType::INSERT_QUERY_NODE || type == QueryNodeType::UPDATE_QUERY_NODE ||
-			    type == QueryNodeType::DELETE_QUERY_NODE || type == QueryNodeType::MERGE_QUERY_NODE ||
-			    type == QueryNodeType::COPY_QUERY_NODE) {
-				throw ParserException("Materialized-view definitions cannot contain data-modifying or COPY CTEs");
-			}
+	transformer.TransformOptional(list, 1, is_replace);
+	transformer.TransformOptional(list, 5, refresh_interval);
+
+	auto select = transformer.Transform<unique_ptr<SelectStatement>>(list.GetChild(7));
+	// A top-level side-effecting CTE executes when the initial data table is
+	// created, but DuckDB cannot bind it inside OpenIVM's refresh query. DuckDB
+	// rejects nested side-effecting CTEs itself. Reject this one before execution.
+	for (const auto &cte : select->node->cte_map.map) {
+		auto type = cte.second->query_node->type;
+		if (type == QueryNodeType::INSERT_QUERY_NODE || type == QueryNodeType::UPDATE_QUERY_NODE ||
+		    type == QueryNodeType::DELETE_QUERY_NODE || type == QueryNodeType::MERGE_QUERY_NODE ||
+		    type == QueryNodeType::COPY_QUERY_NODE) {
+			throw ParserException("Materialized-view definitions cannot contain data-modifying or COPY CTEs");
 		}
-		query = select->ToString();
-		auto info = make_uniq<CreateTableInfo>(target);
-		info->on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
-		info->query = std::move(select);
-		auto create_statement = make_uniq<CreateStatement>();
-		create_statement->info = std::move(info);
-		statement = std::move(create_statement);
-	} else {
-		refresh_interval = transformer.Transform<int64_t>(list.GetChild(6));
-		auto select = make_uniq<SelectStatement>();
-		auto node = make_uniq<SelectNode>();
-		node->select_list.push_back(ConstantExpression::Integer(1));
-		select->node = std::move(node);
-		statement = std::move(select);
 	}
+
+	auto query = select->ToString();
+	auto info = make_uniq<CreateTableInfo>(target);
+	info->on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
+	info->query = std::move(select);
+
+	auto statement = make_uniq<CreateStatement>();
+	statement->info = std::move(info);
+
 	auto data = make_uniq<MaterializedViewParseData>(std::move(statement), refresh_interval);
-	data->is_replace = is_replace;
 	data->target_name = target.ToString();
+	data->is_replace = is_replace;
 	data->view_query = std::move(query);
-	if (create) {
-		data->original_query =
-		    string(is_replace ? "CREATE OR REPLACE" : "CREATE") + " MATERIALIZED VIEW " + data->target_name;
-		if (refresh_interval >= 0) {
-			data->original_query += " REFRESH EVERY '" + to_string(refresh_interval / 60) + " minutes'";
-		}
-		data->original_query += " AS " + data->view_query;
-	} else {
-		data->alter_sql = refresh_interval < 0 ? "NULL" : to_string(refresh_interval);
-		data->original_query =
-		    "ALTER MATERIALIZED VIEW " + data->target_name + " SET REFRESH " +
-		    (refresh_interval < 0 ? "MANUAL" : "EVERY '" + to_string(refresh_interval / 60) + " minutes'");
+	data->original_query =
+	    string(is_replace ? "CREATE OR REPLACE" : "CREATE") + " MATERIALIZED VIEW " + data->target_name;
+	if (refresh_interval >= 0) {
+		data->original_query += " REFRESH EVERY '" + to_string(refresh_interval / 60) + " minutes'";
 	}
-	OPENIVM_DEBUG_PRINT("[MV PARSER] Parsed %s for %s\n", create ? "CREATE" : "ALTER", data->target_name.c_str());
-	unique_ptr<SQLStatement> extension =
-	    make_uniq<ExtensionStatement>(MaterializedViewParserExtension(), std::move(data));
+	data->original_query += " AS " + data->view_query;
+
+	OPENIVM_DEBUG_PRINT("[MV PARSER] Parsed CREATE for %s\n", data->target_name.c_str());
+	unique_ptr<SQLStatement> extension = make_uniq<ExtensionStatement>(
+	    MaterializedViewParserExtension(MaterializedViewParserExtension::ParseCreateFunction,
+	                                    MaterializedViewParserExtension::PlanCreateFunction),
+	    std::move(data));
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(extension));
+}
+
+static arena_ptr<TransformResultValue> TransformAlterMaterializedView(PEGTransformer &transformer,
+                                                                      ParseResult &result) {
+	if (!MaterializedViewGrammarEnabled(transformer.options)) {
+		throw ParserException("Syntax error at or near MATERIALIZED");
+	}
+
+	auto &list = result.Cast<ListParseResult>();
+	auto target = transformer.Transform<QualifiedName>(list.GetChild(3));
+	auto refresh_interval = transformer.Transform<int64_t>(list.GetChild(6));
+
+	auto statement = make_uniq<SelectStatement>();
+	auto node = make_uniq<SelectNode>();
+	node->select_list.push_back(ConstantExpression::Integer(1));
+	statement->node = std::move(node);
+
+	auto data = make_uniq<MaterializedViewParseData>(std::move(statement), refresh_interval);
+	data->target_name = target.ToString();
+	data->alter_sql = refresh_interval < 0 ? "NULL" : to_string(refresh_interval);
+	data->original_query =
+	    "ALTER MATERIALIZED VIEW " + data->target_name + " SET REFRESH " +
+	    (refresh_interval < 0 ? "MANUAL" : "EVERY '" + to_string(refresh_interval / 60) + " minutes'");
+
+	OPENIVM_DEBUG_PRINT("[MV PARSER] Parsed ALTER for %s\n", data->target_name.c_str());
+	unique_ptr<SQLStatement> extension = make_uniq<ExtensionStatement>(
+	    MaterializedViewParserExtension(MaterializedViewParserExtension::ParseAlterFunction,
+	                                    MaterializedViewParserExtension::PlanAlterFunction),
+	    std::move(data));
 	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(extension));
 }
 
@@ -138,7 +158,7 @@ public:
 		    GrammarChange::SetTransformProcess("MaterializedViewEntry", Finalize(TransformMaterializedViewDropType)),
 		    GrammarChange::AddRule("OpenIVMCreate <- 'CREATE' OrReplace? 'MATERIALIZED' 'VIEW' QualifiedName "
 		                           "OpenIVMCreateRefresh? 'AS' SelectStatementInternal",
-		                           Finalize(TransformMaterializedView)),
+		                           Finalize(TransformCreateMaterializedView)),
 		    GrammarChange::AddRule("OpenIVMCreateRefresh <- 'REFRESH' OpenIVMRefreshEvery",
 		                           Finalize(TransformRefreshClause)),
 		    GrammarChange::AddRule("OpenIVMRefreshEvery <- 'EVERY' StringLiteral", Finalize(TransformRefreshEvery)),
@@ -147,7 +167,7 @@ public:
 		                           Finalize(TransformRefreshMode)),
 		    GrammarChange::AddRule("OpenIVMAlter <- 'ALTER' 'MATERIALIZED' 'VIEW' QualifiedName 'SET' 'REFRESH' "
 		                           "OpenIVMRefreshMode",
-		                           Finalize(TransformMaterializedView)),
+		                           Finalize(TransformAlterMaterializedView)),
 		    GrammarChange::PrependChoice("Statement", "OpenIVMCreate"),
 		    GrammarChange::PrependChoice("Statement", "OpenIVMAlter")};
 	}
@@ -196,6 +216,22 @@ ParserOverrideResult MaterializedViewParserExtension::OverrideFunction(ParserExt
 	}
 	// Let DuckDB parse and execute statements in order, using its tokenizer and grammar.
 	return ParserOverrideResult();
+}
+
+ParserExtensionParseResult MaterializedViewParserExtension::ParseCreateFunction(ParserExtensionInfo *info,
+                                                                                const vector<SimpleToken> &tokens) {
+	if (tokens.empty() || !StringUtil::CIEquals(tokens[0].text, "CREATE")) {
+		return ParserExtensionParseResult();
+	}
+	return ParseFunction(info, tokens);
+}
+
+ParserExtensionParseResult MaterializedViewParserExtension::ParseAlterFunction(ParserExtensionInfo *info,
+                                                                               const vector<SimpleToken> &tokens) {
+	if (tokens.empty() || !StringUtil::CIEquals(tokens[0].text, "ALTER")) {
+		return ParserExtensionParseResult();
+	}
+	return ParseFunction(info, tokens);
 }
 
 ParserExtensionParseResult MaterializedViewParserExtension::ParseFunction(ParserExtensionInfo *info,

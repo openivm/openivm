@@ -139,7 +139,8 @@ static void TestPublication(bool explicit_transaction) {
 	first.context->transaction.BeginTransaction();
 	auto parsed =
 	    ParseMaterializedViewStatement(*first.context, "CREATE MATERIALIZED VIEW first_mv AS SELECT * FROM source;");
-	auto planned = MaterializedViewParserExtension::PlanFunction(nullptr, *first.context, std::move(parsed.parse_data));
+	auto planned =
+	    MaterializedViewParserExtension::PlanCreateFunction(nullptr, *first.context, std::move(parsed.parse_data));
 	Execute(observer, "SELECT CASE WHEN (SELECT count(*) FROM duckdb_tables() WHERE schema_name='Internal Space' "
 	                  "AND table_name='openivm_delta_6d61696e_source')=1 "
 	                  "AND (SELECT count(*) FROM openivm_delta_tables)=0 "
@@ -218,7 +219,7 @@ static void TestDMLDuringPublication(bool dedicated_schema, const string &first_
 	auto parsed = ParseMaterializedViewStatement(*creator.context, "CREATE MATERIALIZED VIEW " + view +
 	                                                                   " AS SELECT * FROM " + source + ";");
 	auto planned =
-	    MaterializedViewParserExtension::PlanFunction(nullptr, *creator.context, std::move(parsed.parse_data));
+	    MaterializedViewParserExtension::PlanCreateFunction(nullptr, *creator.context, std::move(parsed.parse_data));
 	Execute(observer, "SELECT CASE WHEN (SELECT count(*) FROM duckdb_tables() WHERE schema_name=" +
 	                      Value(internal_schema).ToSQLString() + " AND table_name=" + Value(delta_name).ToSQLString() +
 	                      ")=1 AND NOT EXISTS (SELECT 1 FROM \"Control.Space\".openivm_delta_tables) "
@@ -309,7 +310,7 @@ static void TestDropDuringPublication(bool explicit_transaction, bool staged_dro
 	auto parsed =
 	    ParseMaterializedViewStatement(*creator.context, "CREATE MATERIALIZED VIEW second_mv AS SELECT * FROM source;");
 	auto planned =
-	    MaterializedViewParserExtension::PlanFunction(nullptr, *creator.context, std::move(parsed.parse_data));
+	    MaterializedViewParserExtension::PlanCreateFunction(nullptr, *creator.context, std::move(parsed.parse_data));
 	if (explicit_transaction) {
 		Execute(dropper, "BEGIN;");
 	}

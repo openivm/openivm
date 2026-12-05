@@ -71,6 +71,7 @@ static MaterializedViewTarget ResolveMaterializedViewTarget(ClientContext &conte
 	if (components.empty() || components.size() > 3) {
 		throw ParserException("Invalid materialized-view target '%s'", target_name);
 	}
+
 	auto session = SqlUtils::SessionDefaultLocation(context);
 	auto &default_catalog = session.catalog;
 	auto &default_schema = session.schema;
@@ -85,6 +86,7 @@ static MaterializedViewTarget ResolveMaterializedViewTarget(ClientContext &conte
 		}
 		return {default_catalog, components[0], components[1], true};
 	}
+
 	return {components[0], components[1], components[2], true};
 }
 
@@ -185,10 +187,67 @@ static void AppendUnusedSourceDropProgram(ClientContext &context, Connection &co
                                           const vector<RefreshMetadata::DeltaSource> &sources, string &program,
                                           const unordered_map<string, string> &excluded_consumers);
 
-static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
-                                                      unique_ptr<ParserExtensionParseData> parse_data, string &view_key,
-                                                      string *metadata_catalog = nullptr,
-                                                      string *metadata_schema = nullptr) {
+static void PrepareMaterializedViewMetadataSnapshot(ClientContext &context, Connection &con) {
+	if (!context.transaction.IsAutoCommit()) {
+		// CREATE and ALTER must resolve against the same caller-visible registry,
+		// including a metadata schema created earlier in this transaction.
+		RefreshMetadata(con).SnapshotTransaction(context);
+	}
+	if (auto metadata_state = TransactionalMVMetadataState::TryGet(context)) {
+		metadata_state->Apply(con);
+	}
+}
+
+static ParserExtensionPlanResult PlanAlterMaterializedView(ClientContext &context,
+                                                           unique_ptr<ParserExtensionParseData> parse_data,
+                                                           string &view_key, string *metadata_catalog,
+                                                           string *metadata_schema) {
+	TransactionalMVLockState::Get(context).AcquireMutationLock();
+	const auto creation_collation = Settings::Get<DefaultCollationSetting>(context);
+	ScopedDefaultCollation planning_collation(context, Value(creation_collation));
+	auto &parse_data_ref = dynamic_cast<MaterializedViewParseData &>(*parse_data);
+	auto target = ResolveMaterializedViewTarget(context, parse_data_ref.target_name);
+	RefreshMetadata::PrepareMetadataSchema(context, target.catalog_name, false);
+	Connection con(*context.db);
+	auto metadata_location = MetadataLocator::Resolve(context, con, target.catalog_name);
+	metadata_location = RefreshMetadata::UseCatalog(context, con, target.catalog_name);
+	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
+	const auto &default_db = metadata_location.catalog;
+	const auto &default_schema = metadata_location.schema;
+	*metadata_catalog = default_db;
+	*metadata_schema = default_schema;
+	PrepareMaterializedViewMetadataSnapshot(context, con);
+	ParserExtensionPlanResult result;
+
+	// Only the metadata catalog is written, so explicit transactions stay atomic.
+	MetadataLocator::RequireWritable(metadata_location, "alter materialized view");
+	auto metadata_table = SqlUtils::FullName(default_db, default_schema, openivm::VIEWS_TABLE);
+	auto target_key = RefreshMetadata(con).FindViewKey(target.catalog_name, target.schema_name, target.view_name);
+	view_key = target_key;
+	auto target_filter =
+	    "view_name = " + Value(target_key).ToSQLString() + " AND " +
+	    SqlUtils::IdentifierEqualsSQL("COALESCE(view_catalog, " + Value(default_db).ToSQLString() + ")",
+	                                  Value(target.catalog_name).ToSQLString()) +
+	    " AND " +
+	    SqlUtils::IdentifierEqualsSQL("COALESCE(view_schema, 'main')", Value(target.schema_name).ToSQLString());
+	// Helper reads use the temporary registry; only the executed UPDATE targets
+	// the physical metadata table in the caller's transaction.
+	auto tracked = con.Query("SELECT 1 FROM " + string(openivm::VIEWS_TABLE) + " WHERE " + target_filter);
+	if (tracked->HasError() || tracked->RowCount() == 0) {
+		throw CatalogException("Materialized view '%s' does not exist in OpenIVM metadata", parse_data_ref.target_name);
+	}
+	result.parameters.push_back(Value("UPDATE " + metadata_table + " SET refresh_interval = " +
+	                                  parse_data_ref.alter_sql + " WHERE " + target_filter));
+	OPENIVM_DEBUG_PRINT("[ALTER MV] Compiled refresh interval update for %s in %s\n", target_key.c_str(),
+	                    metadata_table.c_str());
+	ConfigureDDLExecutorResult(result, DDLExecutionMode::CALLER_TRANSACTION);
+	return result;
+}
+
+static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &context,
+                                                            unique_ptr<ParserExtensionParseData> parse_data,
+                                                            string &view_key, string *metadata_catalog = nullptr,
+                                                            string *metadata_schema = nullptr) {
 	// Allocation commits shared source deltas before the lifecycle program publishes
 	// ownership. Keep other lifecycle operations out of that interval. Source-scoped
 	// publication locks below also exclude untracked writers of each native source.
@@ -206,17 +265,16 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	auto target = ResolveMaterializedViewTarget(context, parse_data_ref.target_name);
 	// Apply a newly configured metadata schema before reading metadata: move existing
 	// metadata there, or create it for a catalog's first materialized view.
-	RefreshMetadata::PrepareMetadataSchema(context, target.catalog_name, parse_data_ref.alter_sql.empty());
+	RefreshMetadata::PrepareMetadataSchema(context, target.catalog_name, true);
 	Connection con(*context.db.get());
 	auto metadata_location = MetadataLocator::Resolve(context, con, target.catalog_name);
-	if (parse_data_ref.alter_sql.empty()) {
-		// Metadata outside the view's database is committed separately from its data. The
-		// staged executor cannot join a caller transaction, so refuse rather than split it.
-		// Refuse before selecting the location, which may create the metadata schema.
-		MetadataLocator::RejectExplicitTransaction(context, metadata_location, target.catalog_name,
-		                                           "CREATE MATERIALIZED VIEW");
-	}
+	// Metadata outside the view's database is committed separately from its data. The
+	// staged executor cannot join a caller transaction, so refuse rather than split it.
+	// Refuse before selecting the location, which may create the metadata schema.
+	MetadataLocator::RejectExplicitTransaction(context, metadata_location, target.catalog_name,
+	                                           "CREATE MATERIALIZED VIEW");
 	metadata_location = RefreshMetadata::UseCatalog(context, con, target.catalog_name);
+
 	bool remote_metadata = metadata_location.explicit_placement && !metadata_location.IsNative();
 	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
 	vector<MVProfileStep> create_profile_steps;
@@ -240,6 +298,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	const string &current_catalog = session.catalog;
 	const string &current_schema = session.schema;
 	add_create_profile_step("create_compile_session_context", context_start);
+
 	// The helper has already selected the catalog and schema that own this view metadata.
 	// In an explicit transaction a newly configured schema may not exist yet; the
 	// lifecycle program creates it.
@@ -260,48 +319,11 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	// Whether the caller's catalog/schema differs from the metadata location the helper uses.
 	const bool caller_location_differs = current_catalog != default_db || current_schema != default_schema;
 
-	if (parse_data_ref.alter_sql.empty()) {
-		// Shared metadata migrations execute before the staged lifecycle program.
-		// Retain their actual measurements in that CREATE's profile as well.
-		InitializeMVMetadata(context, con, default_db, default_schema, remote_metadata,
-		                     create_profile_enabled ? &create_profile_steps : nullptr);
-	}
-	if (!context.transaction.IsAutoCommit()) {
-		// CREATE and ALTER must resolve against the same caller-visible registry,
-		// including a metadata schema created earlier in this transaction.
-		RefreshMetadata(con).SnapshotTransaction(context);
-	}
-	if (auto metadata_state = TransactionalMVMetadataState::TryGet(context)) {
-		metadata_state->Apply(con);
-	}
-
-	// Handle ALTER MATERIALIZED VIEW — just execute the metadata UPDATE
-	if (!parse_data_ref.alter_sql.empty()) {
-		// Only the metadata catalog is written, so explicit transactions stay atomic.
-		MetadataLocator::RequireWritable(metadata_location, "alter materialized view");
-		auto metadata_table = SqlUtils::FullName(default_db, default_schema, openivm::VIEWS_TABLE);
-		auto target_key = RefreshMetadata(con).FindViewKey(target.catalog_name, target.schema_name, target.view_name);
-		view_key = target_key;
-		auto target_filter =
-		    "view_name = " + Value(target_key).ToSQLString() + " AND " +
-		    SqlUtils::IdentifierEqualsSQL("COALESCE(view_catalog, " + Value(default_db).ToSQLString() + ")",
-		                                  Value(target.catalog_name).ToSQLString()) +
-		    " AND " +
-		    SqlUtils::IdentifierEqualsSQL("COALESCE(view_schema, 'main')", Value(target.schema_name).ToSQLString());
-		// Helper reads use the temporary registry; only the executed UPDATE targets
-		// the physical metadata table in the caller's transaction.
-		auto tracked = con.Query("SELECT 1 FROM " + string(openivm::VIEWS_TABLE) + " WHERE " + target_filter);
-		if (tracked->HasError() || tracked->RowCount() == 0) {
-			throw CatalogException("Materialized view '%s' does not exist in OpenIVM metadata",
-			                       parse_data_ref.target_name);
-		}
-		result.parameters.push_back(Value("UPDATE " + metadata_table + " SET refresh_interval = " +
-		                                  parse_data_ref.alter_sql + " WHERE " + target_filter));
-		OPENIVM_DEBUG_PRINT("[ALTER MV] Compiled refresh interval update for %s in %s\n", target_key.c_str(),
-		                    metadata_table.c_str());
-		ConfigureDDLExecutorResult(result, DDLExecutionMode::CALLER_TRANSACTION);
-		return result;
-	}
+	// Shared metadata migrations execute before the staged lifecycle program.
+	// Retain their actual measurements in that CREATE's profile as well.
+	InitializeMVMetadata(context, con, default_db, default_schema, remote_metadata,
+	                     create_profile_enabled ? &create_profile_steps : nullptr);
+	PrepareMaterializedViewMetadataSnapshot(context, con);
 
 	MetadataLocator::RequireWritable(metadata_location, "create materialized view");
 	MetadataLocator::ValidateExclusive(con, metadata_location);
@@ -2421,7 +2443,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 // for its source, leaving the initial load on a snapshot without that write.
 // Explicit transactions retain their snapshot and use the retry checks above.
 static void AdmitAutocommitCreateSources(ClientContext &context, MaterializedViewParseData &parse_data) {
-	if (!context.transaction.IsAutoCommit() || !parse_data.alter_sql.empty()) {
+	if (!context.transaction.IsAutoCommit()) {
 		return;
 	}
 	auto &locks = TransactionalMVLockState::Get(context);
@@ -2461,13 +2483,26 @@ static void AdmitAutocommitCreateSources(ClientContext &context, MaterializedVie
 }
 
 ParserExtensionPlanResult
-MaterializedViewParserExtension::PlanFunction(ParserExtensionInfo *info, ClientContext &context,
-                                              unique_ptr<ParserExtensionParseData> parse_data) {
+MaterializedViewParserExtension::PlanCreateFunction(ParserExtensionInfo *info, ClientContext &context,
+                                                    unique_ptr<ParserExtensionParseData> parse_data) {
 	MutationLockGuard admission_guard(context);
 	AdmitAutocommitCreateSources(context, dynamic_cast<MaterializedViewParseData &>(*parse_data));
 	auto lifecycle_info = make_shared_ptr<TransactionalDDLInfo>();
-	auto result = PlanMaterializedView(context, std::move(parse_data), lifecycle_info->view_key,
-	                                   &lifecycle_info->metadata_catalog, &lifecycle_info->metadata_schema);
+	auto result = PlanCreateMaterializedView(context, std::move(parse_data), lifecycle_info->view_key,
+	                                         &lifecycle_info->metadata_catalog, &lifecycle_info->metadata_schema);
+	if (result.function.name == OPENIVM_TRANSACTIONAL_DDL_FUNCTION) {
+		result.function.function_info = std::move(lifecycle_info);
+	}
+	return result;
+}
+
+ParserExtensionPlanResult
+MaterializedViewParserExtension::PlanAlterFunction(ParserExtensionInfo *info, ClientContext &context,
+                                                   unique_ptr<ParserExtensionParseData> parse_data) {
+	MutationLockGuard admission_guard(context);
+	auto lifecycle_info = make_shared_ptr<TransactionalDDLInfo>();
+	auto result = PlanAlterMaterializedView(context, std::move(parse_data), lifecycle_info->view_key,
+	                                        &lifecycle_info->metadata_catalog, &lifecycle_info->metadata_schema);
 	if (result.function.name == OPENIVM_TRANSACTIONAL_DDL_FUNCTION) {
 		result.function.function_info = std::move(lifecycle_info);
 	}

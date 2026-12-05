@@ -306,7 +306,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	}
 
 	RegisterMaterializedViewGrammar(instance);
-	ParserExtension::Register(db_config, MaterializedViewParserExtension());
+	ParserExtension::Register(db_config,
+	                          MaterializedViewParserExtension(MaterializedViewParserExtension::ParseCreateFunction,
+	                                                          MaterializedViewParserExtension::PlanCreateFunction));
+	ParserExtension::Register(db_config,
+	                          MaterializedViewParserExtension(MaterializedViewParserExtension::ParseAlterFunction,
+	                                                          MaterializedViewParserExtension::PlanAlterFunction));
 	PlannerExtension mv_lifecycle;
 	mv_lifecycle.post_bind_function = BindMaterializedViewLifecycle;
 	PlannerExtension::Register(db_config, std::move(mv_lifecycle));
