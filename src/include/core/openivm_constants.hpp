@@ -147,8 +147,7 @@ enum class RefreshType : uint8_t {
 	DISTINCT_INCREMENTAL = 8, // inner-DISTINCT-under-AGG with aux state (openivm_distinct_aux_state=true): DBSP-correct
 	                          // distinct(R)=sgn(R[t]); per-tuple count table emits ±1 only on count transitions
 	SEMI_ANTI_RECOMPUTE = 9,  // SEMI/ANTI join aux state: per-left-tuple match counts, transition-scoped MV updates
-	COUNT_DISTINCT_INCREMENTAL = 11, // COUNT(DISTINCT x) with per-(group,x) multiplicity aux state
-	RECURSIVE_SEMI_NAIVE = 12 // linear recursive CTE: semi-naive insert of new facts; deletes fall back to recompute
+	COUNT_DISTINCT_INCREMENTAL = 11 // COUNT(DISTINCT x) with per-(group,x) multiplicity aux state
 };
 
 // Persisted by name (index into the *_NAMES arrays) in openivm_views JSON metadata.
@@ -160,7 +159,7 @@ enum class WindowLineageKind : uint8_t { DIRECT, LOOKUP, LINEAR, DELTA, ALL_PART
 constexpr const char *WINDOW_LINEAGE_KIND_NAMES[] = {"direct", "lookup", "linear", "delta", "all_partitions"};
 
 inline bool IsValidRefreshTypeOrdinal(int64_t raw) {
-	return (raw >= 0 && raw <= 9) || raw == 11 || raw == 12;
+	return (raw >= 0 && raw <= 9) || raw == 11;
 }
 
 enum class GroupRecomputeAffectedMode : uint8_t {
@@ -195,8 +194,6 @@ inline const char *RefreshTypeName(RefreshType type) {
 		return "TOP_K";
 	case RefreshType::FULL_REFRESH:
 		return "FULL_REFRESH";
-	case RefreshType::RECURSIVE_SEMI_NAIVE:
-		return "RECURSIVE_SEMI_NAIVE";
 	default:
 		return "UNKNOWN";
 	}

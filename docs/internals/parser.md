@@ -95,7 +95,6 @@ After rewriting, the parser plans the query and walks the logical plan to classi
 | `DISTINCT_INCREMENTAL` | 8 | Aux-state path for supported inner-DISTINCT-under-aggregate shapes. |
 | `SEMI_ANTI_RECOMPUTE` | 9 | Aux-state path for supported SEMI/ANTI/EXISTS projection shapes. |
 | `COUNT_DISTINCT_INCREMENTAL` | 11 | Single-source grouped `COUNT(DISTINCT x)` with a per-(group, value) multiplicity aux table. Opt-in with `SET openivm_stateful_auxstate = true`; otherwise grouped DISTINCT aggregates use `GROUP_RECOMPUTE`. |
-| `RECURSIVE_SEMI_NAIVE` | 12 | Linear set-semantics `WITH RECURSIVE c AS (base UNION step) SELECT * FROM c`. Stored like `FULL_REFRESH`; an insert-only batch adds the facts derived from the inserted rows (semi-naive), any delete or update recomputes. |
 
 Value 10 is unused. The refresh type is chosen by `SelectRefreshType` in `src/core/ivm_view_classifier.cpp`.
 
