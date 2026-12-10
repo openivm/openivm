@@ -24,7 +24,7 @@ existing view.
 
 | Construct | Why |
 |---|---|
-| Recursive CTEs | Semi-naive evaluation not yet implemented. |
+| Recursive CTEs, except linear set-semantics closures under inserts | `WITH RECURSIVE c AS (base UNION step) SELECT * FROM c`, where the step reads `c` once through inner joins with no aggregate, window, `DISTINCT`, subquery, `ORDER BY` or `LIMIT`, is stored as `RECURSIVE_SEMI_NAIVE` (type 12): an insert-only batch adds the new facts semi-naively, and a batch with any delete or update recomputes the view (DRed is not implemented). `UNION ALL`, nonlinear recursion and other outer queries use full refresh. |
 | `MARK` joins outside the projected equality `EXISTS` rewrite, and semi/anti shapes outside the aux-state extractor | Complex correlated shapes need state OpenIVM does not maintain. Supported `SEMI JOIN`, `ANTI JOIN`, `EXISTS`, `NOT EXISTS`, `IN (subquery)`, and NULL-aware `NOT IN (subquery)` projection shapes use the aux-state path; see [Semi and anti join](operators/semi-anti-join.md). |
 | `POSITIONAL JOIN`, `TABLESAMPLE` / `USING SAMPLE` | Output depends on physical row positions or sampling, not on a local delta rule. A sample without a fixed seed is also volatile. |
 | `ASOF JOIN` outside window or grouped-aggregate shapes | ASOF joins are maintained by partition recompute (under a window) or group recompute (under a grouped aggregate); other shapes use full refresh. |

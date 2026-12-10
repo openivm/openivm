@@ -52,6 +52,7 @@ set(EXTENSION_SOURCES
     src/delta/operators/union.cpp
     src/delta/operators/unnest.cpp
     src/delta/operators/window.cpp
+    src/upsert/recursive_semi_naive.cpp
     src/upsert/refresh.cpp
     src/upsert/refresh_delta_fast_paths.cpp
     src/upsert/refresh_helpers.cpp

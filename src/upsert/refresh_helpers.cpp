@@ -851,16 +851,19 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
                            SqlDialect dialect, const string &attached_catalog, const string &attached_schema,
                            const string &catalog_prefix, const string &metadata_prefix, string *out_post_meta,
                            vector<string> *deferred_cleanup, const vector<string> &delta_metadata_tables,
-                           const string &data_catalog, const string &shared_data_table) {
+                           const string &data_catalog, const string &shared_data_table, const string &data_write_sql) {
 	// Indexed keys cannot be deleted and reinserted in the same on-disk transaction.
 	// Non-indexable group keys use the ordinary DELETE/INSERT full-refresh form.
 	string query =
-	    (shared_data_table.empty()
-	         ? CompileFullRecompute(view_name, view_query_sql, catalog_prefix, false,
-	                                upsert_columns.empty() ? vector<string>() : metadata.GetGroupColumns(view_name),
-	                                upsert_columns, upsert_types)
-	         : SqlUtils::BuildFullRecomputeSQL(shared_data_table, view_query_sql, {}, "", {}, {}, true)) +
-	    "\n";
+	    !data_write_sql.empty()
+	        ? data_write_sql + "\n"
+	        : (shared_data_table.empty()
+	               ? CompileFullRecompute(view_name, view_query_sql, catalog_prefix, false,
+	                                      upsert_columns.empty() ? vector<string>()
+	                                                             : metadata.GetGroupColumns(view_name),
+	                                      upsert_columns, upsert_types)
+	               : SqlUtils::BuildFullRecomputeSQL(shared_data_table, view_query_sql, {}, "", {}, {}, true)) +
+	              "\n";
 	auto delta_metadata_table = metadata_prefix + SqlUtils::QuoteIdentifier(openivm::DELTA_TABLES_TABLE);
 	const auto update_prefix = "UPDATE " + delta_metadata_table + " SET last_update = ";
 	const bool duckdb = dialect == SqlDialect::DUCKDB;

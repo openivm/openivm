@@ -1536,7 +1536,8 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 		RefreshMetadata record_reader(metadata_con);
 		auto record = record_reader.LoadView(view_name);
 		// A full refresh has no join terms.
-		if (record && (record_reader.GetViewType(view_name) == RefreshType::FULL_REFRESH ||
+		auto record_type = record ? record_reader.GetViewType(view_name) : RefreshType::FULL_REFRESH;
+		if (record && (record_type == RefreshType::FULL_REFRESH || record_type == RefreshType::RECURSIVE_SEMI_NAIVE ||
 		               StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode", ""), "full"))) {
 			record.reset();
 		}

@@ -2,6 +2,7 @@
 #include "core/parser_plan_helpers.hpp"
 #include "core/parser_sql_extractors.hpp"
 #include "upsert/refresh_internal.hpp"
+#include "upsert/recursive_semi_naive.hpp"
 
 #include "compile_facts.hpp"
 #include "core/openivm_constants.hpp"
@@ -740,6 +741,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		throw NotImplementedException("Shared native publication requires DuckDB refresh SQL");
 	}
 	RefreshType view_query_type = metadata.GetViewType(view_name);
+	// A recursive view is stored and recomputed like a full-refresh view; only insert-only batches take the
+	// semi-naive path below.
+	const bool recursive_semi_naive = view_query_type == RefreshType::RECURSIVE_SEMI_NAIVE;
+	if (recursive_semi_naive) {
+		view_query_type = RefreshType::FULL_REFRESH;
+	}
 	auto view_query_sql = metadata.GetViewQuery(view_name);
 	if (view_query_sql.empty()) {
 		throw ParserException("View not found! Please call IVM with a materialized view.");
@@ -1149,7 +1156,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	    precomputed_delta_activity && precomputed_delta_activity->requires_full_refresh;
 	DeltaActivityResult local_delta_activity;
 	const DeltaActivityResult *refresh_delta_activity = precomputed_delta_activity;
-	if (!refresh_delta_activity && !force_full_refresh && view_query_type != RefreshType::FULL_REFRESH) {
+	if (!refresh_delta_activity && !force_full_refresh &&
+	    (view_query_type != RefreshType::FULL_REFRESH || recursive_semi_naive)) {
 		auto activity_start = profile_now();
 		local_delta_activity =
 		    BuildDeltaActivityResult(metadata, con, view_name, delta_table_names, view_catalog_name, view_schema_name,
@@ -1241,6 +1249,44 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	         : metadata.AuxStateNeedsRepair(view_name, internal_catalog_name, internal_schema_name))) {
 		semi_anti_aux_stale = true;
 		use_full_recompute = true;
+	}
+
+	// Insert-only batches extend the stored closure semi-naively. Any delete or update, a downstream view
+	// that reads this view's delta, or a non-DuckDB target recomputes instead.
+	if (recursive_semi_naive && !force_full_refresh && !metadata_requires_full_refresh && !adaptive_recompute &&
+	    !full_recompute_needs_cascade_delta && duckdb_target && !shared_storage && !cross_system &&
+	    !active_facts.compile_only && view_time_travel_pins.Empty() && refresh_delta_activity &&
+	    !refresh_delta_activity->any_has_deletes) {
+		auto semi_naive_start = profile_now();
+		auto specs = BuildGroupRecomputeDeltaSpecs(metadata, view_name, con, delta_table_names, view_catalog_name,
+		                                           view_schema_name, attached_db_catalog_name, attached_db_schema_name);
+		vector<string> data_columns;
+		vector<LogicalType> data_types;
+		con.context->RunFunctionInTransaction([&]() {
+			auto &entry =
+			    SqlUtils::GetTable(*con.context, internal_catalog_name, internal_schema_name, data_table_bare);
+			data_columns = entry.GetColumns().GetColumnNames();
+			data_types = entry.GetColumns().GetColumnTypes();
+		});
+		auto insert_sql = BuildRecursiveSemiNaiveInsertSQL(view_query_sql, specs, data_table, data_columns, data_types);
+		if (!insert_sql.empty()) {
+			OPENIVM_DEBUG_PRINT("[UPSERT] Semi-naive recursive refresh for '%s'\n", view_name.c_str());
+			auto query = BuildRecomputeQuery(
+			    metadata, view_name, view_query_sql, "", {}, {}, cross_system, caller_transaction, target_dialect,
+			    attached_db_catalog_name, attached_db_schema_name, internal_catalog_prefix, metadata_prefix,
+			    out_post_meta, deferred_cleanup, delta_metadata_tables, cleanup_data_catalog, string(), insert_sql);
+			add_profile_step("generate_refresh_sql.dispatch", semi_naive_start,
+			                 "recursive_semi_naive=true; sql_bytes=" + to_string(query.size()));
+			return finalize_refresh_sql(split_storage_sql + query);
+		}
+	}
+	if (recursive_semi_naive) {
+		OPENIVM_DEBUG_PRINT("[UPSERT] Recursive view '%s' falls back to full refresh\n", view_name.c_str());
+		// Whatever kept the semi-naive path from running (deletes, a cascade consumer, a cross-system target or
+		// a source without a delta table), this refresh recomputes, so its history is recorded as full.
+		if (out_adaptive_estimate && out_adaptive_estimate->strategy_label == "recursive_semi_naive") {
+			out_adaptive_estimate->strategy_label = "full";
+		}
 	}
 
 	if (use_full_recompute && !full_recompute_needs_cascade_delta) {

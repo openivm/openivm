@@ -109,6 +109,8 @@ static const char *StrategyLabelForRefreshType(RefreshType view_type) {
 		return "distinct_incremental";
 	case RefreshType::SEMI_ANTI_RECOMPUTE:
 		return "semi_anti_recompute";
+	case RefreshType::RECURSIVE_SEMI_NAIVE:
+		return "recursive_semi_naive";
 	case RefreshType::FULL_REFRESH:
 	case RefreshType::TOP_K:
 		return "full";
@@ -609,7 +611,17 @@ static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOp
 	} else if (view_type == RefreshType::SEMI_ANTI_RECOMPUTE) {
 		strategy_compute = incremental_compute + estimated_delta_result;
 		strategy_upsert = estimated_delta_result * (1.0 + std::log2(std::max(mv_card, 1.0)));
-	} else if (view_type == RefreshType::FULL_REFRESH || view_type == RefreshType::TOP_K) {
+	} else if (view_type == RefreshType::RECURSIVE_SEMI_NAIVE && !delta_activity.any_has_deletes &&
+	           !delta_activity.requires_full_refresh) {
+		// Seed terms read each source's inserted rows, every new fact is checked against the stored closure
+		// (a scan of mv_card rows), and the new facts are appended without deletes. The step iterations are
+		// priced by the estimated new facts; the regression on this label corrects the prior once it has history.
+		strategy_compute = incremental_compute + mv_card + estimated_delta_result;
+		strategy_upsert = estimated_delta_result;
+	} else if (view_type == RefreshType::FULL_REFRESH || view_type == RefreshType::TOP_K ||
+	           view_type == RefreshType::RECURSIVE_SEMI_NAIVE) {
+		// Deletes and updates make a semi-naive view recompute, so its refresh is recorded as full.
+		strategy_label = "full";
 		strategy_compute = recompute_compute;
 		strategy_upsert = recompute_replace;
 	}
@@ -665,6 +677,12 @@ static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOp
 			strategy_predicted_ms = RECOMPUTE_SETUP_MS + RECOMPUTE_MS_PER_UNIT * strategy_total;
 		}
 		recompute_predicted_ms = RECOMPUTE_SETUP_MS + RECOMPUTE_MS_PER_UNIT * recompute_total;
+		if (strategy_label == "recursive_semi_naive") {
+			// recompute_total prices one pass over the sources, not the recursion's iterations, so the prior
+			// underprices recomputing a recursive CTE. Until the regressions below have history for both labels,
+			// semi-naive refresh is never predicted slower than recompute, which lets it build that history.
+			strategy_predicted_ms = std::min(strategy_predicted_ms, recompute_predicted_ms);
+		}
 
 		double decay = 0.9;
 		Value decay_val;

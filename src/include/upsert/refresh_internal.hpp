@@ -218,6 +218,7 @@ string BuildGroupRecomputeDeltaRowsSQL(const GroupRecomputeDeltaSpec &spec, bool
 string SnapshotDeltaWatermarkSQL(const string &delta_table_sql);
 
 // `upsert_columns` and `upsert_types` describe the data table when it carries a unique key index.
+// A non-empty `data_write_sql` replaces the recompute of the data table; watermarks and cleanup stay the same.
 string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, const string &view_query_sql,
                            const string &ducklake_checkpoints, const vector<string> &upsert_columns,
                            const vector<LogicalType> &upsert_types, bool cross_system, bool caller_transaction,
@@ -225,7 +226,7 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
                            const string &catalog_prefix = "", const string &metadata_prefix = "",
                            string *out_post_meta = nullptr, vector<string> *deferred_cleanup = nullptr,
                            const vector<string> &delta_metadata_tables = {}, const string &data_catalog = "",
-                           const string &shared_data_table = "");
+                           const string &shared_data_table = "", const string &data_write_sql = "");
 
 // True when no active delta touches a LEFT/FULL OUTER JOIN null-extended source.
 bool LeftJoinDeltaNullableQuiet(RefreshMetadata &metadata, const string &view_name,
