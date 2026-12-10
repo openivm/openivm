@@ -1737,6 +1737,44 @@ static string BuildGroupSignFixupSQL(const string &data_table, const vector<stri
 	       SqlUtils::BuildNullSafeKeyPredicate(keys, "openivm_target.", "openivm_touched.") + ");\n";
 }
 
+// The sign fix-up is exact while a nested key's rows agree on every zero sign. When its rows hold both signs (both
+// counts positive), they can still differ per leaf position, so a deletion may remove the last row behind the stored
+// combination. Such a key, touched by a retraction, adopts the base query's representative and outputs, which come
+// from one of its current rows. Rewriting every column lets the insert rule replace the row, so the new signs stick.
+static string BuildNestedZeroRepairSQL(const string &data_table, const string &view_query_sql,
+                                       const vector<string> &column_names, const vector<string> &keys,
+                                       const unordered_map<string, string> &negative_zero_counts,
+                                       const unordered_map<string, string> &positive_zero_counts,
+                                       const string &delta_rows) {
+	vector<string> mixed;
+	for (auto &negative : negative_zero_counts) {
+		auto positive = positive_zero_counts.find(negative.first);
+		if (positive != positive_zero_counts.end()) {
+			mixed.push_back("(openivm_bad." + negative.second + " > 0 AND openivm_bad." + positive->second + " > 0)");
+		}
+	}
+	if (mixed.empty() || view_query_sql.empty()) {
+		return "";
+	}
+	vector<string> assignments;
+	for (auto &column : column_names) {
+		if (column != openivm::MULTIPLICITY_COL) {
+			auto quoted = SqlUtils::QuoteIdentifier(column);
+			assignments.push_back(quoted + " = openivm_repaired." + quoted);
+		}
+	}
+	OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] repairing nested keys whose rows mix zero signs\n");
+	return "UPDATE " + data_table + " AS openivm_target SET " + StringUtil::Join(assignments, ", ") +
+	       " FROM (SELECT openivm_fresh.* FROM (" + SqlUtils::StripTrailingSemicolon(view_query_sql) +
+	       ") openivm_fresh WHERE EXISTS (SELECT 1 FROM " + data_table + " openivm_bad WHERE (" +
+	       StringUtil::Join(mixed, " OR ") + ") AND " +
+	       SqlUtils::BuildNullSafeKeyPredicate(keys, "openivm_bad.", "openivm_fresh.") + " AND EXISTS (SELECT 1 FROM " +
+	       delta_rows + " AND openivm_touched." + openivm::MULTIPLICITY_COL + " < 0 AND " +
+	       SqlUtils::BuildNullSafeKeyPredicate(keys, "openivm_bad.", "openivm_touched.") +
+	       "))) openivm_repaired WHERE " +
+	       SqlUtils::BuildNullSafeKeyPredicate(keys, "openivm_target.", "openivm_repaired.") + ";\n";
+}
+
 string CompileAggregateGroups(const string &view_name, const vector<string> &column_names,
                               const AggregateGroupsOptions &options, AggregateGroupsOutcome *outcome) {
 	const bool insert_only = options.insert_only;
@@ -2069,12 +2107,16 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		return options.column_types[index];
 	};
 	// Insertions only add support, so an insert-only refresh never flips a stored zero key.
-	string sign_fixup;
+	string sign_fixup, nested_zero_repair;
 	if (!insert_only) {
 		auto delta_rows = delta_view + " openivm_touched WHERE " + (delta_ts_filter.empty() ? "TRUE" : delta_ts_filter);
 		sign_fixup =
 		    BuildGroupSignFixupSQL(data_table, keys, aggregates, group_sign_counts, negative_zero_counts,
 		                           positive_zero_counts, key_type, group_count_column, delta_rows, options.dialect);
+		if (options.dialect == SqlDialect::DUCKDB) {
+			nested_zero_repair = BuildNestedZeroRepairSQL(data_table, options.view_query_sql, column_names, keys,
+			                                              negative_zero_counts, positive_zero_counts, delta_rows);
+		}
 	}
 
 	if (needs_group_recompute || (has_minmax && !insert_only)) {
@@ -2544,7 +2586,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	                     merge_source + " d\nON " + on_clause + delete_empty_groups +
 	                     "\nWHEN MATCHED THEN UPDATE SET " + update_set + "\nWHEN NOT MATCHED" + insert_condition +
 	                     " THEN INSERT (" + insert_cols + ") VALUES (" + key_insert_values + ", " + insert_vals + ")" +
-	                     returning + ";\n" + sign_fixup;
+	                     returning + ";\n" + sign_fixup + nested_zero_repair;
 
 	string upsert_query = merge_query + "\n";
 	bool rowid_available = std::none_of(column_names.begin(), column_names.end(), [](const string &column) {
