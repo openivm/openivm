@@ -17,7 +17,9 @@ SELECT = re.compile(r"\bselect\b", re.I)
 REDUCED_RESULT = re.compile(r"^\s*distinct\b|\b(?:count|sum|min|max|avg)\s*\(", re.I)
 SET_OPERATOR = re.compile(r"\b(except\s+all|except|union(?:\s+all)?|intersect(?:\s+all)?)\b", re.I)
 SQL_COMMENT = re.compile(r"--[^\n]*|/\*.*?\*/", re.S)
-SQL_STRING_OR_COMMENT = re.compile(r"'(?:''|[^'])*'|--[^\n]*|/\*.*?\*/", re.S)
+TOKEN = re.compile(r"""--[^\n]*|/\*.*?\*/|'(?:''|[^'])*'|"(?:[^"]|"")*"|[\w{}]+|\S""", re.S)
+SET_OPERATORS = {"except", "union", "intersect"}
+COUNT_PREFIX = ("select", "count", "(", "*", ")", "from")
 
 
 def relation(name):
@@ -27,29 +29,110 @@ def relation(name):
     )
 
 
-def empty_difference_directions(record, target):
-    if not record.startswith("query "):
-        return []
-    query, separator, expected = record.partition("\n----")
-    if not separator or expected.strip() not in ("", "0"):
-        return []
+def top_level(tokens):
+    depth = 0
+    for i, token in enumerate(tokens):
+        if token == ")":
+            depth -= 1
+        if depth == 0:
+            yield i, token
+        if token == "(":
+            depth += 1
 
-    def contains_view(arm):
-        for match in FROM.finditer(arm):
+
+def unwrap(tokens):
+    while tokens[:1] == ("(",):
+        close = next((i for i, token in top_level(tokens) if token == ")"), None)
+        if close != len(tokens) - 1:
+            break
+        tokens = tokens[1:-1]
+    return tokens
+
+
+def split_at(tokens, separators, width):
+    start = 0
+    for index in separators:
+        yield tokens[start:index]
+        start = index + width
+    yield tokens[start:]
+
+
+def bag_differences(tokens):
+    tokens = unwrap(tokens)
+    outer_tokens = tuple(top_level(tokens))
+    # Row limits can hide a nonempty difference, including on a UNION result.
+    if any(token in ("limit", "offset", "fetch") for _, token in outer_tokens):
+        return
+    operators = [i for i, token in outer_tokens if token in SET_OPERATORS]
+    if not operators:
+        return
+    if all(tokens[i:i + 2] == ("union", "all") for i in operators):
+        for arm in split_at(tokens, operators, 2):
+            yield from bag_differences(arm)
+    elif len(operators) == 1 and tokens[operators[0]:operators[0] + 2] == ("except", "all"):
+        left, right = (unwrap(arm) for arm in split_at(tokens, operators, 2))
+        if all(
+            arm and arm[0] in ("select", "from")
+            and not any(token in SET_OPERATORS | {"limit", "offset", "fetch"}
+                        for _, token in top_level(arm))
+            for arm in (left, right)
+        ):
+            yield left, right
+
+
+def count_source(tokens):
+    tokens = unwrap(tokens)
+    if tokens[:len(COUNT_PREFIX)] == COUNT_PREFIX:
+        source = tokens[len(COUNT_PREFIX):]
+        if source[:1] == ("(",) and source[-1:] == (")",) and unwrap(source) != source:
+            return source
+    return ()
+
+
+def reads_view(arm, target):
+    for i, token in top_level(arm):
+        if token == "from":
+            match = FROM.match(" ".join(arm[i:]))
+            if not match:
+                return False
             name = relation(match[1])
-            if name[-len(target):] == target or target[-len(name):] == name:
-                projection = SELECT.split(arm[:match.start()])[-1]
-                if projection.strip() and not REDUCED_RESULT.search(projection):
-                    return True
-        return False
+            return (name[-len(target):] == target or target[-len(name):] == name) and not (
+                REDUCED_RESULT.search(" ".join(arm[1:i]))
+            )
+    return False
 
-    arms = SET_OPERATOR.split(SQL_STRING_OR_COMMENT.sub(" ", query))
-    return [
-        contains_view(arms[i - 1])
-        for i in range(1, len(arms), 2)
-        if arms[i].lower().split() == ["except", "all"]
-        and contains_view(arms[i - 1]) != contains_view(arms[i + 1])
-    ]
+
+def empty_differences(record, target):
+    header, _, body = record.partition("\n")
+    if not header.startswith("query "):
+        return
+    query, separator, expected = body.partition("\n----")
+    if not separator:
+        return
+    tokens = tuple(
+        tok if tok.startswith("'") else tok.lower()
+        for tok in TOKEN.findall(query) if not SQL_COMMENT.fullmatch(tok)
+    )
+    if tokens[-1:] == (";",):
+        tokens = tokens[:-1]
+    if not expected.strip():
+        sources = (tokens,)
+    elif tokens[:1] == ("select",) and all(value == "0" for value in expected.split()):
+        # Each expected zero must correspond to an independent scalar count.
+        columns = tokens[1:]
+        commas = [i for i, token in top_level(columns) if token == ","]
+        fields = tuple(split_at(columns, commas, 1))
+        if len(fields) != len(expected.split()):
+            return
+        sources = tuple(count_source(field) for field in fields) if commas else (count_source(tokens),)
+        if not all(sources):
+            return
+    else:
+        return
+    for source in sources:
+        for left, right in bag_differences(source):
+            if reads_view(left, target) != reads_view(right, target):
+                yield left, right
 
 
 def refresh_checks(test):
@@ -69,14 +152,18 @@ def refresh_checks(test):
             line = first_line + record.count("\n", 0, refresh.start())
             last = first_line + record.count("\n", 0, refresh.end())
             name = refresh[1].replace("''", "'")
-            directions = set()
+            differences = set()
+            checked = False
             for _, following in records[index + 1:]:
                 if following.startswith("statement "):
                     break
-                directions.update(empty_difference_directions(following, relation(name)))
-                if len(directions) == 2:
+                for left, right in empty_differences(following, relation(name)):
+                    if (right, left) in differences:
+                        checked = True
+                    differences.add((left, right))
+                if checked:
                     break
-            yield line, last, name, len(directions) == 2
+            yield line, last, name, checked
 
 
 def existing_line(line, hunks):

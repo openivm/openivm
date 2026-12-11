@@ -38,6 +38,30 @@ class RefreshBagLintTest(unittest.TestCase):
             with self.subTest(check=check):
                 self.assertEqual(list(unchecked_refreshes(REFRESH + check, {2})), [(2, "main.mv")])
 
+    def test_paired_counts_accept_duckdb_from_first_syntax(self):
+        check = (
+            "query II\n"
+            "SELECT (SELECT count(*) FROM (FROM main.mv EXCEPT ALL FROM expected)),\n"
+            "       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM main.mv));\n"
+            "----\n0\t0\n"
+        )
+        self.assertEqual(list(unchecked_refreshes(REFRESH + check, {2})), [])
+        self.assertEqual(
+            list(unchecked_refreshes(REFRESH + check.replace("0\t0", "0\t1"), {2})),
+            [(2, "main.mv")],
+        )
+
+    def test_compound_set_operations_cannot_mask_missing_rows(self):
+        for sql in (
+            REVERSE + " EXCEPT ALL SELECT * FROM expected",
+            f"({FORWARD}) EXCEPT ALL ({REVERSE})",
+            f"({FORWARD}) INTERSECT ALL ({REVERSE})",
+            f"({FORWARD}) UNION ALL ({REVERSE}) LIMIT 0",
+            f"({FORWARD}) UNION ALL ({REVERSE.replace('expected', 'other_expected')})",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(list(unchecked_refreshes(REFRESH + zero(sql), {2})), [(2, "main.mv")])
+
     def test_ignores_existing_refreshes_and_expected_errors(self):
         self.assertEqual(list(unchecked_refreshes(REFRESH, {1})), [])
         self.assertEqual(list(unchecked_refreshes(REFRESH.replace("ok", "error"), {2})), [])

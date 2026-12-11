@@ -33,8 +33,10 @@ Run it locally against the PR base.
 python3 scripts/check_refresh_bag_tests.py <base-commit>
 ```
 
-The check recognizes the SQLLogicTest comparison pattern. Running the SQL tests
-verifies the actual results.
+Write the two differences as separate queries, as parenthesized operands of
+`UNION ALL`, or as scalar counts with a zero expected for each column. DuckDB's
+`FROM ... EXCEPT ALL FROM ...` syntax also works. Running the SQL tests verifies
+the actual results.
 
 ## Deterministic concurrency checks
 
