@@ -15,6 +15,17 @@ test_release_internal: test_regular_nterm_compiled
 test_regular_nterm_compiled:
 	python3 test/integration/test_regular_nterm_compiled.py ./build/release/duckdb
 
+.PHONY: test_documented_demo
+
+ifneq ($(SKIP_TESTS),1)
+test_release: test_documented_demo
+endif
+
+test_documented_demo:
+	@dir=$$(mktemp -d) && trap 'rm -rf "$$dir"' EXIT && \
+		mkdir "$$dir/openivm_generated_sql" && cd "$$dir" && \
+		"$(PROJ_DIR)build/release/duckdb" -batch -bail < "$(PROJ_DIR)docs/build/demo.sql"
+
 .PHONY: test_window_cascade_compiled
 
 # Skipped when the build has no DuckLake extension (it is built only with vcpkg).

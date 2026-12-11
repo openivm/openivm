@@ -1,4 +1,4 @@
--- Run from the repository root; see building.md.
+-- Create openivm_generated_sql in the working directory before running.
 SET openivm_files_path = 'openivm_generated_sql';
 
 CREATE TABLE sales (region VARCHAR, product VARCHAR, amount INT);
@@ -18,11 +18,11 @@ SELECT * FROM regional_totals ORDER BY region;
 -- JP | 300 | 1
 -- US | 160 | 2
 
--- Both checks must return zero rows, including when duplicates are present.
-SELECT * FROM regional_totals
-EXCEPT ALL
-SELECT region, SUM(amount), COUNT(*) FROM sales GROUP BY region;
-
-SELECT region, SUM(amount), COUNT(*) FROM sales GROUP BY region
-EXCEPT ALL
-SELECT * FROM regional_totals;
+WITH expected AS (
+    SELECT region, SUM(amount) AS total, COUNT(*) AS cnt FROM sales GROUP BY region
+)
+SELECT CASE WHEN EXISTS (
+    (SELECT * FROM regional_totals EXCEPT ALL SELECT * FROM expected)
+    UNION ALL
+    (SELECT * FROM expected EXCEPT ALL SELECT * FROM regional_totals)
+) THEN error('regional_totals differs from the base query') ELSE 'PASS' END AS bag_check;
