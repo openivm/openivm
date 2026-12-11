@@ -52,45 +52,8 @@ The view is classified as `AGGREGATE_GROUP` and maintained incrementally using t
 
 There is no separate `DISTINCT` enum in `RefreshType` — it reuses `AGGREGATE_GROUP`.
 
-## Compiled SQL
-
-### Internal rewrite
-
-```sql
--- User writes:
-CREATE MATERIALIZED VIEW distinct_colors AS
-    SELECT DISTINCT color FROM colors;
-
--- OpenIVM internally rewrites to:
-CREATE TABLE distinct_colors AS
-    SELECT color, COUNT(*) AS openivm_distinct_count
-    FROM colors
-    GROUP BY color;
-```
-
-### Upsert (MERGE)
-
-The upsert is identical to [grouped aggregates](grouped-aggregates.md):
-
-```sql
--- Consolidate deltas per distinct value (Z-set bag-aware sum: weight × count)
-WITH refresh_cte AS (
-    SELECT color,
-        SUM(openivm_multiplicity * openivm_distinct_count) AS openivm_distinct_count
-    FROM openivm_delta_distinct_colors
-    GROUP BY color
-)
--- MERGE: increment/decrement the hidden count, insert new values
-MERGE INTO distinct_colors v USING refresh_cte d
-ON v.color IS NOT DISTINCT FROM d.color
-WHEN MATCHED THEN UPDATE SET
-    openivm_distinct_count = v.openivm_distinct_count + d.openivm_distinct_count
-WHEN NOT MATCHED THEN INSERT (color, openivm_distinct_count)
-    VALUES (d.color, d.openivm_distinct_count);
-
--- Remove values whose count has reached zero (no more source rows)
-DELETE FROM distinct_colors WHERE openivm_distinct_count = 0;
-```
+[Inspect the compiled refresh SQL](../build/building.md#inspect-or-save-compiled-sql-without-files)
+for the DISTINCT example to see its count-based state and upsert.
 
 ## Multi-column DISTINCT
 

@@ -32,56 +32,8 @@ new_MV = old_MV + delta(query)
 
 For SUM and COUNT (fully decomposable), the delta is a single signed value added to the existing scalar. The materialized view is always a single row. A CTE consolidates all delta columns in one pass, then an UPDATE applies the net change.
 
-## Compiled SQL
-
-### IVM query (delta computation)
-
-```sql
--- Aggregate the delta rows, preserving multiplicity
--- Insertions contribute positive values, deletions contribute negative
-WITH scan_0 (t0_val, t0_openivm_multiplicity) AS (
-    SELECT val, openivm_multiplicity
-    FROM openivm_delta_scores
-    WHERE openivm_timestamp >= '{ts}'::TIMESTAMP
-),
-aggregate_1 (t1_total, t1_cnt, t1_openivm_multiplicity) AS (
-    SELECT SUM(t0_val), COUNT_STAR(), t0_openivm_multiplicity
-    FROM scan_0
-    GROUP BY t0_openivm_multiplicity
-)
-INSERT INTO openivm_delta_total_score (total, cnt, openivm_multiplicity)
-SELECT t1_total, t1_cnt, t1_openivm_multiplicity FROM aggregate_1;
-```
-
-### Upsert (consolidated CTE + UPDATE)
-
-```sql
-WITH openivm_delta AS (
-    -- Consolidate all delta rows into a single net change per column.
-    -- Z-set bag-aware sum: weight w∈ℤ scales the column value before SUM
-    -- (insertions carry +1, deletions carry −1).
-    SELECT
-        SUM(openivm_multiplicity * total) AS d_total,
-        SUM(openivm_multiplicity * cnt) AS d_cnt
-    FROM openivm_delta_total_score
-)
--- Add the net delta to the existing single-row MV
--- COALESCE handles NULL: an empty base table produces SUM() = NULL, not 0
-UPDATE total_score SET
-    total = COALESCE(total, 0) + COALESCE((SELECT d_total FROM openivm_delta), 0),
-    cnt = COALESCE(cnt, 0) + COALESCE((SELECT d_cnt FROM openivm_delta), 0);
-```
-
-### MIN/MAX (full recompute)
-
-MIN and MAX are not decomposable — deleting the current minimum requires re-scanning the base table to find the new minimum. OpenIVM detects MIN/MAX (and any other non-summable output column, e.g. `LIST`, `COUNT(DISTINCT)`, a VARCHAR result) and replaces the upsert with a full DELETE + INSERT. Unlike grouped aggregates, there is no insert-only `LEAST`/`GREATEST` fast path:
-
-```sql
--- Cannot incrementally update MIN: the deleted row may have been the minimum
--- Recompute the entire single-row MV from scratch
-DELETE FROM total_score;
-INSERT INTO total_score SELECT MIN(val) AS min_val, COUNT(*) AS cnt FROM scores;
-```
+[Inspect the compiled refresh SQL](../build/building.md#inspect-or-save-compiled-sql-without-files)
+for the single-row aggregate example.
 
 ## Supported aggregates
 

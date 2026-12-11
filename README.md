@@ -144,48 +144,21 @@ Many query shapes that cannot be maintained incrementally use [full refresh](doc
 
 ## Settings
 
-| Setting | Type | Default | Description | Documentation |
-|---------|------|---------|-------------|---------------|
-| `openivm_cascade_refresh` | VARCHAR | `downstream` | Cascade mode: `off`, `upstream`, `downstream`, `both` | [Pipelines](docs/refresh/pipelines.md) |
-| `openivm_refresh_mode` | VARCHAR | `incremental` | `full` forces recomputation. `incremental` and `auto` use incremental maintenance where supported | [Refresh strategies](docs/refresh/refresh-strategies.md) |
-| `openivm_disable_daemon` | BOOLEAN | `false` | Do not start the background refresh daemon at extension load; set later, the daemon skips its cycles | [Automatic refresh](docs/refresh/automatic-refresh.md) |
-| `openivm_daemon_wake_seconds` | BIGINT | `30` | Seconds between the refresh daemon's checks for due views | [Automatic refresh](docs/refresh/automatic-refresh.md) |
-| `openivm_profile_refresh` | BOOLEAN | `false` | Record per-step refresh timings in `openivm_refresh_profile` | [Automatic refresh](docs/refresh/automatic-refresh.md) |
-| `openivm_profile_retention_days` | BIGINT | `31` | Delete profile rows older than this many days when profiling writes new rows | [Automatic refresh](docs/refresh/automatic-refresh.md) |
-| `openivm_metadata_schema` | VARCHAR | empty | Schema for OpenIVM control metadata in each native catalog. Empty keeps existing metadata where it is (`main` for new metadata); a schema name moves existing metadata there on the next `CREATE MATERIALIZED VIEW` or refresh | [Metadata placement](docs/internals/metadata-placement.md) |
-| `openivm_internal_schema` | VARCHAR | empty | Schema for internal maintenance tables (backing, publication, auxiliary-state and delta tables) within each data catalog. Empty keeps them beside the MV and its sources; applies to objects created while set | [Metadata placement](docs/internals/metadata-placement.md#internal-maintenance-objects) |
-| `openivm_files_path` | VARCHAR | — | Directory for compiled SQL reference files (off when unset) | [Build: inspect SQL](docs/build/building.md#inspect-the-generated-sql) |
-| `openivm_archive_compiled_sql` | BOOLEAN | `false` | Store executed CREATE and refresh programs in metadata tables; independent of file export | [Compiled SQL archive](docs/build/building.md#archived-compiled-sql) |
-| `openivm_compiled_sql_retention` | BIGINT | `10` | Latest distinct archived programs per view and operation; at least 1 | [Compiled SQL archive](docs/build/building.md#archived-compiled-sql) |
-| `openivm_metadata_catalog` | VARCHAR | `""` | Database-wide attached catalog for OpenIVM metadata (native DuckDB, or PostgreSQL via `TYPE postgres`); empty keeps metadata next to each native view catalog | [Metadata placement](docs/internals/metadata-placement.md) |
-| `openivm_metadata_lease_seconds` | BIGINT | `600` | Refresh lease for clients sharing a PostgreSQL metadata catalog | [Metadata placement](docs/internals/metadata-placement.md) |
-| `openivm_input_dialect` | VARCHAR | `duckdb` | Dialect of incoming `CREATE MATERIALIZED VIEW` bodies: `duckdb` or `spark` (e.g. `VERSION AS OF`) | [Parser](docs/internals/parser.md#input-dialect) |
+Query the loaded extension for setting names, types, descriptions, and session
+values.
 
-<details>
-<summary>Optimization and compilation toggles</summary>
+```sql
+SELECT name, input_type, value, description
+FROM duckdb_settings()
+WHERE starts_with(name, 'openivm_')
+ORDER BY name;
+```
 
-| Setting | Type | Default | Description | Documentation |
-|---------|------|---------|-------------|---------------|
-| `openivm_skip_empty_deltas` | BOOLEAN | `true` | Skip refresh work or join terms when deltas are empty | [Empty delta skip](docs/optimizations/empty-delta-skip.md) |
-| `openivm_compact_deltas` | BOOLEAN | `true` | Compact raw delta rows into net Z-set deltas before refresh | [Delta consolidation](docs/optimizations/delta-consolidation.md) |
-| `openivm_skip_aggregate_delete` | BOOLEAN | `true` | Skip the zero-row DELETE for grouped aggregates when deltas are insert-only | [Append-only](docs/optimizations/append-only.md) |
-| `openivm_skip_projection_delete` | BOOLEAN | `true` | Skip DELETE and consolidation for projections when deltas are insert-only | [Append-only](docs/optimizations/append-only.md) |
-| `openivm_minmax_incremental` | BOOLEAN | `true` | Use `GREATEST`/`LEAST` for `MIN`/`MAX` when deltas are insert-only | [Append-only](docs/optimizations/append-only.md) |
-| `openivm_fk_pruning` | BOOLEAN | `true` | Prune inclusion-exclusion join terms using FK constraints | [FK-aware pruning](docs/optimizations/fk-aware-pruning.md) |
-| `openivm_ducklake_nterm` | BOOLEAN | `true` | Use N-term telescoping for DuckLake joins instead of 2^N−1 inclusion-exclusion | [DuckLake](docs/ducklake.md) |
-| `openivm_having_merge` | BOOLEAN | `true` | Use MERGE for `HAVING` views (store all groups, filter in the view) instead of group-recompute | [Limitations](docs/limitations.md) |
-| `openivm_left_join_merge` | BOOLEAN | `true` | Use incremental MERGE for supported LEFT/RIGHT JOIN aggregates instead of group-recompute | [Left join](docs/operators/left-join.md) |
-| `openivm_full_outer_merge` | BOOLEAN | `true` | Use incremental MERGE for FULL OUTER JOIN aggregates instead of group-recompute | [Full outer join](docs/operators/full-outer-join.md) |
-| `openivm_distinct_aux_state` | BOOLEAN | `false` | Use aux-state maintenance for supported inner-DISTINCT-under-aggregate shapes | [Distinct](docs/operators/distinct.md) |
-| `openivm_stateful_auxstate` | BOOLEAN | `false` | Use persisted aux state for stateful aggregates such as `COUNT(DISTINCT)` instead of group-recompute | — |
-| `openivm_running_window_incremental` | BOOLEAN | `false` | Extend cumulative running-window aggregates for append-only suffix batches | — |
-| `openivm_enable_data_dependent_optimizers` | BOOLEAN | `true` | Optimize the executed refresh plan using current delta statistics | — |
-| `openivm_regular_nterm` | BOOLEAN | `true` | Use N-term telescoping for eligible regular-table inner joins compiled for external engines | [Inner join](docs/operators/inner-join.md#regular-table-n-term-compilation) |
-| `openivm_regular_nterm_left` | BOOLEAN | `true` | Extend compile-only N-term telescoping to LEFT JOIN projection views | — |
-| `openivm_emit_spark_hints` | BOOLEAN | `false` | Emit Spark optimizer hints in `target_dialect=spark` compiled refresh SQL | [Spark](docs/spark.md#openivm_emit_spark_hints) |
-
-</details>
-
+- Maintenance and scheduling. [Refresh strategies](docs/refresh/refresh-strategies.md), [automatic refresh](docs/refresh/automatic-refresh.md), [pipelines](docs/refresh/pipelines.md)
+- Catalog and schema selection. [Metadata placement](docs/internals/metadata-placement.md)
+- Execution diagnostics. [Generated SQL](docs/build/building.md#inspect-the-generated-sql), [compiled SQL archive](docs/build/building.md#archived-compiled-sql)
+- Engine-specific compilation. [DuckLake](docs/ducklake.md), [Spark](docs/spark.md), [regular-table joins](docs/operators/inner-join.md#regular-table-n-term-compilation)
+- Optimizations. [Empty delta skipping](docs/optimizations/empty-delta-skip.md), [delta consolidation](docs/optimizations/delta-consolidation.md), [append-only maintenance](docs/optimizations/append-only.md), [FK-aware pruning](docs/optimizations/fk-aware-pruning.md)
 
 ## Pragmas and functions
 

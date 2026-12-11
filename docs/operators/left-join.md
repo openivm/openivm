@@ -78,69 +78,8 @@ Native sources reconstruct only the columns the correction reads from current ro
 
 After upgrading from the earlier correction program, recreate existing LEFT/RIGHT JOIN aggregate MVs from their original definitions to regenerate their stored secondary-delta SQL. Legacy stored programs retain their earlier behavior until recreated.
 
-## Compiled SQL (2-table join, 3 terms)
-
-### IVM query (delta propagation)
-
-```sql
--- Term 1: new/deleted customers matched against current orders
--- Left-side has deltas → keep LEFT JOIN semantics
--- New customers with no orders correctly produce NULL-extended rows
-scan_0 = SELECT id, name, mul FROM openivm_delta_customers WHERE ts >= '...'
-scan_1 = SELECT customer_id, product, amount FROM orders
-join_2 = scan_0 LEFT JOIN scan_1 ON (id = customer_id)
-
--- Term 2: current customers matched against new/deleted orders
--- Only right-side has deltas → demote LEFT→INNER
--- We only want rows where the new order actually matches a customer
--- (not every customer NULL-extended against the empty right side)
-scan_4 = SELECT id, name FROM customers
-scan_5 = SELECT customer_id, product, amount, mul FROM openivm_delta_orders WHERE ts >= '...'
-join_6 = scan_4 INNER JOIN scan_5 ON (id = customer_id)
-
--- Term 3: openivm_delta_customers ⨝ openivm_delta_orders (cross-delta correction)
--- Right side has deltas → demote LEFT→INNER
--- Combined multiplicity = (-1)^(k-1) * w1 * w2 with k=2 → (-1) * w1 * w2
--- (Möbius inclusion-exclusion sign × Z-set bilinear product — see inner-join.md)
-join_11 = openivm_delta_customers INNER JOIN openivm_delta_orders ON (id = customer_id)
-projection_12 = SELECT ..., (-1) * mul1 * mul2 AS combined_mul FROM join_11
-
--- Combine all terms into a single delta stream
-union_13 = term1 UNION ALL term2 UNION ALL term3
-INSERT INTO openivm_delta_customer_orders (..., openivm_multiplicity)
-SELECT ... FROM union_13;
-```
-
-### Upsert (partial recompute)
-
-```sql
--- Step 1: find all left keys affected by this refresh cycle
--- These are the customers whose rows may have changed
-WITH openivm_affected AS (
-    SELECT DISTINCT openivm_left_key FROM openivm_delta_customer_orders
-    WHERE openivm_timestamp > '{ts}'::TIMESTAMP
-)
--- Step 2: delete those customers' entire set of rows from the MV data table
-DELETE FROM openivm_data_customer_orders AS openivm_delete_target
-USING openivm_affected _d
-WHERE _d.openivm_left_key IS NOT DISTINCT FROM openivm_delete_target.openivm_left_key;
-
--- Step 3: re-insert from the original query, restricted to affected keys only.
--- The affected keys are pushed into the scan of the preserved-side table.
--- This correctly handles all transitions:
---   NULL→value (customer got their first order)
---   value→NULL (customer's last order was deleted)
---   value→value (order amount changed)
-WITH openivm_affected AS (...)
-INSERT INTO openivm_data_customer_orders
-SELECT * FROM (
-    SELECT c.name, o.product, o.amount, c.id AS openivm_left_key
-    FROM (SELECT openivm_lj_src.* FROM customers openivm_lj_src
-          INNER JOIN openivm_affected openivm_lj_aff
-            ON openivm_lj_src.id IS NOT DISTINCT FROM openivm_lj_aff.openivm_left_key) c
-    LEFT JOIN orders o ON c.id = o.customer_id
-) openivm_lj;
-```
+[Inspect the compiled refresh SQL](../build/building.md#inspect-or-save-compiled-sql-without-files)
+for the LEFT JOIN example to see the maintenance path for that view.
 
 ## RIGHT JOIN
 

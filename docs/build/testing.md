@@ -18,44 +18,23 @@ so they need network access unless the extension is already installed.
 build/release/test/unittest "test/sql/inner_join.test"
 ```
 
-## Test Files
+The [SQLLogicTest fixtures](../../test/sql/) exercise SQL-visible behavior.
+The [integration targets](../../Makefile) run the documented demo and cases that
+need separate connections, a database reopen, or a compiled refresh program.
 
-SQLLogicTest suites live in `test/sql/*.test`. Standalone integration programs
-and their Python runners live in `test/integration/`.
+## Check refresh assertions
 
-| Test file | Coverage |
-|---|---|
-| `aggregate.test` | SUM, COUNT, AVG, MIN/MAX, STDDEV/VARIANCE aggregations |
-| `projection.test` | Column projection, expression projection, bag-delete consolidation |
-| `filter.test` | WHERE clause filtering |
-| `inner_join.test` | Inner joins, cross joins, arbitrary predicates, multi-table joins |
-| `left_join.test` | LEFT JOIN, RIGHT JOIN, mixed INNER+LEFT, NULL keys |
-| `full_outer_join.test` | FULL OUTER JOIN projection and aggregate maintenance |
-| `semi_anti_join.test` | SEMI JOIN, ANTI JOIN, EXISTS, NOT EXISTS aux-state maintenance |
-| `lateral.test` | LATERAL / DELIM_JOIN refresh, scalar correlated subqueries |
-| `union.test` | UNION ALL views |
-| `chained.test` | Chained (multi-level) materialized views |
-| `window.test` | Partition-level window recompute |
-| `incremental_checker.test` | Query constraint validation |
-| `pipeline.test` | End-to-end refresh pipeline |
-| `metadata.test` | Catalog and metadata tables |
-| `parser.test` | SQL parsing and rewriting |
-| `insert_rule.test` | Insert rules and delta generation |
-| `auto_refresh.test` | Automatic refresh triggers |
-| `list.test` | LIST aggregate support |
-| `distinct.test` | `SELECT DISTINCT` and DISTINCT aux state |
-| `cte.test` | CTE-based view definitions |
-| `schema_evolution.test` | `ALTER TABLE` delta sync, referenced-column blocking and rename rewrites |
-| `concurrency.test` | MV reads, DML, and refresh under concurrency |
-| `transactional_lifecycle.test` | MV lifecycle and refresh inside caller transactions, rollback |
-| `refresh_hooks.test` | Refresh hooks |
-| `delta_model.test` | CREATE-time delta model metadata |
-| `compile_refresh.test` | `openivm_compile_with_facts` compile-only refresh |
-| `time_travel.test`, `time_travel_ducklake.test` | Time-travel pins |
-| `ducklake_*.test` | The same operator families over DuckLake sources |
-| `metadata_location.test` | Shared native/DuckLake placement: markers, profiling, DAG/joins, crash recovery, transactions, reopen, read-only/missing controllers, native source cleanup and DROP |
-| `ducklake_chained_recovery.test` | Chained DuckLake views with default metadata: an interrupted upstream refresh neither loses nor doubles downstream changes |
-| `ducklake_concurrent_source_commit.test` | DuckLake source changes committed by another connection during a refresh: pinned watermark, retry, no lost or doubled changes |
+The pull-request check looks for asserted empty `EXCEPT ALL` results in both
+directions after new successful literal `PRAGMA refresh` statements in
+SQLLogicTest. It also checks for removed comparisons around existing refreshes.
+Run it locally against the PR base.
+
+```bash
+python3 scripts/check_refresh_bag_tests.py <base-commit>
+```
+
+The check recognizes the SQLLogicTest comparison pattern. Running the SQL tests
+verifies the actual results.
 
 ## Deterministic concurrency checks
 
@@ -107,27 +86,6 @@ docker stop openivm-pg
 
 The test installs the `postgres`, `ducklake` and `sqlite` extensions, so it needs network
 access the first time.
-
-## Verification Pattern
-
-Every refresh must be cross-checked with `EXCEPT ALL` in both directions to confirm
-the materialized view matches a full recomputation:
-
-```sql
--- No rows should be returned by either query:
-SELECT * FROM mv EXCEPT ALL SELECT <mv_query> FROM base_tables;
-SELECT <mv_query> FROM base_tables EXCEPT ALL SELECT * FROM mv;
-```
-
-This catches both missing rows and extra rows, including duplicates under bag semantics.
-
-Two rules follow from this:
-
-- **Never hide a correctness bug.** Don't weaken an assertion, and don't demote a view to `FULL_REFRESH` or tune the
-  cost model to route around a wrong incremental result. The cost model only chooses between strategies that are
-  already correct; it must never compensate for classifier uncertainty.
-- **Test more than delta row counts.** A test that only checks how many rows landed in a delta table does not prove
-  the view is right; every behavioral MV test should end with the bidirectional check above.
 
 ## Rewriter Benchmark Checks
 

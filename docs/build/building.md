@@ -105,38 +105,9 @@ Use `.quit` to exit the CLI.
 
 ## 5. Try an incremental refresh
 
-In a fresh demo database, paste the following SQL into the DuckDB prompt:
-
-```sql
-CREATE TABLE sales (region VARCHAR, product VARCHAR, amount INT);
-INSERT INTO sales VALUES ('US', 'Widget', 100), ('EU', 'Gadget', 200);
-
-CREATE MATERIALIZED VIEW regional_totals AS
-    SELECT region, SUM(amount) AS total, COUNT(*) AS cnt
-    FROM sales GROUP BY region;
-
--- Batch changes before refreshing once.
-INSERT INTO sales VALUES ('US', 'Bolt', 50), ('JP', 'Gear', 300);
-UPDATE sales SET amount = 110 WHERE product = 'Widget';
-DELETE FROM sales WHERE product = 'Gadget';
-PRAGMA refresh('regional_totals');
-
-SELECT * FROM regional_totals ORDER BY region;
--- JP | 300 | 1
--- US | 160 | 2
-
--- Both checks must return zero rows, including when duplicates are present.
-SELECT * FROM regional_totals
-EXCEPT ALL
-SELECT region, SUM(amount), COUNT(*) FROM sales GROUP BY region;
-
-SELECT region, SUM(amount), COUNT(*) FROM sales GROUP BY region
-EXCEPT ALL
-SELECT * FROM regional_totals;
-```
-
-The same example is included in [`docs/build/demo.sql`](demo.sql). From the repository
-root, run it directly (no copying or saving SQL is needed):
+[`docs/build/demo.sql`](demo.sql) creates a grouped materialized view, batches
+source changes, refreshes the view, and checks its result against the defining
+query. Run it from the repository root.
 
 ```bash
 mkdir -p openivm_generated_sql
@@ -156,10 +127,9 @@ script from the DuckDB prompt, after creating the output directory in your termi
 
 ### Inspect the generated SQL
 
-SQL file output is **opt-in**. The included `docs/build/demo.sql` sets
-`openivm_files_path`; the SQL pasted above does not. No default output directory
-is selected. Create a directory in your terminal, then configure it in the DuckDB
-session **before** creating or refreshing a view:
+SQL file output is **opt-in**. The demo sets `openivm_files_path` to
+`openivm_generated_sql`. To choose another directory, create it in your terminal
+and configure the DuckDB session before creating or refreshing a view.
 
 ```bash
 mkdir -p /absolute/path/to/openivm_sql

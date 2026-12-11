@@ -62,20 +62,14 @@ OpenIVM saved reclassification definitions need an explicit `CREATE OR REPLACE`.
 
 ## Upsert compilation by view type
 
-The incremental refresh compiles different SQL depending on the view's `RefreshType` (see [Parser: IVM compatibility classification](../internals/parser.md#ivm-compatibility-classification)).
-
-| View type | Strategy | Why |
-|---|---|---|
-| `AGGREGATE_GROUP` | `MERGE INTO` on GROUP BY keys | Each group is a unique row. MERGE updates existing groups and inserts new ones in a single pass. |
-| `SIMPLE_AGGREGATE` | `UPDATE` (single row) | No GROUP BY means the MV always has exactly one row (SQL guarantees ungrouped aggregates return one row, even on empty input). A plain UPDATE is sufficient. |
-| `SIMPLE_PROJECTION` | `DELETE` (rowid + ROW_NUMBER) then `INSERT` (generate_series) | No keys at all — the MV is a bag of tuples with valid duplicates. MERGE cannot target specific duplicate copies, so row-level addressing via rowid is required. |
-
-For views containing `MIN`, `MAX`, `ARG_MIN`, or `ARG_MAX`, a **group-recompute** strategy is used instead: affected groups are deleted and re-inserted from the original query. Insert-only batches maintain `MIN`/`MAX` with `GREATEST`/`LEAST` instead (see [Append-only optimizations](../optimizations/append-only.md)). `HAVING` views use MERGE over all stored groups when `openivm_having_merge = true` (the default) and group recompute otherwise.
-
-MERGE requires a key to match source and target rows. `AGGREGATE_GROUP` views have natural keys (the GROUP BY columns), but the other two types do not:
-
-- **Simple aggregates** have a single row with no key columns. MERGE would work (match on a dummy condition, always UPDATE), but adds complexity over a plain UPDATE for no benefit.
-- **Projections/filters** allow duplicate rows. MERGE cannot express "delete exactly 3 copies of tuple (a, b) out of 7" — that requires rowid-based targeting.
+Inspect the strategy and generated SQL for a view with
+[`openivm_compile_with_facts`](../../README.md#pragmas-and-functions).
+Grouped maintenance uses the GROUP BY keys to identify target rows.
+Ungrouped aggregates have a single target row. Projection views can contain
+duplicates, so deletion addresses the required number of row copies.
+See [grouped aggregates](../operators/grouped-aggregates.md),
+[ungrouped aggregates](../operators/ungrouped-aggregates.md), and
+[projection and filter](../operators/projection-filter.md).
 
 ## Adaptive cost model (experimental)
 

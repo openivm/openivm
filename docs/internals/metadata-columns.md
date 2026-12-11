@@ -6,16 +6,7 @@ New views use an internal key derived from their catalog, schema, and name: `__o
 
 ## Delta table columns
 
-Delta tables have two metadata columns appended to the base table schema. See [Delta Tables](delta-tables.md) for the full lifecycle.
-
-| Column | Type | Description |
-|---|---|---|
-| `openivm_multiplicity` | `INTEGER` | Signed Z-set weight: `+1` = inserted row, `-1` = deleted row. Multiplicity > 1 is encoded by repeated rows. |
-| `openivm_timestamp` | `TIMESTAMP` | When the change was recorded, in UTC. |
-
-**Multiplicity** encodes the sign and count of each delta row as a signed integer (Z-set weight). INSERT writes `+1`, DELETE writes `-1`, UPDATE writes two rows (old=`-1`, new=`+1`). During upsert, aggregates fold insertions and deletions into a net change with `SUM(openivm_multiplicity * value)`; projection views compute `SUM(openivm_multiplicity)` per distinct tuple to determine the net inserts/deletes. Joins multiply weights across leaves and apply a Möbius inclusion-exclusion sign — see [`inner-join.md`](../operators/inner-join.md).
-
-**Timestamp** is set to the current UTC time when the delta row is written. During refresh, only rows where `openivm_timestamp >= last_update` are read (where `last_update` is the per-(view,table) cursor in `openivm_delta_tables` — see [delta-tables.md](delta-tables.md)). This lets multiple MVs share a single delta table and each consume only the changes it hasn't processed yet.
+See the [delta table schema and cursor lifecycle](delta-tables.md#schema).
 
 ## MV hidden columns
 
