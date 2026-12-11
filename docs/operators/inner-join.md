@@ -52,8 +52,39 @@ remove further terms.
 
 The maximum supported join width is 16 tables; `CREATE MATERIALIZED VIEW` rejects a wider join unless the view uses group or partition recompute.
 
-[Inspect the compiled refresh SQL](../build/building.md#inspect-or-save-compiled-sql-without-files)
-for the join example. Projection results use [counting consolidation](projection-filter.md#upsert-counting-consolidation).
+## Compiled SQL (2-table join, 3 terms)
+
+```sql
+-- Term 1: new/deleted users matched against current orders
+-- Captures the effect of user changes on the join result
+scan_0 = SELECT id, name, mul FROM openivm_delta_users WHERE ts >= '...'
+scan_1 = SELECT user_id, amount FROM orders
+join_2 = scan_0 INNER JOIN scan_1 ON (id = user_id)
+
+-- Term 2: current users matched against new/deleted orders
+-- Captures the effect of order changes on the join result
+scan_4 = SELECT id, name FROM users
+scan_5 = SELECT user_id, amount, mul FROM openivm_delta_orders WHERE ts >= '...'
+join_6 = scan_4 INNER JOIN scan_5 ON (id = user_id)
+
+-- Term 3: openivm_delta_users ⨝ openivm_delta_orders (cross-delta correction)
+-- Prevents double-counting rows affected by changes to BOTH tables.
+-- Combined multiplicity = (-1)^(k-1) * w1 * w2 with k=2:
+--   insert × insert = (-1) * (+1)*(+1) = -1   (subtract — terms 1+2 already counted it)
+--   delete × insert = (-1) * (-1)*(+1) = +1
+--   delete × delete = (-1) * (-1)*(-1) = -1
+join_11 = openivm_delta_users INNER JOIN openivm_delta_orders ON (id = user_id)
+projection_12 = SELECT ..., (-1) * mul1 * mul2 AS combined_mul FROM join_11
+
+-- Combine all terms into a single delta stream
+union_13 = term1 UNION ALL term2 UNION ALL term3
+
+-- Write the join delta into the delta view table
+INSERT INTO openivm_delta_user_orders (name, amount, openivm_multiplicity)
+SELECT name, amount, mul FROM union_13;
+```
+
+The join result is a projection, so the upsert uses [counting-based consolidation](projection-filter.md).
 
 ## Regular-table N-term compilation
 
@@ -113,3 +144,44 @@ Additionally, terms for unchanged tables (where `last_snapshot_id == current_sna
 are skipped at plan time via [empty-delta term skipping](../optimizations/empty-delta-skip.md).
 
 See [DuckLake IVM integration](../ducklake.md) for details.
+
+## Upsert (counting consolidation)
+
+The join delta is a projection (no aggregation), so the upsert uses counting-based consolidation — identical to [projection-filter](projection-filter.md).
+
+```sql
+-- Compute the net change per distinct tuple
+-- Inserts carry +1, deletes carry -1; canceling pairs sum to 0 and are filtered out
+WITH openivm_net AS (
+    SELECT name, amount,
+        SUM(openivm_multiplicity) AS _net
+    FROM openivm_delta_user_orders
+    WHERE openivm_timestamp >= '{ts}'::TIMESTAMP
+    GROUP BY name, amount
+    HAVING SUM(openivm_multiplicity) != 0
+)
+-- Delete net-removed copies using rowid + ROW_NUMBER for precise bag-semantic deletes
+DELETE FROM user_orders WHERE rowid IN (
+    SELECT v.rowid FROM (
+        SELECT rowid, name, amount,
+            ROW_NUMBER() OVER (PARTITION BY name, amount ORDER BY rowid) AS _rn
+        FROM user_orders
+    ) v JOIN openivm_net d
+        ON v.name IS NOT DISTINCT FROM d.name
+       AND v.amount IS NOT DISTINCT FROM d.amount
+    WHERE d._net < 0 AND v._rn <= -d._net
+);
+
+-- Insert net-added copies using generate_series for bag semantics
+WITH openivm_net AS (
+    SELECT name, amount,
+        SUM(openivm_multiplicity) AS _net
+    FROM openivm_delta_user_orders
+    WHERE openivm_timestamp >= '{ts}'::TIMESTAMP
+    GROUP BY name, amount
+    HAVING SUM(openivm_multiplicity) != 0
+)
+INSERT INTO user_orders SELECT name, amount
+FROM openivm_net, generate_series(1, openivm_net._net::BIGINT)
+WHERE openivm_net._net > 0;
+```

@@ -77,8 +77,55 @@ through LPTS rendering and currently require the native DuckDB dialect.
 Recreate an affected MV created by an older compiler to initialize the hidden
 raw inputs required by this finalization.
 
-[Inspect the compiled refresh SQL](../build/building.md#inspect-or-save-compiled-sql-without-files)
-for the grouped example to see the delta and MERGE statements.
+## Compiled SQL
+
+### IVM query (delta computation)
+
+```sql
+-- Aggregate the delta rows, preserving multiplicity as a grouping key
+-- This separates insertions from deletions so the upsert can fold them correctly
+WITH scan_0 (...) AS (
+    SELECT region, amount, openivm_multiplicity
+    FROM openivm_delta_sales
+    WHERE openivm_timestamp >= '...'
+),
+aggregate_1 (...) AS (
+    SELECT region, openivm_multiplicity, sum(amount), count_star()
+    FROM scan_0
+    GROUP BY region, openivm_multiplicity
+),
+projection_2 (...) AS (
+    SELECT region, sum_amount, count_star, openivm_multiplicity
+    FROM aggregate_1
+)
+INSERT INTO openivm_delta_sales_summary (region, total, cnt, openivm_multiplicity)
+SELECT * FROM projection_2;
+```
+
+### Upsert (MERGE)
+
+```sql
+-- Consolidate delta rows: fold insertions (+1) and deletions (-1) into a single net delta per group.
+-- With integer-weighted multiplicity, this is just SUM(_w * col) — no CASE round-trip needed.
+WITH refresh_cte AS (
+    SELECT region,
+        SUM(openivm_multiplicity * total) AS total,
+        SUM(openivm_multiplicity * cnt) AS cnt
+    FROM openivm_delta_sales_summary
+    GROUP BY region
+)
+-- Single-pass MERGE: update existing groups and insert new ones atomically
+-- IS NOT DISTINCT FROM handles NULL group keys correctly (NULL = NULL)
+MERGE INTO sales_summary v USING refresh_cte d
+ON v.region IS NOT DISTINCT FROM d.region
+-- Existing group: add the net delta to the current aggregate values
+WHEN MATCHED THEN UPDATE SET total = v.total + d.total, cnt = v.cnt + d.cnt
+-- New group: insert the delta as the initial value
+WHEN NOT MATCHED THEN INSERT (region, total, cnt) VALUES (d.region, d.total, d.cnt);
+
+-- Remove groups where all rows have been deleted (the COUNT columns reach zero)
+DELETE FROM sales_summary WHERE COALESCE(cnt, 0) = 0;
+```
 
 ## Supported aggregates
 
