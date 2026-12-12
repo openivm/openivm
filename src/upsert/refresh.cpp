@@ -43,9 +43,7 @@
 namespace duckdb {
 
 static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadata, Connection &con,
-                                const string &view_catalog_name, const string &view_schema_name,
-                                const string &view_name, const string &attached_db_catalog_name,
-                                const string &attached_db_schema_name, DeltaActivityResult *active_activity,
+                                const RefreshTarget &target, DeltaActivityResult *active_activity,
                                 const optional<string> &full_refresh_plan = {});
 
 // User-facing "schema.name" for error messages; view_key is the internal storage key.
@@ -81,18 +79,15 @@ struct DuckLakeSourcePins {
 	vector<Source> sources;
 };
 
-static DuckLakeSourcePins PinDuckLakeSources(Connection &con, RefreshMetadata &metadata, const string &view_name,
-                                             const string &view_catalog_name, const string &view_schema_name,
-                                             const string &attached_db_catalog_name,
-                                             const string &attached_db_schema_name) {
+static DuckLakeSourcePins PinDuckLakeSources(Connection &con, RefreshMetadata &metadata, const RefreshTarget &target) {
+	const auto &view_name = target.view_name;
 	DuckLakeSourcePins pins;
 	for (auto &delta_table : metadata.GetDeltaTables(view_name)) {
 		if (!metadata.IsDuckLakeTable(view_name, delta_table)) {
 			continue;
 		}
 		DuckLakeSourcePins::Source source;
-		source.loc = ResolveDuckLakeSourceLocation(con, view_name, delta_table, view_catalog_name, view_schema_name,
-		                                           attached_db_catalog_name, attached_db_schema_name);
+		source.loc = ResolveDuckLakeSourceLocation(con, target, delta_table);
 		pins.sources.push_back(std::move(source));
 	}
 	if (pins.sources.empty()) {
@@ -271,10 +266,12 @@ static string ReadFullRefreshPlanSignature(Connection &con, RefreshMetadata &met
 // Generate and execute refresh SQL for a single view while the caller owns the mutation gate.
 // When openivm_adaptive_refresh is on, also computes a cost estimate before execution
 // and records execution history for the learned cost model.
-static void RefreshViewAttempt(ClientContext &context, const string &view_catalog_name, const string &view_schema_name,
-                               const string &vn, bool cross_system, const string &attached_db_catalog_name,
-                               const string &attached_db_schema_name, bool skip_empty_refresh, const string &after_hook,
-                               idx_t attempt, bool allow_reclassification) {
+static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &target, bool skip_empty_refresh,
+                               const string &after_hook, idx_t attempt, bool allow_reclassification) {
+	const auto &view_catalog_name = target.view_catalog_name;
+	const auto &view_schema_name = target.view_schema_name;
+	const auto &vn = target.view_name;
+	const bool cross_system = target.cross_system;
 	MVProfiler profiler(context, "total_refresh", vn, view_catalog_name);
 	profiler.AddMeasuredStep("acquire_locks", 0, "database mutation gate pre-acquired");
 	Connection probe_con(*context.db.get());
@@ -305,8 +302,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	// Served from the record rather than another metadata read.
 	const string display_name = DisplayViewName(probe_meta, view_schema_name, vn);
 	// Before anything reads source deltas, including the empty-delta shortcut below.
-	auto source_pins = PinDuckLakeSources(probe_con, probe_meta, vn, view_catalog_name, view_schema_name,
-	                                      attached_db_catalog_name, attached_db_schema_name);
+	auto source_pins = PinDuckLakeSources(probe_con, probe_meta, target);
 	bool was_interrupted = false;
 	int64_t refresh_epoch = 0;
 	if (split_protocol) {
@@ -355,8 +351,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	if (skip_empty_refresh && !was_interrupted) {
 		// The shortcut advances DuckLake watermarks, which only the lease holder may do.
 		lease.Require(display_name);
-		if (TrySkipEmptyRefresh(context, probe_meta, probe_con, view_catalog_name, view_schema_name, vn,
-		                        attached_db_catalog_name, attached_db_schema_name, &delta_activity, skippable_plan)) {
+		if (TrySkipEmptyRefresh(context, probe_meta, probe_con, target, &delta_activity, skippable_plan)) {
 			profiler.AddTotal();
 			profiler.Flush();
 			return;
@@ -463,8 +458,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		bool disable_row_group_pruner = false;
 		auto generate_start = std::chrono::steady_clock::now();
 		string sql =
-		    GenerateRefreshSQL(context, view_catalog_name, view_schema_name, vn, cross_system, attached_db_catalog_name,
-		                       attached_db_schema_name, cross_system ? &meta_pre_sql : nullptr,
+		    GenerateRefreshSQL(context, target, cross_system ? &meta_pre_sql : nullptr,
 		                       cross_system ? &meta_post_sql : nullptr, profiler.Enabled() ? &compile_profile : nullptr,
 		                       precomputed_delta_activity, adaptive_refresh ? &cost_estimate : nullptr,
 		                       /*facts=*/nullptr, /*metadata_connection=*/nullptr, &delete_retry_plan,
@@ -1058,15 +1052,11 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	}
 }
 
-static void RefreshViewSerialized(ClientContext &context, const string &view_catalog_name,
-                                  const string &view_schema_name, const string &vn, bool cross_system,
-                                  const string &attached_db_catalog_name, const string &attached_db_schema_name,
-                                  bool skip_empty_refresh, const string &after_hook, bool allow_reclassification) {
+static void RefreshViewSerialized(ClientContext &context, const RefreshTarget &target, bool skip_empty_refresh,
+                                  const string &after_hook, bool allow_reclassification) {
 	for (idx_t attempt = 0;; attempt++) {
 		try {
-			RefreshViewAttempt(context, view_catalog_name, view_schema_name, vn, cross_system, attached_db_catalog_name,
-			                   attached_db_schema_name, skip_empty_refresh, after_hook, attempt,
-			                   allow_reclassification);
+			RefreshViewAttempt(context, target, skip_empty_refresh, after_hook, attempt, allow_reclassification);
 			return;
 		} catch (ConcurrentSourceChangeException &ex) {
 			if (attempt + 1 >= MAX_CONCURRENT_SOURCE_ATTEMPTS) {
@@ -1076,7 +1066,7 @@ static void RefreshViewSerialized(ClientContext &context, const string &view_cat
 				                 "watermark, or recomputes the view if its data was already written";
 				throw Exception(ExceptionType::TRANSACTION, message);
 			}
-			OPENIVM_DEBUG_PRINT("[REFRESH] Retrying %s after a concurrent source change\n", vn.c_str());
+			OPENIVM_DEBUG_PRINT("[REFRESH] Retrying %s after a concurrent source change\n", target.view_name.c_str());
 		}
 	}
 }
@@ -1111,10 +1101,9 @@ static AuxCatalogTarget ResolveAuxCatalogTarget(RefreshMetadata &metadata, Conne
 }
 
 static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadata, Connection &con,
-                                const string &view_catalog_name, const string &view_schema_name,
-                                const string &view_name, const string &attached_db_catalog_name,
-                                const string &attached_db_schema_name, DeltaActivityResult *active_activity,
+                                const RefreshTarget &target, DeltaActivityResult *active_activity,
                                 const optional<string> &full_refresh_plan) {
+	const auto &view_name = target.view_name;
 	// An explicit recompute is also a repair path when no source deltas were captured.
 	if (!SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) ||
 	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
@@ -1126,15 +1115,15 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 			return false;
 		}
 	} else {
-		auto aux_target = ResolveAuxCatalogTarget(metadata, con, view_name, view_catalog_name, view_schema_name);
+		auto aux_target =
+		    ResolveAuxCatalogTarget(metadata, con, view_name, target.view_catalog_name, target.view_schema_name);
 		if (metadata.AuxStateNeedsRepair(view_name, aux_target.catalog_name, aux_target.schema_name)) {
 			return false;
 		}
 	}
 
 	auto delta_tables = metadata.GetDeltaTables(view_name);
-	auto activity = BuildDeltaActivityResult(metadata, con, view_name, delta_tables, view_catalog_name,
-	                                         view_schema_name, attached_db_catalog_name, attached_db_schema_name);
+	auto activity = BuildDeltaActivityResult(metadata, con, target, delta_tables);
 	if (!activity.active_delta_table_names.empty() || activity.requires_full_refresh) {
 		if (active_activity) {
 			*active_activity = std::move(activity);
@@ -1149,7 +1138,7 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 		SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
 		ScopedDefaultCollation creation_collation(*con.context, metadata.GetRefreshCollation(view_name, context));
 		ScopedViewSearchPath binding_path(*con.context, metadata.GetCreationSearchPath(view_name));
-		if (ReadFullRefreshPlanSignature(con, metadata, view_name, view_catalog_name) != *full_refresh_plan) {
+		if (ReadFullRefreshPlanSignature(con, metadata, view_name, target.view_catalog_name) != *full_refresh_plan) {
 			return false;
 		}
 	}
@@ -1174,15 +1163,6 @@ static void ReadRefreshHook(Connection &con, const string &view_name, string &ho
 	}
 }
 
-struct RefreshTarget {
-	string view_catalog_name;
-	string view_schema_name;
-	string attached_db_catalog_name;
-	string attached_db_schema_name;
-	string view_name;
-	bool cross_system = false;
-};
-
 // PRAGMA refresh arguments: (view), (catalog, schema, view), or (catalog, schema, attached catalog,
 // attached schema, view). A pipeline resolves its first target.
 static RefreshTarget ParseRefreshTarget(ClientContext &context, Connection &con, const FunctionParameters &parameters,
@@ -1200,12 +1180,7 @@ static RefreshTarget ParseRefreshTarget(ClientContext &context, Connection &con,
 		}
 		return target;
 	}
-	auto resolved = ResolveViewCatalogFromContext(context, con, StringValue::Get(values[0]));
-	target.view_catalog_name = resolved.view_catalog_name;
-	target.view_schema_name = resolved.view_schema_name;
-	target.view_name = resolved.view_name;
-	target.cross_system = resolved.cross_system;
-	return target;
+	return ResolveViewCatalogFromContext(context, con, StringValue::Get(values[0]));
 }
 
 static vector<string> PipelineTargets(const FunctionParameters &parameters) {
@@ -1243,17 +1218,16 @@ static bool AfterHookNeedsStaging(Connection &con, const string &hook_sql, const
 	return false;
 }
 
-static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const string &view_catalog_name,
-                                 const string &view_schema_name, const string &view_name, bool cross_system,
-                                 const string &attached_db_catalog_name, const string &attached_db_schema_name) {
+static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const RefreshTarget &target) {
+	const auto &view_name = target.view_name;
 	RefreshMetadata metadata(con);
 	// Only hook paths and their errors name the view; plain refreshes skip the metadata read.
 	auto display_name = [&]() {
-		return DisplayViewName(metadata, view_schema_name, view_name);
+		return DisplayViewName(metadata, target.view_schema_name, view_name);
 	};
 	// Hooks and the refresh they wrap share one lease on remote metadata.
 	Connection lease_con(*context.db);
-	RefreshLease lease(context, MetadataLocator::Resolve(context, lease_con, view_catalog_name), view_name);
+	RefreshLease lease(context, MetadataLocator::Resolve(context, lease_con, target.view_catalog_name), view_name);
 	// Check for refresh hooks (custom SQL to run before/after/instead of IVM)
 	string hook_sql;
 	string hook_mode;
@@ -1274,7 +1248,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 
 	bool pending_after_hook = false;
 	bool staged_after_hook = hook_mode == "after" && has_refresh_hook &&
-	                         (cross_system || AfterHookNeedsStaging(con, hook_sql, view_catalog_name));
+	                         (target.cross_system || AfterHookNeedsStaging(con, hook_sql, target.view_catalog_name));
 	if (hook_mode == "after" && has_refresh_hook) {
 		auto pending = SqlUtils::QueryOrThrow(
 		    con, "SELECT pending_after_hook FROM openivm_views WHERE " + RefreshMetadata::ViewKeyPredicate(view_name),
@@ -1299,9 +1273,8 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	if (has_refresh_hook && !pending_after_hook) {
 		lease.Require(display_name());
 	}
-	bool skip_current_node = has_refresh_hook && !pending_after_hook &&
-	                         TrySkipEmptyRefresh(context, metadata, con, view_catalog_name, view_schema_name, view_name,
-	                                             attached_db_catalog_name, attached_db_schema_name, nullptr);
+	bool skip_current_node =
+	    has_refresh_hook && !pending_after_hook && TrySkipEmptyRefresh(context, metadata, con, target, nullptr);
 	if (!skip_current_node) {
 		if (!hook_sql.empty() && hook_mode == "before") {
 			run_hook();
@@ -1311,9 +1284,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 			mark_after_hook(true);
 		}
 		if (hook_mode != "replace") {
-			RefreshViewSerialized(context, view_catalog_name, view_schema_name, view_name, cross_system,
-			                      attached_db_catalog_name, attached_db_schema_name,
-			                      !has_refresh_hook || pending_after_hook,
+			RefreshViewSerialized(context, target, !has_refresh_hook || pending_after_hook,
 			                      !staged_after_hook && hook_mode == "after" ? hook_sql : "",
 			                      !has_refresh_hook && context.transaction.IsAutoCommit());
 		}
@@ -1409,8 +1380,7 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 		for (auto &node : order) {
 			auto location = ResolveViewLocation(con, node, target.view_catalog_name, target.view_schema_name);
 			OPENIVM_DEBUG_PRINT("[PIPELINE] Refreshing '%s'\n", node.c_str());
-			RefreshNodeWithHooks(context, con, location.catalog_name, location.schema_name, node, location.cross_system,
-			                     "", "");
+			RefreshNodeWithHooks(context, con, target.ForView(node, location));
 		}
 		return;
 	}
@@ -1422,8 +1392,7 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 		                    ? ViewLocation {target.view_catalog_name, target.view_schema_name, target.cross_system}
 		                    : ResolveViewLocation(con, node, target.view_catalog_name, target.view_schema_name);
 		OPENIVM_DEBUG_PRINT("[CASCADE] Refreshing '%s'\n", node.c_str());
-		RefreshNodeWithHooks(context, con, location.catalog_name, location.schema_name, node, location.cross_system,
-		                     target.attached_db_catalog_name, target.attached_db_schema_name);
+		RefreshNodeWithHooks(context, con, target.ForView(node, location));
 	}
 }
 
@@ -1516,11 +1485,11 @@ struct MaterializedViewNames {
 };
 
 static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connection &metadata_con,
-                                               const string &view_catalog_name, const string &view_schema_name,
-                                               const string &view_name, const string &attached_db_catalog_name,
-                                               const string &attached_db_schema_name, bool shapes_are_exact,
+                                               const RefreshTarget &target, bool shapes_are_exact,
                                                MaterializedViewNames &view_names, Value &creation_collation,
                                                Value &creation_search_path) {
+	const auto &view_schema_name = target.view_schema_name;
+	const auto &view_name = target.view_name;
 	RefreshMetadata metadata(metadata_con, &context);
 	// The same single read GenerateRefreshSQL would make, shared with it and serving the collation.
 	auto view_record = metadata.LoadView(view_name);
@@ -1537,15 +1506,14 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	for (auto &source : sources) {
 		conservative_activity.active_delta_table_names.push_back(source.table_name);
 		if (!StringUtil::CIEquals(source.catalog_type, "ducklake")) {
-			const auto &catalog = source.catalog_name.empty() ? view_catalog_name : source.catalog_name;
+			const auto &catalog = source.catalog_name.empty() ? target.view_catalog_name : source.catalog_name;
 			const auto &schema = source.schema_name.empty() ? view_schema_name : source.schema_name;
 			auto table =
 			    BaseTableNameFromDeltaKey(RefreshMetadata::SourceTableName(source.table_name, catalog, schema));
 			lock_state.VerifyRefreshSourceSnapshot(catalog, schema, table, !shapes_are_exact);
 			continue;
 		}
-		auto loc = ResolveDuckLakeSourceLocation(metadata_con, view_name, source.table_name, view_catalog_name,
-		                                         view_schema_name, attached_db_catalog_name, attached_db_schema_name);
+		auto loc = ResolveDuckLakeSourceLocation(metadata_con, target, source.table_name);
 		auto last_snapshot = metadata.GetLastSnapshotId(view_name, source.table_name);
 		auto snapshot = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
 		if (snapshot < last_snapshot) {
@@ -1619,11 +1587,9 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	ScopedDisabledOptimizers disabled_optimizers(context, openivm::TEMPLATE_DATA_DEPENDENT_OPTIMIZERS);
 	vector<string> deferred_cleanup;
 	bool disable_row_group_pruner = false;
-	auto program =
-	    GenerateRefreshSQL(context, view_catalog_name, view_schema_name, view_name, false, attached_db_catalog_name,
-	                       attached_db_schema_name, nullptr, nullptr, nullptr, &conservative_activity, nullptr, &facts,
-	                       &metadata_con, nullptr, true, &deferred_cleanup, view_record,
-	                       /*guard_nonfinite_repair=*/false, &disable_row_group_pruner);
+	auto program = GenerateRefreshSQL(context, target, nullptr, nullptr, nullptr, &conservative_activity, nullptr,
+	                                  &facts, &metadata_con, nullptr, true, &deferred_cleanup, view_record,
+	                                  /*guard_nonfinite_repair=*/false, &disable_row_group_pruner);
 	if (disable_row_group_pruner) {
 		lock_state.DisableRefreshOptimizers(context, true);
 	}
@@ -1684,7 +1650,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	// The archive write joins the caller's transaction: it commits with the refresh,
 	// a failure aborts it, and a rollback leaves no archive row.
 	auto archive_location = RefreshMetadata::CurrentLocation(metadata_con);
-	auto location = metadata.GetStoredViewLocation(view_name, view_catalog_name, view_schema_name);
+	auto location = metadata.GetStoredViewLocation(view_name, target.view_catalog_name, view_schema_name);
 	archived.view_name = view_name;
 	archived.view_catalog = location.catalog_name;
 	archived.view_schema = location.schema_name;
@@ -1791,7 +1757,7 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 	auto caller_collation = SessionCollation::Capture(context);
 	string program;
 	unordered_set<string> seen;
-	vector<pair<string, ViewLocation>> ordered_nodes;
+	vector<RefreshTarget> ordered_nodes;
 	for (auto &node : refresh_order) {
 		if (!seen.insert(node).second) {
 			continue;
@@ -1802,14 +1768,13 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 			    "Transactional native refresh cannot include cross-catalog dependent view '%s'",
 			    DisplayViewName(metadata, location.schema_name, node));
 		}
-		ordered_nodes.emplace_back(node, location);
+		ordered_nodes.push_back(target.ForView(node, location));
 	}
 
 	bool hook_before = false; // shapes read now hold only for nodes before any hook
 	MaterializedViewNames view_names;
 	for (auto &entry : ordered_nodes) {
-		auto &node = entry.first;
-		auto &location = entry.second;
+		auto &node = entry.view_name;
 		string hook_sql;
 		string hook_mode;
 		ReadRefreshHook(metadata_con, node, hook_sql, hook_mode);
@@ -1819,10 +1784,8 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		}
 		if (hook_mode != "replace") {
 			Value creation_collation, creation_search_path;
-			auto node_program =
-			    BuildTransactionalRefreshViewSQL(context, metadata_con, location.catalog_name, location.schema_name,
-			                                     node, target.attached_db_catalog_name, target.attached_db_schema_name,
-			                                     !hook_before, view_names, creation_collation, creation_search_path);
+			auto node_program = BuildTransactionalRefreshViewSQL(context, metadata_con, entry, !hook_before, view_names,
+			                                                     creation_collation, creation_search_path);
 			string toggle;
 			if (hook_before || !caller_collation.is_set || caller_collation.value != creation_collation.ToString() ||
 			    !creation_search_path.IsNull()) {

@@ -752,9 +752,7 @@ string RefreshCostQuery(ClientContext &context, const FunctionParameters &parame
 	if (view_query.empty()) {
 		throw ParserException("View '" + view_name + "' not found in IVM metadata");
 	}
-	auto delta_activity =
-	    BuildDeltaActivityResult(metadata, con, view_name, metadata.GetDeltaTables(view_name),
-	                             resolved.view_catalog_name, resolved.view_schema_name, string(), string());
+	auto delta_activity = BuildDeltaActivityResult(metadata, con, resolved, metadata.GetDeltaTables(view_name));
 	RefreshCostEstimate estimate;
 	con.context->RunFunctionInTransaction(
 	    [&]() { estimate = EstimateViewRefreshCost(*con.context, view_query, view_name, delta_activity); });

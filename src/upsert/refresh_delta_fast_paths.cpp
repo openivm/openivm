@@ -142,12 +142,9 @@ static void ApplyChangeStats(DeltaActivityResult::Source &source, const RefreshM
 }
 
 static void AccumulateDuckLakeDeltaSummary(DeltaActivityResult &summary, RefreshMetadata &metadata, Connection &con,
-                                           const string &view_name, const string &delta_table,
-                                           const string &view_catalog_name, const string &view_schema_name,
-                                           const string &attached_db_catalog_name,
-                                           const string &attached_db_schema_name) {
-	auto loc = ResolveDuckLakeSourceLocation(con, view_name, delta_table, view_catalog_name, view_schema_name,
-	                                         attached_db_catalog_name, attached_db_schema_name);
+                                           const RefreshTarget &target, const string &delta_table) {
+	const auto &view_name = target.view_name;
+	auto loc = ResolveDuckLakeSourceLocation(con, target, delta_table);
 	auto last_snap = metadata.GetLastSnapshotId(view_name, delta_table);
 	auto cur_snap = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
 	DeltaActivityResult::Source source;
@@ -207,10 +204,9 @@ static bool IsInsertOnlyDeltaSummary(const DeltaActivityResult &summary, const v
 	       (summary.tables_with_changes <= 1 && delta_table_names.size() > 1);
 }
 
-DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connection &con, const string &view_name,
-                                             const vector<string> &delta_table_names, const string &view_catalog_name,
-                                             const string &view_schema_name, const string &attached_db_catalog_name,
-                                             const string &attached_db_schema_name) {
+DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+                                             const vector<string> &delta_table_names) {
+	const auto &view_name = target.view_name;
 	DeltaActivityResult summary;
 	summary.has_join = metadata.HasJoin(view_name);
 	// Native deltas are counted together, in one statement; DuckLake sources are probed per snapshot range.
@@ -218,8 +214,8 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 	vector<pair<string, string>> standard_deltas;
 	for (auto &dt : delta_table_names) {
 		if (!metadata.IsDuckLakeTable(view_name, dt)) {
-			standard_sources.push_back(
-			    DescribeStandardDeltaSource(metadata, view_name, dt, view_catalog_name, view_schema_name));
+			standard_sources.push_back(DescribeStandardDeltaSource(metadata, view_name, dt, target.view_catalog_name,
+			                                                       target.view_schema_name));
 			auto &last_update = standard_sources.back().last_update;
 			// An empty watermark yields unverified stats.
 			standard_deltas.emplace_back(standard_sources.back().delta_table_sql,
@@ -230,8 +226,7 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 	idx_t standard_index = 0;
 	for (auto &dt : delta_table_names) {
 		if (metadata.IsDuckLakeTable(view_name, dt)) {
-			AccumulateDuckLakeDeltaSummary(summary, metadata, con, view_name, dt, view_catalog_name, view_schema_name,
-			                               attached_db_catalog_name, attached_db_schema_name);
+			AccumulateDuckLakeDeltaSummary(summary, metadata, con, target, dt);
 			continue;
 		}
 		summary.all_ducklake = false;
@@ -245,12 +240,11 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 }
 
 DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMetadata &metadata, Connection &con,
-                                             const string &view_name, RefreshType view_type,
-                                             const vector<string> &delta_table_names, const string &view_catalog_name,
-                                             const string &view_schema_name, const string &attached_db_catalog_name,
-                                             const string &attached_db_schema_name,
+                                             const RefreshTarget &target, RefreshType view_type,
+                                             const vector<string> &delta_table_names,
                                              const DeltaActivityResult *precomputed_delta_activity,
                                              const openivm::CompileFacts *facts) {
+	const auto &view_name = target.view_name;
 	DeltaFastPathFlags flags;
 	if (facts && facts->compile_only) {
 		// compile_only sees empty tables and cannot detect insert-only itself, so the insert-only fast paths
@@ -259,11 +253,8 @@ DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMeta
 		flags.active_delta_table_names = delta_table_names;
 		flags.insert_only = facts->assume_insert_only;
 	} else {
-		auto summary =
-		    precomputed_delta_activity
-		        ? *precomputed_delta_activity
-		        : BuildDeltaActivityResult(metadata, con, view_name, delta_table_names, view_catalog_name,
-		                                   view_schema_name, attached_db_catalog_name, attached_db_schema_name);
+		auto summary = precomputed_delta_activity ? *precomputed_delta_activity
+		                                          : BuildDeltaActivityResult(metadata, con, target, delta_table_names);
 		flags.insert_only = IsInsertOnlyDeltaSummary(summary, delta_table_names);
 		flags.active_delta_table_names = summary.active_delta_table_names;
 	}

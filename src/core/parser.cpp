@@ -821,14 +821,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		table_names.insert(entry.second.table_name);
 	}
 	if (remote_metadata && !table_names.empty()) {
-		vector<string> candidates;
-		for (auto &table : table_names) {
-			candidates.push_back(Value(PublishedSourceViewName(table)).ToSQLString());
-		}
+		auto candidates = StringUtil::Join(
+		    table_names, ", ", [](const string &table) { return Value(PublishedSourceViewName(table)).ToSQLString(); });
 		Connection dependency_con(*context.db);
 		auto parents = SqlUtils::QueryOrThrow(dependency_con,
 		                                      "SELECT view_name FROM " + metadata_location.Table(openivm::VIEWS_TABLE) +
-		                                          " WHERE view_name IN (" + StringUtil::Join(candidates, ", ") + ")",
+		                                          " WHERE view_name IN (" + candidates + ")",
 		                                      "Cannot resolve CREATE lifecycle dependencies: %s");
 		vector<string> parent_keys;
 		for (idx_t row = 0; row < parents->RowCount(); row++) {

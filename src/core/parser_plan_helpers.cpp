@@ -1213,7 +1213,7 @@ static bool NormalizeCorrelatedTableFunctionCTE(unique_ptr<LogicalOperator> &can
 			return false;
 		}
 		auto input = NumericCast<idx_t>(entry - function_input_bindings.begin());
-		if (std::find(get.projected_input.begin(), get.projected_input.end(), input) == get.projected_input.end()) {
+		if (!VectorContains(get.projected_input, input)) {
 			get.projected_input.push_back(input);
 		}
 	}
@@ -2002,8 +2002,7 @@ void PopulateDistinctAggregateInputs(ClientContext &context, Binder &binder, con
 					throw InternalException("Could not resolve DISTINCT candidate column");
 				}
 				auto expression = SqlUtils::QuoteIdentifier(column);
-				if (std::find(meta.source_exprs.begin(), meta.source_exprs.end(), expression) ==
-				    meta.source_exprs.end()) {
+				if (!VectorContains(meta.source_exprs, expression)) {
 					meta.cols.push_back("openivm_topk_source_" + to_string(meta.cols.size()));
 					meta.source_exprs.push_back(expression);
 					meta.selected_source_columns.push_back(column);
@@ -2334,14 +2333,10 @@ static bool GetLogicalGetColumnType(LogicalGet &get, ProjectionIndex column_inde
 	return true;
 }
 
-static bool HasKeyBinding(const vector<ColumnBinding> &keys, const ColumnBinding &binding) {
-	return std::find(keys.begin(), keys.end(), binding) != keys.end();
-}
-
 static bool IsKeyReference(const Expression &expr, const vector<ColumnBinding> &keys) {
 	// Casts and computed expressions need a separate equivalence proof.
 	return expr.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
-	       HasKeyBinding(keys, expr.Cast<BoundColumnRefExpression>().Binding());
+	       VectorContains(keys, expr.Cast<BoundColumnRefExpression>().Binding());
 }
 
 static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const CreateMVPlanFacts &facts,
@@ -2376,7 +2371,7 @@ static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const 
 		auto keys = DirectSourceKeyBindings(*def->second, facts, key, source, depth + 1, grouped_distinct);
 		auto outputs = def->second->GetColumnBindings();
 		for (idx_t i = 0; i < bindings.size() && i < outputs.size(); i++) {
-			if (HasKeyBinding(keys, outputs[i])) {
+			if (VectorContains(keys, outputs[i])) {
 				result.push_back(bindings[i]);
 			}
 		}
@@ -2395,7 +2390,7 @@ static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const 
 	if (grouped_distinct && op.type == LogicalOperatorType::LOGICAL_UNION && op.Cast<LogicalSetOperation>().setop_all) {
 		auto outputs = op.children[0]->GetColumnBindings();
 		for (idx_t i = 0; i < bindings.size(); i++) {
-			if (HasKeyBinding(left, outputs[i])) {
+			if (VectorContains(left, outputs[i])) {
 				result.push_back(bindings[i]);
 			}
 		}
@@ -2405,7 +2400,7 @@ static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const 
 			auto arm_outputs = op.children[arm]->GetColumnBindings();
 			result.erase(std::remove_if(result.begin(), result.end(),
 			                            [&](const ColumnBinding &binding) {
-				                            return !HasKeyBinding(keys, arm_outputs[binding.column_index]);
+				                            return !VectorContains(keys, arm_outputs[binding.column_index]);
 			                            }),
 			             result.end());
 		}
@@ -2427,7 +2422,7 @@ static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const 
 			return {};
 		}
 		for (auto &binding : bindings) {
-			if (HasKeyBinding(left, binding) || HasKeyBinding(right, binding)) {
+			if (VectorContains(left, binding) || VectorContains(right, binding)) {
 				result.push_back(binding);
 			}
 		}
@@ -2493,7 +2488,7 @@ static pair<string, string> FindSourcePartition(const CreateMVPlanFacts &facts, 
 		TableCatalogEntry *source = nullptr;
 		auto keys = DirectSourceKeyBindings(*root, facts, column, source, 0, grouped_distinct);
 		for (idx_t i = 0; i < first_output; i++) {
-			if (!IncrementalTableNames::IsInternalColumn(output_names[i]) && HasKeyBinding(keys, outputs[i])) {
+			if (!IncrementalTableNames::IsInternalColumn(output_names[i]) && VectorContains(keys, outputs[i])) {
 				partition = {output_names[i], column};
 				// Grouped DISTINCT prefers the first output. Ordinary groups prefer the first source column.
 				if (!grouped_distinct) {
@@ -2527,7 +2522,7 @@ pair<string, string> DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, 
 		}
 		TableCatalogEntry *source = nullptr;
 		auto keys = DirectSourceKeyBindings(*root, facts, output_names[i], source);
-		if (HasKeyBinding(keys, outputs[i])) {
+		if (VectorContains(keys, outputs[i])) {
 			// Same name at the source and the output: no source key to record.
 			return {output_names[i], ""};
 		}
@@ -3531,8 +3526,7 @@ static bool RejectsNullPadding(const Expression &filter, const vector<ColumnBind
 	ExpressionIterator::EnumerateChildren(filter, [&](const Expression &operand) {
 		if (!rejects_padding && FilterRejectsNull(filter, operand)) {
 			rejects_padding = ExpressionBecomesNull(operand, [&](const BoundColumnRefExpression &column) {
-				return column.Depth() == 0 &&
-				       std::find(bindings.begin(), bindings.end(), column.Binding()) != bindings.end();
+				return column.Depth() == 0 && VectorContains(bindings, column.Binding());
 			});
 		}
 	});
@@ -3574,7 +3568,7 @@ vector<string> DuckLakeWindowScope(const vector<string> &partition_cols, const v
 	string physical_spec;
 	for (const auto &spec : partition_cols) {
 		auto parsed = RefreshMetadata::ParseWindowColumn(spec);
-		bool exact_physical = std::find(column_names.begin(), column_names.end(), parsed.first) != column_names.end();
+		bool exact_physical = VectorContains(column_names, parsed.first);
 		if (partition_cols.size() > 1 &&
 		    (!exact_physical || parsed.first.find('=') != string::npos || parsed.second.find('=') != string::npos ||
 		     RefreshMetadata::IsTaggedWindowColumn(spec))) {
@@ -4746,9 +4740,7 @@ static vector<ColumnBinding> SharedWindowPartitionBindings(const LogicalWindow &
 			continue;
 		}
 		shared.erase(std::remove_if(shared.begin(), shared.end(),
-		                            [&](const ColumnBinding &key) {
-			                            return std::find(partitions.begin(), partitions.end(), key) == partitions.end();
-		                            }),
+		                            [&](const ColumnBinding &key) { return !VectorContains(partitions, key); }),
 		             shared.end());
 	}
 	return shared;
@@ -4761,7 +4753,7 @@ static vector<idx_t> PartitionKeyOutputs(LogicalOperator &root, idx_t output_cou
 	for (idx_t i = 0; i < output_count; i++) {
 		auto expr = ExpressOutputOverWindowInput(root, i);
 		if (expr && expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
-		    std::find(keys.begin(), keys.end(), expr->Cast<BoundColumnRefExpression>().Binding()) != keys.end()) {
+		    VectorContains(keys, expr->Cast<BoundColumnRefExpression>().Binding())) {
 			outputs.push_back(i);
 		}
 	}
@@ -5671,7 +5663,7 @@ static bool CanFilterPreviousSourceKey(LogicalOperator &node, ColumnBinding key,
 	case LogicalOperatorType::LOGICAL_FILTER:
 		for (auto &child : node.children) {
 			auto bindings = child->GetColumnBindings();
-			if (std::find(bindings.begin(), bindings.end(), key) != bindings.end()) {
+			if (VectorContains(bindings, key)) {
 				return CanFilterPreviousSourceKey(*child, key, source);
 			}
 		}

@@ -1035,7 +1035,7 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 		}
 		string expression;
 		auto input = input_types.find(column);
-		if (std::find(group_columns.begin(), group_columns.end(), column) != group_columns.end()) {
+		if (VectorContains(group_columns, column)) {
 			expression = group_input(column);
 		} else if (column == openivm::MULTIPLICITY_COL) {
 			expression = weight_column;

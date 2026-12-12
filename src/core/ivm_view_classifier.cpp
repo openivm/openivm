@@ -170,11 +170,6 @@ static string UnsupportedConstructReason(const DeltaViewModel &model, const Crea
 	return "";
 }
 
-static bool HasStrategyReason(const DeltaViewModel &model, DeltaStrategyReason reason) {
-	return std::find(model.strategy_reasons.begin(), model.strategy_reasons.end(), reason) !=
-	       model.strategy_reasons.end();
-}
-
 // Output path through projections and the wrappers that keep a DISTINCT/aggregate at the top of the view.
 static OutputSpine DistinctSpine(const CreateMVPlanFacts &facts) {
 	return FindOutputSpine(facts.root, [](const LogicalOperator &op) {
@@ -317,7 +312,7 @@ static void BuildGroupColumns(DeltaViewModel &model, const CreateMVPlanFacts &fa
 		             DeltaStrategyReason::REPEATED_CTE_AGGREGATE_GROUP_FALLBACK, "Repeated CTE aggregate under join");
 	}
 
-	DeduplicateOutputNames(model.group_columns, /*case_sensitive=*/true);
+	DeduplicateOutputNames(model.group_columns, true);
 
 	if (!analysis.found_asof_join && analysis.found_join && group_count > 0 && !has_union_over_agg) {
 		AddJoinKeyGroupColumns(facts, output_names, model.group_columns, model.strategy_reasons);
@@ -337,7 +332,7 @@ static void BuildGroupColumns(DeltaViewModel &model, const CreateMVPlanFacts &fa
 			                    "output columns for GROUP_RECOMPUTE\n",
 			                    model.group_columns.size());
 		}
-		DeduplicateOutputNames(model.group_columns, /*case_sensitive=*/true);
+		DeduplicateOutputNames(model.group_columns, true);
 	}
 
 	if (analysis.found_single_join && analysis.found_aggregation && !model.group_columns.empty()) {
@@ -643,8 +638,8 @@ static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaV
 	bool inner_aggregate_key = facts.source_occurrences.size() == 1 && facts.has_group_key_from_aggregate;
 	if (inner_aggregate_key || facts.analysis.found_asof_join || input.stored_query_has_top_k ||
 	    aggregate_filter_join || (input.stored_query_has_aggregate_filter && input.has_ducklake_source) ||
-	    HasStrategyReason(model, DeltaStrategyReason::JOIN_AGGREGATE_PROJECTION_FALLBACK) ||
-	    HasStrategyReason(model, DeltaStrategyReason::OUTER_JOIN_PRESERVED_TABLE_FUNCTION_RECOMPUTE)) {
+	    VectorContains(model.strategy_reasons, DeltaStrategyReason::JOIN_AGGREGATE_PROJECTION_FALLBACK) ||
+	    VectorContains(model.strategy_reasons, DeltaStrategyReason::OUTER_JOIN_PRESERVED_TABLE_FUNCTION_RECOMPUTE)) {
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::CURRENT_DIFF;
 	} else if (input.stored_query_has_aggregate_filter) {
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER;
@@ -724,7 +719,7 @@ bool IsDistinctAtTop(const CreateMVPlanFacts &facts, const vector<string> &outpu
 	// A rewritten DISTINCT is an aggregate that carries the DISTINCT support count.
 	return node->type == LogicalOperatorType::LOGICAL_DISTINCT ||
 	       (node->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
-	        std::find(output_names.begin(), output_names.end(), openivm::DISTINCT_COUNT_COL) != output_names.end());
+	        VectorContains(output_names, openivm::DISTINCT_COUNT_COL));
 }
 
 DeltaViewModel BuildDeltaViewModel(const DeltaViewModelInput &input) {
@@ -752,8 +747,7 @@ DeltaViewModel BuildDeltaViewModel(const DeltaViewModelInput &input) {
 
 	// Without the hidden match count (#205, #210) the outer-join MERGE cannot tell a
 	// NULL-padded group from a matched one; HAVING views never carry it.
-	const bool lacks_match_count = !analysis.found_having && std::find(output_names.begin(), output_names.end(),
-	                                                                   openivm::MATCH_COUNT_COL) == output_names.end();
+	const bool lacks_match_count = !analysis.found_having && !VectorContains(output_names, openivm::MATCH_COUNT_COL);
 	if ((analysis.found_left_join || analysis.found_full_outer) && analysis.found_aggregation &&
 	    (lacks_match_count || OuterJoinAggregateNeedsRecompute(facts, analysis.group_index))) {
 		model.has_minmax_metadata = true;
@@ -779,9 +773,9 @@ DeltaViewModel BuildDeltaViewModel(const DeltaViewModelInput &input) {
 	    !has_unsupported_construct && input.distinct_aux_candidate && has_nonredundant_distinct;
 	const bool semi_anti_stateful = !has_unsupported_construct && input.semi_anti_aux_candidate;
 	SelectRefreshType(model, analysis, input, has_nonredundant_distinct, distinct_stateful, semi_anti_stateful);
-	model.has_outer_join_keys =
-	    model.type == RefreshType::SIMPLE_PROJECTION && (analysis.found_left_join || analysis.found_full_outer) &&
-	    std::find(output_names.begin(), output_names.end(), openivm::LEFT_KEY_COL) != output_names.end();
+	model.has_outer_join_keys = model.type == RefreshType::SIMPLE_PROJECTION &&
+	                            (analysis.found_left_join || analysis.found_full_outer) &&
+	                            VectorContains(output_names, openivm::LEFT_KEY_COL);
 	if (model.type != RefreshType::FULL_REFRESH) {
 		model.full_refresh_reason.clear();
 	} else if (model.full_refresh_reason.empty()) {

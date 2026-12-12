@@ -1,4 +1,5 @@
 #include "core/plan_rewrite.hpp"
+#include "core/vector_utils.hpp"
 
 #include "core/openivm_constants.hpp"
 #include "core/incremental_checker.hpp"
@@ -1273,7 +1274,7 @@ static bool IsPreservedKeyBinding(LogicalOperator &plan, const ColumnBinding &bi
 		}
 	} else if (plan.type == LogicalOperatorType::LOGICAL_GET) {
 		auto columns = plan.GetColumnBindings();
-		preserved = std::find(columns.begin(), columns.end(), binding) != columns.end();
+		preserved = VectorContains(columns, binding);
 	} else {
 		auto *join = dynamic_cast<LogicalJoin *>(&plan);
 		for (idx_t child_idx = 0; child_idx < plan.children.size(); child_idx++) {
@@ -1370,7 +1371,7 @@ static void PropagateBindingThroughOperatorPath(ClientContext &context, Binder &
 	vector<PathEntry> path;
 	std::function<bool(LogicalOperator *)> find_path = [&](LogicalOperator *node) -> bool {
 		auto bindings = node->GetColumnBindings();
-		if (std::find(bindings.begin(), bindings.end(), binding) != bindings.end()) {
+		if (VectorContains(bindings, binding)) {
 			return true;
 		}
 		for (idx_t child_idx = 0; child_idx < node->children.size(); child_idx++) {
@@ -1434,7 +1435,7 @@ static void PropagateBindingThroughOperatorPath(ClientContext &context, Binder &
 			setop.ResolveOperatorTypes();
 		} else if (entry.op->type == LogicalOperatorType::LOGICAL_FILTER) {
 			auto &map = entry.op->Cast<LogicalFilter>().projection_map;
-			if (!map.empty() && std::find(map.begin(), map.end(), current.column_index) == map.end()) {
+			if (!map.empty() && !VectorContains(map, current.column_index)) {
 				map.push_back(current.column_index);
 			}
 			entry.op->ResolveOperatorTypes();
@@ -1520,7 +1521,7 @@ static void RewriteLeftJoinMatchCount(ClientContext &context, unique_ptr<Logical
 	// The classifier recomputes affected groups for a LEFT JOIN aggregate without a match count.
 	auto agg_input = agg.children[0]->GetColumnBindings();
 	auto visible = [&](const ColumnBinding &binding) {
-		return std::find(agg_input.begin(), agg_input.end(), binding) != agg_input.end();
+		return VectorContains(agg_input, binding);
 	};
 	if (!visible(nullable.binding) || (is_full_outer && !visible(preserved.binding))) {
 		OPENIVM_DEBUG_PRINT("[PlanRewrite] Outer-join bindings are not visible at the aggregate; no match count\n");
@@ -2309,8 +2310,7 @@ DerivedAggregateOutputInfo ExtractDerivedAggregateOutputs(ClientContext &context
 		     binding_to_column.at(expression.Cast<BoundColumnRefExpression>().Binding()) == output_names[i]) ||
 		    (!recoverable_sums && ((IncrementalTableNames::IsInternalColumn(output_names[i]) &&
 		                            !StringUtil::StartsWith(output_names[i], openivm::SORT_VALUE_PREFIX)) ||
-		                           (!scalar_aggregate && std::find(decomposed_outputs.begin(), decomposed_outputs.end(),
-		                                                           output_names[i]) != decomposed_outputs.end())))) {
+		                           (!scalar_aggregate && VectorContains(decomposed_outputs, output_names[i]))))) {
 			continue;
 		}
 		string expression_sql;

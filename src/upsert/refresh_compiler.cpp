@@ -1522,7 +1522,7 @@ static string CompileNonFiniteAggregateRepair(const string &data_table, const st
 	};
 	vector<string> assignments;
 	for (auto &column : columns) {
-		if (std::find(keys.begin(), keys.end(), column) == keys.end() && column != openivm::MULTIPLICITY_COL) {
+		if (!VectorContains(keys, column) && column != openivm::MULTIPLICITY_COL) {
 			auto name = DialectQuoteIdent(column, dialect);
 			auto output = repaired_outputs.find(column);
 			assignments.push_back(name + " = " +
@@ -1646,8 +1646,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	auto &delta_ts_filter = options.delta_ts_filter;
 	auto &aggregate_types = options.aggregate_types;
 	auto is_preserved_side = [&](const string &c) {
-		return std::find(options.preserved_side_cols.begin(), options.preserved_side_cols.end(), c) !=
-		       options.preserved_side_cols.end();
+		return VectorContains(options.preserved_side_cols, c);
 	};
 	string data_table =
 	    options.catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
@@ -1882,8 +1881,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	}
 	// A rewritten DISTINCT anchors its rows with its own COUNT(*).
 	for (auto count_column : {openivm::COUNT_STAR_COL, openivm::DISTINCT_COUNT_COL}) {
-		if (group_count_column.empty() &&
-		    std::find(column_names.begin(), column_names.end(), count_column) != column_names.end()) {
+		if (group_count_column.empty() && VectorContains(column_names, count_column)) {
 			group_count_column = count_column;
 		}
 	}
@@ -2442,8 +2440,7 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 	// Recompute derived columns (AVG, STDDEV/VARIANCE) from updated hidden columns
 	for (auto &entry : decomp) {
 		auto &alias = entry.first;
-		if (derived_columns.count(alias) ||
-		    std::find(column_names.begin(), column_names.end(), alias) == column_names.end()) {
+		if (derived_columns.count(alias) || !VectorContains(column_names, alias)) {
 			continue;
 		}
 		auto formula = entry.second.Formula([&](const string &col) { return SqlUtils::QuoteIdentifier(col, dialect); });

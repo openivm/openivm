@@ -568,18 +568,16 @@ const DuckLakeSourceSpec *FindDuckLakeSourceSpec(const vector<DuckLakeSourceSpec
 	return nullptr;
 }
 
-bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, Connection &con, const string &view_name,
-                              const vector<string> &delta_table_names, const string &view_catalog_name,
-                              const string &view_schema_name, const string &attached_db_catalog_name,
-                              const string &attached_db_schema_name, vector<DuckLakeSourceSpec> &specs) {
+bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+                              const vector<string> &delta_table_names, vector<DuckLakeSourceSpec> &specs) {
+	const auto &view_name = target.view_name;
 	for (auto &dt : delta_table_names) {
 		if (!metadata.IsDuckLakeTable(view_name, dt)) {
 			return false;
 		}
 		DuckLakeSourceSpec spec;
 		spec.metadata_key = dt;
-		spec.loc = ResolveDuckLakeSourceLocation(con, view_name, dt, view_catalog_name, view_schema_name,
-		                                         attached_db_catalog_name, attached_db_schema_name);
+		spec.loc = ResolveDuckLakeSourceLocation(con, target, dt);
 		spec.old_snap = metadata.GetLastSnapshotId(view_name, dt);
 		spec.current_snap = metadata.GetCurrentDuckLakeSnapshot(spec.loc.catalog_name);
 		if (spec.loc.catalog_name.empty() || spec.loc.schema_name.empty() || spec.loc.table_name.empty() ||
@@ -624,20 +622,18 @@ static string BuildProjectionLineageArmSQL(const RefreshMetadata::ProjectionKeyL
 	return "SELECT openivm_lineage_key AS " + SqlUtils::QuoteIdentifier(output_col) + " FROM (" + sql + ") openivm_k";
 }
 
-bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection &con, const string &view_name,
+bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
                                           const vector<string> &delta_table_names, const string &data_table,
-                                          const string &view_query_sql, const string &view_catalog_name,
-                                          const string &view_schema_name, const string &attached_db_catalog_name,
-                                          const string &attached_db_schema_name, string &upsert_query,
+                                          const string &view_query_sql, string &upsert_query,
                                           RefreshPublicationScope *publication_scope) {
+	const auto &view_name = target.view_name;
 	RefreshMetadata::ProjectionKeyLineage lineage;
 	if (!metadata.GetProjectionKeyLineage(view_name, lineage)) {
 		return false;
 	}
 
 	vector<DuckLakeSourceSpec> specs;
-	if (!BuildDuckLakeSourceSpecs(metadata, con, view_name, delta_table_names, view_catalog_name, view_schema_name,
-	                              attached_db_catalog_name, attached_db_schema_name, specs)) {
+	if (!BuildDuckLakeSourceSpecs(metadata, con, target, delta_table_names, specs)) {
 		return false;
 	}
 	auto *key_spec = FindDuckLakeSourceSpec(specs, lineage.key_source);
@@ -946,12 +942,7 @@ static FullOuterScopeRelation ReadScopeRelation(const SelectNode &view,
 		auto ref = make_uniq<BaseTableRef>();
 		ref->SetTable(Identifier(entry.first));
 		input->from_table = std::move(ref);
-		vector<string> columns;
-		columns.reserve(info.aliases.size());
-		for (auto &alias : info.aliases) {
-			columns.push_back(alias.GetIdentifierName());
-		}
-		return {entry.first.GetIdentifierName(), input->ToString(), std::move(columns), has_aggregate};
+		return {entry.first.GetIdentifierName(), input->ToString(), IdentifiersToStrings(info.aliases), has_aggregate};
 	}
 	throw InternalException("Missing FULL JOIN input for presence column '%s'", source.presence_column);
 }
@@ -1547,8 +1538,8 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
 	                              skip_proj_delete, appended_rows, identity);
 }
 
-ResolvedViewCatalog ResolveViewCatalogFromContext(ClientContext &context, Connection &con, const string &view_name) {
-	ResolvedViewCatalog resolved;
+RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &con, const string &view_name) {
+	RefreshTarget resolved;
 	auto parts = SqlUtils::ParseQualifiedIdentifier(view_name);
 	if (parts.empty() || parts.size() > 3) {
 		throw InvalidInputException("Invalid materialized view name '%s'; use [catalog.][schema.]view", view_name);
@@ -1636,13 +1627,11 @@ ViewLocation ResolveViewLocation(Connection &con, const string &view_name, const
 	        !location.catalog_name.empty() && !current_database.empty() && location.catalog_name != current_database};
 }
 
-DuckLakeSourceLocation ResolveDuckLakeSourceLocation(Connection &con, const string &view_name, const string &table_name,
-                                                     const string &fallback_catalog, const string &fallback_schema,
-                                                     const string &attached_catalog, const string &attached_schema) {
+DuckLakeSourceLocation ResolveDuckLakeSourceLocation(Connection &con, const RefreshTarget &target,
+                                                     const string &table_name) {
 	RefreshMetadata metadata(con);
-	auto source_location = metadata.GetSourceLocation(view_name, table_name,
-	                                                  attached_catalog.empty() ? fallback_catalog : attached_catalog,
-	                                                  attached_schema.empty() ? fallback_schema : attached_schema);
+	auto source_location =
+	    metadata.GetSourceLocation(target.view_name, table_name, target.SourceCatalog(), target.SourceSchema());
 	DuckLakeSourceLocation loc {source_location.catalog_name, source_location.schema_name, source_location.table_name};
 
 	if (StringUtil::StartsWith(table_name, openivm::DATA_TABLE_PREFIX)) {
@@ -1654,23 +1643,21 @@ DuckLakeSourceLocation ResolveDuckLakeSourceLocation(Connection &con, const stri
 	}
 
 	if (loc.catalog_name.empty()) {
-		loc.catalog_name = fallback_catalog.empty() ? "memory" : fallback_catalog;
+		loc.catalog_name = target.view_catalog_name.empty() ? "memory" : target.view_catalog_name;
 	}
 	if (loc.schema_name.empty()) {
-		loc.schema_name = fallback_schema.empty() ? "main" : fallback_schema;
+		loc.schema_name = target.view_schema_name.empty() ? "main" : target.view_schema_name;
 	}
 	return loc;
 }
 
-vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &metadata, const string &view_name,
-                                                              Connection &con, const vector<string> &delta_table_names,
-                                                              const string &view_catalog_name,
-                                                              const string &view_schema_name,
-                                                              const string &attached_db_catalog_name,
-                                                              const string &attached_db_schema_name) {
+vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &metadata, const RefreshTarget &target,
+                                                              Connection &con,
+                                                              const vector<string> &delta_table_names) {
+	const auto &view_name = target.view_name;
 	vector<GroupRecomputeDeltaSpec> delta_specs;
 	string ducklake_catalog;
-	string ducklake_schema = attached_db_schema_name.empty() ? view_schema_name : attached_db_schema_name;
+	string ducklake_schema = target.SourceSchema();
 	for (auto &dt : delta_table_names) {
 		GroupRecomputeDeltaSpec spec;
 		auto source = metadata.GetSourceLocation(view_name, dt);
@@ -1680,9 +1667,10 @@ vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &m
 		spec.is_ducklake = metadata.IsDuckLakeTable(view_name, dt);
 		if (spec.is_ducklake) {
 			if (ducklake_catalog.empty()) {
-				ducklake_catalog = ResolveDuckLakeCatalogName(con, view_catalog_name, attached_db_catalog_name);
+				ducklake_catalog =
+				    ResolveDuckLakeCatalogName(con, target.view_catalog_name, target.attached_db_catalog_name);
 			}
-			auto loc = ResolveDuckLakeSourceLocation(con, view_name, dt, ducklake_catalog, ducklake_schema, "", "");
+			auto loc = ResolveDuckLakeSourceLocation(con, {view_name, ducklake_catalog, ducklake_schema}, dt);
 			spec.ducklake_catalog = loc.catalog_name;
 			spec.ducklake_schema = loc.schema_name;
 			spec.last_snapshot_id = metadata.GetLastSnapshotId(view_name, dt);
@@ -1714,11 +1702,9 @@ optional<QualifiedName> ResolvePublicRefreshSource(RefreshMetadata &metadata, co
 	return WithSourceLocation(name->second, catalog_name, schema_name);
 }
 
-openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const string &view_name, string &view_query_sql,
-                                                const vector<RefreshMetadata::DeltaSource> &delta_sources,
-                                                const string &view_catalog_name, const string &view_schema_name,
-                                                const string &attached_db_catalog_name,
-                                                const string &attached_db_schema_name) {
+openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const RefreshTarget &target, string &view_query_sql,
+                                                const vector<RefreshMetadata::DeltaSource> &delta_sources) {
+	const auto &view_name = target.view_name;
 	Parser parser(*con.context);
 	parser.ParseQuery(view_query_sql);
 	auto &statement = *parser.statements.at(0);
@@ -1749,9 +1735,7 @@ openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const string &v
 			string catalog_name = source.catalog_name;
 			string schema_name = source.schema_name;
 			if (catalog_name.empty() || schema_name.empty()) {
-				auto loc =
-				    ResolveDuckLakeSourceLocation(con, view_name, source.table_name, view_catalog_name,
-				                                  view_schema_name, attached_db_catalog_name, attached_db_schema_name);
+				auto loc = ResolveDuckLakeSourceLocation(con, target, source.table_name);
 				catalog_name = loc.catalog_name;
 				schema_name = loc.schema_name;
 			}
