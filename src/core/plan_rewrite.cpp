@@ -50,8 +50,7 @@
 namespace duckdb {
 
 // A column reference to each output of op, whose types must already be resolved.
-static vector<unique_ptr<Expression>> OutputColumnRefs(LogicalOperator &op) {
-	auto bindings = op.GetColumnBindings();
+static vector<unique_ptr<Expression>> OutputColumnRefs(LogicalOperator &op, const vector<ColumnBinding> &bindings) {
 	vector<unique_ptr<Expression>> refs;
 	for (idx_t i = 0; i < bindings.size(); i++) {
 		refs.push_back(make_uniq<BoundColumnRefExpression>(op.types[i], bindings[i]));
@@ -96,7 +95,7 @@ static bool RewriteDistinct(Binder &binder, unique_ptr<LogicalOperator> &node, u
 		child->Cast<LogicalSetOperation>().setop_all = true;
 	}
 	child->ResolveOperatorTypes();
-	auto groups = OutputColumnRefs(*child);
+	auto groups = OutputColumnRefs(*child, child->GetColumnBindings());
 	vector<unique_ptr<Expression>> aggregates;
 	aggregates.push_back(MakeCountStar(openivm::DISTINCT_COUNT_COL));
 	auto agg_node = MakeGroupedAggregate(binder, std::move(groups), std::move(aggregates), std::move(child));
@@ -281,7 +280,8 @@ static bool TryRewriteSemiAntiProbeKeyProjection(unique_ptr<LogicalOperator> &no
 		projection->children.push_back(std::move(source));
 		projection->ResolveOperatorTypes();
 
-		auto distinct = make_uniq<LogicalDistinct>(OutputColumnRefs(*projection), DistinctType::DISTINCT);
+		auto distinct = make_uniq<LogicalDistinct>(OutputColumnRefs(*projection, projection->GetColumnBindings()),
+		                                           DistinctType::DISTINCT);
 		distinct->children.push_back(std::move(projection));
 		distinct->ResolveOperatorTypes();
 
@@ -1219,30 +1219,20 @@ static void PropagateHiddenAggregateColumns(unique_ptr<LogicalOperator> &plan) {
 	}
 }
 
-struct OuterJoinBindings {
-	bool found = false;
-	bool is_full_outer = false;
-	ColumnBinding preserved_key_binding;
-	LogicalType preserved_key_type;
-	ColumnBinding right_key_binding;
-	LogicalType right_key_type;
-	ColumnBinding null_side_binding;
-	LogicalType null_side_type;
-	ColumnBinding left_side_binding;
-	LogicalType left_side_type;
+struct OuterJoinKey {
+	ColumnBinding binding;
+	LogicalType type;
+
+	explicit OuterJoinKey(const Expression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			binding = expr.Cast<BoundColumnRefExpression>().Binding();
+			type = expr.GetReturnType();
+		}
+	}
 };
 
 static bool IsOuterJoin(JoinType join_type) {
 	return join_type == JoinType::LEFT || join_type == JoinType::RIGHT || join_type == JoinType::OUTER;
-}
-
-static void ReadColumnRefBinding(const unique_ptr<Expression> &expr, ColumnBinding &binding, LogicalType &type) {
-	if (expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-		return;
-	}
-	auto &ref = expr->Cast<BoundColumnRefExpression>();
-	binding = ref.Binding();
-	type = ref.GetReturnType();
 }
 
 // Projection aliases form a DAG. Cache by operator as well as binding so a
@@ -1321,27 +1311,29 @@ static bool IsPreservedKeyExpression(LogicalOperator &plan, Expression &expressi
 	}
 }
 
-static LogicalComparisonJoin *FindProjectionKeyJoin(LogicalOperator &plan, ProjectionKeyBindingCache &cache) {
+static LogicalComparisonJoin *FindOuterKeyJoin(LogicalOperator &plan, ProjectionKeyBindingCache *cache) {
 	if (plan.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		auto &join = plan.Cast<LogicalComparisonJoin>();
 		if (IsOuterJoin(join.join_type) && !join.conditions.empty()) {
-			if (join.join_type == JoinType::OUTER) {
+			// A downstream lookup key can change when an earlier optional row is
+			// removed. Both old and replacement rows must share the refresh scope.
+			if (!cache || join.join_type == JoinType::OUTER) {
 				return &join;
 			}
 			auto preserved_child = join.join_type == JoinType::RIGHT ? 1 : 0;
 			auto &key = preserved_child == 0 ? join.conditions[0].LeftReference() : join.conditions[0].RightReference();
 			if (key->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
 			    IsPreservedKeyBinding(*join.children[preserved_child], key->Cast<BoundColumnRefExpression>().Binding(),
-			                          cache)) {
+			                          *cache)) {
 				return &join;
 			}
 			// Retain a usable outer key to keep its selective refresh scope. Only
 			// descend when that key cannot be propagated or depends on nullable inputs.
-			return FindProjectionKeyJoin(*join.children[preserved_child], cache);
+			return FindOuterKeyJoin(*join.children[preserved_child], cache);
 		}
 	}
 	for (auto &child : plan.children) {
-		if (auto join = FindProjectionKeyJoin(*child, cache)) {
+		if (auto join = FindOuterKeyJoin(*child, cache)) {
 			return join;
 		}
 	}
@@ -1350,49 +1342,7 @@ static LogicalComparisonJoin *FindProjectionKeyJoin(LogicalOperator &plan, Proje
 
 LogicalComparisonJoin *FindProjectionKeyJoin(LogicalOperator &plan) {
 	ProjectionKeyBindingCache cache;
-	return FindProjectionKeyJoin(plan, cache);
-}
-
-static OuterJoinBindings FindFirstOuterJoinBindings(LogicalOperator *plan, bool has_aggregate) {
-	OuterJoinBindings bindings;
-	if (!has_aggregate) {
-		// A downstream lookup key can change when an earlier optional row is
-		// removed. Both old and replacement rows must share the refresh scope.
-		plan = FindProjectionKeyJoin(*plan);
-		if (!plan) {
-			return bindings;
-		}
-	}
-
-	std::function<bool(LogicalOperator *)> find = [&](LogicalOperator *node) {
-		if (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
-			auto &join = node->Cast<LogicalComparisonJoin>();
-			if (IsOuterJoin(join.join_type) && !join.conditions.empty()) {
-				auto &condition = join.conditions[0];
-				bindings.found = true;
-				bindings.is_full_outer = join.join_type == JoinType::OUTER;
-
-				auto &preserved_key =
-				    join.join_type == JoinType::RIGHT ? condition.RightReference() : condition.LeftReference();
-				ReadColumnRefBinding(preserved_key, bindings.preserved_key_binding, bindings.preserved_key_type);
-				ReadColumnRefBinding(condition.RightReference(), bindings.right_key_binding, bindings.right_key_type);
-
-				auto &null_side =
-				    join.join_type == JoinType::RIGHT ? condition.LeftReference() : condition.RightReference();
-				ReadColumnRefBinding(null_side, bindings.null_side_binding, bindings.null_side_type);
-				ReadColumnRefBinding(condition.LeftReference(), bindings.left_side_binding, bindings.left_side_type);
-				return true;
-			}
-		}
-		for (auto &child : node->children) {
-			if (find(child.get())) {
-				return true;
-			}
-		}
-		return false;
-	};
-	find(plan);
-	return bindings;
+	return FindOuterKeyJoin(plan, &cache);
 }
 
 static void PropagateBindingThroughOperatorPath(ClientContext &context, Binder &binder,
@@ -1511,31 +1461,24 @@ static void PropagateBindingThroughOperatorPath(ClientContext &context, Binder &
 /// Add openivm_left_key (and openivm_right_key for FULL OUTER) projection at
 /// the top of the plan.
 static void RewriteLeftJoinKey(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan,
-                               OuterJoinBindings outer_join) {
-	bool is_full_outer = outer_join.is_full_outer;
-	auto &key_binding = outer_join.preserved_key_binding;
-	auto &key_type = outer_join.preserved_key_type;
-	auto &right_key_binding = outer_join.right_key_binding;
-	auto &right_key_type = outer_join.right_key_type;
-
+                               OuterJoinKey key, OuterJoinKey other, bool is_full_outer) {
 	// Outer-join key bindings originate inside the join subtree. User projections,
 	// filters with projection maps, and CTE/projection stacks can hide either key
 	// before the top of the plan. Push both keys through the operator path first,
 	// then build one final projection that exposes user columns plus hidden keys.
-	PropagateBindingThroughOperatorPath(context, binder, plan, key_binding, key_type);
+	PropagateBindingThroughOperatorPath(context, binder, plan, key.binding, key.type);
 	if (is_full_outer) {
-		PropagateBindingThroughOperatorPath(context, binder, plan, right_key_binding, right_key_type);
+		PropagateBindingThroughOperatorPath(context, binder, plan, other.binding, other.type);
 	}
 
-	auto proj_exprs = OutputColumnRefs(*plan);
+	auto proj_exprs = OutputColumnRefs(*plan, plan->GetColumnBindings());
 
 	// Always add openivm_left_key as a separate extra column.
-	proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(openivm::LEFT_KEY_COL, key_type, key_binding));
+	proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(openivm::LEFT_KEY_COL, key.type, key.binding));
 
 	// For FULL OUTER: also add openivm_right_key in the same projection.
 	if (is_full_outer) {
-		proj_exprs.push_back(
-		    make_uniq<BoundColumnRefExpression>(openivm::RIGHT_KEY_COL, right_key_type, right_key_binding));
+		proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(openivm::RIGHT_KEY_COL, other.type, other.binding));
 	}
 
 	// Use a table index that won't conflict (high number)
@@ -1555,7 +1498,7 @@ static void RewriteLeftJoinKey(ClientContext &context, Binder &binder, unique_pt
 /// from each side (Larson & Zhou / Zhang & Larson). When match_count=0,
 /// aggregate columns from that side should be NULL.
 static void RewriteLeftJoinMatchCount(ClientContext &context, unique_ptr<LogicalOperator> &plan,
-                                      const OuterJoinBindings &outer_join) {
+                                      const OuterJoinKey &nullable, const OuterJoinKey &preserved, bool is_full_outer) {
 	// Only applies to aggregate plans (PROJECTION → [PROJECTION ...] → AGGREGATE → ...).
 	// For SIMPLE_PROJECTION outer JOINs, match count isn't needed (partial recompute via keys).
 	auto spine = FindOutputSpine(plan.get(), [](const LogicalOperator &) { return false; });
@@ -1572,29 +1515,28 @@ static void RewriteLeftJoinMatchCount(ClientContext &context, unique_ptr<Logical
 	auto visible = [&](const ColumnBinding &binding) {
 		return std::find(agg_input.begin(), agg_input.end(), binding) != agg_input.end();
 	};
-	if (!visible(outer_join.null_side_binding) ||
-	    (outer_join.is_full_outer && !visible(outer_join.left_side_binding))) {
+	if (!visible(nullable.binding) || (is_full_outer && !visible(preserved.binding))) {
 		OPENIVM_DEBUG_PRINT("[PlanRewrite] Outer-join bindings are not visible at the aggregate; no match count\n");
 		return;
 	}
 	// Expose the COUNT through every projection between the aggregate and the root. PIVOT and other
 	// planner rewrites can introduce several projection layers; adding the hidden binding only to the
 	// top projection leaves LPTS with a reference to a column that no child CTE emits.
-	auto add_count = [&](ColumnBinding input, const LogicalType &input_type, const char *alias) {
+	auto add_count = [&](const OuterJoinKey &input, const char *alias) {
 		ColumnBinding binding(agg.aggregate_index, ProjectionIndex(agg.expressions.size()));
 		agg.expressions.push_back(
-		    MakeAggregate(context, "count", make_uniq<BoundColumnRefExpression>(input_type, input), alias));
+		    MakeAggregate(context, "count", make_uniq<BoundColumnRefExpression>(input.type, input.binding), alias));
 		agg.ResolveOperatorTypes();
 		PropagateHiddenBindingThroughProjectionPath(projection_path, binding, agg.expressions.back()->GetReturnType(),
 		                                            alias);
 	};
 	// COUNT(null_side_key) tracks right-side matches; FULL OUTER also tracks left-side matches.
-	add_count(outer_join.null_side_binding, outer_join.null_side_type, openivm::MATCH_COUNT_COL);
-	if (outer_join.is_full_outer) {
-		add_count(outer_join.left_side_binding, outer_join.left_side_type, openivm::RIGHT_MATCH_COUNT_COL);
+	add_count(nullable, openivm::MATCH_COUNT_COL);
+	if (is_full_outer) {
+		add_count(preserved, openivm::RIGHT_MATCH_COUNT_COL);
 	}
 	OPENIVM_DEBUG_PRINT("[PlanRewrite] Added openivm_match_count%s for outer join aggregate\n",
-	                    outer_join.is_full_outer ? " + openivm_right_match_count" : "");
+	                    is_full_outer ? " + openivm_right_match_count" : "");
 }
 
 static ColumnBinding AddScopePresence(Binder &binder, unique_ptr<LogicalOperator> &plan,
@@ -1602,10 +1544,7 @@ static ColumnBinding AddScopePresence(Binder &binder, unique_ptr<LogicalOperator
                                       const Expression *key = nullptr) {
 	child->ResolveOperatorTypes();
 	auto bindings = child->GetColumnBindings();
-	vector<unique_ptr<Expression>> expressions;
-	for (idx_t i = 0; i < bindings.size(); i++) {
-		expressions.push_back(make_uniq<BoundColumnRefExpression>(child->types[i], bindings[i]));
-	}
+	auto expressions = OutputColumnRefs(*child, bindings);
 	auto present = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
 	present->SetAlias(Identifier(name));
 	expressions.push_back(std::move(present));
@@ -1633,17 +1572,21 @@ static void RewriteOuterJoinSupport(ClientContext &context, Binder &binder, uniq
 	// DISTINCT is rewritten before this pass. A projection key pushed through
 	// its counting aggregate would reference a column absent from the group.
 	has_aggregate = has_aggregate || SpineAggregate(FindAggregateOutputSpine(plan.get()));
-	auto outer_join = FindFirstOuterJoinBindings(plan.get(), has_aggregate);
-	if (!outer_join.found) {
+	auto *key_join = has_aggregate ? FindOuterKeyJoin(*plan, nullptr) : FindProjectionKeyJoin(*plan);
+	if (!key_join) {
 		return;
 	}
-
+	auto &key_condition = key_join->conditions.front();
+	OuterJoinKey preserved(*key_condition.LeftReference()), nullable(*key_condition.RightReference());
+	if (key_join->join_type == JoinType::RIGHT) {
+		std::swap(preserved, nullable);
+	}
 	if (has_aggregate) {
-		RewriteLeftJoinMatchCount(context, plan, outer_join);
+		RewriteLeftJoinMatchCount(context, plan, nullable, preserved, key_join->join_type == JoinType::OUTER);
 		return;
 	}
 
-	RewriteLeftJoinKey(context, binder, plan, outer_join);
+	RewriteLeftJoinKey(context, binder, plan, preserved, nullable, key_join->join_type == JoinType::OUTER);
 
 	// Nested outer joins can change an ancestor's computed key when they start
 	// NULL-padding. Presence columns let key discovery retain only rows from

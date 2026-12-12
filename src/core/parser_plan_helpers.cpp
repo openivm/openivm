@@ -767,10 +767,7 @@ static bool HasPrimaryKeyOrder(LogicalOperator &input, const column_binding_set_
 		}
 		return !forwarded.empty() && HasPrimaryKeyOrder(*definition->second, forwarded, ctes);
 	}
-	if (input.type != LogicalOperatorType::LOGICAL_GET) {
-		return false;
-	}
-	return ScanHasPrimaryKey(input.Cast<LogicalGet>(), keys);
+	return input.type == LogicalOperatorType::LOGICAL_GET && ScanHasPrimaryKey(input.Cast<LogicalGet>(), keys);
 }
 
 static bool WindowOrderDistinguishesRows(LogicalOperator &input, const BoundWindowExpression &window,
@@ -1382,15 +1379,6 @@ static string RenderPlanSQL(ClientContext &context, unique_ptr<LogicalOperator> 
 	return SqlUtils::StripTrailingSemicolon(AstToCteList(*ast, SqlDialect::DUCKDB)->ToQuery(true, columns));
 }
 
-void AddJoinKeyColumn(const unique_ptr<Expression> &expr,
-                      unordered_map<TableIndex, unordered_set<ProjectionIndex>> &join_key_cols) {
-	if (expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
-		return;
-	}
-	auto &bcr = expr->Cast<BoundColumnRefExpression>();
-	join_key_cols[bcr.Binding().table_index].insert(bcr.Binding().column_index);
-}
-
 // Compress paths as we go, including on long chains of join keys.
 static ColumnBinding FindBindingParent(column_binding_map_t<ColumnBinding> &parents, ColumnBinding key) {
 	parents.emplace(key, key);
@@ -1650,14 +1638,31 @@ static void CollectCreateMVPlanFacts(LogicalOperator *op, const string &current_
 	facts.plan_nodes_post_order.push_back(op);
 }
 
+template <class OP>
+static OP *LookupOperator(const unordered_map<TableIndex, OP *> &operators, TableIndex index) {
+	auto it = operators.find(index);
+	return it == operators.end() ? nullptr : it->second;
+}
+
+template <class MATCH>
+static bool AnySetInput(LogicalSetOperation &setop, ProjectionIndex column, MATCH matches) {
+	for (auto &child : setop.children) {
+		auto outputs = child->GetColumnBindings();
+		if (column < outputs.size() && matches(outputs[column])) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // The aggregate function a column reference reads from one of `aggregates`, if any.
 static optional_ptr<BoundAggregateExpression>
 ReferencedAggregate(ColumnBinding binding, const unordered_map<TableIndex, LogicalAggregate *> &aggregates) {
-	auto aggregate_it = aggregates.find(binding.table_index);
-	if (aggregate_it == aggregates.end() || binding.column_index >= aggregate_it->second->expressions.size()) {
+	auto *aggregate = LookupOperator(aggregates, binding.table_index);
+	if (!aggregate || binding.column_index >= aggregate->expressions.size()) {
 		return nullptr;
 	}
-	auto &aggregate_expr = *aggregate_it->second->expressions[binding.column_index];
+	auto &aggregate_expr = *aggregate->expressions[binding.column_index];
 	return aggregate_expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE
 	           ? &aggregate_expr.Cast<BoundAggregateExpression>()
 	           : nullptr;
@@ -1684,9 +1689,9 @@ static bool ExpressionReferencesAggregate(Expression &expr, const CreateMVPlanFa
                                           MATCH matches, idx_t depth = 0);
 
 static Expression *ProjectionExpression(const CreateMVPlanFacts &facts, ColumnBinding binding) {
-	auto it = facts.projections_by_index.find(binding.table_index);
-	return it != facts.projections_by_index.end() && binding.column_index < it->second->expressions.size()
-	           ? it->second->expressions[binding.column_index].get()
+	auto *projection = LookupOperator(facts.projections_by_index, binding.table_index);
+	return projection && binding.column_index < projection->expressions.size()
+	           ? projection->expressions[binding.column_index].get()
 	           : nullptr;
 }
 
@@ -1703,17 +1708,10 @@ static bool BindingReferencesAggregate(ColumnBinding binding, const CreateMVPlan
 	if (auto *expr = ProjectionExpression(facts, binding)) {
 		return ExpressionReferencesAggregate(*expr, facts, aggregates, matches, depth + 1);
 	}
-	auto setop = facts.setops_by_index.find(binding.table_index);
-	if (setop != facts.setops_by_index.end()) {
-		for (auto &child : setop->second->children) {
-			auto bindings = child->GetColumnBindings();
-			if (binding.column_index < bindings.size() &&
-			    BindingReferencesAggregate(bindings[binding.column_index], facts, aggregates, matches, depth + 1)) {
-				return true;
-			}
-		}
-	}
-	return false;
+	auto *setop = LookupOperator(facts.setops_by_index, binding.table_index);
+	return setop && AnySetInput(*setop, binding.column_index, [&](ColumnBinding input) {
+		       return BindingReferencesAggregate(input, facts, aggregates, matches, depth + 1);
+	       });
 }
 
 template <class MATCH>
@@ -1779,15 +1777,12 @@ static void FinalizeCreateMVPlanFacts(CreateMVPlanFacts &facts) {
 }
 
 static bool ResolveCTEOutput(const CreateMVPlanFacts &facts, ColumnBinding &binding) {
-	auto ref = facts.cte_refs_by_table_index.find(binding.table_index);
-	if (ref == facts.cte_refs_by_table_index.end()) {
+	auto *ref = LookupOperator(facts.cte_refs_by_table_index, binding.table_index);
+	auto *definition = ref ? LookupOperator(facts.cte_defs_by_index, ref->cte_index) : nullptr;
+	if (!definition) {
 		return false;
 	}
-	auto definition = facts.cte_defs_by_index.find(ref->second->cte_index);
-	if (definition == facts.cte_defs_by_index.end()) {
-		return false;
-	}
-	auto outputs = definition->second->GetColumnBindings();
+	auto outputs = definition->GetColumnBindings();
 	if (binding.column_index >= outputs.size()) {
 		return false;
 	}
@@ -1815,18 +1810,8 @@ bool ResolvesToOutputBinding(TableIndex table_index, ProjectionIndex column_inde
 		auto *ref = GetColumnRefThroughCasts(expr);
 		return ref && resolves(ref->Binding());
 	}
-	auto setop = facts.setops_by_index.find(table_index);
-	if (setop != facts.setops_by_index.end()) {
-		if (column_index >= setop->second->column_count) {
-			return false;
-		}
-		for (auto &child : setop->second->children) {
-			auto outputs = child->GetColumnBindings();
-			if (column_index < outputs.size() && resolves(outputs[column_index])) {
-				return true;
-			}
-		}
-		return false;
+	if (auto *setop = LookupOperator(facts.setops_by_index, table_index)) {
+		return column_index < setop->column_count && AnySetInput(*setop, column_index, resolves);
 	}
 	return ResolveCTEOutput(facts, binding) && resolves(binding);
 }
@@ -2101,9 +2086,8 @@ void PopulateDistinctAggregateInputs(ClientContext &context, Binder &binder, con
 				}
 				return SqlUtils::QuoteIdentifier(column);
 			}
-			auto projection = facts.projections_by_index.find(binding.table_index);
-			D_ASSERT(projection != facts.projections_by_index.end());
-			return input_renderer.ExpressionToAliasedString(*projection->second->expressions[binding.column_index]);
+			return input_renderer.ExpressionToAliasedString(
+			    *facts.projections_by_index.at(binding.table_index)->expressions[binding.column_index]);
 		};
 		meta.source_exprs.clear();
 		for (idx_t i = 0; i < bindings.size(); i++) {
@@ -2178,9 +2162,8 @@ void PopulateDistinctAggregateInputs(ClientContext &context, Binder &binder, con
 		if (binding.table_index == aggregate.group_index) {
 			return renderer.ExpressionToAliasedString(*aggregate.groups[binding.column_index]);
 		}
-		auto projection = facts.projections_by_index.find(binding.table_index);
-		D_ASSERT(projection != facts.projections_by_index.end());
-		return renderer.ExpressionToAliasedString(*projection->second->expressions[binding.column_index]);
+		return renderer.ExpressionToAliasedString(
+		    *facts.projections_by_index.at(binding.table_index)->expressions[binding.column_index]);
 	};
 	if (!candidate_input) {
 		// Maintained selections already include this path. Ordinary DISTINCT must
@@ -2280,14 +2263,14 @@ static bool ChaseProjectionBinding(ColumnBinding &binding, const CreateMVPlanFac
 		if (!binding.table_index.IsValid() || !binding.column_index.IsValid()) {
 			return false;
 		}
-		auto proj = facts.projections_by_index.find(binding.table_index);
-		if (proj == facts.projections_by_index.end()) {
+		auto *proj = LookupOperator(facts.projections_by_index, binding.table_index);
+		if (!proj) {
 			return true;
 		}
-		if (binding.column_index >= proj->second->expressions.size()) {
+		if (binding.column_index >= proj->expressions.size()) {
 			return false;
 		}
-		auto &expr = *proj->second->expressions[binding.column_index];
+		auto &expr = *proj->expressions[binding.column_index];
 		auto *next = next_ref(expr);
 		if (!next || next->Depth() != 0) {
 			definition = &expr;
@@ -2308,13 +2291,9 @@ static bool ResolveBareBindingToGet(ColumnBinding binding, const CreateMVPlanFac
 	if (!ChaseIdentityBinding(binding, facts, BASE_BINDING_DEPTH)) {
 		return false;
 	}
-	auto it = facts.gets_by_index.find(binding.table_index);
-	if (it == facts.gets_by_index.end()) {
-		return false;
-	}
-	get = it->second;
+	get = LookupOperator(facts.gets_by_index, binding.table_index);
 	column_index = binding.column_index;
-	return true;
+	return get != nullptr;
 }
 
 static string ResolveBindingToBaseColumn(BoundColumnRefExpression *bcr, const CreateMVPlanFacts &facts) {
@@ -2328,11 +2307,9 @@ static string ResolveBindingToBaseColumn(BoundColumnRefExpression *bcr, const Cr
 		return definition->GetAlias().empty() ? definition->GetName().GetIdentifierName()
 		                                      : definition->GetAlias().GetIdentifierName();
 	}
-	auto it = facts.gets_by_index.find(binding.table_index);
+	auto *get = LookupOperator(facts.gets_by_index, binding.table_index);
 	string column;
-	return it != facts.gets_by_index.end() && GetLogicalGetColumnName(*it->second, binding.column_index, column)
-	           ? column
-	           : "";
+	return get && GetLogicalGetColumnName(*get, binding.column_index, column) ? column : "";
 }
 
 using ProjectionLineageArm = RefreshMetadata::ProjectionKeyLineageArm;
@@ -2597,14 +2574,13 @@ static bool ResolveBindingToGetColumn(ColumnBinding binding, const CreateMVPlanF
 		return next;
 	};
 	Expression *definition;
-	auto it = facts.gets_by_index.end();
 	for (idx_t depth = 0;; depth++) {
 		if (depth >= BASE_BINDING_DEPTH ||
 		    !ChaseProjectionBinding(binding, facts, BASE_BINDING_DEPTH, definition, next_ref) || definition) {
 			return false;
 		}
-		it = facts.gets_by_index.find(binding.table_index);
-		if (it != facts.gets_by_index.end()) {
+		get = LookupOperator(facts.gets_by_index, binding.table_index);
+		if (get) {
 			break;
 		}
 		if (!through_shared) {
@@ -2629,7 +2605,6 @@ static bool ResolveBindingToGetColumn(ColumnBinding binding, const CreateMVPlanF
 		}
 		binding = group->Binding();
 	}
-	get = it->second;
 	if (base_column) {
 		*base_column = binding.column_index;
 	}
@@ -3085,12 +3060,11 @@ static bool ResolveBindingToOccurrenceRefsInternal(ColumnBinding binding, const 
 		AddUnique(out, direct_ref);
 		return true;
 	}
-	auto setop = facts.setops_by_index.find(binding.table_index);
-	if (setop != facts.setops_by_index.end()) {
+	if (auto *setop = LookupOperator(facts.setops_by_index, binding.table_index)) {
 		// A set output represents different rows in each arm. Only use source
 		// deltas directly when every arm passes through the partition key.
 		vector<OccurrenceColumnRef> arms;
-		for (auto &child : setop->second->children) {
+		for (auto &child : setop->children) {
 			auto bindings = child->GetColumnBindings();
 			if (binding.column_index >= bindings.size() ||
 			    !ResolveBindingToOccurrenceRefsInternal(bindings[binding.column_index], facts, arms, depth + 1, true,
@@ -3113,16 +3087,13 @@ static bool ResolveBindingToOccurrenceRefsInternal(ColumnBinding binding, const 
 		       ResolveBindingToOccurrenceRefsInternal(expression.Cast<BoundColumnRefExpression>().Binding(), facts, out,
 		                                              depth + 1, true, through_shared);
 	}
-	vector<ColumnBinding> child_bindings;
-	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
-	    expression, [&](const BoundColumnRefExpression &ref) { child_bindings.push_back(ref.Binding()); });
 	bool found = false;
-	for (auto &child_binding : child_bindings) {
-		if (child_binding.table_index == binding.table_index && child_binding.column_index == binding.column_index) {
-			continue;
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(expression, [&](const BoundColumnRefExpression &ref) {
+		if (ref.Binding() != binding) {
+			found |=
+			    ResolveBindingToOccurrenceRefsInternal(ref.Binding(), facts, out, depth + 1, false, through_shared);
 		}
-		found |= ResolveBindingToOccurrenceRefsInternal(child_binding, facts, out, depth + 1, false, through_shared);
-	}
+	});
 	return found;
 }
 
@@ -3370,10 +3341,9 @@ static bool IsDirectWindowKey(const Expression &key, const CreateMVPlanFacts &fa
 			return true;
 		}
 		auto binding = expression.Cast<BoundColumnRefExpression>().Binding();
-		auto source = facts.gets_by_index.find(binding.table_index);
+		auto *source = LookupOperator(facts.gets_by_index, binding.table_index);
 		LogicalType source_type;
-		return source != facts.gets_by_index.end() &&
-		       GetLogicalGetColumnType(*source->second, binding.column_index, source_type) && source_type == type;
+		return source && GetLogicalGetColumnType(*source, binding.column_index, source_type) && source_type == type;
 	}
 	if (!BoundCastExpression::IsCast(expression)) {
 		return false;
@@ -4192,26 +4162,6 @@ static bool IsGroupScopeTieSafeType(const LogicalType &type) {
 	       id == LogicalTypeId::UUID || (id == LogicalTypeId::VARCHAR && StringType::GetCollation(type).empty());
 }
 
-static bool CollectGroupScopeColumnRefs(Expression &expr, vector<BoundColumnRefExpression *> &refs) {
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY ||
-	    expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW ||
-	    expr.GetReturnType().id() == LogicalTypeId::FLOAT || expr.GetReturnType().id() == LogicalTypeId::DOUBLE) {
-		return false;
-	}
-	if (expr.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
-		auto &ref = expr.Cast<BoundColumnRefExpression>();
-		if (ref.Depth() != 0) {
-			return false;
-		}
-		refs.push_back(&ref);
-		return true;
-	}
-	bool ok = true;
-	ExpressionIterator::EnumerateChildren(
-	    expr, [&](Expression &child) { ok = ok && CollectGroupScopeColumnRefs(child, refs); });
-	return ok;
-}
-
 bool BuildWindowGroupScopeLineage(const CreateMVPlanFacts &facts, const vector<string> &output_names,
                                   vector<string> &partition_columns, RefreshMetadata::WindowPartitionLineage &lineage) {
 	partition_columns.clear();
@@ -4287,39 +4237,30 @@ bool BuildWindowGroupScopeLineage(const CreateMVPlanFacts &facts, const vector<s
 	}
 
 	bool aggregate_above_window = false;
-	vector<Expression *> consumers;
+	vector<const vector<unique_ptr<Expression>> *> consumers;
 	for (auto *ancestor = facts.positions.at(&window).parent; ancestor;
 	     ancestor = facts.positions.at(ancestor).parent) {
 		switch (ancestor->type) {
 		case LogicalOperatorType::LOGICAL_CREATE_TABLE:
-			break;
+			continue;
 		case LogicalOperatorType::LOGICAL_PROJECTION:
-			if (ancestor == facts.first_projection) {
-				for (auto &expr : ancestor->expressions) {
-					consumers.push_back(expr.get());
-				}
+			if (ancestor != facts.first_projection) {
+				continue;
 			}
 			break;
 		case LogicalOperatorType::LOGICAL_FILTER:
-			for (auto &expr : ancestor->expressions) {
-				consumers.push_back(expr.get());
-			}
 			break;
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
 			if (ancestor != &aggregate || aggregate_above_window) {
 				return decline("unsupported aggregate placement");
 			}
 			aggregate_above_window = true;
-			for (auto &expr : aggregate.groups) {
-				consumers.push_back(expr.get());
-			}
-			for (auto &expr : aggregate.expressions) {
-				consumers.push_back(expr.get());
-			}
+			consumers.push_back(&aggregate.groups);
 			break;
 		default:
 			return decline("unsupported node above window");
 		}
+		consumers.push_back(&ancestor->expressions);
 	}
 	if (!aggregate_above_window || aggregate.groups.size() != 1 || aggregate.grouping_sets.size() > 1 ||
 	    !aggregate.grouping_functions.empty()) {
@@ -4338,64 +4279,49 @@ bool BuildWindowGroupScopeLineage(const CreateMVPlanFacts &facts, const vector<s
 		}
 	}
 
-	std::set<string> consumed;
-	bool consumed_ok = true;
-	std::function<void(ColumnBinding, idx_t)> consume = [&](ColumnBinding binding, idx_t depth) {
-		if (!consumed_ok) {
-			return;
+	std::function<bool(const Expression &, idx_t)> covered = [&](const Expression &expr, idx_t depth) {
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY ||
+		    expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW || expr.GetReturnType().IsFloating()) {
+			return false;
 		}
-		if (depth >= 16) {
-			consumed_ok = false;
-			return;
+		if (expr.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+			bool ok = true;
+			ExpressionIterator::EnumerateChildren(expr,
+			                                      [&](const Expression &child) { ok = ok && covered(child, depth); });
+			return ok;
 		}
+		auto &ref = expr.Cast<BoundColumnRefExpression>();
+		if (ref.Depth() != 0 || depth >= BASE_BINDING_DEPTH) {
+			return false;
+		}
+		auto binding = ref.Binding();
 		if (binding.table_index == window.window_index || binding.table_index == aggregate.group_index ||
 		    binding.table_index == aggregate.aggregate_index || binding.table_index == aggregate.groupings_index) {
-			return;
+			return true;
 		}
-		auto get_it = facts.gets_by_index.find(binding.table_index);
-		if (get_it != facts.gets_by_index.end()) {
+		if (auto *get = LookupOperator(facts.gets_by_index, binding.table_index)) {
 			string name;
 			LogicalType type;
-			if (!GetLogicalGetColumnName(*get_it->second, binding.column_index, name) ||
-			    !GetLogicalGetColumnType(*get_it->second, binding.column_index, type) ||
-			    !IsGroupScopeTieSafeType(type)) {
-				consumed_ok = false;
-				return;
-			}
-			consumed.insert(std::to_string(binding.table_index.index) + ":" + StringUtil::Lower(name));
-			return;
+			return GetLogicalGetColumnName(*get, binding.column_index, name) &&
+			       GetLogicalGetColumnType(*get, binding.column_index, type) && IsGroupScopeTieSafeType(type) &&
+			       ranking_columns.count(std::to_string(binding.table_index.index) + ":" + StringUtil::Lower(name)) !=
+			           0;
 		}
 		auto *projection = ProjectionExpression(facts, binding);
-		vector<BoundColumnRefExpression *> refs;
-		if (!projection || !CollectGroupScopeColumnRefs(*projection, refs)) {
-			consumed_ok = false;
-			return;
-		}
-		for (auto *ref : refs) {
-			consume(ref->Binding(), depth + 1);
-		}
+		return projection && covered(*projection, depth + 1);
 	};
-	for (auto *consumer : consumers) {
-		vector<BoundColumnRefExpression *> refs;
-		if (!CollectGroupScopeColumnRefs(*consumer, refs)) {
-			return decline("unsupported expression above window");
+	for (auto *expressions : consumers) {
+		for (auto &expr : *expressions) {
+			if (!covered(*expr, 0)) {
+				return decline(
+				    "column read above the window is unresolved, not tie-safe or not covered by the ranking keys");
+			}
 		}
-		for (auto *ref : refs) {
-			consume(ref->Binding(), 0);
-		}
-	}
-	if (!consumed_ok) {
-		return decline("column read above the window is unresolved or not tie-safe");
 	}
 	LogicalType partition_type;
 	if (!GetLogicalGetColumnType(*partition_get, partition_column_index, partition_type) ||
 	    !IsGroupScopeTieSafeType(partition_type)) {
 		return decline("partition key type is not tie-safe");
-	}
-	for (auto &column : consumed) {
-		if (!ranking_columns.count(column)) {
-			return decline("column read above the window is not covered by the ranking keys");
-		}
 	}
 
 	if (aggregate.groups.front()->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
@@ -4444,10 +4370,8 @@ bool BuildWindowGroupScopeLineage(const CreateMVPlanFacts &facts, const vector<s
 	ops.push_back(direct);
 	// Parents of every current row of a changed child cover the new winner and any
 	// surviving old winner; deleted old rows are covered by the direct arm.
-	RefreshMetadata::WindowPartitionLineageOp lookup;
+	auto lookup = direct;
 	lookup.kind = WindowLineageKind::LOOKUP;
-	lookup.output_col = output_name;
-	lookup.source = table;
 	lookup.source_col = partition_name;
 	lookup.lookup = table;
 	lookup.lookup_col = partition_name;
@@ -4558,23 +4482,26 @@ static bool KeepsFirstRowNumber(const Expression &expr, const ColumnBinding &row
 	}
 }
 
+static bool RegisterLinearProjection(LogicalProjection &projection, const CreateMVPlanFacts &facts,
+                                     unordered_set<TableIndex> &table_indexes) {
+	return LookupOperator(facts.projections_by_index, projection.table_index) == &projection &&
+	       table_indexes.insert(projection.table_index).second && AllRowLocalDeterministic(projection.expressions);
+}
+
 static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &facts,
                                 unordered_set<TableIndex> &table_indexes, idx_t &scans, idx_t depth) {
 	if (depth > 256) {
 		return false;
 	}
 	switch (node.type) {
-	case LogicalOperatorType::LOGICAL_PROJECTION: {
-		auto &projection = node.Cast<LogicalProjection>();
-		auto it = facts.projections_by_index.find(projection.table_index);
-		if (it == facts.projections_by_index.end() || it->second != &projection ||
-		    !table_indexes.insert(projection.table_index).second || !AllRowLocalDeterministic(projection.expressions)) {
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+		if (node.children.size() != 1 ||
+		    !RegisterLinearProjection(node.Cast<LogicalProjection>(), facts, table_indexes)) {
 			return false;
 		}
 		break;
-	}
 	case LogicalOperatorType::LOGICAL_FILTER:
-		if (!AllRowLocalDeterministic(node.expressions)) {
+		if (node.children.size() != 1 || !AllRowLocalDeterministic(node.expressions)) {
 			return false;
 		}
 		break;
@@ -4587,27 +4514,17 @@ static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &
 	}
 	case LogicalOperatorType::LOGICAL_GET: {
 		auto &get = node.Cast<LogicalGet>();
-		auto it = facts.gets_by_index.find(get.table_index);
-		if (!node.children.empty() || !node.expressions.empty() || it == facts.gets_by_index.end() ||
-		    it->second != &get || !facts.occurrence_by_index.count(get.table_index) ||
-		    !table_indexes.insert(get.table_index).second) {
-			return false;
-		}
 		scans++;
-		return true;
+		return node.children.empty() && node.expressions.empty() &&
+		       LookupOperator(facts.gets_by_index, get.table_index) == &get &&
+		       facts.occurrence_by_index.count(get.table_index) && table_indexes.insert(get.table_index).second;
 	}
 	default:
 		return false;
 	}
-	if (node.type != LogicalOperatorType::LOGICAL_UNION && node.children.size() != 1) {
-		return false;
-	}
-	for (auto &child : node.children) {
-		if (!IsLinearWindowInput(*child, facts, table_indexes, scans, depth + 1)) {
-			return false;
-		}
-	}
-	return true;
+	return std::all_of(node.children.begin(), node.children.end(), [&](auto &child) {
+		return IsLinearWindowInput(*child, facts, table_indexes, scans, depth + 1);
+	});
 }
 
 bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &partition_columns,
@@ -4687,11 +4604,7 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 			return decline("non-unary operator above the window");
 		}
 		if (node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-			auto &projection = node->Cast<LogicalProjection>();
-			auto it = facts.projections_by_index.find(projection.table_index);
-			if (it == facts.projections_by_index.end() || it->second != &projection ||
-			    !table_indexes.insert(projection.table_index).second ||
-			    !AllRowLocalDeterministic(projection.expressions)) {
+			if (!RegisterLinearProjection(node->Cast<LogicalProjection>(), facts, table_indexes)) {
 				return decline("invalid or non-deterministic projection above the window");
 			}
 		} else if (node->type == LogicalOperatorType::LOGICAL_FILTER) {
@@ -5190,9 +5103,8 @@ string ExtractFullOuterJoinMetadata(const CreateMVPlanFacts &facts) {
 }
 
 static bool ScopePresenceMatches(ColumnBinding binding, const string &name, const CreateMVPlanFacts &facts) {
-	auto projection = facts.projections_by_index.find(binding.table_index);
-	if (projection != facts.projections_by_index.end()) {
-		auto &expression = *projection->second->expressions[binding.column_index];
+	if (auto *projected = ProjectionExpression(facts, binding)) {
+		auto &expression = *projected;
 		if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
 			auto &value = expression.Cast<BoundConstantExpression>().GetValue();
 			return expression.GetAlias().GetIdentifierName() == name && !value.IsNull() && value.GetValue<bool>();
@@ -5212,15 +5124,9 @@ static bool ScopePresenceMatches(ColumnBinding binding, const string &name, cons
 			                            facts);
 		}
 	}
-	auto setop = facts.setops_by_index.find(binding.table_index);
-	if (setop != facts.setops_by_index.end()) {
-		for (auto &child : setop->second->children) {
-			if (ScopePresenceMatches(child->GetColumnBindings()[binding.column_index], name, facts)) {
-				return true;
-			}
-		}
-	}
-	return false;
+	auto *setop = LookupOperator(facts.setops_by_index, binding.table_index);
+	return setop && AnySetInput(*setop, binding.column_index,
+	                            [&](ColumnBinding input) { return ScopePresenceMatches(input, name, facts); });
 }
 
 // The FULL OUTER scope presence column a projection adds, or "".
@@ -5318,21 +5224,7 @@ static string SanitizeOutputName(const string &name, bool preserve_spark_names) 
 	    std::all_of(name.begin(), name.end(), [](unsigned char c) { return isalnum(c) || c == '_' || c == '$'; })) {
 		return name;
 	}
-	string clean;
-	bool last_was_underscore = false;
-	for (auto c : name) {
-		if (isalnum(static_cast<unsigned char>(c)) || (preserve_spark_names && c == '$')) {
-			clean += c;
-			last_was_underscore = false;
-		} else if (!last_was_underscore && !clean.empty()) {
-			clean += '_';
-			last_was_underscore = true;
-		}
-	}
-	if (!clean.empty() && clean.back() == '_') {
-		clean.pop_back();
-	}
-	return clean.empty() ? name : clean;
+	return SqlUtils::SanitizeColumnName(name, name, preserve_spark_names ? "$" : "");
 }
 
 static bool IsReservedMaterializedViewOutputName(const string &name) {
@@ -5401,24 +5293,19 @@ static void AppendHiddenOutputNames(LogicalOperator *plan, vector<string> &outpu
 	}
 }
 
-static void DeduplicateOutputNames(vector<string> &output_names) {
-	case_insensitive_set_t seen;
-	for (auto &name : output_names) {
+void DeduplicateOutputNames(vector<string> &names, bool case_sensitive) {
+	unordered_set<string> seen;
+	for (auto &name : names) {
 		if (IncrementalTableNames::IsInternalColumn(name)) {
 			continue;
 		}
-		string candidate = name;
+		auto candidate = name;
 		idx_t suffix = 1;
-		while (seen.count(candidate)) {
+		while (!seen.insert(case_sensitive ? candidate : StringUtil::Lower(candidate)).second) {
 			candidate = name + "_" + to_string(suffix++);
 		}
-		seen.insert(candidate);
-		name = candidate;
+		name = std::move(candidate);
 	}
-}
-
-vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<string> &planner_names) {
-	return PrepareOutputNames(select_plan, planner_names, false);
 }
 
 vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<string> &planner_names,

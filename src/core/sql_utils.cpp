@@ -527,6 +527,35 @@ static void SourceVisitExpression(ParsedExpression &expression, const SourceRefV
 	    expression, [&](ParsedExpression &child) { SourceVisitExpression(child, visitor); });
 }
 
+void SqlUtils::VisitSubqueries(ParsedExpression &expr, const std::function<void(QueryNode &)> &visit) {
+	ParsedExpressionIterator::VisitExpressionMutable<SubqueryExpression>(expr, [&](SubqueryExpression &subquery) {
+		if (subquery.Subquery() && subquery.Subquery()->node) {
+			visit(*subquery.Subquery()->node);
+		}
+	});
+}
+
+vector<TableRef *> SqlUtils::JoinInputs(TableRef &ref) {
+	vector<TableRef *> inputs;
+	std::function<void(TableRef &)> collect = [&](TableRef &table) {
+		if (table.type == TableReferenceType::JOIN) {
+			auto &join = table.Cast<JoinRef>();
+			collect(*join.left);
+			collect(*join.right);
+		} else {
+			inputs.push_back(&table);
+		}
+	};
+	collect(ref);
+	return inputs;
+}
+
+string SqlUtils::RelationAlias(TableRef &ref) {
+	return ref.alias.empty() && ref.type == TableReferenceType::BASE_TABLE
+	           ? ref.Cast<BaseTableRef>().Table().GetIdentifierName()
+	           : ref.alias.GetIdentifierName();
+}
+
 void SqlUtils::VisitFrom(unique_ptr<TableRef> &ref, const std::function<void(unique_ptr<TableRef> &)> &table,
                          const std::function<void(ParsedExpression &)> &expression,
                          const std::function<void(QueryNode &)> &query) {
@@ -601,7 +630,7 @@ static void SourceVisitQueryNode(QueryNode &node, const SourceRefVisitor &visito
 			if (ref->type == TableReferenceType::TABLE_FUNCTION && visitor.has_table_function) {
 				*visitor.has_table_function = true;
 			}
-			if (ref->type == TableReferenceType::BASE_TABLE) {
+			if (visitor.callback && ref->type == TableReferenceType::BASE_TABLE) {
 				const auto &name = ref->Cast<BaseTableRef>().GetQualifiedName();
 				if (!name.Catalog().empty() || !name.Schema().empty() ||
 				    !scoped.cte_names.count(name.Name().GetIdentifierName())) {
@@ -743,10 +772,18 @@ optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const Qua
 	return statement->ToString();
 }
 
+// Whether any SELECT of the query, including CTE bodies, set operations and subqueries, has HAVING.
+bool SqlUtils::HasHaving(QueryNode &root) {
+	bool found = false;
+	const std::function<void(QueryNode &)> check = [&](QueryNode &node) {
+		found = found || (node.type == QueryNodeType::SELECT_NODE && node.Cast<SelectNode>().having);
+	};
+	SourceVisitQueryNode(root, {nullptr, {}, &check});
+	return found;
+}
+
 static bool HasRowSelection(SQLStatement &statement, bool include_windows, bool *has_set_operation = nullptr) {
 	bool found = false;
-	const std::function<void(unique_ptr<TableRef> &)> ignore_refs = [](unique_ptr<TableRef> &) {
-	};
 	const std::function<void(QueryNode &)> find_selection = [&](QueryNode &node) {
 		if (has_set_operation && node.type == QueryNodeType::SET_OPERATION_NODE) {
 			*has_set_operation = true;
@@ -763,7 +800,7 @@ static bool HasRowSelection(SQLStatement &statement, bool include_windows, bool 
 			    node, [&](ParsedExpression &expression) { found = found || expression.IsWindow(); });
 		}
 	};
-	SourceRefVisitor visitor {ignore_refs, {}, &find_selection};
+	SourceRefVisitor visitor {nullptr, {}, &find_selection};
 	SourceVisitStatement(statement, visitor);
 	return found;
 }
@@ -945,6 +982,21 @@ string SqlUtils::EscapeSingleQuotes(const string &input) {
 	return StringUtil::Replace(input, "'", "''");
 }
 
+void SqlUtils::ForEachSelectExpression(SelectNode &node,
+                                       const std::function<void(unique_ptr<ParsedExpression> &)> &visit) {
+	for (auto &expr : node.select_list) {
+		visit(expr);
+	}
+	for (auto &expr : node.groups.group_expressions) {
+		visit(expr);
+	}
+	for (auto *expr : {&node.where_clause, &node.having, &node.qualify}) {
+		if (*expr) {
+			visit(*expr);
+		}
+	}
+}
+
 void SqlUtils::ForEachNodeExpression(QueryNode &node, const std::function<void(ParsedExpression &)> &callback) {
 	auto visit = [&](unique_ptr<ParsedExpression> &expr) {
 		if (expr) {
@@ -952,16 +1004,7 @@ void SqlUtils::ForEachNodeExpression(QueryNode &node, const std::function<void(P
 		}
 	};
 	if (node.type == QueryNodeType::SELECT_NODE) {
-		auto &select = node.Cast<SelectNode>();
-		for (auto &expr : select.select_list) {
-			visit(expr);
-		}
-		for (auto &expr : select.groups.group_expressions) {
-			visit(expr);
-		}
-		visit(select.where_clause);
-		visit(select.having);
-		visit(select.qualify);
+		ForEachSelectExpression(node.Cast<SelectNode>(), visit);
 	}
 	ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, visit);
 }
@@ -1224,6 +1267,21 @@ vector<string> SqlUtils::WithoutMultiplicity(const vector<string> &columns) {
 		}
 	}
 	return result;
+}
+
+string SqlUtils::SanitizeColumnName(const string &raw, const string &fallback, const string &extra) {
+	string clean;
+	for (unsigned char c : raw) {
+		if (std::isalnum(c) || extra.find(c) != string::npos) {
+			clean += static_cast<char>(c);
+		} else if (!clean.empty() && clean.back() != '_') {
+			clean += '_';
+		}
+	}
+	if (!clean.empty() && clean.back() == '_') {
+		clean.pop_back();
+	}
+	return clean.empty() ? fallback : clean;
 }
 
 string SqlUtils::QuoteIdentifier(const string &name, SqlDialect dialect) {

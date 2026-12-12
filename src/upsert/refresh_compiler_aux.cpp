@@ -1434,9 +1434,7 @@ struct SemiAntiInputAnalysis {
 		// Subqueries reading relations are nonlinear, unlike constant subqueries.
 		auto before = leaves.size();
 		bool supported = true;
-		ParsedExpressionIterator::VisitExpressionMutable<SubqueryExpression>(
-		    expression,
-		    [&](SubqueryExpression &subquery) { supported = supported && Collect(*subquery.Subquery()->node); });
+		SqlUtils::VisitSubqueries(expression, [&](QueryNode &node) { supported = supported && Collect(node); });
 		nonlinear = nonlinear || leaves.size() != before || expression.IsWindow() || expression.IsAggregate();
 		return supported;
 	}
@@ -1771,33 +1769,25 @@ struct SemiAntiScopeAnalysis {
 		return columns;
 	}
 
-	static void ScopeEntries(TableRef &ref, vector<pair<string, TableRef *>> &entries) {
-		if (ref.type == TableReferenceType::JOIN) {
-			ScopeEntries(*ref.Cast<JoinRef>().left, entries);
-			ScopeEntries(*ref.Cast<JoinRef>().right, entries);
-		} else if (!ref.alias.empty()) {
-			entries.emplace_back(ref.alias.GetIdentifierName(), &ref);
-		} else if (ref.type == TableReferenceType::BASE_TABLE) {
-			entries.emplace_back(ref.Cast<BaseTableRef>().Table().GetIdentifierName(), &ref);
-		}
-	}
-
 	// The leaf column a column reference names in a SELECT's FROM scope.
 	bool Resolve(SelectNode &select, ParsedExpression &expression, pair<idx_t, string> &out) {
 		if (expression.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
 			return false;
 		}
 		auto names = IdentifiersToStrings(expression.Cast<ColumnRefExpression>().ColumnNames());
-		vector<pair<string, TableRef *>> entries;
-		ScopeEntries(*select.from_table, entries);
 		TableRef *entry = nullptr;
-		if (names.size() == 1 && entries.size() == 1) {
-			entry = entries[0].second;
-		} else if (names.size() == 2) {
-			for (auto &candidate : entries) {
-				if (StringUtil::CIEquals(candidate.first, names[0])) {
-					entry = candidate.second;
+		for (auto *input : SqlUtils::JoinInputs(*select.from_table)) {
+			auto alias = SqlUtils::RelationAlias(*input);
+			if (alias.empty()) {
+				continue;
+			}
+			if (names.size() == 1) {
+				if (entry) {
+					return false;
 				}
+				entry = input;
+			} else if (names.size() == 2 && StringUtil::CIEquals(alias, names[0])) {
+				entry = input;
 			}
 		}
 		if (!entry) {

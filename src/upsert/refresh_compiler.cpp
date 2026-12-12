@@ -63,51 +63,18 @@ static bool ShouldUseCurrentDiffGroupRecompute(const string &view_query_sql,
 	       variants * view_query_sql.size() >= GROUP_RECOMPUTE_DIFF_SQL_BYTES_THRESHOLD;
 }
 
-static bool HasHaving(QueryNode &node);
-
-static bool ExpressionHasHaving(ParsedExpression &expression) {
-	bool found = false;
-	ParsedExpressionIterator::VisitExpressionClassMutable(
-	    expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
-		    found = found || HasHaving(*subquery.Cast<SubqueryExpression>().Subquery()->node);
-	    });
-	return found;
-}
-
-// Whether any SELECT of the query, including CTE bodies, set operations and subqueries, has HAVING.
-static bool HasHaving(QueryNode &node) {
-	bool found = node.type == QueryNodeType::SELECT_NODE && node.Cast<SelectNode>().having;
-	for (auto &cte : node.cte_map.map) {
-		found = found || HasHaving(*cte.second->query_node);
-	}
-	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
-		for (auto &child : node.Cast<SetOperationNode>().children) {
-			found = found || HasHaving(*child);
-		}
-	}
-	ParsedExpressionIterator::EnumerateQueryNodeChildren(
-	    node, [&](unique_ptr<ParsedExpression> &expression) { found = found || ExpressionHasHaving(*expression); },
-	    [&](TableRef &ref) {
-		    if (ref.type == TableReferenceType::SUBQUERY) {
-			    found = found || HasHaving(*ref.Cast<SubqueryRef>().subquery->node);
-		    }
-	    });
-	return found;
-}
-
 // Affected groups are found by evaluating the view over source deltas, where a predicate on an
 // aggregate would test the delta's partial aggregate. Drop the top-level HAVING and WHERE
 // clauses over grouped CTEs (LPTS's form of HAVING) to find a superset of affected groups.
 // Returns false when another HAVING remains, so the caller diffs the current view instead.
 static bool TryBuildGroupRecomputeAffectedQuery(const string &view_query_sql, string &affected_query_sql) {
 	affected_query_sql = view_query_sql;
-	auto parser = Parser::GetBuiltinParser();
 	try {
-		parser.ParseQuery(view_query_sql);
-		if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+		auto statement = SqlUtils::TryParseSelect(view_query_sql);
+		if (!statement) {
 			return false;
 		}
-		auto &root = *parser.statements[0]->Cast<SelectStatement>().node;
+		auto &root = *statement->node;
 		bool relaxed = false;
 		auto &ctes = root.cte_map.map;
 		auto relax_group_filter = [&](QueryNode &body) {
@@ -137,11 +104,11 @@ static bool TryBuildGroupRecomputeAffectedQuery(const string &view_query_sql, st
 			root.Cast<SelectNode>().having.reset();
 			relaxed = true;
 		}
-		if (HasHaving(root)) {
+		if (SqlUtils::HasHaving(root)) {
 			return false;
 		}
 		if (relaxed) {
-			affected_query_sql = parser.statements[0]->ToString();
+			affected_query_sql = statement->ToString();
 		}
 	} catch (const std::exception &) {
 		return false;
@@ -479,7 +446,7 @@ private:
 	void FilterByAnyMarker(SelectNode &select) {
 		bool filter = pending_markers.back();
 		pending_markers.pop_back();
-		ForEachExpression(select, [](unique_ptr<ParsedExpression> &expression) {
+		SqlUtils::ForEachSelectExpression(select, [](unique_ptr<ParsedExpression> &expression) {
 			ParsedExpressionIterator::VisitExpressionMutable<ColumnRefExpression>(
 			    *expression, [](ColumnRefExpression &column) {
 				    if (!column.IsQualified() &&
@@ -586,7 +553,7 @@ private:
 					}
 				}
 				bool supported = true;
-				ForEachExpression(select, [&](unique_ptr<ParsedExpression> &expression) {
+				SqlUtils::ForEachSelectExpression(select, [&](unique_ptr<ParsedExpression> &expression) {
 					supported = supported && NullExtendColumns(expression, aliases, columns, flag);
 				});
 				if (!supported) {
@@ -715,24 +682,9 @@ private:
 
 	bool HasSubquery(SelectNode &select) {
 		bool found = false;
-		ForEachExpression(
+		SqlUtils::ForEachSelectExpression(
 		    select, [&](unique_ptr<ParsedExpression> &expression) { found = found || expression->HasSubquery(); });
 		return found;
-	}
-
-	template <class CALLBACK>
-	static void ForEachExpression(SelectNode &select, CALLBACK &&callback) {
-		for (auto &expression : select.select_list) {
-			callback(expression);
-		}
-		for (auto &expression : select.groups.group_expressions) {
-			callback(expression);
-		}
-		for (auto expression : {&select.where_clause, &select.having, &select.qualify}) {
-			if (*expression) {
-				callback(*expression);
-			}
-		}
 	}
 
 	// Whether a base table of the subtree, including those read by subquery expressions, satisfies `leaf`.
@@ -747,11 +699,8 @@ private:
 		}
 		auto &select = node.Cast<SelectNode>();
 		bool found = select.from_table && AnyTable(*select.from_table, leaf);
-		ForEachExpression(select, [&](unique_ptr<ParsedExpression> &expression) {
-			ParsedExpressionIterator::VisitExpressionClassMutable(
-			    *expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
-				    found = found || AnyTable(*subquery.Cast<SubqueryExpression>().Subquery()->node, leaf);
-			    });
+		SqlUtils::ForEachSelectExpression(select, [&](unique_ptr<ParsedExpression> &expression) {
+			SqlUtils::VisitSubqueries(*expression, [&](QueryNode &query) { found = found || AnyTable(query, leaf); });
 		});
 		return found;
 	}
@@ -824,7 +773,7 @@ private:
 		}
 		bool window = false;
 		vector<reference<const FunctionExpression>> functions;
-		ForEachExpression(select, [&](unique_ptr<ParsedExpression> &expression) {
+		SqlUtils::ForEachSelectExpression(select, [&](unique_ptr<ParsedExpression> &expression) {
 			window = window || expression->IsWindow();
 			CollectFunctions(*expression, functions);
 		});
@@ -845,13 +794,12 @@ private:
 		}
 		auto &select = node.Cast<SelectNode>();
 		auto result = select.from_table ? TaintOf(*select.from_table) : DeltaTaint::NONE;
-		ForEachExpression(select, [&](unique_ptr<ParsedExpression> &expression) {
-			ParsedExpressionIterator::VisitExpressionClassMutable(
-			    *expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
-				    if (TaintOf(*subquery.Cast<SubqueryExpression>().Subquery()->node) != DeltaTaint::NONE) {
-					    result = DeltaTaint::DERIVED;
-				    }
-			    });
+		SqlUtils::ForEachSelectExpression(select, [&](unique_ptr<ParsedExpression> &expression) {
+			SqlUtils::VisitSubqueries(*expression, [&](QueryNode &query) {
+				if (TaintOf(query) != DeltaTaint::NONE) {
+					result = DeltaTaint::DERIVED;
+				}
+			});
 		});
 		return result == DeltaTaint::CHANGED_ROWS && !IsRowLocal(select) ? DeltaTaint::DERIVED : result;
 	}
@@ -1185,10 +1133,7 @@ static void ReplaceDeltaProbe(QueryNode &node, TableRef &delta) {
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
 	    node,
 	    [&](unique_ptr<ParsedExpression> &expression) {
-		    ParsedExpressionIterator::VisitExpressionClassMutable(
-		        *expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
-			        ReplaceDeltaProbe(*subquery.Cast<SubqueryExpression>().Subquery()->node, delta);
-		        });
+		    SqlUtils::VisitSubqueries(*expression, [&](QueryNode &query) { ReplaceDeltaProbe(query, delta); });
 	    },
 	    [&](TableRef &ref) {
 		    if (ref.type != TableReferenceType::SUBQUERY) {

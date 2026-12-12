@@ -163,8 +163,6 @@ bool ResolvesToOutputBinding(TableIndex table_index, ProjectionIndex column_inde
                              size_t group_count, const CreateMVPlanFacts &facts, bool through_casts, int depth = 0);
 bool ProducesAtMostOneRow(LogicalOperator &node);
 bool IsRedundantDistinctOverGroupKeys(LogicalOperator &node);
-void AddJoinKeyColumn(const unique_ptr<Expression> &expr,
-                      unordered_map<TableIndex, unordered_set<ProjectionIndex>> &join_key_cols);
 bool OuterJoinAggregateNeedsRecompute(const CreateMVPlanFacts &facts, TableIndex group_index);
 // delta_view_catalog_prefix must be the same prefix the view's delta table was created with
 // (internal_catalog_prefix). Without it the generated INSERT targets an unqualified delta table,
@@ -238,9 +236,9 @@ string ExtractFullOuterJoinMetadata(const CreateMVPlanFacts &facts);
 vector<RefreshMetadata::FullOuterScope> BuildFullOuterScopes(const CreateMVPlanFacts &facts);
 void ValidateMaterializedViewOutputNames(const vector<string> &original_names, const vector<string> &output_names,
                                          idx_t visible_count);
-vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<string> &planner_names);
+void DeduplicateOutputNames(vector<string> &names, bool case_sensitive = false);
 vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<string> &planner_names,
-                                  bool preserve_spark_names);
+                                  bool preserve_spark_names = false);
 /// The user-facing view's column names: the query's own names, except that an expression written without an
 /// alias keeps its derived output name (`SUM(v)` -> `sum_v`). Internal tables keep the derived names throughout.
 vector<string> PreparePublicOutputNames(ClientContext &context, const QueryNode &query,

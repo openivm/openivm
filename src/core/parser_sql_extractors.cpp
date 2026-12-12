@@ -71,22 +71,14 @@ static bool ReadOutputs(SelectNode &select, vector<string> &names, vector<string
 	return !names.empty();
 }
 
-static void CollectSelects(QueryNode &node, vector<SelectNode *> &result);
-
-static void CollectSourceSelects(TableRef &ref, vector<SelectNode *> &result) {
-	if (ref.type == TableReferenceType::SUBQUERY) {
-		CollectSelects(*ref.Cast<SubqueryRef>().subquery->node, result);
-	} else if (ref.type == TableReferenceType::JOIN) {
-		auto &join = ref.Cast<JoinRef>();
-		CollectSourceSelects(*join.left, result);
-		CollectSourceSelects(*join.right, result);
-	}
-}
-
 static void CollectSelects(QueryNode &node, vector<SelectNode *> &result) {
 	if (auto select = AsSelect(node)) {
 		result.push_back(select);
-		CollectSourceSelects(*select->from_table, result);
+		for (auto *input : SqlUtils::JoinInputs(*select->from_table)) {
+			if (input->type == TableReferenceType::SUBQUERY) {
+				CollectSelects(*input->Cast<SubqueryRef>().subquery->node, result);
+			}
+		}
 	} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 		for (auto &child : node.Cast<SetOperationNode>().children) {
 			CollectSelects(*child, result);
@@ -148,10 +140,7 @@ static bool ReadsRelations(QueryNode &node);
 // Whether an expression has a subquery that reads a relation (one that reads none is a constant).
 static bool ReadsRelations(ParsedExpression &expression) {
 	bool reads = false;
-	ParsedExpressionIterator::VisitExpressionClassMutable(
-	    expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
-		    reads = reads || ReadsRelations(*subquery.Cast<SubqueryExpression>().Subquery()->node);
-	    });
+	SqlUtils::VisitSubqueries(expression, [&](QueryNode &node) { reads = reads || ReadsRelations(node); });
 	return reads;
 }
 
@@ -168,9 +157,7 @@ static bool ReadsRelations(QueryNode &node) {
 static void VisitQueryInputs(QueryNode &node, const std::function<void(unique_ptr<TableRef> &)> &leaf,
                              const std::function<void(QueryNode &)> &visit_node) {
 	auto visit_expression = [&](ParsedExpression &expression) {
-		ParsedExpressionIterator::VisitExpressionClassMutable(
-		    expression, ExpressionClass::SUBQUERY,
-		    [&](ParsedExpression &subquery) { visit_node(*subquery.Cast<SubqueryExpression>().Subquery()->node); });
+		SqlUtils::VisitSubqueries(expression, visit_node);
 	};
 	std::function<void(unique_ptr<TableRef> &)> visit_ref;
 	visit_ref = [&](unique_ptr<TableRef> &ref) {
@@ -256,13 +243,11 @@ static bool ExpressionsReadRelations(SelectNode &select) {
 }
 
 static void CollectAliases(TableRef &ref, case_insensitive_set_t &aliases) {
-	if (ref.type == TableReferenceType::JOIN) {
-		CollectAliases(*ref.Cast<JoinRef>().left, aliases);
-		CollectAliases(*ref.Cast<JoinRef>().right, aliases);
-	} else if (!ref.alias.empty()) {
-		aliases.insert(ref.alias.GetIdentifierName());
-	} else if (ref.type == TableReferenceType::BASE_TABLE) {
-		aliases.insert(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+	for (auto *input : SqlUtils::JoinInputs(ref)) {
+		auto name = SqlUtils::RelationAlias(*input);
+		if (!name.empty()) {
+			aliases.insert(name);
+		}
 	}
 }
 
@@ -271,13 +256,12 @@ static TableRef *StarSource(TableRef &ref, const string &relation) {
 	if (relation.empty()) {
 		return &ref;
 	}
-	if (ref.type == TableReferenceType::JOIN) {
-		auto left = StarSource(*ref.Cast<JoinRef>().left, relation);
-		return left ? left : StarSource(*ref.Cast<JoinRef>().right, relation);
+	for (auto *input : SqlUtils::JoinInputs(ref)) {
+		if (StringUtil::CIEquals(SqlUtils::RelationAlias(*input), relation)) {
+			return input;
+		}
 	}
-	case_insensitive_set_t aliases;
-	CollectAliases(ref, aliases);
-	return aliases.count(relation) ? &ref : nullptr;
+	return nullptr;
 }
 
 // SELECT * over a FROM tree as qualified column references, so that same-named columns of
@@ -317,13 +301,12 @@ static bool ExpandStar(TableRef &ref, const std::function<vector<string>(const s
 		}
 		return true;
 	}
-	case_insensitive_set_t aliases;
-	CollectAliases(ref, aliases);
-	if (aliases.size() != 1) {
+	auto alias = SqlUtils::RelationAlias(ref);
+	if (alias.empty()) {
 		return false;
 	}
 	for (auto &name : table_columns(ref.ToString())) {
-		exprs.push_back(SqlUtils::QuoteIdentifier(*aliases.begin()) + "." + SqlUtils::QuoteIdentifier(name));
+		exprs.push_back(SqlUtils::QuoteIdentifier(alias) + "." + SqlUtils::QuoteIdentifier(name));
 		names.push_back(name);
 	}
 	return true;
@@ -1001,23 +984,6 @@ static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup, c
 	return true;
 }
 
-static bool RewriteUnionAntiExists(QueryNode &node, bool union_all_branch, idx_t &next_lookup,
-                                   const DescribeLookupSource &describe,
-                                   const vector<const CommonTableExpressionMap *> &scopes);
-
-static bool RewriteUnionAntiExists(TableRef &ref, idx_t &next_lookup, const DescribeLookupSource &describe,
-                                   const vector<const CommonTableExpressionMap *> &scopes) {
-	if (ref.type == TableReferenceType::SUBQUERY) {
-		return RewriteUnionAntiExists(*ref.Cast<SubqueryRef>().subquery->node, false, next_lookup, describe, scopes);
-	}
-	if (ref.type == TableReferenceType::JOIN) {
-		auto &join = ref.Cast<JoinRef>();
-		bool left = RewriteUnionAntiExists(*join.left, next_lookup, describe, scopes);
-		return RewriteUnionAntiExists(*join.right, next_lookup, describe, scopes) || left;
-	}
-	return false;
-}
-
 // `scopes` holds the CTE maps of the enclosing nodes, outermost first; `node`'s own map is added for its children.
 static bool RewriteUnionAntiExists(QueryNode &node, bool union_all_branch, idx_t &next_lookup,
                                    const DescribeLookupSource &describe,
@@ -1045,7 +1011,12 @@ static bool RewriteUnionAntiExists(QueryNode &node, bool union_all_branch, idx_t
 	}
 	if (auto select = AsSelect(node)) {
 		if (select->from_table) {
-			rewritten = RewriteUnionAntiExists(*select->from_table, next_lookup, describe, inner_scopes) || rewritten;
+			for (auto *input : SqlUtils::JoinInputs(*select->from_table)) {
+				if (input->type == TableReferenceType::SUBQUERY) {
+					auto &query = *input->Cast<SubqueryRef>().subquery->node;
+					rewritten |= RewriteUnionAntiExists(query, false, next_lookup, describe, inner_scopes);
+				}
+			}
 		}
 		if (union_all_branch) {
 			// The branch's own WITH is part of `select` itself.
@@ -1442,10 +1413,7 @@ struct CteInliner {
 		if (ref->type == TableReferenceType::TABLE_FUNCTION) {
 			auto &function = ref->Cast<TableFunctionRef>();
 			if (function.function) {
-				ParsedExpressionIterator::VisitExpressionClassMutable(
-				    *function.function, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
-					    Inline(*subquery.Cast<SubqueryExpression>().Subquery()->node, scope);
-				    });
+				SqlUtils::VisitSubqueries(*function.function, [&](QueryNode &query) { Inline(query, scope); });
 			}
 			return;
 		}

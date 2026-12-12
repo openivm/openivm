@@ -181,11 +181,7 @@ static bool RewriteQueryNodeScoped(QueryNode &node, const ColumnRename &rename, 
 	}
 
 	auto rewrite = [&](ParsedExpression &expr) {
-		ParsedExpressionIterator::VisitExpressionMutable<SubqueryExpression>(expr, [&](SubqueryExpression &subquery) {
-			if (subquery.Subquery() && subquery.Subquery()->node) {
-				visit_query(*subquery.Subquery()->node);
-			}
-		});
+		SqlUtils::VisitSubqueries(expr, visit_query);
 		ParsedExpressionIterator::VisitExpressionMutable<ColumnRefExpression>(expr, [&](ColumnRefExpression &ref) {
 			if (!ref.ColumnNames().empty() &&
 			    StringUtil::CIEquals(ref.ColumnNames().back().GetIdentifierName(), rename.old_name) &&

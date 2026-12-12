@@ -3,6 +3,7 @@
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/plan_rewrite_internal.hpp"
+#include "core/sql_utils.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/function/function_binder.hpp"
@@ -74,21 +75,7 @@ unique_ptr<LogicalAggregate> MakeGroupedAggregate(Binder &binder, vector<unique_
 
 /// Keep [A-Za-z0-9_] and collapse other character runs into one '_' (no trailing '_'); `fallback` if nothing remains.
 static string SanitizeAliasSuffix(const string &raw, const string &fallback) {
-	string clean;
-	bool last_under = false;
-	for (unsigned char c : raw) {
-		if (std::isalnum(c) || c == '_') {
-			clean += static_cast<char>(c);
-			last_under = (c == '_');
-		} else if (!last_under && !clean.empty()) {
-			clean += '_';
-			last_under = true;
-		}
-	}
-	if (!clean.empty() && clean.back() == '_') {
-		clean.pop_back();
-	}
-	return clean.empty() ? fallback : clean;
+	return SqlUtils::SanitizeColumnName(raw, fallback, "_");
 }
 
 static bool CanMaskAggregateFilter(const BoundAggregateExpression &aggregate) {

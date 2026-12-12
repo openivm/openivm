@@ -18,6 +18,7 @@ namespace duckdb {
 
 class BaseTableRef;
 class CatalogSearchPath;
+class SelectNode;
 class SelectStatement;
 class TableCatalogEntry;
 struct MatcherToken;
@@ -93,6 +94,12 @@ public:
 	static ParserOptions BuiltinParserOptions(ClientContext &context);
 	// Null for a parse error, multiple statements, or a statement other than SELECT.
 	static unique_ptr<SelectStatement> TryParseSelect(const string &sql);
+	static void ForEachSelectExpression(SelectNode &node,
+	                                    const std::function<void(unique_ptr<ParsedExpression> &)> &visit);
+	static void VisitSubqueries(ParsedExpression &expr, const std::function<void(QueryNode &)> &visit);
+	static bool HasHaving(QueryNode &root);
+	static vector<TableRef *> JoinInputs(TableRef &ref);
+	static string RelationAlias(TableRef &ref);
 	// Every expression of a query node that can hold a subquery: the SELECT list, GROUP BY, WHERE, HAVING
 	// and QUALIFY of a SELECT, then the node's modifiers.
 	static void ForEachNodeExpression(QueryNode &node, const std::function<void(ParsedExpression &)> &callback);
@@ -234,6 +241,8 @@ public:
 	static constexpr int64_t MAX_REFRESH_INTERVAL_SECONDS = 36500LL * 86400;
 	//! Parses a REFRESH EVERY interval into seconds; rejects non-positive and too-large intervals.
 	static int64_t ParseRefreshInterval(const string &interval_str);
+
+	static string SanitizeColumnName(const string &raw, const string &fallback, const string &extra);
 
 	/// Quote an identifier for safe use in generated SQL (handles reserved words and special chars).
 	static string QuoteIdentifier(const string &name, SqlDialect dialect);
