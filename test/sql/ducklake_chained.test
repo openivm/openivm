@@ -2697,3 +2697,36 @@ SELECT (SELECT count(*) FROM (FROM macro_lake.mv_native_latest EXCEPT ALL FROM e
        (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM macro_lake.mv_lake_latest));
 ----
 0	0	0	0
+
+# Compile a retained table macro with metadata outside the creation search path.
+load {TEST_DIR}/macro_registry_controller.db
+
+statement ok
+LOAD ducklake;
+CREATE SCHEMA registry;
+SET openivm_metadata_schema = 'registry';
+ATTACH '{TEST_DIR}/macro_registryLake.ducklake' AS registry_lake
+  (TYPE ducklake, DATA_PATH '{TEST_DIR}/macro_registry_files');
+CREATE TABLE registry_lake.facts AS SELECT range AS id, range % 3 AS g FROM range(10);
+CREATE TABLE registry_lake.source_ids AS SELECT 1::BIGINT AS id UNION ALL SELECT 4;
+CREATE MATERIALIZED VIEW registry_lake.reached AS SELECT id FROM registry_lake.source_ids;
+SET search_path = 'registry_lake.main,macro_registry_controller.main';
+CREATE MACRO macro_registry_controller.main.registry_latest(r) AS TABLE
+  SELECT a.id, a.g FROM facts a
+  JOIN (SELECT id, max(g) k FROM facts WHERE id IN (FROM query_table(r)) GROUP BY id) l
+    ON a.id = l.id AND a.g = l.k;
+CREATE MATERIALIZED VIEW registry_lake.mv_registry_latest AS SELECT id, g FROM registry_latest('reached');
+
+statement ok
+USE macro_registry_controller;
+SET openivm_cascade_refresh = 'upstream';
+INSERT INTO registry_lake.source_ids VALUES (7);
+DELETE FROM registry_lake.source_ids WHERE id = 4;
+PRAGMA refresh_pipeline('registry_lake.mv_registry_latest');
+
+query II
+WITH expected AS (SELECT id, g FROM registry_lake.facts WHERE id IN (FROM registry_lake.source_ids))
+SELECT (SELECT count(*) FROM (FROM registry_lake.mv_registry_latest EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM registry_lake.mv_registry_latest));
+----
+0	0

@@ -149,7 +149,7 @@ refreshes in the caller's transaction.
 
 The run uses sequential refreshes under the existing OpenIVM mutation gate. The caller must finish ingestion before invoking it and keep ingestion paused until it returns; external DuckLake writers are not blocked by this gate. This is not an atomic publication boundary for readers.
 
-Unknown targets, dependency cycles, and definitions that no longer bind are rejected before an autocommit run refreshes any node. The graph is rediscovered after DDL changes; compatible source schema evolution uses the existing schema-update machinery. A dropped target is an error, not silently omitted. Recreate invalidated MVs before retrying.
+An autocommit run rejects unknown targets and dependency cycles before refreshing any node. With preflight enabled, it also rejects definitions that no longer bind before any node refreshes. The graph is rediscovered after DDL changes; compatible source schema evolution uses the existing schema-update machinery. A dropped target is an error, not silently omitted. Recreate invalidated MVs before retrying.
 
 Each selected node uses its normal refresh hooks, including cascaded dependencies. A refresh or hook failure stops the run; earlier autocommit refreshes can already be committed. Native explicit transactions use the existing transactional refresh path and can be rolled back. DuckLake refreshes retain the existing separate data/metadata transaction behavior.
 

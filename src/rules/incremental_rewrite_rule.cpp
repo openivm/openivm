@@ -147,10 +147,15 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	Connection con(*input.context.db);
 	Planner planner(input.context);
 	OPENIVM_DEBUG_PRINT("[REWRITE] About to CreatePlan for view query\n");
-	PlanWithSourceColumns(planner, LoadStoredViewStatement(input.context, con, view_catalog, view,
-	                                                       "IVM: missing view definition for '" + view + "'"));
+	auto stored = LoadStoredViewStatement(input.context, con, view_catalog, view,
+	                                      "IVM: missing view definition for '" + view + "'");
 	RefreshMetadata metadata(con);
 	metadata.UseView(RefreshMetadata::PlanningView(input.context, view));
+	auto creation_search_path = metadata.GetCreationSearchPath(view);
+	{
+		ScopedViewSearchPath binding_path(input.context, creation_search_path);
+		PlanWithSourceColumns(planner, std::move(stored));
+	}
 	// The normalized stored SQL may contain counting aggregates absent in the original definition.
 	auto storage_type = metadata.GetViewType(view);
 	if (!window_partition_keys &&
@@ -158,7 +163,10 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	    !HasObservableTopKOrder(input.context, *planner.binder, *planner.plan)) {
 		if (storage_type == RefreshType::SIMPLE_PROJECTION || storage_type == RefreshType::SIMPLE_AGGREGATE) {
 			auto data_table = SqlUtils::FullName(view_catalog, view_schema, IncrementalTableNames::DataTableName(view));
-			plan = DiffStoredResult(input.context, input.optimizer.binder, metadata.GetViewQuery(view), data_table);
+			{
+				ScopedViewSearchPath binding_path(input.context, creation_search_path);
+				plan = DiffStoredResult(input.context, input.optimizer.binder, metadata.GetViewQuery(view), data_table);
+			}
 			AddInsertNode(input.context, input.optimizer.binder, plan, view, view_catalog, view_schema);
 			openivm::CompileFactsContextSlot::MarkStoredResultDelta(input.context);
 			OPENIVM_DEBUG_PRINT("[IVM Rewrite] Top-k input without a proven order uses a signed result diff\n");

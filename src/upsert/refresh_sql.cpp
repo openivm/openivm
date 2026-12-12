@@ -772,7 +772,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// Plan (and run repair or probe queries) under the view's collation; a caller's planning context is restored.
 	auto creation_collation = metadata.GetRefreshCollation(view_name, context);
 	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
-	ScopedViewSearchPath planning_search_path(planning_context, metadata.GetCreationSearchPath(view_name));
+	auto creation_search_path = metadata.GetCreationSearchPath(view_name);
 	ScopedDefaultCollation metadata_collation(*con.context, owned_connection ? Value() : creation_collation);
 	RowIdentity row_identity {Settings::Get<DefaultCollationSetting>(planning_context), target_dialect};
 	auto delta_metadata_tables =
@@ -1450,6 +1450,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		// Legacy metadata sanitized the bound names before CTAS deduplicated the physical names.
 		vector<string> prepared;
 		con.context->RunFunctionInTransaction([&]() {
+			ScopedViewSearchPath binding_path(*con.context, creation_search_path);
 			Parser parser(SqlUtils::BuiltinParserOptions(*con.context));
 			parser.ParseQuery(view_query_sql);
 			Planner planner(*con.context);
@@ -1531,7 +1532,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	if (dispatch_refresh_type == RefreshType::SIMPLE_AGGREGATE && !has_minmax &&
 	    ScalarAggregateNeedsOutputBindings(column_names, derived_output_info)) {
 		auto columns = SqlUtils::WithoutMultiplicity(column_names);
-		derived_output_info = BindStoredScalarOutputs(con, view_query_sql, columns, default_db);
+		{
+			ScopedViewSearchPath binding_path(*con.context, creation_search_path);
+			derived_output_info = BindStoredScalarOutputs(con, view_query_sql, columns, default_db);
+		}
 		if (!derived_output_info.complete || ScalarAggregateNeedsOutputBindings(columns, derived_output_info)) {
 			throw BinderException("Could not resolve legacy scalar aggregate outputs for '%s'", view_name);
 		}

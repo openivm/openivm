@@ -35,6 +35,7 @@
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
@@ -1361,14 +1362,16 @@ static void BindQueryOrThrow(Connection &con, const string &query, const string 
 struct PipelineDelta {
 	string schema;
 	string table;
+	Value watermark;
 };
 
-// Native projections with one physically empty delta need no per-view metadata read.
-// A retained delta may hold work from an earlier refresh, even if its parent emits nothing now.
-static unordered_map<string, PipelineDelta> ReadPipelineSkipCandidates(ClientContext &context, Connection &con,
-                                                                       const MetadataLocation &location,
-                                                                       const RefreshTarget &target) {
-	unordered_map<string, PipelineDelta> candidates;
+using PipelineSkipCandidates = unordered_map<string, vector<PipelineDelta>>;
+
+// Read candidate metadata in one pass. Each native delta is checked after its upstream nodes run.
+static PipelineSkipCandidates ReadPipelineSkipCandidates(ClientContext &context, Connection &con,
+                                                         const MetadataLocation &location,
+                                                         const RefreshTarget &target) {
+	PipelineSkipCandidates candidates;
 	if (target.cross_system || !location.IsNative() || location.read_only || location.explicit_placement ||
 	    !context.transaction.IsAutoCommit() || !SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) ||
 	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
@@ -1376,47 +1379,72 @@ static unordered_map<string, PipelineDelta> ReadPipelineSkipCandidates(ClientCon
 	}
 	auto catalog = Value(location.catalog).ToSQLString();
 	auto snapshot = con.Query(
-	    "SELECT v.view_name, first(COALESCE(d.delta_schema, d.source_schema)), first(d.delta_table_name) FROM " +
+	    "SELECT v.view_name, v.type, COALESCE(d.delta_schema, d.source_schema), d.delta_table_name, d.last_update, "
+	    "(d.catalog_type = 'duckdb' AND " +
+	    SqlUtils::IdentifierEqualsSQL("d.source_catalog", catalog) + ") IS TRUE FROM " +
 	    location.Table(openivm::VIEWS_TABLE) + " v JOIN " + location.Table(openivm::DELTA_TABLES_TABLE) +
 	    " d USING (view_name) WHERE " + SqlUtils::IdentifierEqualsSQL("v.view_catalog", catalog) +
-	    " AND v.type = " + to_string(static_cast<uint8_t>(RefreshType::SIMPLE_PROJECTION)) +
-	    " AND v.has_join IS FALSE AND v.refresh_in_progress IS FALSE AND v.pending_after_hook IS NOT TRUE"
+	    " AND v.refresh_in_progress IS FALSE AND v.pending_after_hook IS NOT TRUE"
 	    " AND v.distinct_aux_meta_json IS NULL AND v.count_distinct_aux_meta_json IS NULL"
-	    " AND v.aggregate_decomposition_json IS NULL"
-	    " AND v.semi_anti_aux_meta_json IS NULL"
+	    " AND v.aggregate_decomposition_json IS NULL AND v.semi_anti_aux_meta_json IS NULL"
 	    // Hooks can run arbitrary SQL and alter another node's refresh metadata mid-pipeline.
 	    " AND NOT EXISTS (SELECT 1 FROM " +
-	    location.Table(openivm::REFRESH_HOOKS_TABLE) +
-	    ")"
-	    " GROUP BY v.view_name HAVING count(*) = 1 AND bool_and("
-	    "d.catalog_type = 'duckdb' AND " +
-	    SqlUtils::IdentifierEqualsSQL("d.source_catalog", catalog) +
-	    " AND d.last_update IS NOT NULL AND COALESCE(d.delta_schema, d.source_schema) <> ''"
-	    " AND d.delta_table_name <> '')");
+	    location.Table(openivm::REFRESH_HOOKS_TABLE) + ")");
 	if (snapshot->HasError()) {
 		return candidates;
 	}
+	unordered_set<string> ineligible;
 	for (auto &row : snapshot->Collection().Rows()) {
-		candidates.emplace(row.GetValue(0).ToString(),
-		                   PipelineDelta {row.GetValue(1).ToString(), row.GetValue(2).ToString()});
+		auto view = row.GetValue(0).ToString();
+		auto type = row.GetValue(1);
+		if (type.IsNull() || !IsValidRefreshTypeOrdinal(type.GetValue<int64_t>()) ||
+		    type.GetValue<int64_t>() == static_cast<int64_t>(RefreshType::FULL_REFRESH)) {
+			continue;
+		}
+		auto schema = row.GetValue(2);
+		auto table = row.GetValue(3);
+		auto watermark = row.GetValue(4);
+		if (!row.GetValue(5).GetValue<bool>() || schema.IsNull() || table.IsNull() || watermark.IsNull() ||
+		    StringValue::Get(schema).empty() || StringValue::Get(table).empty()) {
+			ineligible.insert(view);
+			continue;
+		}
+		candidates[view].push_back({StringValue::Get(schema), StringValue::Get(table), std::move(watermark)});
+	}
+	for (auto &view : ineligible) {
+		candidates.erase(view);
 	}
 	return candidates;
 }
 
-static bool PipelineDeltaIsEmpty(Connection &con, const string &catalog, const PipelineDelta &source) {
+static bool PipelineDeltaHasNoPendingRows(ClientContext &context, const string &catalog, const PipelineDelta &source) {
+	auto table = SqlUtils::TryGetTable(context, catalog, source.schema, source.table);
+	if (!table || !table->IsDuckTable() || !table->ColumnExists(Identifier(openivm::TIMESTAMP_COL)) ||
+	    !table->ColumnExists(Identifier(openivm::MULTIPLICITY_COL))) {
+		return false;
+	}
+	auto &timestamp = table->GetColumn(Identifier(openivm::TIMESTAMP_COL));
+	if (timestamp.Type().id() != LogicalTypeId::TIMESTAMP ||
+	    table->GetColumn(Identifier(openivm::MULTIPLICITY_COL)).Type().id() != LogicalTypeId::INTEGER) {
+		return false;
+	}
+	if (SqlUtils::StorageRowCount(*table).GetIndex() == 0) {
+		return true;
+	}
+	// The catalog transaction has no local writes. Native storage statistics bound
+	// committed timestamps, including rows retained for a lagging consumer.
+	auto stats = table->GetStorage().GetStatistics(context, StorageIndex(timestamp.StorageOid()));
+	return stats && NumericStats::CheckZonemap(*stats, ExpressionType::COMPARE_GREATERTHANOREQUALTO,
+	                                           array_ptr<const Value>(source.watermark)) ==
+	                    FilterPropagateResult::FILTER_ALWAYS_FALSE;
+}
+
+static bool PipelineDeltasAreEmpty(Connection &con, const string &catalog, const vector<PipelineDelta> &sources) {
 	bool empty = false;
 	con.context->RunFunctionInTransaction([&] {
-		auto table = SqlUtils::TryGetTable(*con.context, catalog, source.schema, source.table);
-		if (!table || !table->ColumnExists(Identifier(openivm::TIMESTAMP_COL)) ||
-		    !table->ColumnExists(Identifier(openivm::MULTIPLICITY_COL))) {
-			return;
-		}
-		if (table->GetColumn(Identifier(openivm::TIMESTAMP_COL)).Type().id() != LogicalTypeId::TIMESTAMP ||
-		    table->GetColumn(Identifier(openivm::MULTIPLICITY_COL)).Type().id() != LogicalTypeId::INTEGER) {
-			return;
-		}
-		auto rows = SqlUtils::StorageRowCount(*table);
-		empty = rows.IsValid() && rows.GetIndex() == 0;
+		empty = std::all_of(sources.begin(), sources.end(), [&](const PipelineDelta &source) {
+			return PipelineDeltaHasNoPendingRows(*con.context, catalog, source);
+		});
 	});
 	return empty;
 }
@@ -1475,24 +1503,36 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 			}
 		}
 		auto candidates = ReadPipelineSkipCandidates(context, con, pipeline_metadata_location, target);
+		vector<MVProfiler> skipped_profiles;
+		auto flush_skipped_profiles = [&]() {
+			if (!skipped_profiles.empty()) {
+				MVProfiler::FlushBatch(skipped_profiles, pipeline_metadata_location.Table(openivm::PROFILE_TABLE));
+			}
+		};
+		const bool profile_skips = SqlUtils::GetBoolSetting(context, "openivm_profile_refresh", false);
 		for (auto &node : order) {
 			auto probe_start = std::chrono::steady_clock::now();
 			auto candidate = candidates.find(node);
 			if (candidate != candidates.end() &&
-			    PipelineDeltaIsEmpty(con, pipeline_metadata_location.catalog, candidate->second)) {
-				if (SqlUtils::GetBoolSetting(context, "openivm_profile_refresh", false)) {
-					MVProfiler profiler(context, "total_refresh", node, pipeline_metadata_location.catalog);
-					profiler.AddStep("pipeline_empty_delta", probe_start, "native delta storage is empty");
+			    PipelineDeltasAreEmpty(con, pipeline_metadata_location.catalog, candidate->second)) {
+				if (profile_skips) {
+					skipped_profiles.emplace_back(context, "total_refresh", node, pipeline_metadata_location.catalog);
+					auto &profiler = skipped_profiles.back();
+					profiler.AddStep("pipeline_empty_delta", probe_start, "native inputs have no pending rows");
 					profiler.AddStep("total_refresh", probe_start);
-					profiler.Flush();
+					if (skipped_profiles.size() == 256) {
+						flush_skipped_profiles();
+					}
 				}
 				continue;
 			}
+			flush_skipped_profiles();
 			auto location = ResolveViewLocation(con, node, target.view_catalog_name, target.view_schema_name);
 			OPENIVM_DEBUG_PRINT("[PIPELINE] Refreshing '%s'\n", node.c_str());
 			RefreshNodeWithHooks(context, con, location.catalog_name, location.schema_name, node, location.cross_system,
 			                     "", "");
 		}
+		flush_skipped_profiles();
 		return;
 	}
 
