@@ -32,7 +32,17 @@ SELECT (SELECT count(*) FROM (FROM grandchild EXCEPT ALL FROM expected)),
 statement ok
 SET openivm_profile_refresh = true;
 UPDATE input_rows SET v = 22 WHERE id = 2;
+CALL enable_logging('QueryLog', storage='memory');
+CALL truncate_duckdb_logs();
 PRAGMA refresh_pipeline('parent');
+CALL disable_logging();
+
+query I
+SELECT count(*) FROM duckdb_logs l JOIN openivm_views v ON contains(l.message, v.view_name)
+WHERE l.type = 'QueryLog' AND v.view_sql_name IN ('child', 'grandchild')
+AND contains(l.message, 'FROM openivm_views WHERE view_name COLLATE "binary" = ');
+----
+0
 
 query I
 SELECT count(*) FROM openivm_refresh_profile

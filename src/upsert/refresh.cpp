@@ -1449,6 +1449,67 @@ static bool PipelineDeltasAreEmpty(Connection &con, const string &catalog, const
 	return empty;
 }
 
+struct PipelineBinding {
+	string catalog;
+	string schema;
+	string sql_name;
+	string query;
+	Value search_path;
+};
+
+static void BindPipelineViews(Connection &con, RefreshMetadata &metadata, const MetadataLocation &metadata_location,
+                              const RefreshTarget &target, const vector<string> &order) {
+	vector<Value> keys;
+	keys.reserve(order.size());
+	for (const auto &node : order) {
+		keys.emplace_back(node);
+	}
+	auto rows =
+	    con.Query("SELECT view_name, view_catalog, view_schema, view_sql_name, sql_string, creation_search_path FROM " +
+	                  metadata_location.Table(openivm::VIEWS_TABLE) +
+	                  " WHERE view_name COLLATE \"binary\" IN (SELECT unnest($1::VARCHAR[]))",
+	              Value::LIST(LogicalType::VARCHAR, std::move(keys)));
+	unordered_map<string, PipelineBinding> bindings;
+	if (!rows->HasError()) {
+		for (auto &row : rows->Collection().Rows()) {
+			auto catalog = row.GetValue(1);
+			auto schema = row.GetValue(2);
+			auto name = row.GetValue(3);
+			auto query = row.GetValue(4);
+			if (catalog.IsNull() || schema.IsNull() || name.IsNull() || query.IsNull() ||
+			    StringValue::Get(catalog).empty() || StringValue::Get(schema).empty() ||
+			    StringValue::Get(name).empty()) {
+				continue;
+			}
+			bindings.emplace(row.GetValue(0).ToString(),
+			                 PipelineBinding {StringValue::Get(catalog), StringValue::Get(schema),
+			                                  StringValue::Get(name), StringValue::Get(query), row.GetValue(5)});
+		}
+	}
+	rows.reset();
+	for (const auto &node : order) {
+		PipelineBinding binding;
+		auto entry = bindings.find(node);
+		if (entry != bindings.end()) {
+			binding = std::move(entry->second);
+		} else {
+			// Older rows can lack the stored location or name.
+			auto location = metadata.GetStoredViewLocation(node, target.view_catalog_name, target.view_schema_name);
+			binding.catalog = std::move(location.catalog_name);
+			binding.schema = std::move(location.schema_name);
+			binding.sql_name = metadata.GetViewSQLName(node);
+			binding.query = metadata.GetViewQuery(node, binding.search_path);
+		}
+		auto display_name = binding.schema + "." + binding.sql_name;
+		{
+			ScopedViewSearchPath binding_path(*con.context, binding.search_path);
+			BindQueryOrThrow(con, binding.query, display_name);
+		}
+		BindQueryOrThrow(con, "SELECT * FROM " + SqlUtils::FullName(binding.catalog, binding.schema, binding.sql_name),
+		                 display_name);
+	}
+}
+
 static void RefreshViewsLocked(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
 	OPENIVM_DEBUG_PRINT("[UPSERT] RefreshViewsLocked START\n");
 	Connection con(*context.db.get());
@@ -1488,19 +1549,7 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 			// incompatible schema must not be discovered after earlier nodes have committed.
 			// Binding finds those errors, so the check stops there: optimizing and building a
 			// physical plan, as EXPLAIN does, can cost far more on large generated SQL (#358).
-			for (auto &node : order) {
-				auto location = metadata.GetStoredViewLocation(node, target.view_catalog_name, target.view_schema_name);
-				Value search_path;
-				auto query = metadata.GetViewQuery(node, search_path);
-				auto public_query = "SELECT * FROM " + SqlUtils::FullName(location.catalog_name, location.schema_name,
-				                                                          metadata.GetViewSQLName(node));
-				auto display_name = DisplayViewName(metadata, location.schema_name, node);
-				{
-					ScopedViewSearchPath binding_path(*con.context, search_path);
-					BindQueryOrThrow(con, query, display_name);
-				}
-				BindQueryOrThrow(con, public_query, display_name);
-			}
+			BindPipelineViews(con, metadata, pipeline_metadata_location, target, order);
 		}
 		auto candidates = ReadPipelineSkipCandidates(context, con, pipeline_metadata_location, target);
 		vector<MVProfiler> skipped_profiles;
