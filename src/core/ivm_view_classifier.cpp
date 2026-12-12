@@ -716,6 +716,15 @@ static bool IsRepresentationSafeUnionKey(LogicalOperator &op, const unordered_se
 }
 
 static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaViewModelInput &input) {
+	// An ungrouped result has one global aggregate state. A value obtained by
+	// aggregating source deltas cannot identify the old or the new output row.
+	if (model.type == RefreshType::GROUP_RECOMPUTE) {
+		auto *aggregate = FindViewOutputAggregate(input.facts->root);
+		if (aggregate && aggregate->groups.empty()) {
+			model.group_recompute_affected_mode = GroupRecomputeAffectedMode::CURRENT_DIFF;
+			return;
+		}
+	}
 	if (!model.group_recompute_source_key.empty()) {
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS;
 		return;

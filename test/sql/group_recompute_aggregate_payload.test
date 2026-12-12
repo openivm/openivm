@@ -1,5 +1,6 @@
 # name: test/sql/group_recompute_aggregate_payload.test
 # description: A scalar wrapper around a left-joined aggregate preserves affected-key discovery
+# group: [sql]
 
 require openivm
 

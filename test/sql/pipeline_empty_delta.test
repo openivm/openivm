@@ -1,5 +1,6 @@
 # name: test/sql/pipeline_empty_delta.test
 # description: A pipeline skips empty native projections without dropping retained deltas or bypassing forced refreshes
+# group: [sql]
 
 require openivm
 
