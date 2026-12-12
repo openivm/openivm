@@ -41,18 +41,11 @@ private:
 	shared_ptr<const ViewRecord> view_record;
 	// The record serving reads of `view_name`, or null when they go to SQL.
 	const ViewRecord *Record(const string &view_name) const;
-	// The record's openivm_delta_tables row of `table_name` (null when it has none). `answered` is false
-	// when the record cannot answer for `column`, which then has to be read with SQL.
-	const case_insensitive_map_t<Value> *RecordDelta(const string &view_name, const string &table_name,
-	                                                 const string &column, bool &answered) const;
-	// The record's values of `columns` for the view row (`table_name` empty) or a delta row; false when
-	// the record cannot answer all of them. A missing delta row reads as NULLs, like SQL without a row.
-	bool RecordValues(const string &view_name, const string &table_name, const vector<string> &columns,
-	                  vector<Value> &values) const;
+	// A missing delta row reads as SQL NULL. An absent optional requires a live read.
+	optional<Value> CachedValue(const string &view_name, const string &column, const string *delta = nullptr) const;
 	static RefreshType ParseViewType(const string &view_name, const Value &type_value);
-	Value ReadViewValue(const string &view_name, const string &column);
-	// Like ReadViewValue, but NULL when the column cannot be read (metadata from an older release).
-	Value ReadOptionalViewValue(const string &view_name, const string &column);
+	// Optional columns may be absent from older metadata. Return NULL if the read fails.
+	Value ReadViewValue(const string &view_name, const string &column, bool optional_column = false);
 	string ReadViewString(const string &view_name, const string &column);
 	bool ReadViewBool(const string &view_name, const string &column);
 	// One column of a view's openivm_delta_tables row for `table_name`; NULL when missing.

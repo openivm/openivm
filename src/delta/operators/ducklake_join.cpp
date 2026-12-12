@@ -8,10 +8,6 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/planner/binder.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/operator/logical_filter.hpp"
-#include "duckdb/planner/operator/logical_join.hpp"
-#include "duckdb/planner/operator/logical_projection.hpp"
 #include "storage/ducklake_scan.hpp"
 #include "upsert/refresh_internal.hpp"
 
@@ -27,73 +23,6 @@ static string DuckLakeQualifiedTable(const string &catalog, const string &schema
 		result += " AT (VERSION => " + to_string(snapshot_id) + ")";
 	}
 	return result;
-}
-
-static ColumnBinding PropagateMultiplicityThroughPath(unique_ptr<LogicalOperator> &term,
-                                                      const vector<size_t> &leaf_path, ColumnBinding mul_binding) {
-	auto ancestors = LeafPathAncestors(*term, leaf_path, "DuckLakeJoin");
-	for (size_t depth = leaf_path.size(); depth-- > 0;) {
-		auto *parent = ancestors[depth];
-		size_t child_side = leaf_path[depth];
-		auto &child = *parent->children[child_side];
-		idx_t mul_idx = FindBindingPosition(child, mul_binding, "DuckLakeJoin");
-		OPENIVM_DEBUG_PRINT("[DuckLakeJoin] Propagating multiplicity through %s child=%zu width=%zu mul=%zu\n",
-		                    parent->GetName().c_str(), child_side, child.GetColumnBindings().size(),
-		                    static_cast<size_t>(mul_idx));
-		auto shift_parent_projection = [&](idx_t insertion_idx) {
-			ShiftAncestorProjectionMap(ancestors, leaf_path, depth, insertion_idx, 1);
-		};
-
-		if (parent->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-			auto &projection = parent->Cast<LogicalProjection>();
-			projection.expressions.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, mul_binding));
-			mul_binding =
-			    ColumnBinding(TableIndex(projection.table_index), ProjectionIndex(projection.expressions.size() - 1));
-			continue;
-		}
-		if (parent->type == LogicalOperatorType::LOGICAL_FILTER) {
-			auto &filter = parent->Cast<LogicalFilter>();
-			if (filter.projection_map.empty()) {
-				shift_parent_projection(mul_idx);
-			} else {
-				auto exposed = filter.GetColumnBindings();
-				if (std::find(exposed.begin(), exposed.end(), mul_binding) == exposed.end()) {
-					filter.projection_map.push_back(ProjectionIndex(mul_idx));
-				}
-			}
-			filter.ResolveOperatorTypes();
-			continue;
-		}
-		if (parent->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
-			// A new left column shifts the right side in any ancestor's positional map.
-			shift_parent_projection(mul_idx + JoinChildOutputOffset(*parent, child_side));
-			parent->ResolveOperatorTypes();
-			continue;
-		}
-		if (auto *join = dynamic_cast<LogicalJoin *>(parent)) {
-			auto &projection_map = child_side == 0 ? join->left_projection_map : join->right_projection_map;
-			OPENIVM_DEBUG_PRINT("[DuckLakeJoin] Join projection map before multiplicity:");
-			for (auto projection : projection_map) {
-				OPENIVM_DEBUG_PRINT(" %zu", static_cast<size_t>(projection.GetIndex()));
-			}
-			OPENIVM_DEBUG_PRINT("\n");
-			if (projection_map.empty()) {
-				shift_parent_projection(mul_idx + JoinChildOutputOffset(*join, child_side));
-			} else {
-				// Numeric map positions can alias a different column after a deeper join grows.
-				auto exposed = join->GetColumnBindings();
-				if (std::find(exposed.begin(), exposed.end(), mul_binding) == exposed.end()) {
-					auto insertion_idx = projection_map.size() + JoinChildOutputOffset(*join, child_side);
-					projection_map.push_back(ProjectionIndex(mul_idx));
-					shift_parent_projection(insertion_idx);
-				}
-			}
-			join->ResolveOperatorTypes();
-			continue;
-		}
-		throw InternalException("DuckLakeJoin: unsupported ancestor %s in flattened path", parent->GetName());
-	}
-	return mul_binding;
 }
 
 // ============================================================================
@@ -273,17 +202,8 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 
 		// Replace leaf[i] with its delta: a bare GET directly, a GET wrapped in projections/filters by rewriting the
 		// entire subtree. Flattened leaves are always bare GETs under pass-through wrappers.
-		auto &delta_leaf_node = GetNodeAtPath(term, leaves[i].path);
-		D_ASSERT(!flattened_leaves || delta_leaf_node->type == LogicalOperatorType::LOGICAL_GET);
-		auto original_leaf_width = delta_leaf_node->GetColumnBindings().size();
-		auto delta = CompileRegularLeafDelta(input, context, binder, delta_leaf_node, term_root, source_cache);
-		delta_leaf_node = std::move(delta.op);
-		ColumnBinding mul_binding = delta.mul_binding;
-		if (flattened_leaves) {
-			mul_binding = PropagateMultiplicityThroughPath(term, leaves[i].path, mul_binding);
-		} else {
-			UpdateParentProjectionMap(term, leaves[i], mul_binding, original_leaf_width);
-		}
+		auto kind = flattened_leaves ? JoinLeafPath::FLATTENED : JoinLeafPath::REGULAR;
+		auto mul_binding = ReplaceLeafWithDelta(input, context, binder, term, term_root, leaves[i], source_cache, kind);
 
 		// Telescoping: pin leaves j > i to old snapshot (AT VERSION).
 		// Leaves j < i stay at current state (already the default).

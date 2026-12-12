@@ -103,15 +103,11 @@ static bool
 AsofWindowPartitionReadsRightSideDirectly(const vector<RefreshMetadata::WindowPartitionLineageOp> &lineage_ops,
                                           const CreateMVPlanFacts &facts) {
 	vector<string> rhs_sources;
-	for (auto &plan_node : facts.plan_nodes_post_order) {
-		if (plan_node.plan_node->type != LogicalOperatorType::LOGICAL_ASOF_JOIN || plan_node.child_ids.size() < 2) {
-			continue;
-		}
-		for (auto table_index : facts.plan_nodes_post_order[plan_node.child_ids[1]].subtree_table_indices) {
-			auto occurrence = facts.occurrence_by_index.find(table_index);
-			if (occurrence != facts.occurrence_by_index.end()) {
-				AddUniqueCI(rhs_sources, occurrence->second.table);
-			}
+	for (auto *node : facts.plan_nodes_post_order) {
+		if (node->type == LogicalOperatorType::LOGICAL_ASOF_JOIN && node->children.size() >= 2) {
+			facts.VisitSources(*node->children[1], [&](const ProjectionSourceOccurrence &source) {
+				AddUniqueCI(rhs_sources, source.table);
+			});
 		}
 	}
 	for (auto &op : lineage_ops) {
@@ -181,8 +177,8 @@ void BuildDeltaModelNodes(DeltaViewModel &model, const CreateMVPlanFacts &facts,
 	model.nodes.clear();
 	model.profile_counts = DeltaModelProfileCounts();
 	model.max_table_index = facts.max_table_index;
-	for (auto &plan_node : facts.plan_nodes_post_order) {
-		auto &op = *plan_node.plan_node;
+	for (auto *plan_node : facts.plan_nodes_post_order) {
+		auto &op = *plan_node;
 		DeltaModelNode node;
 		node.kind = NodeKindForOperator(op);
 		node.plan_node = &op;
@@ -195,7 +191,7 @@ void BuildDeltaModelNodes(DeltaViewModel &model, const CreateMVPlanFacts &facts,
 		}
 		model.nodes.push_back(node);
 	}
-	D_ASSERT(facts.plan_nodes_post_order.empty() || facts.plan_nodes_post_order.back().plan_node == facts.root);
+	D_ASSERT(facts.plan_nodes_post_order.empty() || facts.plan_nodes_post_order.back() == facts.root);
 }
 
 void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFacts &facts,

@@ -784,20 +784,4 @@ string RefreshCostHistoryQuery(ClientContext &context, const FunctionParameters 
 	       SqlUtils::EscapeValue(view_name) + "' ORDER BY refresh_timestamp DESC LIMIT 20";
 }
 
-vector<StrategyCostEstimate> EstimatePerQuery(ClientContext &context, const string &view_name,
-                                              LogicalOperator &query_plan) {
-	(void)view_name;
-	(void)query_plan;
-	Value flag;
-	if (!context.TryGetCurrentSetting(Identifier("openivm_enable_view_matching"), flag) || flag.IsNull() ||
-	    !BooleanValue::Get(flag)) {
-		return {};
-	}
-	// TODO: reuse EstimateRefreshCost() for the static incremental/recompute components,
-	// then read pending_row_estimate from `openivm_delta_tables` and
-	// per-strategy regression from `openivm_refresh_history` (filtered by
-	// `strategy`) to score each MatchStrategy.
-	return {};
-}
-
 } // namespace duckdb

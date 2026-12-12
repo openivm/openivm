@@ -171,8 +171,27 @@ constexpr const char *SEMI_ANTI_JOIN_TYPE_NAMES[] = {"semi", "anti"};
 enum class WindowLineageKind : uint8_t { DIRECT, LOOKUP, LINEAR, DELTA, ALL_PARTITIONS };
 constexpr const char *WINDOW_LINEAGE_KIND_NAMES[] = {"direct", "lookup", "linear", "delta", "all_partitions"};
 
+// Indexed by the persisted ordinals above. Keep the retired slot invalid.
+inline constexpr const char *REFRESH_TYPE_NAMES[] = {"AGGREGATE_GROUP",
+                                                     "SIMPLE_AGGREGATE",
+                                                     "SIMPLE_PROJECTION",
+                                                     "FULL_REFRESH",
+                                                     "AGGREGATE_HAVING",
+                                                     "WINDOW_PARTITION",
+                                                     "GROUP_RECOMPUTE",
+                                                     "TOP_K",
+                                                     "DISTINCT_INCREMENTAL",
+                                                     "SEMI_ANTI_RECOMPUTE",
+                                                     nullptr,
+                                                     "COUNT_DISTINCT_INCREMENTAL"};
+
 inline bool IsValidRefreshTypeOrdinal(int64_t raw) {
-	return (raw >= 0 && raw <= 9) || raw == 11;
+	return raw >= 0 && static_cast<idx_t>(raw) < std::size(REFRESH_TYPE_NAMES) && REFRESH_TYPE_NAMES[raw];
+}
+
+inline const char *RefreshTypeName(RefreshType type) {
+	auto index = static_cast<uint8_t>(type);
+	return IsValidRefreshTypeOrdinal(index) ? REFRESH_TYPE_NAMES[index] : "UNKNOWN";
 }
 
 enum class GroupRecomputeAffectedMode : uint8_t {
@@ -183,50 +202,12 @@ enum class GroupRecomputeAffectedMode : uint8_t {
 	UNION_DELTA_KEYS
 };
 
-inline const char *RefreshTypeName(RefreshType type) {
-	switch (type) {
-	case RefreshType::AGGREGATE_HAVING:
-		return "AGGREGATE_HAVING";
-	case RefreshType::AGGREGATE_GROUP:
-		return "AGGREGATE_GROUP";
-	case RefreshType::SIMPLE_AGGREGATE:
-		return "SIMPLE_AGGREGATE";
-	case RefreshType::SIMPLE_PROJECTION:
-		return "SIMPLE_PROJECTION";
-	case RefreshType::WINDOW_PARTITION:
-		return "WINDOW_PARTITION";
-	case RefreshType::GROUP_RECOMPUTE:
-		return "GROUP_RECOMPUTE";
-	case RefreshType::DISTINCT_INCREMENTAL:
-		return "DISTINCT_INCREMENTAL";
-	case RefreshType::SEMI_ANTI_RECOMPUTE:
-		return "SEMI_ANTI_RECOMPUTE";
-	case RefreshType::COUNT_DISTINCT_INCREMENTAL:
-		return "COUNT_DISTINCT_INCREMENTAL";
-	case RefreshType::TOP_K:
-		return "TOP_K";
-	case RefreshType::FULL_REFRESH:
-		return "FULL_REFRESH";
-	default:
-		return "UNKNOWN";
-	}
-}
+inline constexpr const char *GROUP_RECOMPUTE_MODE_NAMES[] = {"source_delta", "source_delta_relax_aggregate_filter",
+                                                             "current_diff", "direct_source_keys", "union_delta_keys"};
 
 inline const char *GroupRecomputeAffectedModeName(GroupRecomputeAffectedMode mode) {
-	switch (mode) {
-	case GroupRecomputeAffectedMode::SOURCE_DELTA:
-		return "source_delta";
-	case GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER:
-		return "source_delta_relax_aggregate_filter";
-	case GroupRecomputeAffectedMode::CURRENT_DIFF:
-		return "current_diff";
-	case GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS:
-		return "direct_source_keys";
-	case GroupRecomputeAffectedMode::UNION_DELTA_KEYS:
-		return "union_delta_keys";
-	default:
-		return "current_diff";
-	}
+	auto index = static_cast<uint8_t>(mode);
+	return index < std::size(GROUP_RECOMPUTE_MODE_NAMES) ? GROUP_RECOMPUTE_MODE_NAMES[index] : "current_diff";
 }
 
 } // namespace duckdb

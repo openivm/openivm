@@ -319,8 +319,7 @@ DeltaPlanFragment CompileDelimJoinDelta(DeltaOperatorInput input) {
 			AddLeafBindingReplacements(leaf_bindings, delta_bindings, output_replacements, delta_i.mul_binding);
 			mul_bindings.push_back(delta_i.mul_binding);
 			leaf_ref = std::move(delta_i.op);
-			AppendMultiplicityToAncestorProjectionMaps(term, leaves[i].path, delta_i.mul_binding, "DeltaDelimJoin",
-			                                           true);
+			PropagateMultiplicity(*term, leaves[i].path, delta_i.mul_binding, JoinLeafPath::DELIM);
 		}
 
 		vector<ReplacementBinding> delim_replacements;

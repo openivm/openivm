@@ -143,29 +143,19 @@ string TimeTravelPins::StripFrom(ClientContext &context, const string &sql) cons
 // Whether `sql` already carries `qualifier` at `pos` (ignoring how its whitespace is spelled), so an
 // AST-rendered scan is never given a second copy of its own pin.
 static bool CarriesQualifierAt(const string &sql, idx_t pos, const string &qualifier) {
-	idx_t sql_pos = pos;
-	idx_t qualifier_pos = 0;
-	while (qualifier_pos < qualifier.size()) {
-		if (std::isspace(static_cast<unsigned char>(qualifier[qualifier_pos]))) {
-			bool sql_has_space = sql_pos < sql.size() && std::isspace(static_cast<unsigned char>(sql[sql_pos]));
-			while (qualifier_pos < qualifier.size() &&
-			       std::isspace(static_cast<unsigned char>(qualifier[qualifier_pos]))) {
-				qualifier_pos++;
-			}
-			while (sql_pos < sql.size() && std::isspace(static_cast<unsigned char>(sql[sql_pos]))) {
-				sql_pos++;
-			}
-			if (!sql_has_space) {
+	for (idx_t i = 0; i < qualifier.size();) {
+		auto next = SkipWhitespace(qualifier, i);
+		if (next != i) {
+			auto after = SkipWhitespace(sql, pos);
+			if (after == pos) {
 				return false;
 			}
-			continue;
-		}
-		if (sql_pos >= sql.size() || std::tolower(static_cast<unsigned char>(sql[sql_pos])) !=
-		                                 std::tolower(static_cast<unsigned char>(qualifier[qualifier_pos]))) {
+			i = next;
+			pos = after;
+		} else if (pos >= sql.size() || std::tolower(static_cast<unsigned char>(sql[pos++])) !=
+		                                    std::tolower(static_cast<unsigned char>(qualifier[i++]))) {
 			return false;
 		}
-		sql_pos++;
-		qualifier_pos++;
 	}
 	return true;
 }

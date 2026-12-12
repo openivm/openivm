@@ -12,6 +12,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry.hpp"
 #include "duckdb/common/enums/catalog_type.hpp"
+#include "duckdb/common/encryption_state.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/connection.hpp"
@@ -46,60 +47,53 @@ static vector<string> ParseLineageSourceName(const string &table_name, const str
 	}
 }
 
+static bool MatchesSourceLocation(const vector<string> &parts, const string &catalog, const string &schema,
+                                  bool allow_catalog_shorthand) {
+	if (parts.size() == 3) {
+		return StringUtil::CIEquals(parts[0], catalog) && StringUtil::CIEquals(parts[1], schema);
+	}
+	return parts.size() != 2 || StringUtil::CIEquals(parts[0], schema) ||
+	       (allow_catalog_shorthand && schema == DEFAULT_SCHEMA && StringUtil::CIEquals(parts[0], catalog));
+}
+
 string ResolveDeltaMetadataKey(RefreshMetadata &metadata, const string &view_name, const string &table_name,
                                const vector<string> &delta_table_names) {
-	vector<string> candidates;
-	candidates.push_back(PublishedViewName(SqlUtils::LastIdentifierPart(table_name)));
-	candidates.push_back(SqlUtils::DeltaName(PublishedViewName(SqlUtils::LastIdentifierPart(table_name))));
-	candidates.push_back(table_name);
-	candidates.push_back(SqlUtils::LastIdentifierPart(table_name));
-	// DuckLake records a chained MV source under its physical backing table.
-	candidates.push_back(IncrementalTableNames::DataTableName(SqlUtils::LastIdentifierPart(table_name)));
-	candidates.push_back(SqlUtils::DeltaName(table_name));
-	candidates.push_back(SqlUtils::DeltaName(SqlUtils::LastIdentifierPart(table_name)));
-	// Direct name matches first: the public-name lookup below reads metadata for every other source.
+	auto name = SqlUtils::LastIdentifierPart(table_name);
+	auto published = PublishedViewName(name);
+	// DuckLake can also record a chained MV under its physical backing table.
+	case_insensitive_set_t candidates {published,
+	                                   SqlUtils::DeltaName(published),
+	                                   table_name,
+	                                   name,
+	                                   IncrementalTableNames::DataTableName(name),
+	                                   SqlUtils::DeltaName(table_name),
+	                                   SqlUtils::DeltaName(name)};
+	// Prefer a direct name match before reading the public names of chained sources.
 	for (bool by_public_name : {false, true}) {
 		for (auto &dt : delta_table_names) {
 			auto loc = metadata.GetSourceLocation(view_name, dt);
+			if (bool(candidates.count(loc.table_name)) == by_public_name) {
+				continue;
+			}
 			auto parts = ParseLineageSourceName(table_name, BaseTableNameFromDeltaKey(loc.table_name));
-			bool matches = std::any_of(candidates.begin(), candidates.end(), [&](const string &candidate) {
-				return StringUtil::CIEquals(loc.table_name, candidate);
-			});
-			if (matches == by_public_name) {
-				continue;
-			}
-			if (!matches) {
-				// Auxiliary definitions retain public SQL names; chained sources store
-				// the parent's internal key in their physical delta/visible-table name.
+			if (by_public_name) {
 				auto owner = PublishedSourceViewName(loc.table_name);
-				matches = StringUtil::CIEquals(metadata.GetViewSQLName(owner), parts.back());
-				if (matches) {
-					// The public name is qualified by the MV's schema, while its publication
-					// can live in a separate internal schema.
-					auto public_location = metadata.GetStoredViewLocation(owner, loc.catalog_name, loc.schema_name);
-					loc.catalog_name = public_location.catalog_name;
-					loc.schema_name = public_location.schema_name;
-				}
-			}
-			if (!matches) {
-				continue;
-			}
-			if (parts.size() > 1) {
-				if (parts.size() == 3 && (!StringUtil::CIEquals(loc.catalog_name, parts[0]) ||
-				                          !StringUtil::CIEquals(loc.schema_name, parts[1]))) {
+				if (!StringUtil::CIEquals(metadata.GetViewSQLName(owner), parts.back())) {
 					continue;
 				}
-				if (parts.size() == 2 && !StringUtil::CIEquals(loc.schema_name, parts[0]) &&
-				    !(StringUtil::CIEquals(loc.catalog_name, parts[0]) && loc.schema_name == DEFAULT_SCHEMA)) {
-					continue;
-				}
+				// Qualify the public name by the MV schema, even when storage lives elsewhere.
+				auto location = metadata.GetStoredViewLocation(owner, loc.catalog_name, loc.schema_name);
+				loc.catalog_name = location.catalog_name;
+				loc.schema_name = location.schema_name;
 			}
-			OPENIVM_DEBUG_PRINT("[UPSERT] Source '%s' resolves to delta metadata '%s'\n", table_name.c_str(),
-			                    dt.c_str());
-			return dt;
+			if (MatchesSourceLocation(parts, loc.catalog_name, loc.schema_name, true)) {
+				OPENIVM_DEBUG_PRINT("[UPSERT] Source '%s' resolves to delta metadata '%s'\n", table_name.c_str(),
+				                    dt.c_str());
+				return dt;
+			}
 		}
 	}
-	return SqlUtils::DeltaName(SqlUtils::LastIdentifierPart(table_name));
+	return SqlUtils::DeltaName(name);
 }
 
 static string FindSourceDeltaName(RefreshMetadata &metadata, const string &view_name,
@@ -558,11 +552,7 @@ string StripOpenIVMDataPrefix(const string &name) {
 
 static bool ProjectionSourceNameMatches(const DuckLakeSourceSpec &spec, const string &table_name) {
 	auto parts = ParseLineageSourceName(table_name, spec.loc.table_name);
-	if (parts.size() == 3 && (!StringUtil::CIEquals(parts[0], spec.loc.catalog_name) ||
-	                          !StringUtil::CIEquals(parts[1], spec.loc.schema_name))) {
-		return false;
-	}
-	if (parts.size() == 2 && !StringUtil::CIEquals(parts[0], spec.loc.schema_name)) {
+	if (!MatchesSourceLocation(parts, spec.loc.catalog_name, spec.loc.schema_name, false)) {
 		return false;
 	}
 	return StringUtil::CIEquals(StripOpenIVMDataPrefix(spec.metadata_key), StripOpenIVMDataPrefix(table_name)) ||
@@ -1531,9 +1521,9 @@ bool LeftJoinDeltaNullableQuiet(RefreshMetadata &metadata, const string &view_na
 	return true;
 }
 
-string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_name, const vector<string> &column_names,
-                                const vector<LogicalType> &column_types, const vector<string> &delta_table_names,
-                                const string &data_table, const string &view_query_sql, const string &delta_ts_filter,
+string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_name,
+                                const vector<string> &delta_table_names, const string &data_table,
+                                const string &view_query_sql, const string &delta_ts_filter,
                                 const string &catalog_prefix, bool has_full_outer, bool has_left_join,
                                 bool skip_proj_delete, bool insert_only, const vector<string> &active_delta_table_names,
                                 bool can_use_runtime_delta_shape, ProjectionDeleteRetryPlan *delete_retry_plan,
@@ -1544,18 +1534,17 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
 	}
 	if (has_left_join) {
 		bool nullable_side_quiet = LeftJoinDeltaNullableQuiet(metadata, view_name, active_delta_table_names);
-		if (insert_only && nullable_side_quiet) {
-			OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN insert-only append for %s (nullable side quiet)\n",
-			                    view_name.c_str());
-			return CompileProjectionsFilters(view_name, column_names, column_types, delta_ts_filter, catalog_prefix,
-			                                 /*insert_only=*/true, appended_rows, identity);
+		if (!insert_only || !nullable_side_quiet) {
+			return BuildLeftJoinProjectionRefresh(
+			    metadata, view_name, identity.columns, delta_table_names, data_table, view_query_sql, delta_ts_filter,
+			    catalog_prefix, can_use_runtime_delta_shape, nullable_side_quiet, delete_retry_plan, identity);
 		}
-		return BuildLeftJoinProjectionRefresh(
-		    metadata, view_name, column_names, delta_table_names, data_table, view_query_sql, delta_ts_filter,
-		    catalog_prefix, can_use_runtime_delta_shape, nullable_side_quiet, delete_retry_plan, identity);
+		OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN insert-only append for %s (nullable side quiet)\n", view_name.c_str());
+		skip_proj_delete = true;
 	}
-	return CompileProjectionsFilters(view_name, column_names, column_types, delta_ts_filter, catalog_prefix,
-	                                 skip_proj_delete, appended_rows, identity);
+	auto delta_view = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
+	return CompileProjectionDelta(data_table, delta_view, identity.columns, identity.types, delta_ts_filter,
+	                              skip_proj_delete, appended_rows, identity);
 }
 
 ResolvedViewCatalog ResolveViewCatalogFromContext(ClientContext &context, Connection &con, const string &view_name) {
@@ -1817,20 +1806,10 @@ openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const string &v
 	return pins;
 }
 
-static string HexEncodeToken(const string &input) {
-	static constexpr const char *hex = "0123456789ABCDEF";
-	string result;
-	result.reserve(input.size() * 2);
-	for (auto c : input) {
-		auto byte = static_cast<uint32_t>(static_cast<unsigned char>(c));
-		result.push_back(hex[(byte >> 4U) & 0x0FU]);
-		result.push_back(hex[byte & 0x0FU]);
-	}
-	return result;
-}
-
 string DuckLakeSnapshotPlaceholder(const string &catalog_name) {
-	return string(DUCKLAKE_SNAPSHOT_PLACEHOLDER) + HexEncodeToken(catalog_name) + "__";
+	string hex(catalog_name.size() * 2, '\0');
+	CryptoHash::ToHex(const_data_ptr_cast(catalog_name.data()), catalog_name.size(), hex.data());
+	return string(DUCKLAKE_SNAPSHOT_PLACEHOLDER) + StringUtil::Upper(hex) + "__";
 }
 
 } // namespace duckdb

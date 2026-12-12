@@ -507,12 +507,6 @@ static DerivedAggregateOutputInfo BindStoredScalarOutputs(Connection &con, const
 	return outputs;
 }
 
-struct TrackedSourceInput {
-	string table_sql;
-	string delta_sql;
-	string last_update;
-};
-
 // Tracked leaves resolve to physical table names. Read their types without binding a query.
 static RowIdentity ReadSemiAntiLeafIdentity(ClientContext &context, const string &table_sql) {
 	auto path = SqlUtils::ParseQualifiedIdentifier(table_sql);
@@ -530,51 +524,20 @@ static RowIdentity ReadSemiAntiLeafIdentity(ClientContext &context, const string
 	return BindRefreshRowIdentity(context, SqlDialect::DUCKDB, table_sql, "openivm_saj_leaf", {});
 }
 
-struct RefreshPlan {
-	// TODO: Fill this from a persisted create-time DeltaViewModel/DeltaStrategyPlan once the model is stored in
-	// metadata. This v0 plan is intentionally a typed facade over the existing metadata so generated SQL order stays
-	// unchanged while refresh dispatch moves out of raw RefreshType conditionals.
-	RefreshType refresh_type = RefreshType::FULL_REFRESH;
-	bool force_full_refresh = false;
-	bool metadata_requires_full_refresh = false;
-	bool adaptive_recompute = false;
-	bool skip_projection_key_delta = false;
-	DeltaFastPathFlags delta_flags;
-
-	bool RequiresFullRecompute() const {
-		return force_full_refresh || metadata_requires_full_refresh || refresh_type == RefreshType::FULL_REFRESH ||
-		       adaptive_recompute;
+// These strategies compute their own affected rows instead of using ComputeDelta.
+static const char *DeltaProductionSkipReason(RefreshType type) {
+	switch (type) {
+	case RefreshType::DISTINCT_INCREMENTAL:
+	case RefreshType::COUNT_DISTINCT_INCREMENTAL:
+	case RefreshType::SEMI_ANTI_RECOMPUTE:
+	case RefreshType::GROUP_RECOMPUTE:
+	case RefreshType::WINDOW_PARTITION:
+	case RefreshType::FULL_REFRESH:
+		return RefreshTypeName(type);
+	default:
+		return nullptr;
 	}
-
-	bool SkipsDeltaProduction() const {
-		return skip_projection_key_delta || refresh_type == RefreshType::WINDOW_PARTITION ||
-		       refresh_type == RefreshType::GROUP_RECOMPUTE || refresh_type == RefreshType::DISTINCT_INCREMENTAL ||
-		       refresh_type == RefreshType::COUNT_DISTINCT_INCREMENTAL ||
-		       refresh_type == RefreshType::SEMI_ANTI_RECOMPUTE || refresh_type == RefreshType::FULL_REFRESH;
-	}
-
-	const char *DeltaProductionSkipReason() const {
-		if (skip_projection_key_delta) {
-			return "SIMPLE_PROJECTION_KEY";
-		}
-		switch (refresh_type) {
-		case RefreshType::DISTINCT_INCREMENTAL:
-			return "DISTINCT_INCREMENTAL";
-		case RefreshType::COUNT_DISTINCT_INCREMENTAL:
-			return "COUNT_DISTINCT_INCREMENTAL";
-		case RefreshType::SEMI_ANTI_RECOMPUTE:
-			return "SEMI_ANTI_RECOMPUTE";
-		case RefreshType::GROUP_RECOMPUTE:
-			return "GROUP_RECOMPUTE";
-		case RefreshType::WINDOW_PARTITION:
-			return "WINDOW_PARTITION";
-		case RefreshType::FULL_REFRESH:
-			return "FULL_REFRESH";
-		default:
-			return "UNKNOWN";
-		}
-	}
-};
+}
 
 static void
 ApplyGroupRecomputeSourceOccurrences(vector<GroupRecomputeDeltaSpec> &delta_specs,
@@ -1154,14 +1117,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		return query;
 	};
 	auto build_count_distinct_aux = [&](const RefreshMetadata::CountDistinctAuxMeta &meta) {
-		return BuildCountDistinctAuxStateCreateSQL(aux_table_sql(meta.aux_table), aux_source_table(meta.source),
-		                                           meta.group_cols, meta.group_source_exprs, meta.distinct_col,
-		                                           meta.distinct_expr, meta.filter, /*replace=*/true);
+		return BuildCountDistinctAuxStateCreateSQL(aux_table_sql(meta.aux_table), meta, aux_source_table(meta.source),
+		                                           true);
 	};
 	auto build_filtered_group_count_aux = [&](const RefreshMetadata::FilteredGroupCountAuxMeta &meta) {
-		return BuildFilteredGroupCountAuxStateCreateSQL(aux_table_sql(meta.aux_table), aux_source_table(meta.source),
-		                                                meta.group_col, meta.sum_col, meta.source_group_expr,
-		                                                meta.source_sum_expr, meta.filter, /*replace=*/true);
+		return BuildFilteredGroupCountAuxStateCreateSQL(aux_table_sql(meta.aux_table), meta,
+		                                                aux_source_table(meta.source), true);
 	};
 	// Semi/anti aux state over the current sources. A full recompute rebuilds it too: its watermarks
 	// consume the deltas a later incremental refresh would otherwise apply to the stale state.
@@ -1176,14 +1137,11 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			});
 		}
 		auto right_source = SemiAntiInputRelation(meta.right_table, meta.derived_right, aux_source_table);
-		auto sql = BuildSemiAntiAuxStateCreateSQL(
-		    aux_table_sql(meta.aux_table), left_source, meta.left_alias, right_source, meta.right_alias, meta.predicate,
-		    meta.post_filter, meta.right_filter, meta.left_cols, meta.left_exprs,
-		    /*replace=*/true, meta.null_aware, meta.null_aware_right_expr, identity);
+		auto sql = BuildSemiAntiAuxStateCreateSQL(aux_table_sql(meta.aux_table), meta, left_source, right_source, true,
+		                                          identity);
 		auto stats = RefreshMetadata::SemiAntiRightStatsTable(meta);
 		if (!stats.empty()) {
-			sql += ";\n" + BuildSemiAntiRightStatsCreateSQL(aux_table_sql(stats), right_source, meta.right_alias,
-			                                                meta.right_filter, meta.null_aware_right_expr, true);
+			sql += ";\n" + BuildSemiAntiRightStatsCreateSQL(aux_table_sql(stats), meta, right_source, true);
 		}
 		return sql;
 	};
@@ -1225,9 +1183,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 		if (semi_anti_aux_stale) {
 			// The data table holds exactly the visible aux rows.
-			source_sql = BuildSemiAntiDataRowsSQL(aux_table_sql(semi_anti.aux_table), semi_anti.join_type,
-			                                      semi_anti.output_cols, semi_anti.null_aware,
-			                                      semi_anti.null_aware_left_col, semi_anti.distinct_output);
+			source_sql = BuildSemiAntiDataRowsSQL(aux_table_sql(semi_anti.aux_table), semi_anti);
 			return query;
 		}
 		// The stored query can carry hidden columns the semi/anti data table does not have.
@@ -1417,17 +1373,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		                 adaptive_recompute ? "strategy=full" : "strategy=incremental");
 	}
 
-	RefreshPlan refresh_plan;
-	refresh_plan.refresh_type = view_query_type;
-	refresh_plan.force_full_refresh = force_full_refresh;
-	refresh_plan.metadata_requires_full_refresh = metadata_requires_full_refresh;
-	refresh_plan.adaptive_recompute = adaptive_recompute;
-
 	string delta_view_name_bare = SqlUtils::DeltaName(view_name);
 	string delta_view_name = internal_catalog_prefix + SqlUtils::QuoteIdentifier(delta_view_name_bare);
 	bool has_downstream = metadata.HasDownstreamViews(view_name, false);
 	bool full_recompute_needs_cascade_delta = has_downstream || active_facts.force_view_delta_cascade;
-	bool use_full_recompute = refresh_plan.RequiresFullRecompute();
+	bool use_full_recompute = force_full_refresh || metadata_requires_full_refresh ||
+	                          view_query_type == RefreshType::FULL_REFRESH || adaptive_recompute;
 	RefreshMetadata::SemiAntiAuxMeta semi_anti_meta;
 	// The empty-refresh probe already found the aux state current for a direct refresh. A compiled
 	// program (transaction, pipeline) runs in the caller's transaction, where an earlier full refresh
@@ -1459,7 +1410,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		return finalize_refresh_sql(recompute_query);
 	}
 	RefreshType dispatch_refresh_type = use_full_recompute ? RefreshType::FULL_REFRESH : view_query_type;
-	refresh_plan.refresh_type = dispatch_refresh_type;
+	auto delta_skip_reason = DeltaProductionSkipReason(dispatch_refresh_type);
 	auto group_cols = dispatch_refresh_type == RefreshType::WINDOW_PARTITION
 	                      ? metadata.GetWindowPartitionColumns(view_name)
 	                      : metadata.GetGroupColumns(view_name);
@@ -1493,10 +1444,15 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto column_metadata_start = profile_now();
 	vector<string> column_names;
 	vector<LogicalType> column_types;
+	bool has_ts_col = false;
 	auto read_delta_columns = [&](TableCatalogEntry &entry) {
-		const auto &columns = entry.GetColumns();
-		column_names = columns.GetColumnNames();
-		for (auto &column : columns.Logical()) {
+		for (auto &column : entry.GetColumns().Logical()) {
+			const auto &name = column.Name().GetIdentifierName();
+			if (name == openivm::TIMESTAMP_COL) {
+				has_ts_col = true;
+				continue;
+			}
+			column_names.push_back(name);
 			column_types.push_back(column.GetType());
 		}
 	};
@@ -1528,15 +1484,6 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				}
 			}
 		});
-	}
-	auto it = std::find(column_names.begin(), column_names.end(), string(openivm::TIMESTAMP_COL));
-	bool has_ts_col = it != column_names.end();
-	if (has_ts_col) {
-		auto offset = it - column_names.begin();
-		column_names.erase(it);
-		if (offset < static_cast<decltype(offset)>(column_types.size())) {
-			column_types.erase(column_types.begin() + offset);
-		}
 	}
 	if (dispatch_refresh_type == RefreshType::GROUP_RECOMPUTE &&
 	    std::any_of(group_cols.begin(), group_cols.end(), [&](const string &key) {
@@ -1618,7 +1565,6 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	    (active_facts.running_window_incremental && active_facts.assume_insert_only &&
 	     !fast_paths.retracts_on_insert) ||
 	    (insert_only && SqlUtils::GetBoolSetting(context, "openivm_running_window_incremental", false));
-	refresh_plan.delta_flags = fast_paths;
 	auto agg_types = metadata.GetAggregateTypes(view_name);
 	auto derived_output_info = metadata.GetDerivedAggregateOutputs(view_name);
 	string scalar_outputs_metadata_sql;
@@ -1728,7 +1674,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	                                  bool indexed = false) {
 		// The join's primary delta cannot name every changed key through a derived input.
 		// Compile the affected variants and skip primary delta production.
-		refresh_plan.refresh_type = RefreshType::GROUP_RECOMPUTE;
+		delta_skip_reason = RefreshTypeName(RefreshType::GROUP_RECOMPUTE);
 		use_transient_mv_delta = false;
 		// Emit both affected row images for native raw consumers. A set difference would
 		// cancel SQL-equal values that a downstream expression can distinguish.
@@ -2066,19 +2012,18 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		                                                view_query_sql, view_catalog_name, view_schema_name,
 		                                                attached_db_catalog_name, attached_db_schema_name, upsert_query,
 		                                                publication_scope)) {
-			refresh_plan.skip_projection_key_delta = true;
+			delta_skip_reason = "SIMPLE_PROJECTION_KEY";
 		} else {
-			upsert_query = CompileProjectionRefresh(
-			    metadata, view_name, column_names, column_types, delta_table_names, data_table, view_query_sql,
-			    delta_ts_filter, internal_catalog_prefix, has_full_outer, has_left_join, skip_proj_delete, insert_only,
-			    fast_paths.active_delta_table_names, cross_system && !active_facts.compile_only, delete_retry_plan,
-			    &appended_projection_rows, row_identity);
+			auto compile_projection = [&](ProjectionDeleteRetryPlan *retry, string *appended_rows) {
+				return CompileProjectionRefresh(metadata, view_name, delta_table_names, data_table, view_query_sql,
+				                                delta_ts_filter, internal_catalog_prefix, has_full_outer, has_left_join,
+				                                skip_proj_delete, insert_only, fast_paths.active_delta_table_names,
+				                                cross_system && !active_facts.compile_only, retry, appended_rows,
+				                                row_identity);
+			};
+			upsert_query = compile_projection(delete_retry_plan, &appended_projection_rows);
 			if (delete_retry_plan && delete_retry_plan->IsActive()) {
-				fallback_upsert_query = CompileProjectionRefresh(
-				    metadata, view_name, column_names, column_types, delta_table_names, data_table, view_query_sql,
-				    delta_ts_filter, internal_catalog_prefix, has_full_outer, has_left_join, skip_proj_delete,
-				    insert_only, fast_paths.active_delta_table_names, cross_system && !active_facts.compile_only,
-				    nullptr, nullptr, row_identity);
+				fallback_upsert_query = compile_projection(nullptr, nullptr);
 			}
 		}
 		break;
@@ -2090,10 +2035,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			ensure_aux_state(aux_meta.aux_table, RefreshMetadata::ExpectedFilteredGroupCountAuxColumns(aux_meta),
 			                 {aux_meta.source}, [&]() { return build_filtered_group_count_aux(aux_meta); });
 			auto source_input = resolve_tracked_source(aux_meta.source);
-			upsert_query = CompileFilteredGroupCount(
-			    view_name, aux_meta.aux_table, source_input.delta_sql, source_input.last_update, aux_meta.group_col,
-			    aux_meta.sum_col, aux_meta.source_group_expr, aux_meta.source_sum_expr, aux_meta.filter,
-			    aux_meta.output_col, aux_meta.comparison_op, aux_meta.threshold_sql, internal_catalog_prefix);
+			upsert_query = CompileFilteredGroupCount(view_name, aux_meta, source_input, internal_catalog_prefix);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Compiling SIMPLE_AGGREGATE "
 			                    "filtered-group-count aux (%s, sum=%s %s %s)\n",
 			                    aux_meta.group_col.c_str(), aux_meta.sum_col.c_str(), aux_meta.comparison_op.c_str(),
@@ -2137,10 +2079,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		    std::find(column_names.begin(), column_names.end(), string(openivm::COUNT_STAR_COL)) != column_names.end()
 		        ? string(openivm::COUNT_STAR_COL)
 		        : string();
-		upsert_query = CompileCountDistinctIncremental(
-		    view_name, aux_meta.aux_table, source_input.delta_sql, source_input.last_update, aux_meta.group_cols,
-		    aux_meta.group_source_exprs, aux_meta.distinct_col, aux_meta.distinct_expr, aux_meta.output_col,
-		    count_star_col, aux_meta.filter, column_names, column_types, target_dialect, internal_catalog_prefix);
+		upsert_query = CompileCountDistinctIncremental(view_name, aux_meta, source_input, count_star_col, column_names,
+		                                               column_types, target_dialect, internal_catalog_prefix);
 		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: COUNT_DISTINCT_INCREMENTAL (%zu group cols, "
 		                    "distinct=%s, out=%s)\n",
 		                    aux_meta.group_cols.size(), aux_meta.distinct_expr.c_str(), aux_meta.output_col.c_str());
@@ -2377,15 +2317,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				                        ", 'epoch'::TIMESTAMP AS " + string(openivm::TIMESTAMP_COL) + " FROM " +
 				                        right_input.table_sql + " openivm_saj_none WHERE false)";
 			}
-			upsert_query = CompileSemiAntiRecompute(
-			    view_name, aux_meta.aux_table, aux_meta.join_type, left_input.table_sql, aux_meta.left_alias,
-			    right_input.table_sql, aux_meta.right_alias, aux_meta.predicate, aux_meta.post_filter,
-			    aux_meta.right_filter, aux_meta.left_cols, aux_meta.left_exprs, aux_meta.output_cols,
-			    left_input.last_update.empty() ? "" : left_input.delta_sql, right_input.delta_sql,
-			    left_input.last_update, right_input.last_update, internal_catalog_prefix, aux_meta.null_aware,
-			    aux_meta.null_aware_left_col, aux_meta.null_aware_right_expr, aux_meta.distinct_output,
-			    RefreshMetadata::SemiAntiRightStatsTable(aux_meta), target_is_ducklake, has_right_delta,
-			    active_facts.compile_only, aux_identity);
+			upsert_query =
+			    CompileSemiAntiRecompute(view_name, aux_meta, left_input, right_input, internal_catalog_prefix,
+			                             target_is_ducklake, has_right_delta, active_facts.compile_only, aux_identity);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: SEMI_ANTI_RECOMPUTE (%s, %zu left cols)\n",
 			                    SEMI_ANTI_JOIN_TYPE_NAMES[static_cast<idx_t>(aux_meta.join_type)],
 			                    aux_meta.left_cols.size());
@@ -2587,10 +2521,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		OPENIVM_DEBUG_PRINT("[UPSERT] Affected post-companion:\n%s\n", post_companion.c_str());
 	};
 
-	if (refresh_plan.SkipsDeltaProduction() || aggregate_outcome.handled_cascade_delta) {
+	if (delta_skip_reason || aggregate_outcome.handled_cascade_delta) {
 		OPENIVM_DEBUG_PRINT("[UPSERT] Skipping ComputeDelta for %s\n", aggregate_outcome.handled_cascade_delta
 		                                                                   ? "AGGREGATE_GROUP_RECOMPUTE_CASCADE"
-		                                                                   : refresh_plan.DeltaProductionSkipReason());
+		                                                                   : delta_skip_reason);
 		delta_query = "";
 		if (has_downstream && !recompute_handles_own_cascade_delta) {
 			if (split_safe_full_refresh_cascade) {
@@ -2864,7 +2798,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		                          dispatch_refresh_type == RefreshType::AGGREGATE_HAVING ||
 		                          (dispatch_refresh_type == RefreshType::SIMPLE_PROJECTION && !source_has_left_join &&
 		                           !source_has_full_outer);
-		if (!global_publication && has_scopable_delta && !refresh_plan.SkipsDeltaProduction() && !inline_mv_delta &&
+		if (!global_publication && has_scopable_delta && !delta_skip_reason && !inline_mv_delta &&
 		    !use_transient_mv_delta) {
 			scope_columns = group_cols;
 			if (scope_columns.empty()) {
@@ -2911,8 +2845,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			}
 		} else if (target_is_ducklake && duckdb_target && !global_publication &&
 		           dispatch_refresh_type == RefreshType::SIMPLE_PROJECTION && !source_has_left_join &&
-		           !source_has_full_outer && !refresh_plan.SkipsDeltaProduction() && !inline_mv_delta &&
-		           !use_transient_mv_delta && appended_projection_rows.empty()) {
+		           !source_has_full_outer && !delta_skip_reason && !inline_mv_delta && !use_transient_mv_delta &&
+		           appended_projection_rows.empty()) {
 			signed_publication_rows = publication_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 			signed_publication_filter = delta_ts_filter;
 		}

@@ -936,9 +936,7 @@ bool TotalizeTopKOrders(ClientContext &context, Binder &binder, LogicalOperator 
 }
 
 bool IsDerivedAggregate(const BoundAggregateExpression &aggregate) {
-	const auto &name = aggregate.Function().GetName().GetIdentifierName();
-	return name == "avg" || name == "stddev" || name == "stddev_samp" || name == "stddev_pop" || name == "variance" ||
-	       name == "var_samp" || name == "var_pop";
+	return IsDerivedAggregate(aggregate.Function().GetName().GetIdentifierName());
 }
 
 static bool PrepareCtesForInlining(LogicalOperator *op, PlanRewriteNeeds &needs) {
@@ -1393,29 +1391,15 @@ void AddJoinKeyColumn(const unique_ptr<Expression> &expr,
 	join_key_cols[bcr.Binding().table_index].insert(bcr.Binding().column_index);
 }
 
-static string BindingKey(const BoundColumnRefExpression &bcr) {
-	return to_string(bcr.Binding().table_index.index) + ":" + to_string(bcr.Binding().column_index);
-}
-
-static string FindBindingParent(unordered_map<string, string> &parents, const string &key) {
-	auto it = parents.find(key);
-	if (it == parents.end()) {
-		parents[key] = key;
-		return key;
+// Compress paths as we go, including on long chains of join keys.
+static ColumnBinding FindBindingParent(column_binding_map_t<ColumnBinding> &parents, ColumnBinding key) {
+	parents.emplace(key, key);
+	while (parents.at(key) != key) {
+		auto &parent = parents.at(key);
+		parent = parents.at(parent);
+		key = parent;
 	}
-	if (it->second == key) {
-		return key;
-	}
-	it->second = FindBindingParent(parents, it->second);
-	return it->second;
-}
-
-static void UnionBindings(unordered_map<string, string> &parents, const string &left, const string &right) {
-	string left_parent = FindBindingParent(parents, left);
-	string right_parent = FindBindingParent(parents, right);
-	if (left_parent != right_parent) {
-		parents[right_parent] = left_parent;
-	}
+	return key;
 }
 
 bool OuterJoinAggregateNeedsRecompute(const CreateMVPlanFacts &facts, TableIndex group_index) {
@@ -1451,15 +1435,6 @@ bool OuterJoinAggregateNeedsRecompute(const CreateMVPlanFacts &facts, TableIndex
 	return false;
 }
 
-static const CreateMVPlanNodeFacts *GetPlanNodeFacts(const CreateMVPlanFacts &facts, const LogicalOperator *node) {
-	auto entry = facts.plan_node_ids.find(node);
-	if (entry == facts.plan_node_ids.end()) {
-		return nullptr;
-	}
-	D_ASSERT(entry->second < facts.plan_nodes_post_order.size());
-	return &facts.plan_nodes_post_order[entry->second];
-}
-
 bool OuterJoinPreservedSideHasTableFunction(const CreateMVPlanFacts &facts) {
 	for (auto *join : facts.comparison_joins) {
 		if (join->join_type != JoinType::LEFT && join->join_type != JoinType::RIGHT) {
@@ -1469,16 +1444,14 @@ bool OuterJoinPreservedSideHasTableFunction(const CreateMVPlanFacts &facts) {
 		if (join->children.size() <= preserved_child) {
 			continue;
 		}
-		auto *subtree = GetPlanNodeFacts(facts, join->children[preserved_child].get());
-		if (subtree && subtree->contains_table_function) {
+		if (facts.positions.at(join->children[preserved_child].get()).contains_table_function) {
 			return true;
 		}
 	}
 	return false;
 }
 
-static void AddGetFacts(LogicalGet &get, const string &current_catalog, CreateMVPlanFacts &facts,
-                        unordered_map<string, idx_t> &next_occurrence) {
+static void AddGetFacts(LogicalGet &get, const string &current_catalog, CreateMVPlanFacts &facts) {
 	facts.gets_by_index[get.table_index] = &get;
 	auto table_ref = get.GetTable();
 	if (table_ref.get()) {
@@ -1494,10 +1467,7 @@ static void AddGetFacts(LogicalGet &get, const string &current_catalog, CreateMV
 				facts.source_name_counts[table_name]++;
 			}
 		}
-		ProjectionSourceOccurrence source {table_name, next_occurrence[StringUtil::Lower(table_name)]++,
-		                                   get.table_index};
-		facts.occurrence_by_index[get.table_index] = source;
-		facts.source_occurrences.push_back(std::move(source));
+		facts.source_occurrences.push_back({table_name, 0, get.table_index});
 	}
 	if (get.function.GetName().GetIdentifierName() != "ducklake_scan" || !get.function.function_info) {
 		return;
@@ -1515,20 +1485,10 @@ static void AddGetFacts(LogicalGet &get, const string &current_catalog, CreateMV
 	    info.table_name.GetIdentifierName(), cat, schema, static_cast<int64_t>(info.table_id.index)};
 }
 
-static string NullableGetTableName(LogicalGet &get);
-static string NormalizeNullableTableName(const string &table_name);
-
-template <class T>
-static void AppendUniqueValues(vector<T> &target, const vector<T> &source) {
-	for (auto &value : source) {
-		AddUnique(target, value);
-	}
-}
-
 static void CollectCreateMVPlanFacts(LogicalOperator *op, const string &current_catalog, CreateMVPlanFacts &facts,
-                                     unordered_map<string, idx_t> &next_occurrence, bool seen_agg_above,
-                                     const LogicalOperator *redundant_distinct, PlanAnalysis &analysis,
-                                     TableIndex internal_delim_cte = TableIndex()) {
+                                     bool seen_agg_above, const LogicalOperator *redundant_distinct,
+                                     PlanAnalysis &analysis, TableIndex internal_delim_cte = TableIndex(),
+                                     LogicalOperator *parent = nullptr) {
 	if (!op) {
 		return;
 	}
@@ -1610,25 +1570,26 @@ static void CollectCreateMVPlanFacts(LogicalOperator *op, const string &current_
 				}
 				auto &left_ref = left->Cast<BoundColumnRefExpression>();
 				auto &right_ref = right->Cast<BoundColumnRefExpression>();
-				UnionBindings(facts.join_parents, BindingKey(left_ref), BindingKey(right_ref));
+				auto left_parent = FindBindingParent(facts.join_parents, left_ref.Binding());
+				auto right_parent = FindBindingParent(facts.join_parents, right_ref.Binding());
+				facts.join_parents.at(right_parent) = left_parent;
 				facts.join_refs.push_back(&left_ref);
 				facts.join_refs.push_back(&right_ref);
 			}
 		}
 		if (op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN && join.join_type == JoinType::SINGLE) {
-			for (auto &expr : join.duplicate_eliminated_columns) {
+			auto add_key = [&](Expression *expr) {
 				if (expr && expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
-					facts.single_delim_key_bindings.insert(BindingKey(expr->Cast<BoundColumnRefExpression>()));
+					facts.single_delim_key_bindings.insert(expr->Cast<BoundColumnRefExpression>().Binding());
 				}
+			};
+			for (auto &expr : join.duplicate_eliminated_columns) {
+				add_key(expr.get());
 			}
 			for (auto &cond : join.conditions) {
-				if (!cond.IsComparison()) {
-					continue;
-				}
-				for (auto *side : {cond.LeftReference().get(), cond.RightReference().get()}) {
-					if (side && side->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
-						facts.single_delim_key_bindings.insert(BindingKey(side->Cast<BoundColumnRefExpression>()));
-					}
+				if (cond.IsComparison()) {
+					add_key(cond.LeftReference().get());
+					add_key(cond.RightReference().get());
 				}
 			}
 		}
@@ -1636,7 +1597,7 @@ static void CollectCreateMVPlanFacts(LogicalOperator *op, const string &current_
 		auto &get = op->Cast<LogicalGet>();
 		facts.has_cardinality_changing_filter =
 		    facts.has_cardinality_changing_filter || !!get.table_filters.HasFilters();
-		AddGetFacts(get, current_catalog, facts, next_occurrence);
+		AddGetFacts(get, current_catalog, facts);
 	} else if (op->type == LogicalOperatorType::LOGICAL_CTE_REF) {
 		auto &cte_ref = op->Cast<LogicalCTERef>();
 		facts.cte_refs_by_table_index[cte_ref.table_index] = &cte_ref;
@@ -1646,13 +1607,12 @@ static void CollectCreateMVPlanFacts(LogicalOperator *op, const string &current_
 	} else if (op->type == LogicalOperatorType::LOGICAL_WINDOW) {
 		facts.windows.push_back(&op->Cast<LogicalWindow>());
 	}
-	vector<idx_t> child_ids;
-	child_ids.reserve(op->children.size());
+	auto first = facts.plan_nodes_post_order.size();
+	bool contains_table_function = false;
 	auto collect_child = [&](LogicalOperator *child, PlanAnalysis &child_analysis, TableIndex child_delim_cte) {
-		CollectCreateMVPlanFacts(child, current_catalog, facts, next_occurrence, seen_agg_above, redundant_distinct,
-		                         child_analysis, child_delim_cte);
-		D_ASSERT(!facts.plan_nodes_post_order.empty());
-		child_ids.push_back(facts.plan_nodes_post_order.size() - 1);
+		CollectCreateMVPlanFacts(child, current_catalog, facts, seen_agg_above, redundant_distinct, child_analysis,
+		                         child_delim_cte, op);
+		contains_table_function |= facts.positions.at(child).contains_table_function;
 	};
 	if (op->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
 		auto &cte = op->Cast<LogicalMaterializedCTE>();
@@ -1682,46 +1642,12 @@ static void CollectCreateMVPlanFacts(LogicalOperator *op, const string &current_
 			collect_child(child.get(), analysis, internal_delim_cte);
 		}
 	}
-	CreateMVPlanNodeFacts node_facts;
-	node_facts.plan_node = op;
-	node_facts.child_ids = std::move(child_ids);
-	const idx_t node_id = facts.plan_nodes_post_order.size();
-	if (op->type == LogicalOperatorType::LOGICAL_PROJECTION || op->type == LogicalOperatorType::LOGICAL_UNION) {
-		node_facts.group_column_search_ids.push_back(node_id);
-	} else if (op->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && node_facts.child_ids.size() >= 2) {
-		AppendUniqueValues(node_facts.group_column_search_ids,
-		                   facts.plan_nodes_post_order[node_facts.child_ids[1]].group_column_search_ids);
-		AppendUniqueValues(node_facts.group_column_search_ids,
-		                   facts.plan_nodes_post_order[node_facts.child_ids[0]].group_column_search_ids);
-	} else {
-		for (auto child_id : node_facts.child_ids) {
-			AppendUniqueValues(node_facts.group_column_search_ids,
-			                   facts.plan_nodes_post_order[child_id].group_column_search_ids);
-		}
-	}
-	for (auto child_id : node_facts.child_ids) {
-		auto &child_facts = facts.plan_nodes_post_order[child_id];
-		AppendUniqueValues(node_facts.subtree_table_indices, child_facts.subtree_table_indices);
-		AppendUniqueValues(node_facts.subtree_base_tables, child_facts.subtree_base_tables);
-		node_facts.subtree_base_tables_complete =
-		    node_facts.subtree_base_tables_complete && child_facts.subtree_base_tables_complete;
-		node_facts.contains_table_function = node_facts.contains_table_function || child_facts.contains_table_function;
-	}
 	if (op->type == LogicalOperatorType::LOGICAL_GET) {
-		auto &get = op->Cast<LogicalGet>();
-		node_facts.subtree_table_indices.push_back(get.table_index);
-		string table_name = NullableGetTableName(get);
-		if (table_name.empty()) {
-			node_facts.subtree_base_tables_complete = false;
-		} else {
-			node_facts.subtree_base_tables.push_back(NormalizeNullableTableName(table_name));
-		}
-		node_facts.contains_table_function = !get.GetTable().get();
-	} else if (op->type == LogicalOperatorType::LOGICAL_CTE_REF) {
-		node_facts.subtree_base_tables_complete = false;
+		contains_table_function = !op->Cast<LogicalGet>().GetTable();
 	}
-	facts.plan_node_ids[op] = node_id;
-	facts.plan_nodes_post_order.push_back(std::move(node_facts));
+	facts.positions.emplace(op,
+	                        PlanPosition {first, facts.plan_nodes_post_order.size(), parent, contains_table_function});
+	facts.plan_nodes_post_order.push_back(op);
 }
 
 // The aggregate function a column reference reads from one of `aggregates`, if any.
@@ -1757,6 +1683,13 @@ static bool ExpressionReferencesAggregate(Expression &expr, const CreateMVPlanFa
                                           const unordered_map<TableIndex, LogicalAggregate *> &aggregates,
                                           MATCH matches, idx_t depth = 0);
 
+static Expression *ProjectionExpression(const CreateMVPlanFacts &facts, ColumnBinding binding) {
+	auto it = facts.projections_by_index.find(binding.table_index);
+	return it != facts.projections_by_index.end() && binding.column_index < it->second->expressions.size()
+	           ? it->second->expressions[binding.column_index].get()
+	           : nullptr;
+}
+
 template <class MATCH>
 static bool BindingReferencesAggregate(ColumnBinding binding, const CreateMVPlanFacts &facts,
                                        const unordered_map<TableIndex, LogicalAggregate *> &aggregates, MATCH matches,
@@ -1767,11 +1700,8 @@ static bool BindingReferencesAggregate(ColumnBinding binding, const CreateMVPlan
 	if (auto aggregate = ReferencedAggregate(binding, aggregates)) {
 		return matches(*aggregate);
 	}
-	auto projection = facts.projections_by_index.find(binding.table_index);
-	if (projection != facts.projections_by_index.end() &&
-	    binding.column_index < projection->second->expressions.size()) {
-		return ExpressionReferencesAggregate(*projection->second->expressions[binding.column_index], facts, aggregates,
-		                                     matches, depth + 1);
+	if (auto *expr = ProjectionExpression(facts, binding)) {
+		return ExpressionReferencesAggregate(*expr, facts, aggregates, matches, depth + 1);
 	}
 	auto setop = facts.setops_by_index.find(binding.table_index);
 	if (setop != facts.setops_by_index.end()) {
@@ -1848,6 +1778,23 @@ static void FinalizeCreateMVPlanFacts(CreateMVPlanFacts &facts) {
 	}
 }
 
+static bool ResolveCTEOutput(const CreateMVPlanFacts &facts, ColumnBinding &binding) {
+	auto ref = facts.cte_refs_by_table_index.find(binding.table_index);
+	if (ref == facts.cte_refs_by_table_index.end()) {
+		return false;
+	}
+	auto definition = facts.cte_defs_by_index.find(ref->second->cte_index);
+	if (definition == facts.cte_defs_by_index.end()) {
+		return false;
+	}
+	auto outputs = definition->second->GetColumnBindings();
+	if (binding.column_index >= outputs.size()) {
+		return false;
+	}
+	binding = outputs[binding.column_index];
+	return true;
+}
+
 bool ResolvesToOutputBinding(TableIndex table_index, ProjectionIndex column_index, TableIndex group_index,
                              size_t group_count, const CreateMVPlanFacts &facts, bool through_casts, int depth) {
 	if (depth > 16) {
@@ -1856,58 +1803,32 @@ bool ResolvesToOutputBinding(TableIndex table_index, ProjectionIndex column_inde
 	if (table_index == group_index) {
 		return column_index < static_cast<idx_t>(group_count);
 	}
-	auto projection_it = facts.projections_by_index.find(table_index);
-	if (projection_it != facts.projections_by_index.end()) {
-		auto &proj = *projection_it->second;
-		if (column_index >= proj.expressions.size()) {
+	auto resolves = [&](ColumnBinding binding) {
+		return ResolvesToOutputBinding(binding.table_index, binding.column_index, group_index, group_count, facts,
+		                               through_casts, depth + 1);
+	};
+	ColumnBinding binding(table_index, column_index);
+	if (auto *expr = ProjectionExpression(facts, binding)) {
+		if (!through_casts && expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
 			return false;
 		}
-		auto *expr = proj.expressions[column_index].get();
-		while (through_casts && BoundCastExpression::IsCast(*expr)) {
-			expr = BoundCastExpression::ChildMutable(expr->Cast<BoundFunctionExpression>()).get();
-		}
-		if (expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
-			return false;
-		}
-		auto &bcr = expr->Cast<BoundColumnRefExpression>();
-		return ResolvesToOutputBinding(bcr.Binding().table_index, bcr.Binding().column_index, group_index, group_count,
-		                               facts, through_casts, depth + 1);
+		auto *ref = GetColumnRefThroughCasts(expr);
+		return ref && resolves(ref->Binding());
 	}
-	auto setop_it = facts.setops_by_index.find(table_index);
-	if (setop_it != facts.setops_by_index.end()) {
-		auto &setop = *setop_it->second;
-		if (column_index >= setop.column_count) {
+	auto setop = facts.setops_by_index.find(table_index);
+	if (setop != facts.setops_by_index.end()) {
+		if (column_index >= setop->second->column_count) {
 			return false;
 		}
-		for (auto &child : setop.children) {
-			auto bindings = child->GetColumnBindings();
-			if (column_index >= bindings.size()) {
-				continue;
-			}
-			auto &binding = bindings[column_index];
-			if (ResolvesToOutputBinding(binding.table_index, binding.column_index, group_index, group_count, facts,
-			                            through_casts, depth + 1)) {
+		for (auto &child : setop->second->children) {
+			auto outputs = child->GetColumnBindings();
+			if (column_index < outputs.size() && resolves(outputs[column_index])) {
 				return true;
 			}
 		}
 		return false;
 	}
-	auto cte_ref_it = facts.cte_refs_by_table_index.find(table_index);
-	if (cte_ref_it != facts.cte_refs_by_table_index.end()) {
-		auto &cte_ref = *cte_ref_it->second;
-		auto cte_def_it = facts.cte_defs_by_index.find(cte_ref.cte_index);
-		if (cte_def_it == facts.cte_defs_by_index.end()) {
-			return false;
-		}
-		auto bindings = cte_def_it->second->GetColumnBindings();
-		if (column_index >= bindings.size()) {
-			return false;
-		}
-		auto &binding = bindings[column_index];
-		return ResolvesToOutputBinding(binding.table_index, binding.column_index, group_index, group_count, facts,
-		                               through_casts, depth + 1);
-	}
-	return false;
+	return ResolveCTEOutput(facts, binding) && resolves(binding);
 }
 
 LogicalAggregate *FindViewOutputAggregate(LogicalOperator *root) {
@@ -1917,10 +1838,9 @@ LogicalAggregate *FindViewOutputAggregate(LogicalOperator *root) {
 static string ProjectionOutputName(const LogicalProjection &projection, idx_t expr_index,
                                    const CreateMVPlanFacts &facts, const vector<string> &output_names,
                                    const BoundColumnRefExpression &bcr) {
-	auto spine = ViewOutputSpine(facts.root, /*include_distinct=*/true);
 	// Stored names belong to the view's output projection, after sanitization and
 	// deduplication. A CTE body visited first can have a different output order.
-	if (!spine.projections.empty() && spine.projections.front() == &projection && expr_index < output_names.size() &&
+	if (facts.output_projection == &projection && expr_index < output_names.size() &&
 	    !output_names[expr_index].empty() && !IncrementalTableNames::IsInternalColumn(output_names[expr_index])) {
 		return output_names[expr_index];
 	}
@@ -1960,81 +1880,64 @@ static bool IsGroupColumnName(const string &name) {
 	return !IncrementalTableNames::IsInternalColumn(name) || StringUtil::StartsWith(name, "openivm_group_key_");
 }
 
-static bool AddGroupColumnsFromProjection(LogicalProjection &proj, const CreateMVPlanFacts &facts,
-                                          TableIndex group_index, size_t group_count,
-                                          const vector<string> &output_names, vector<string> &group_names) {
-	bool matched = false;
-	for (idx_t expr_i = 0; expr_i < proj.expressions.size(); expr_i++) {
-		auto &expr = proj.expressions[expr_i];
-		if (expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
-			continue;
+static vector<string> FindGroupColumns(const CreateMVPlanFacts &facts, TableIndex group_index, size_t group_count,
+                                       const vector<string> &output_names, bool use_output_bindings) {
+	vector<string> group_names;
+	auto is_group = [&](ColumnBinding binding) {
+		return ResolvesToOutputBinding(binding.table_index, binding.column_index, group_index, group_count, facts,
+		                               false);
+	};
+	auto add_bindings = [&](LogicalOperator &op) {
+		auto bindings = op.GetColumnBindings();
+		for (idx_t i = 0; i < bindings.size() && i < output_names.size(); i++) {
+			if (!output_names[i].empty() && IsGroupColumnName(output_names[i]) && is_group(bindings[i])) {
+				group_names.push_back(output_names[i]);
+			}
 		}
-		auto &bcr = expr->Cast<BoundColumnRefExpression>();
-		if (!ResolvesToOutputBinding(bcr.Binding().table_index, bcr.Binding().column_index, group_index, group_count,
-		                             facts, false)) {
-			continue;
-		}
-		string col_name = ProjectionOutputName(proj, expr_i, facts, output_names, bcr);
-		if (IsGroupColumnName(col_name)) {
-			group_names.push_back(col_name);
-			matched = true;
+	};
+	auto &root = *facts.root;
+	if (use_output_bindings) {
+		// A CTAS exposes its row count. The SELECT child carries the stored output bindings.
+		add_bindings(root.type == LogicalOperatorType::LOGICAL_CREATE_TABLE ? *root.children[0] : root);
+	}
+	// Search the first projection or UNION on each branch, preferring a CTE's consumer over its producer.
+	vector<LogicalOperator *> pending {&root};
+	while (!pending.empty() && group_names.empty()) {
+		auto *op = pending.back();
+		pending.pop_back();
+		if (op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			auto &projection = op->Cast<LogicalProjection>();
+			for (idx_t i = 0; i < projection.expressions.size(); i++) {
+				auto &expr = projection.expressions[i];
+				if (expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+					continue;
+				}
+				auto &ref = expr->Cast<BoundColumnRefExpression>();
+				if (!is_group(ref.Binding())) {
+					continue;
+				}
+				auto name = ProjectionOutputName(projection, i, facts, output_names, ref);
+				if (IsGroupColumnName(name)) {
+					group_names.push_back(std::move(name));
+				}
+			}
+		} else if (op->type == LogicalOperatorType::LOGICAL_UNION) {
+			add_bindings(*op);
+		} else if (op->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && op->children.size() >= 2) {
+			pending.push_back(op->children[0].get());
+			pending.push_back(op->children[1].get());
+		} else {
+			for (auto i = op->children.size(); i > 0; i--) {
+				pending.push_back(op->children[i - 1].get());
+			}
 		}
 	}
-	return matched;
-}
-
-static bool AddGroupColumnsFromBindings(LogicalOperator &op, const CreateMVPlanFacts &facts, TableIndex group_index,
-                                        size_t group_count, const vector<string> &output_names,
-                                        vector<string> &group_names) {
-	bool matched = false;
-	auto bindings = op.GetColumnBindings();
-	for (idx_t col_idx = 0; col_idx < bindings.size() && col_idx < output_names.size(); col_idx++) {
-		auto &binding = bindings[col_idx];
-		if (!ResolvesToOutputBinding(binding.table_index, binding.column_index, group_index, group_count, facts,
-		                             false)) {
-			continue;
-		}
-		if (!output_names[col_idx].empty() && IsGroupColumnName(output_names[col_idx])) {
-			group_names.push_back(output_names[col_idx]);
-			matched = true;
-		}
-	}
-	return matched;
-}
-
-static bool FindGroupColumns(const CreateMVPlanFacts &facts, TableIndex group_index, size_t group_count,
-                             const vector<string> &output_names, vector<string> &group_names) {
-	auto *root_facts = GetPlanNodeFacts(facts, facts.root);
-	if (!root_facts) {
-		return false;
-	}
-	for (auto node_id : root_facts->group_column_search_ids) {
-		D_ASSERT(node_id < facts.plan_nodes_post_order.size());
-		auto *candidate = facts.plan_nodes_post_order[node_id].plan_node;
-		// Candidates are projections or UNIONs.
-		bool matched =
-		    candidate->type == LogicalOperatorType::LOGICAL_PROJECTION
-		        ? AddGroupColumnsFromProjection(candidate->Cast<LogicalProjection>(), facts, group_index, group_count,
-		                                        output_names, group_names)
-		        : AddGroupColumnsFromBindings(*candidate, facts, group_index, group_count, output_names, group_names);
-		if (matched) {
-			return true;
-		}
-	}
-	return false;
+	return group_names;
 }
 
 vector<string> DeriveGroupColumnNames(const CreateMVPlanFacts &facts, TableIndex group_index, size_t group_count,
                                       const vector<string> &output_names) {
-	// The CTAS operator exposes its inserted row count. Its SELECT child
-	// carries the bindings that correspond to the backing table's output names.
-	auto &root = *facts.root;
-	auto &output = root.type == LogicalOperatorType::LOGICAL_CREATE_TABLE ? *root.children[0] : root;
-	vector<string> group_names;
-	if (!AddGroupColumnsFromBindings(output, facts, group_index, group_count, output_names, group_names)) {
-		FindGroupColumns(facts, group_index, group_count, output_names, group_names);
-	}
-	return group_names;
+	return FindGroupColumns(facts, group_index, group_count, output_names, true);
 }
 
 string BuildDistinctSelectedViewSQL(AstNode &node, const vector<string> &input_columns,
@@ -2099,18 +2002,16 @@ void PopulateDistinctAggregateInputs(ClientContext &context, Binder &binder, con
 	}
 	bool candidate_input =
 	    !distinct_source || distinct_source->type != LogicalOperatorType::LOGICAL_GET ||
-	    std::any_of(facts.plan_nodes_post_order.begin(), facts.plan_nodes_post_order.end(), [](const auto &node) {
-		    return node.plan_node->type == LogicalOperatorType::LOGICAL_TOP_N ||
-		           node.plan_node->type == LogicalOperatorType::LOGICAL_LIMIT;
+	    std::any_of(facts.plan_nodes_post_order.begin(), facts.plan_nodes_post_order.end(), [](LogicalOperator *node) {
+		    return node->type == LogicalOperatorType::LOGICAL_TOP_N || node->type == LogicalOperatorType::LOGICAL_LIMIT;
 	    });
 	auto default_collation = Settings::Get<DefaultCollationSetting>(context);
 	if (candidate_input) {
 		// Keep the candidate bag, not just today's selected rows: deletes must refill the boundary.
 		LogicalGet *source = nullptr;
 		for (auto &node : facts.plan_nodes_post_order) {
-			if (node.plan_node->type == LogicalOperatorType::LOGICAL_GET &&
-			    node.plan_node->Cast<LogicalGet>().GetTable()) {
-				source = &node.plan_node->Cast<LogicalGet>();
+			if (node->type == LogicalOperatorType::LOGICAL_GET && node->Cast<LogicalGet>().GetTable()) {
+				source = &node->Cast<LogicalGet>();
 				break;
 			}
 		}
@@ -2329,7 +2230,7 @@ vector<string> DeriveScalarDelimKeyColumnNames(const CreateMVPlanFacts &facts, c
 		     expr_idx++) {
 			auto &expr = top_projection->expressions[expr_idx];
 			if (expr && expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
-			    facts.single_delim_key_bindings.count(BindingKey(expr->Cast<BoundColumnRefExpression>())) &&
+			    facts.single_delim_key_bindings.count(expr->Cast<BoundColumnRefExpression>().Binding()) &&
 			    !output_names[expr_idx].empty() && !IncrementalTableNames::IsInternalColumn(output_names[expr_idx])) {
 				AddUniqueCI(group_names, output_names[expr_idx]);
 			}
@@ -2349,12 +2250,10 @@ vector<string> DeriveAggregateGroupColumnNames(const CreateMVPlanFacts &facts, c
 	vector<string> group_names;
 	for (idx_t i = include_first_aggregate ? 0 : 1; i < facts.aggregates.size(); i++) {
 		auto &agg = *facts.aggregates[i];
-		vector<string> nested_names;
-		// FindGroupColumns adds names only when it finds a match.
-		if (!agg.groups.empty()) {
-			FindGroupColumns(facts, agg.group_index, agg.groups.size(), output_names, nested_names);
+		if (agg.groups.empty()) {
+			continue;
 		}
-		for (auto &name : nested_names) {
+		for (auto &name : FindGroupColumns(facts, agg.group_index, agg.groups.size(), output_names, false)) {
 			AddUniqueCI(group_names, name);
 		}
 	}
@@ -2436,7 +2335,6 @@ static string ResolveBindingToBaseColumn(BoundColumnRefExpression *bcr, const Cr
 	           : "";
 }
 
-using ProjectionLineageStep = RefreshMetadata::ProjectionKeyLineageStep;
 using ProjectionLineageArm = RefreshMetadata::ProjectionKeyLineageArm;
 
 static string OccurrenceKey(const string &table, idx_t occurrence) {
@@ -2616,8 +2514,8 @@ static LogicalOperator *SelectRoot(LogicalOperator *root) {
 	           : root;
 }
 
-pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts,
-                                                    const vector<string> &output_names) {
+static pair<string, string> FindSourcePartition(const CreateMVPlanFacts &facts, const vector<string> &output_names,
+                                                bool grouped_distinct) {
 	if (!facts.root || facts.source_occurrences.empty()) {
 		return {};
 	}
@@ -2632,16 +2530,25 @@ pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &fac
 			continue;
 		}
 		TableCatalogEntry *source = nullptr;
-		auto keys = DirectSourceKeyBindings(*root, facts, column, source, 0, true);
+		auto keys = DirectSourceKeyBindings(*root, facts, column, source, 0, grouped_distinct);
 		for (idx_t i = 0; i < first_output; i++) {
 			if (!IncrementalTableNames::IsInternalColumn(output_names[i]) && HasKeyBinding(keys, outputs[i])) {
-				first_output = i;
 				partition = {output_names[i], column};
+				// Grouped DISTINCT prefers the first output. Ordinary groups prefer the first source column.
+				if (!grouped_distinct) {
+					return partition;
+				}
+				first_output = i;
 				break;
 			}
 		}
 	}
 	return partition;
+}
+
+pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts,
+                                                    const vector<string> &output_names) {
+	return FindSourcePartition(facts, output_names, true);
 }
 
 pair<string, string> DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names) {
@@ -2666,28 +2573,7 @@ pair<string, string> DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, 
 	}
 	// The key can be renamed on its way to the output (SELECT uid AS id). Try each source column and record its
 	// name, so refresh reads the source column and projects it under the output name (#367).
-	if (facts.source_occurrences.empty()) {
-		return {};
-	}
-	auto scan_it = facts.gets_by_index.find(facts.source_occurrences.front().table_index);
-	if (scan_it == facts.gets_by_index.end()) {
-		return {};
-	}
-	auto &scan = *scan_it->second;
-	for (auto &binding : scan.GetColumnBindings()) {
-		string column;
-		if (!GetLogicalGetColumnName(scan, binding.column_index, column)) {
-			continue;
-		}
-		TableCatalogEntry *source = nullptr;
-		auto keys = DirectSourceKeyBindings(*root, facts, column, source);
-		for (idx_t i = 0; i < outputs.size() && i < output_names.size(); i++) {
-			if (!IncrementalTableNames::IsInternalColumn(output_names[i]) && HasKeyBinding(keys, outputs[i])) {
-				return {output_names[i], column};
-			}
-		}
-	}
-	return {};
+	return FindSourcePartition(facts, output_names, false);
 }
 
 static BoundColumnRefExpression *NullableTrimLookupRef(Expression &expr, string &spec);
@@ -2724,26 +2610,16 @@ static bool ResolveBindingToGetColumn(ColumnBinding binding, const CreateMVPlanF
 		if (!through_shared) {
 			return false;
 		}
-		auto cte_ref = facts.cte_refs_by_table_index.find(binding.table_index);
-		if (cte_ref != facts.cte_refs_by_table_index.end()) {
-			auto cte_def = facts.cte_defs_by_index.find(cte_ref->second->cte_index);
-			if (cte_def == facts.cte_defs_by_index.end()) {
-				return false;
-			}
-			auto outputs = cte_def->second->GetColumnBindings();
-			if (binding.column_index >= outputs.size()) {
-				return false;
-			}
-			binding = outputs[binding.column_index];
+		if (ResolveCTEOutput(facts, binding)) {
 			continue;
 		}
 		// Search every node: the DISTINCT that decorrelation adds is not among facts.aggregates.
 		auto &nodes = facts.plan_nodes_post_order;
-		auto node = std::find_if(nodes.begin(), nodes.end(), [&](const CreateMVPlanNodeFacts &candidate) {
-			return candidate.plan_node->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
-			       candidate.plan_node->Cast<LogicalAggregate>().group_index == binding.table_index;
+		auto node = std::find_if(nodes.begin(), nodes.end(), [&](LogicalOperator *candidate) {
+			return candidate->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+			       candidate->Cast<LogicalAggregate>().group_index == binding.table_index;
 		});
-		auto *aggregate = node == nodes.end() ? nullptr : &node->plan_node->Cast<LogicalAggregate>();
+		auto *aggregate = node == nodes.end() ? nullptr : &(*node)->Cast<LogicalAggregate>();
 		if (!aggregate || aggregate->grouping_sets.size() > 1 || binding.column_index >= aggregate->groups.size()) {
 			return false;
 		}
@@ -2847,7 +2723,15 @@ static bool ResolveBindingToOccurrenceRefWithCast(ColumnBinding binding, const C
 	return true;
 }
 
-static void AddJoinEdgesFromFacts(CreateMVPlanFacts &facts) {
+struct ProjectionLineageEdge {
+	OccurrenceColumnRef from;
+	OccurrenceColumnRef to;
+};
+
+using ProjectionGraph = unordered_map<string, vector<ProjectionLineageEdge>>;
+
+static ProjectionGraph BuildProjectionGraph(const CreateMVPlanFacts &facts) {
+	ProjectionGraph graph;
 	for (auto *join : facts.comparison_joins) {
 		if (join->join_type != JoinType::INNER) {
 			continue;
@@ -2861,11 +2745,12 @@ static void AddJoinEdgesFromFacts(CreateMVPlanFacts &facts) {
 			OccurrenceColumnRef lref, rref;
 			if (left && right && ResolveBindingToOccurrenceRef(left->Binding(), facts, lref) &&
 			    ResolveBindingToOccurrenceRef(right->Binding(), facts, rref)) {
-				facts.projection_lineage_edges.push_back({lref, rref});
-				facts.projection_lineage_edges.push_back({rref, lref});
+				graph[OccurrenceKey(lref)].push_back({lref, rref});
+				graph[OccurrenceKey(rref)].push_back({rref, lref});
 			}
 		}
 	}
+	return graph;
 }
 
 bool ProducesAtMostOneRow(LogicalOperator &node) {
@@ -2883,7 +2768,7 @@ bool ProducesAtMostOneRow(LogicalOperator &node) {
 }
 
 static bool ResolveBindingToGroupKey(const ColumnBinding &binding,
-                                     const unordered_map<TableIndex, LogicalProjection *> &projections,
+                                     const unordered_map<TableIndex, const LogicalProjection *> &projections,
                                      const LogicalAggregate &aggregate, idx_t &group_index, idx_t depth = 0) {
 	if (depth > 16) {
 		return false;
@@ -2917,21 +2802,13 @@ bool IsRedundantDistinctOverGroupKeys(LogicalOperator &node) {
 	}
 
 	auto *output = node.children[0].get();
-	auto *current = output;
-	unordered_map<TableIndex, LogicalProjection *> projections;
-	while (current && current->children.size() == 1 &&
-	       (current->type == LogicalOperatorType::LOGICAL_PROJECTION ||
-	        current->type == LogicalOperatorType::LOGICAL_FILTER)) {
-		if (current->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-			auto &projection = current->Cast<LogicalProjection>();
-			projections[projection.table_index] = &projection;
-		}
-		current = current->children[0].get();
-	}
-	if (!current || current->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+	auto spine = FindOutputSpine(
+	    output, [](const LogicalOperator &op) { return op.type == LogicalOperatorType::LOGICAL_FILTER; });
+	if (!spine.bottom || spine.bottom->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		return false;
 	}
-	auto &aggregate = current->Cast<LogicalAggregate>();
+	auto projections = spine.ProjectionMap();
+	auto &aggregate = spine.bottom->Cast<LogicalAggregate>();
 	if (aggregate.groups.empty() || aggregate.grouping_sets.size() > 1) {
 		return false;
 	}
@@ -2957,6 +2834,8 @@ bool IsRedundantDistinctOverGroupKeys(LogicalOperator &node) {
 CreateMVPlanFacts BuildCreateMVPlanFacts(LogicalOperator *plan, const string &current_catalog) {
 	CreateMVPlanFacts facts;
 	facts.root = plan;
+	auto spine = ViewOutputSpine(plan, /*include_distinct=*/true);
+	facts.output_projection = spine.projections.empty() ? nullptr : spine.projections.front();
 	LogicalOperator *top = plan;
 	while (top && top->children.size() == 1 &&
 	       (top->type == LogicalOperatorType::LOGICAL_CREATE_TABLE ||
@@ -2968,88 +2847,57 @@ CreateMVPlanFacts BuildCreateMVPlanFacts(LogicalOperator *plan, const string &cu
 	facts.has_top_level_redundant_distinct =
 	    top && top->type == LogicalOperatorType::LOGICAL_DISTINCT && !top->children.empty() &&
 	    (ProducesAtMostOneRow(*top->children[0]) || IsRedundantDistinctOverGroupKeys(*top));
-	unordered_map<string, idx_t> next_occurrence;
-	CollectCreateMVPlanFacts(plan, current_catalog, facts, next_occurrence, false,
+	CollectCreateMVPlanFacts(plan, current_catalog, facts, false,
 	                         facts.has_top_level_redundant_distinct ? top : nullptr, facts.analysis);
-	next_occurrence.clear();
+	// Number self-joins after all sources are known. A bare name containing dots can also
+	// spell a qualified name, so keep the two namespaces separate.
+	unordered_map<string, idx_t> bare, qualified;
 	for (auto &source : facts.source_occurrences) {
-		if (facts.source_name_counts[source.table] <= 1) {
-			continue;
+		if (facts.source_name_counts[source.table] > 1) {
+			auto table = facts.gets_by_index.at(source.table_index)->GetTable();
+			source.table = SqlUtils::FullName(table->ParentCatalog().GetName(), table->schema.name, table->name);
+			source.occurrence = qualified[source.table]++;
+		} else {
+			source.occurrence = bare[StringUtil::Lower(source.table)]++;
 		}
-		auto table = facts.gets_by_index.at(source.table_index)->GetTable();
-		source.table = SqlUtils::FullName(table->ParentCatalog().GetName(), table->schema.name, table->name);
-		source.occurrence = next_occurrence[source.table]++;
 		facts.occurrence_by_index[source.table_index] = source;
 	}
 	FinalizeCreateMVPlanFacts(facts);
-	AddJoinEdgesFromFacts(facts);
 	return facts;
 }
 
-static bool FindProjectionPath(const ProjectionSourceOccurrence &source, const OccurrenceColumnRef &key_ref,
-                               const unordered_map<string, vector<ProjectionLineageEdge>> &adjacency,
-                               vector<ProjectionLineageEdge> &path) {
-	string source_key = OccurrenceKey(source.table, source.occurrence);
-	string target_key = OccurrenceKey(key_ref);
-	if (source_key == target_key) {
-		path.clear();
-		return true;
-	}
-
-	vector<string> queue;
-	unordered_map<string, bool> seen;
-	unordered_map<string, ProjectionLineageEdge> prev_edge;
-	unordered_map<string, string> prev_node;
-	queue.push_back(source_key);
-	seen[source_key] = true;
-	for (idx_t pos = 0; pos < queue.size(); pos++) {
-		string node = queue[pos];
-		auto adjacency_it = adjacency.find(node);
-		if (adjacency_it == adjacency.end()) {
+static bool BuildProjectionLineageArm(const ProjectionSourceOccurrence &source, const OccurrenceColumnRef &key_ref,
+                                      const ProjectionGraph &graph, ProjectionLineageArm &arm) {
+	const auto source_key = OccurrenceKey(source.table, source.occurrence);
+	const auto target_key = OccurrenceKey(key_ref);
+	// The first incoming edge on this breadth-first search both marks an occurrence
+	// visited and records the join key to follow when walking back from the output.
+	unordered_map<string, const ProjectionLineageEdge *> incoming {{source_key, nullptr}};
+	vector<string> queue {source_key};
+	for (idx_t pos = 0; pos < queue.size() && !incoming.count(target_key); pos++) {
+		auto neighbors = graph.find(queue[pos]);
+		if (neighbors == graph.end()) {
 			continue;
 		}
-		for (auto &edge : adjacency_it->second) {
-			string next = OccurrenceKey(edge.to);
-			if (seen[next]) {
-				continue;
+		for (auto &edge : neighbors->second) {
+			auto next = OccurrenceKey(edge.to);
+			if (incoming.emplace(next, &edge).second) {
+				queue.push_back(std::move(next));
 			}
-			seen[next] = true;
-			prev_edge[next] = edge;
-			prev_node[next] = node;
-			if (next == target_key) {
-				vector<ProjectionLineageEdge> reversed;
-				string walk = target_key;
-				while (walk != source_key) {
-					reversed.push_back(prev_edge[walk]);
-					walk = prev_node[walk];
-				}
-				path.assign(reversed.rbegin(), reversed.rend());
-				return true;
-			}
-			queue.push_back(next);
 		}
 	}
-	return false;
-}
-
-static bool BuildProjectionLineageArm(const ProjectionSourceOccurrence &source, const OccurrenceColumnRef &key_ref,
-                                      const vector<ProjectionLineageEdge> &path, ProjectionLineageArm &arm) {
+	auto target = incoming.find(target_key);
+	if (target == incoming.end()) {
+		return false;
+	}
 	arm.source = source.table;
 	arm.occurrence = source.occurrence;
-	arm.steps.clear();
-	if (path.empty()) {
-		arm.source_col = key_ref.column;
-		return StringUtil::CIEquals(source.table, key_ref.table) && source.occurrence == key_ref.occurrence;
+	arm.source_col = key_ref.column;
+	for (auto *edge = target->second; edge; edge = incoming.at(OccurrenceKey(edge->from))) {
+		arm.steps.push_back({edge->to.table, edge->to.occurrence, edge->to.column, arm.source_col});
+		arm.source_col = edge->from.column;
 	}
-	arm.source_col = path[0].from.column;
-	for (idx_t i = 0; i < path.size(); i++) {
-		ProjectionLineageStep step;
-		step.table = path[i].to.table;
-		step.occurrence = path[i].to.occurrence;
-		step.lookup_col = path[i].to.column;
-		step.lookup_out = i + 1 < path.size() ? path[i + 1].from.column : key_ref.column;
-		arm.steps.push_back(std::move(step));
-	}
+	std::reverse(arm.steps.begin(), arm.steps.end());
 	return true;
 }
 
@@ -3057,20 +2905,18 @@ string BuildRefreshLineageJson(const vector<string> &entries) {
 	if (entries.empty()) {
 		return "";
 	}
-	return "{\"v\":1,\"items\":[" +
-	       StringUtil::Join(entries, entries.size(), ",", [](const string &entry) { return entry; }) + "]}";
+	return "{\"v\":1,\"items\":[" + StringUtil::Join(entries, ",") + "]}";
 }
 
 bool BuildProjectionKeyLineage(const CreateMVPlanFacts &facts, const vector<string> &output_names,
                                RefreshMetadata::ProjectionKeyLineage &out) {
 	auto *top_projection = facts.first_projection;
-	if (!facts.root || !top_projection || facts.source_occurrences.size() < 3 ||
-	    facts.projection_lineage_edges.empty()) {
+	if (!facts.root || !top_projection || facts.source_occurrences.size() < 3) {
 		return false;
 	}
-	unordered_map<string, vector<ProjectionLineageEdge>> adjacency;
-	for (auto &edge : facts.projection_lineage_edges) {
-		adjacency[OccurrenceKey(edge.from)].push_back(edge);
+	auto graph = BuildProjectionGraph(facts);
+	if (graph.empty()) {
+		return false;
 	}
 
 	for (idx_t expr_i = 0; expr_i < top_projection->expressions.size(); expr_i++) {
@@ -3089,21 +2935,14 @@ bool BuildProjectionKeyLineage(const CreateMVPlanFacts &facts, const vector<stri
 		}
 
 		vector<ProjectionLineageArm> arms;
-		bool covered = true;
 		for (auto &occurrence : facts.source_occurrences) {
-			vector<ProjectionLineageEdge> path;
-			if (!FindProjectionPath(occurrence, key_ref, adjacency, path)) {
-				covered = false;
-				break;
-			}
 			ProjectionLineageArm arm;
-			if (!BuildProjectionLineageArm(occurrence, key_ref, path, arm)) {
-				covered = false;
+			if (!BuildProjectionLineageArm(occurrence, key_ref, graph, arm)) {
 				break;
 			}
 			arms.push_back(std::move(arm));
 		}
-		if (!covered || arms.empty()) {
+		if (arms.size() != facts.source_occurrences.size()) {
 			continue;
 		}
 
@@ -3157,53 +2996,56 @@ static string NormalizeNullableTableName(const string &table_name) {
 	return StringUtil::Lower(last);
 }
 
-bool BuildLeftJoinNullableSources(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinNullableSources &out) {
-	out.tables.clear();
-	out.complete = true;
-	std::set<string> tables;
-	bool found_any = false;
+template <class FUNC>
+static void VisitNullableInputs(const CreateMVPlanFacts &facts, FUNC visit) {
 	for (auto *join : facts.outer_joins) {
 		if (!join || join->children.size() < 2) {
 			continue;
 		}
-		auto add_nullable_child = [&](idx_t child_idx) {
-			auto *subtree = GetPlanNodeFacts(facts, join->children[child_idx].get());
-			if (!subtree) {
-				out.complete = false;
-				return;
-			}
-			tables.insert(subtree->subtree_base_tables.begin(), subtree->subtree_base_tables.end());
-			out.complete = out.complete && subtree->subtree_base_tables_complete;
-		};
-		found_any = true;
-		if (join->join_type == JoinType::LEFT) {
-			add_nullable_child(1);
-		} else if (join->join_type == JoinType::RIGHT) {
-			add_nullable_child(0);
-		} else {
-			D_ASSERT(join->join_type == JoinType::OUTER);
-			add_nullable_child(0);
-			add_nullable_child(1);
+		if (join->join_type != JoinType::LEFT) {
+			visit(*join, *join->children[0]);
+		}
+		if (join->join_type != JoinType::RIGHT) {
+			visit(*join, *join->children[1]);
 		}
 	}
+}
+
+bool BuildLeftJoinNullableSources(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinNullableSources &out) {
+	out.complete = true;
+	std::set<string> tables;
+	bool found_any = false;
+	VisitNullableInputs(facts, [&](LogicalJoin &, LogicalOperator &input) {
+		found_any = true;
+		facts.VisitSubtree(input, [&](LogicalOperator &node) {
+			if (node.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+				out.complete = false;
+			} else if (node.type == LogicalOperatorType::LOGICAL_GET) {
+				auto table = NullableGetTableName(node.Cast<LogicalGet>());
+				if (table.empty()) {
+					out.complete = false;
+				} else {
+					tables.insert(NormalizeNullableTableName(table));
+				}
+			}
+		});
+	});
 	out.tables.assign(tables.begin(), tables.end());
 	return found_any;
 }
 
-struct WindowLineageOp {
-	WindowLineageKind kind = WindowLineageKind::DIRECT;
-	string output_col;
-	string source_table;
-	idx_t source_occurrence = 0;
-	string source_col;
-	string source_cast;
-	string lookup_table;
+// Only the planner needs occurrence IDs to distinguish arms of a self-join.
+struct WindowLineageOp : RefreshMetadata::WindowPartitionLineageOp {
+	idx_t source_occurrence;
 	idx_t lookup_occurrence = 0;
-	string lookup_col;
-	string lookup_cast;
-	string lookup_output_col;
-	string lookup_output_cast;
-	bool null_safe = false;
+
+	WindowLineageOp(const string &output, const OccurrenceColumnRef &ref, const string &cast)
+	    : source_occurrence(ref.occurrence) {
+		output_col = output;
+		source = ref.table;
+		source_col = ref.column;
+		source_cast = cast;
+	}
 };
 
 struct WindowLookupEdge {
@@ -3223,18 +3065,9 @@ struct WindowEquivalenceEdge {
 	bool widened;
 };
 
-static bool SameRef(const OccurrenceColumnRef &a, const OccurrenceColumnRef &b) {
+static bool operator==(const OccurrenceColumnRef &a, const OccurrenceColumnRef &b) {
 	return StringUtil::CIEquals(a.table, b.table) && a.occurrence == b.occurrence &&
 	       StringUtil::CIEquals(a.column, b.column);
-}
-
-static void AddUniqueOccurrenceRef(vector<OccurrenceColumnRef> &refs, const OccurrenceColumnRef &ref) {
-	for (auto &existing : refs) {
-		if (SameRef(existing, ref)) {
-			return;
-		}
-	}
-	refs.push_back(ref);
 }
 
 static bool ResolveBindingToOccurrenceRefsInternal(ColumnBinding binding, const CreateMVPlanFacts &facts,
@@ -3249,7 +3082,7 @@ static bool ResolveBindingToOccurrenceRefsInternal(ColumnBinding binding, const 
 	if (ResolveBindingToGetColumn(binding, facts, get, direct_ref.column, nullptr, direct_only ? &cast_type : nullptr,
 	                              false, through_shared) &&
 	    cast_type.empty() && SetOccurrenceRef(*get, facts, direct_ref)) {
-		AddUniqueOccurrenceRef(out, direct_ref);
+		AddUnique(out, direct_ref);
 		return true;
 	}
 	auto setop = facts.setops_by_index.find(binding.table_index);
@@ -3266,19 +3099,15 @@ static bool ResolveBindingToOccurrenceRefsInternal(ColumnBinding binding, const 
 			}
 		}
 		for (auto &arm : arms) {
-			AddUniqueOccurrenceRef(out, arm);
+			AddUnique(out, arm);
 		}
 		return !arms.empty();
 	}
-	auto proj_it = facts.projections_by_index.find(binding.table_index);
-	if (proj_it == facts.projections_by_index.end()) {
+	auto *projected = ProjectionExpression(facts, binding);
+	if (!projected) {
 		return false;
 	}
-	auto *proj = proj_it->second;
-	if (binding.column_index >= proj->expressions.size()) {
-		return false;
-	}
-	auto &expression = *proj->expressions[binding.column_index];
+	auto &expression = *projected;
 	if (direct_only) {
 		return expression.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
 		       ResolveBindingToOccurrenceRefsInternal(expression.Cast<BoundColumnRefExpression>().Binding(), facts, out,
@@ -3394,25 +3223,15 @@ static bool MarkFilteredDirectlyAbove(const LogicalComparisonJoin &join, const C
 		auto binding = expr.Cast<BoundColumnRefExpression>().Binding();
 		return ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH) && binding == mark;
 	};
-	auto parent_of = [&](const LogicalOperator &child) -> LogicalOperator * {
-		for (const auto &node : facts.plan_nodes_post_order) {
-			for (auto &candidate : node.plan_node->children) {
-				if (candidate.get() == &child) {
-					return node.plan_node;
-				}
-			}
-		}
-		return nullptr;
-	};
 	// Projections can carry the marker to the filter; no other operator may see it first.
 	const LogicalOperator *current = &join;
-	auto *parent = parent_of(*current);
+	auto *parent = facts.positions.at(current).parent;
 	// A materialized CTE passes the rows of its body, its last child, through unchanged.
 	while (parent && (parent->type == LogicalOperatorType::LOGICAL_PROJECTION ||
 	                  (parent->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
 	                   parent->children.back().get() == current))) {
 		current = parent;
-		parent = parent_of(*current);
+		parent = facts.positions.at(current).parent;
 	}
 	return parent && parent->type == LogicalOperatorType::LOGICAL_FILTER &&
 	       std::any_of(parent->expressions.begin(), parent->expressions.end(),
@@ -3427,7 +3246,7 @@ static void CollectWindowJoinEdges(LogicalComparisonJoin &join, const CreateMVPl
 	    join.type != LogicalOperatorType::LOGICAL_ASOF_JOIN) {
 		return;
 	}
-	auto join_id = facts.plan_node_ids.at(&join);
+	auto join_id = facts.positions.at(&join).index;
 	auto join_type = join.join_type;
 	if (join_type == JoinType::MARK && MarkFilteredDirectlyAbove(join, facts)) {
 		// WHERE <mark> keeps a left row only when it matches, as a SEMI join does. A NULL
@@ -3469,12 +3288,12 @@ static void CollectCrossProductFilterEdges(const CreateMVPlanFacts &facts,
 		                            lookup_edges, false);
 	};
 	for (const auto &node : facts.plan_nodes_post_order) {
-		auto &op = *node.plan_node;
+		auto &op = *node;
 		if (op.type != LogicalOperatorType::LOGICAL_FILTER || op.children.size() != 1 ||
 		    op.children[0]->type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
 			continue;
 		}
-		auto filter_id = facts.plan_node_ids.at(&op);
+		auto filter_id = facts.positions.at(&op).index;
 		for (auto &expr : op.expressions) {
 			add_conjunct(*expr, filter_id);
 		}
@@ -3485,12 +3304,11 @@ static const Expression &WindowKeyExpression(const Expression &expr, const Creat
 	auto *current = &expr;
 	for (idx_t depth = 0; depth < 16 && current->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF; depth++) {
 		auto binding = current->Cast<BoundColumnRefExpression>().Binding();
-		auto projection = facts.projections_by_index.find(binding.table_index);
-		if (projection == facts.projections_by_index.end() ||
-		    binding.column_index >= projection->second->expressions.size()) {
+		auto *projection = ProjectionExpression(facts, binding);
+		if (!projection) {
 			break;
 		}
-		current = projection->second->expressions[binding.column_index].get();
+		current = projection;
 	}
 	return *current;
 }
@@ -3521,15 +3339,8 @@ static bool IsInjectiveTextCast(const LogicalType &from, const LogicalType &to) 
 	if (to.id() != LogicalTypeId::VARCHAR || !StringType::GetCollation(to).empty() || from.HasAlias()) {
 		return false;
 	}
-	switch (from.id()) {
-	case LogicalTypeId::BOOLEAN:
-	case LogicalTypeId::DECIMAL:
-	case LogicalTypeId::DATE:
-	case LogicalTypeId::UUID:
-		return true;
-	default:
-		return from.IsIntegral();
-	}
+	return from.IsIntegral() || from.id() == LogicalTypeId::BOOLEAN || from.id() == LogicalTypeId::DECIMAL ||
+	       from.id() == LogicalTypeId::DATE || from.id() == LogicalTypeId::UUID;
 }
 
 // The window key under an injective cast of a stored output, or nullptr.
@@ -3578,29 +3389,10 @@ static bool IsDirectWindowKey(const Expression &key, const CreateMVPlanFacts &fa
 }
 
 static const OccurrenceColumnRef *OtherWindowKey(const WindowEquivalenceEdge &edge, const OccurrenceColumnRef &key) {
-	if (SameRef(edge.first, key)) {
+	if (edge.first == key) {
 		return &edge.second;
 	}
-	return SameRef(edge.second, key) ? &edge.first : nullptr;
-}
-
-struct WindowInputRange {
-	idx_t first;
-	idx_t end;
-
-	bool Contains(idx_t node_id) const {
-		return node_id >= first && node_id < end;
-	}
-};
-
-static WindowInputRange GetWindowInputRange(const CreateMVPlanFacts &facts, const LogicalWindow &window) {
-	// Post-order node IDs form contiguous subtree ranges.
-	auto end = facts.plan_node_ids.at(&window);
-	auto first = end;
-	while (!facts.plan_nodes_post_order[first].child_ids.empty()) {
-		first = facts.plan_nodes_post_order[first].child_ids.front();
-	}
-	return {first, end};
+	return edge.second == key ? &edge.first : nullptr;
 }
 
 static bool IsEarlyWindowEvidence(const unordered_map<string, idx_t> &first_windows, const OccurrenceColumnRef &ref,
@@ -3614,7 +3406,7 @@ struct WindowKeyEquality {
 	const vector<WindowEquivalenceEdge> &edges;
 	const unordered_set<string> &nullable_sources;
 
-	bool operator()(const Expression &left, const Expression &right, const WindowInputRange &input) const {
+	bool operator()(const Expression &left, const Expression &right, const PlanPosition &input) const {
 		if (Expression::Equals(left, right)) {
 			return true;
 		}
@@ -3642,10 +3434,10 @@ struct WindowKeyEquality {
 				if (!other || nullable_sources.count(OccurrenceKey(*other))) {
 					continue;
 				}
-				if (SameRef(*other, last)) {
+				if (*other == last) {
 					return true;
 				}
-				AddUniqueOccurrenceRef(equivalents, *other);
+				AddUnique(equivalents, *other);
 			}
 		}
 		return false;
@@ -3655,7 +3447,7 @@ struct WindowKeyEquality {
 static bool IsCommonWindowKey(const CreateMVPlanFacts &facts, const Expression &key,
                               const WindowKeyEquality &equal_keys) {
 	for (const auto *window : facts.windows) {
-		auto input = GetWindowInputRange(facts, *window);
+		auto &input = facts.positions.at(window);
 		for (const auto &expression : window->expressions) {
 			if (expression->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
 				continue;
@@ -3690,7 +3482,7 @@ static void CollectWindowPartitionRefs(LogicalWindow &window, const CreateMVPlan
                                        unordered_map<string, const Expression *> &window_keys,
                                        unordered_set<string> &coalesce_candidates, const WindowKeyEquality &equal_keys,
                                        const unordered_map<string, idx_t> &first_windows) {
-	auto input = GetWindowInputRange(facts, window);
+	auto &input = facts.positions.at(&window);
 	for (auto &expression : window.expressions) {
 		if (expression->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
 			continue;
@@ -3733,71 +3525,39 @@ static void CollectWindowPartitionRefs(LogicalWindow &window, const CreateMVPlan
 							entry->second = nullptr;
 						}
 					}
-					if (!IsEarlyWindowEvidence(first_windows, ref, input.end)) {
+					if (!IsEarlyWindowEvidence(first_windows, ref, input.index)) {
 						continue;
 					}
 					if (HasPlainCoalescePartition(key, facts, refs, source_col)) {
 						coalesce_candidates.insert(std::move(output));
 					}
-					WindowLineageOp op;
-					op.kind = WindowLineageKind::DIRECT;
-					op.output_col = output_col;
-					op.source_table = ref.table;
-					op.source_occurrence = ref.occurrence;
-					op.source_col = ref.column;
-					op.source_cast = partition_cast;
-					direct_ops.push_back(std::move(op));
+					direct_ops.emplace_back(output_col, ref, partition_cast);
 				}
 			}
 		}
 	}
 }
 
-static bool SameOp(const WindowLineageOp &a, const WindowLineageOp &b) {
+static bool operator==(const WindowLineageOp &a, const WindowLineageOp &b) {
 	return a.kind == b.kind && StringUtil::CIEquals(a.output_col, b.output_col) &&
-	       StringUtil::CIEquals(a.source_table, b.source_table) && a.source_occurrence == b.source_occurrence &&
+	       StringUtil::CIEquals(a.source, b.source) && a.source_occurrence == b.source_occurrence &&
 	       StringUtil::CIEquals(a.source_col, b.source_col) && StringUtil::CIEquals(a.source_cast, b.source_cast) &&
-	       StringUtil::CIEquals(a.lookup_table, b.lookup_table) && a.lookup_occurrence == b.lookup_occurrence &&
+	       StringUtil::CIEquals(a.lookup, b.lookup) && a.lookup_occurrence == b.lookup_occurrence &&
 	       StringUtil::CIEquals(a.lookup_col, b.lookup_col) && StringUtil::CIEquals(a.lookup_cast, b.lookup_cast) &&
-	       StringUtil::CIEquals(a.lookup_output_col, b.lookup_output_col) &&
-	       StringUtil::CIEquals(a.lookup_output_cast, b.lookup_output_cast) && a.null_safe == b.null_safe;
-}
-
-static void AddUniqueLineageOp(vector<WindowLineageOp> &ops, WindowLineageOp op) {
-	for (auto &existing : ops) {
-		if (SameOp(existing, op)) {
-			return;
-		}
-	}
-	ops.push_back(std::move(op));
+	       StringUtil::CIEquals(a.lookup_out, b.lookup_out) &&
+	       StringUtil::CIEquals(a.lookup_out_cast, b.lookup_out_cast) && a.null_safe == b.null_safe;
 }
 
 static bool HasEquivalentPartitionRef(const vector<WindowLineageOp> &ops, const OccurrenceColumnRef &ref,
                                       const string &output_col) {
 	for (auto &op : ops) {
 		if (op.kind == WindowLineageKind::DIRECT && StringUtil::CIEquals(op.output_col, output_col) &&
-		    StringUtil::CIEquals(op.source_table, ref.table) && op.source_occurrence == ref.occurrence &&
+		    StringUtil::CIEquals(op.source, ref.table) && op.source_occurrence == ref.occurrence &&
 		    StringUtil::CIEquals(op.source_col, ref.column)) {
 			return true;
 		}
 	}
 	return false;
-}
-
-static RefreshMetadata::WindowPartitionLineageOp ToMetadataWindowLineageOp(const WindowLineageOp &op) {
-	RefreshMetadata::WindowPartitionLineageOp metadata_op;
-	metadata_op.kind = op.kind;
-	metadata_op.output_col = op.output_col;
-	metadata_op.source = op.source_table;
-	metadata_op.source_col = op.source_col;
-	metadata_op.source_cast = op.source_cast;
-	metadata_op.lookup = op.lookup_table;
-	metadata_op.lookup_col = op.lookup_col;
-	metadata_op.lookup_cast = op.lookup_cast;
-	metadata_op.lookup_out = op.lookup_output_col;
-	metadata_op.lookup_out_cast = op.lookup_output_cast;
-	metadata_op.null_safe = op.null_safe;
-	return metadata_op;
 }
 
 static bool RejectsNullPadding(const Expression &filter, const vector<ColumnBinding> &bindings) {
@@ -3827,44 +3587,23 @@ static bool RejectsNullPadding(const Expression &filter, const vector<ColumnBind
 
 static unordered_set<string> NullExtendedWindowSources(const CreateMVPlanFacts &facts) {
 	unordered_set<string> sources;
-	if (facts.outer_joins.empty()) {
-		return sources;
-	}
-	unordered_map<const LogicalOperator *, const LogicalOperator *> filters;
-	for (auto &node : facts.plan_nodes_post_order) {
-		auto &op = *node.plan_node;
-		if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
-			filters.emplace(op.children[0].get(), &op);
-		}
-	}
-	for (auto *join : facts.outer_joins) {
-		auto filter = filters.find(join);
-		for (idx_t child = 0; child < 2; child++) {
-			if ((join->join_type == JoinType::LEFT && child == 0) ||
-			    (join->join_type == JoinType::RIGHT && child == 1)) {
-				continue;
-			}
-			// Only a filter directly above this join excludes padding before
-			// any window or other operator can observe it.
-			if (filter != filters.end()) {
-				auto bindings = join->children[child]->GetColumnBindings();
-				const auto &predicates = filter->second->expressions;
-				if (std::any_of(predicates.begin(), predicates.end(), [&](const unique_ptr<Expression> &predicate) {
-					    return RejectsNullPadding(*predicate, bindings);
-				    })) {
-					continue;
-				}
-			}
-			auto *subtree = GetPlanNodeFacts(facts, join->children[child].get());
-			D_ASSERT(subtree);
-			for (auto index : subtree->subtree_table_indices) {
-				auto source = facts.occurrence_by_index.find(index);
-				if (source != facts.occurrence_by_index.end()) {
-					sources.insert(OccurrenceKey(source->second.table, source->second.occurrence));
-				}
+	VisitNullableInputs(facts, [&](LogicalJoin &join, LogicalOperator &input) {
+		// Only a filter directly above this join excludes padding before
+		// any window or other operator can observe it.
+		auto *parent = facts.positions.at(&join).parent;
+		if (parent && parent->type == LogicalOperatorType::LOGICAL_FILTER) {
+			auto bindings = input.GetColumnBindings();
+			const auto &predicates = parent->expressions;
+			if (std::any_of(predicates.begin(), predicates.end(), [&](const unique_ptr<Expression> &predicate) {
+				    return RejectsNullPadding(*predicate, bindings);
+			    })) {
+				return;
 			}
 		}
-	}
+		facts.VisitSources(input, [&](const ProjectionSourceOccurrence &source) {
+			sources.insert(OccurrenceKey(source.table, source.occurrence));
+		});
+	});
 	return sources;
 }
 
@@ -3921,12 +3660,12 @@ bool WindowPlanRequiresResultDiff(const CreateMVPlanFacts &facts, vector<string>
 	}
 	vector<const LogicalDistinct *> distinct_ops;
 	for (const auto &node : facts.plan_nodes_post_order) {
-		auto type = node.plan_node->type;
+		auto type = node->type;
 		if (type == LogicalOperatorType::LOGICAL_LIMIT || type == LogicalOperatorType::LOGICAL_TOP_N) {
 			return true;
 		}
 		if (type == LogicalOperatorType::LOGICAL_DISTINCT) {
-			auto &distinct = node.plan_node->Cast<LogicalDistinct>();
+			auto &distinct = node->Cast<LogicalDistinct>();
 			if (distinct.distinct_type == DistinctType::DISTINCT_ON) {
 				distinct_ops.push_back(&distinct);
 			}
@@ -3936,11 +3675,10 @@ bool WindowPlanRequiresResultDiff(const CreateMVPlanFacts &facts, vector<string>
 		return false;
 	}
 
-	auto spine = ViewOutputSpine(facts.root, /*include_distinct=*/true);
-	if (spine.projections.empty()) {
+	if (!facts.output_projection) {
 		return true;
 	}
-	const auto &projection = *spine.projections.front();
+	const auto &projection = *facts.output_projection;
 	vector<string> scoped_columns;
 	for (const auto &partition : partition_columns) {
 		auto output = RefreshMetadata::ParseWindowColumn(partition).first;
@@ -3987,7 +3725,7 @@ static bool IsRawWindowKey(const Expression &expr, const CreateMVPlanFacts &fact
 	}
 	string column;
 	auto occ = facts.occurrence_by_index.find(get->table_index);
-	return occ != facts.occurrence_by_index.end() && occ->second.table == key.source_table &&
+	return occ != facts.occurrence_by_index.end() && occ->second.table == key.source &&
 	       occ->second.occurrence == key.source_occurrence && GetLogicalGetColumnName(*get, column_index, column) &&
 	       StringUtil::CIEquals(column, key.source_col);
 }
@@ -4053,7 +3791,7 @@ static bool IsNormalizedSeedLookup(const CreateMVPlanFacts &facts, const vector<
 		return false;
 	}
 	for (const auto &node : facts.plan_nodes_post_order) {
-		switch (node.plan_node->type) {
+		switch (node->type) {
 		case LogicalOperatorType::LOGICAL_CREATE_TABLE:
 		case LogicalOperatorType::LOGICAL_PROJECTION:
 		case LogicalOperatorType::LOGICAL_FILTER:
@@ -4069,40 +3807,11 @@ static bool IsNormalizedSeedLookup(const CreateMVPlanFacts &facts, const vector<
 	return true;
 }
 
-static bool CollectOperatorAncestors(LogicalOperator &op, const LogicalWindow &window,
-                                     vector<LogicalOperator *> &ancestors) {
-	if (&op == &window) {
-		return true;
-	}
-	for (auto &child : op.children) {
-		if (CollectOperatorAncestors(*child, window, ancestors)) {
-			ancestors.push_back(&op);
-			return true;
-		}
-	}
-	return false;
-}
-
 static bool IsWindowOrderTrimType(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::TINYINT:
-	case LogicalTypeId::SMALLINT:
-	case LogicalTypeId::INTEGER:
-	case LogicalTypeId::BIGINT:
-	case LogicalTypeId::UTINYINT:
-	case LogicalTypeId::USMALLINT:
-	case LogicalTypeId::UINTEGER:
-	case LogicalTypeId::UBIGINT:
-	case LogicalTypeId::DECIMAL:
-	case LogicalTypeId::DATE:
-	case LogicalTypeId::TIMESTAMP:
-	case LogicalTypeId::TIMESTAMP_SEC:
-	case LogicalTypeId::TIMESTAMP_MS:
-	case LogicalTypeId::TIMESTAMP_TZ:
-		return true;
-	default:
-		return false;
-	}
+	auto id = type.id();
+	return (type.IsIntegral() && id != LogicalTypeId::HUGEINT && id != LogicalTypeId::UHUGEINT) ||
+	       (LogicalType::TypeIsTimestamp(type) && id != LogicalTypeId::TIMESTAMP_NS) || id == LogicalTypeId::DECIMAL ||
+	       id == LogicalTypeId::DATE;
 }
 
 static bool IsConstantOne(const Expression &expr) {
@@ -4114,15 +3823,8 @@ static bool IsConstantOne(const Expression &expr) {
 		return false;
 	}
 	auto &value = current->Cast<BoundConstantExpression>().GetValue();
-	switch (value.type().id()) {
-	case LogicalTypeId::TINYINT:
-	case LogicalTypeId::SMALLINT:
-	case LogicalTypeId::INTEGER:
-	case LogicalTypeId::BIGINT:
-		return !value.IsNull() && value.GetValue<int64_t>() == 1;
-	default:
-		return false;
-	}
+	return value.type().IsSigned() && value.type().id() != LogicalTypeId::HUGEINT && !value.IsNull() &&
+	       value.GetValue<int64_t>() == 1;
 }
 
 static bool IsWindowOutputRef(const Expression &expr, const CreateMVPlanFacts &facts, const LogicalWindow &window) {
@@ -4188,16 +3890,13 @@ static bool BuildWindowOrderTrim(const CreateMVPlanFacts &facts, const vector<st
 		return decline("leading ORDER BY key is not a supported plain source column");
 	}
 	auto occurrence = facts.occurrence_by_index.find(get->table_index);
-	if (occurrence == facts.occurrence_by_index.end() || occurrence->second.table != direct.source_table ||
+	if (occurrence == facts.occurrence_by_index.end() || occurrence->second.table != direct.source ||
 	    occurrence->second.occurrence != direct.source_occurrence) {
 		return decline("leading ORDER BY key is not read from the partition source");
 	}
-	vector<LogicalOperator *> ancestors;
-	if (!CollectOperatorAncestors(*facts.root, window, ancestors)) {
-		return decline("window is not under the plan root");
-	}
 	bool selects_rank_one = false;
-	for (auto *ancestor : ancestors) {
+	for (auto *ancestor = facts.positions.at(&window).parent; ancestor;
+	     ancestor = facts.positions.at(ancestor).parent) {
 		switch (ancestor->type) {
 		case LogicalOperatorType::LOGICAL_CREATE_TABLE:
 		case LogicalOperatorType::LOGICAL_PROJECTION:
@@ -4247,15 +3946,11 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 
 	unordered_map<string, idx_t> first_windows;
 	for (auto *window : facts.windows) {
-		auto window_id = facts.plan_node_ids.at(window);
-		for (auto index : facts.plan_nodes_post_order[window_id].subtree_table_indices) {
-			auto source = facts.occurrence_by_index.find(index);
-			if (source != facts.occurrence_by_index.end()) {
-				auto &occurrence = source->second;
-				auto entry = first_windows.emplace(OccurrenceKey(occurrence.table, occurrence.occurrence), window_id);
-				entry.first->second = MinValue(entry.first->second, window_id);
-			}
-		}
+		auto window_id = facts.positions.at(window).index;
+		facts.VisitSources(*window, [&](const ProjectionSourceOccurrence &source) {
+			auto entry = first_windows.emplace(OccurrenceKey(source.table, source.occurrence), window_id);
+			entry.first->second = MinValue(entry.first->second, window_id);
+		});
 	}
 
 	auto nullable_sources = NullExtendedWindowSources(facts);
@@ -4269,9 +3964,8 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 	const WindowKeyEquality equal_keys {facts, edges, nullable_sources};
 	vector<WindowLineageOp> direct_ops;
 	unordered_map<string, const Expression *> window_keys;
-	auto spine = ViewOutputSpine(facts.root, /*include_distinct=*/true);
-	if (!spine.projections.empty()) {
-		const auto &projection = *spine.projections.front();
+	if (facts.output_projection) {
+		const auto &projection = *facts.output_projection;
 		for (idx_t i = 0; i < projection.expressions.size() && i < output_names.size(); i++) {
 			window_keys.emplace(StringUtil::Lower(output_names[i]),
 			                    &OutputKeyExpression(*projection.expressions[i], facts));
@@ -4286,9 +3980,7 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 		return false;
 	}
 	if (direct_out) {
-		for (auto &op : direct_ops) {
-			direct_out->push_back(ToMetadataWindowLineageOp(op));
-		}
+		direct_out->assign(direct_ops.begin(), direct_ops.end());
 	}
 
 	// A normalized seed lookup can follow NULLIF(TRIM(...)) on the LEFT JOIN lookup side. Only lookup edges
@@ -4306,31 +3998,22 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 
 	vector<WindowLineageOp> partition_ops;
 	for (auto &op : direct_ops) {
-		AddUniqueLineageOp(partition_ops, op);
+		AddUnique(partition_ops, op);
 	}
 
-	bool changed = true;
-	while (changed) {
-		changed = false;
-		vector<WindowLineageOp> next_ops = partition_ops;
+	// Expand each new arm once. Keep the existing edge order within each round
+	// so equally short paths still choose the same cast.
+	for (idx_t first = 0; first < partition_ops.size();) {
+		const auto end = partition_ops.size();
 		for (auto &edge : edges) {
-			for (auto &direct : partition_ops) {
-				OccurrenceColumnRef direct_ref;
-				direct_ref.table = direct.source_table;
-				direct_ref.occurrence = direct.source_occurrence;
-				direct_ref.column = direct.source_col;
-				auto *other = OtherWindowKey(edge, direct_ref);
+			for (idx_t i = first; i < end; i++) {
+				const auto &direct = partition_ops[i];
+				auto *other = OtherWindowKey(edge, {direct.source, direct.source_occurrence, direct.source_col});
 				// An equality must precede the first window that reads the new source.
 				if (!other || !IsEarlyWindowEvidence(first_windows, *other, edge.join_id) ||
-				    HasEquivalentPartitionRef(next_ops, *other, direct.output_col)) {
+				    HasEquivalentPartitionRef(partition_ops, *other, direct.output_col)) {
 					continue;
 				}
-				WindowLineageOp equivalent;
-				equivalent.kind = WindowLineageKind::DIRECT;
-				equivalent.output_col = direct.output_col;
-				equivalent.source_table = other->table;
-				equivalent.source_occurrence = other->occurrence;
-				equivalent.source_col = other->column;
 				// A wider source can contain unmatched values outside the
 				// projection's type. Let the key comparison widen as needed.
 				if (edge.widened) {
@@ -4343,17 +4026,14 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 					if (!type.IsIntegral() || type.HasAlias() || type.id() == LogicalTypeId::UHUGEINT) {
 						continue;
 					}
-				} else {
-					equivalent.source_cast = direct.source_cast;
 				}
-				AddUniqueLineageOp(next_ops, std::move(equivalent));
-				changed = true;
+				WindowLineageOp equivalent(direct.output_col, *other, edge.widened ? string() : direct.source_cast);
+				partition_ops.push_back(std::move(equivalent));
 			}
 		}
-		partition_ops = std::move(next_ops);
+		first = end;
 	}
 
-	// partition_ops only ever grows through AddUniqueLineageOp, so it is already duplicate-free.
 	vector<WindowLineageOp> ops = partition_ops;
 
 	for (auto &edge : lookup_edges) {
@@ -4363,30 +4043,25 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 			continue;
 		}
 		for (auto &direct : partition_ops) {
-			if (!StringUtil::CIEquals(edge.lookup_join.table, direct.source_table) ||
+			if (!StringUtil::CIEquals(edge.lookup_join.table, direct.source) ||
 			    edge.lookup_join.occurrence != direct.source_occurrence) {
 				continue;
 			}
 			if (StringUtil::CIEquals(edge.lookup_join.column, direct.source_col) &&
-			    StringUtil::CIEquals(edge.changed_join.table, direct.source_table) &&
+			    StringUtil::CIEquals(edge.changed_join.table, direct.source) &&
 			    edge.changed_join.occurrence == direct.source_occurrence) {
 				continue;
 			}
-			WindowLineageOp lookup;
+			WindowLineageOp lookup(direct.output_col, edge.changed_join, edge.changed_cast);
 			lookup.kind = WindowLineageKind::LOOKUP;
-			lookup.output_col = direct.output_col;
-			lookup.source_table = edge.changed_join.table;
-			lookup.source_occurrence = edge.changed_join.occurrence;
-			lookup.source_col = edge.changed_join.column;
-			lookup.source_cast = edge.changed_cast;
-			lookup.lookup_table = direct.source_table;
+			lookup.lookup = direct.source;
 			lookup.lookup_occurrence = direct.source_occurrence;
 			lookup.lookup_col = edge.lookup_join.column;
 			lookup.lookup_cast = edge.lookup_cast;
-			lookup.lookup_output_col = direct.source_col;
-			lookup.lookup_output_cast = direct.source_cast;
+			lookup.lookup_out = direct.source_col;
+			lookup.lookup_out_cast = direct.source_cast;
 			lookup.null_safe = edge.null_safe;
-			AddUniqueLineageOp(ops, std::move(lookup));
+			AddUnique(ops, std::move(lookup));
 		}
 	}
 
@@ -4395,7 +4070,7 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 	// when several aliases share a single recorded delta table.
 	unordered_map<string, unordered_set<string>> covered;
 	for (auto &op : ops) {
-		covered[StringUtil::Lower(op.output_col)].insert(OccurrenceKey(op.source_table, op.source_occurrence));
+		covered[StringUtil::Lower(op.output_col)].insert(OccurrenceKey(op.source, op.source_occurrence));
 	}
 	string preserved_source;
 	if (facts.source_occurrences.size() == nullable_sources.size() + 1) {
@@ -4443,7 +4118,7 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 		}
 		const auto nullable_operand = [&](const WindowLineageOp &op) {
 			return StringUtil::CIEquals(op.output_col, entry.first) &&
-			       nullable_sources.count(OccurrenceKey(op.source_table, op.source_occurrence));
+			       nullable_sources.count(OccurrenceKey(op.source, op.source_occurrence));
 		};
 		if (IsDirectWindowKey(*key, facts) && std::none_of(direct_ops.begin(), direct_ops.end(), nullable_operand)) {
 			out.proven_columns->push_back(entry.first);
@@ -4465,10 +4140,10 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 			return nullable_operand(op) && std::any_of(ops.begin(), ops.end(), [&](const WindowLineageOp &lookup) {
 				       return lookup.kind == WindowLineageKind::LOOKUP &&
 				              StringUtil::CIEquals(lookup.output_col, op.output_col) &&
-				              StringUtil::CIEquals(lookup.lookup_table, op.source_table) &&
+				              StringUtil::CIEquals(lookup.lookup, op.source) &&
 				              lookup.lookup_occurrence == op.source_occurrence &&
-				              StringUtil::CIEquals(lookup.lookup_output_col, op.source_col) &&
-				              !nullable_sources.count(OccurrenceKey(lookup.source_table, lookup.source_occurrence));
+				              StringUtil::CIEquals(lookup.lookup_out, op.source_col) &&
+				              !nullable_sources.count(OccurrenceKey(lookup.source, lookup.source_occurrence));
 			       });
 		});
 		if (covers_alternatives) {
@@ -4478,10 +4153,7 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 	}
 	std::sort(out.proven_columns->begin(), out.proven_columns->end());
 	std::sort(out.coalesce_columns.begin(), out.coalesce_columns.end());
-	bool has_lookup = false;
-	for (auto &op : ops) {
-		has_lookup = has_lookup || op.kind == WindowLineageKind::LOOKUP;
-	}
+	const bool has_lookup = ops.size() > partition_ops.size();
 	auto &seed = direct_ops.front();
 	string order_col, order_out;
 	const bool order_trim =
@@ -4491,57 +4163,33 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 		if (op.kind == WindowLineageKind::LOOKUP && out.IsProven(op.output_col) &&
 		    std::any_of(partition_ops.begin(), partition_ops.end(), [&](const WindowLineageOp &direct) {
 			    return direct.source_occurrence == op.source_occurrence &&
-			           StringUtil::CIEquals(direct.source_table, op.source_table) &&
+			           StringUtil::CIEquals(direct.source, op.source) &&
 			           StringUtil::CIEquals(direct.output_col, op.output_col);
 		    })) {
 			continue;
 		}
-		auto metadata_op = ToMetadataWindowLineageOp(op);
 		auto output_cast = output_casts.find(StringUtil::Lower(op.output_col));
 		if (output_cast != output_casts.end()) {
-			auto &cast = op.kind == WindowLineageKind::DIRECT ? metadata_op.source_cast : metadata_op.lookup_out_cast;
+			auto &cast = op.kind == WindowLineageKind::DIRECT ? op.source_cast : op.lookup_out_cast;
 			cast = SqlUtils::ComposeCastSpecs(output_cast->second, cast);
 		}
-		if (order_trim && op.kind == WindowLineageKind::DIRECT && op.source_table == seed.source_table &&
+		if (order_trim && op.kind == WindowLineageKind::DIRECT && op.source == seed.source &&
 		    op.source_occurrence == seed.source_occurrence && StringUtil::CIEquals(op.source_col, seed.source_col) &&
 		    StringUtil::CIEquals(op.output_col, seed.output_col)) {
-			metadata_op.order_col = order_col;
-			metadata_op.order_out = order_out;
+			op.order_col = order_col;
+			op.order_out = order_out;
 		}
-		out.ops.push_back(std::move(metadata_op));
+		out.ops.push_back(std::move(op));
 	}
 	// Ops without a proven key still identify every source a partition reads.
 	return !out.ops.empty();
 }
 
 static bool IsGroupScopeTieSafeType(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::BOOLEAN:
-	case LogicalTypeId::TINYINT:
-	case LogicalTypeId::SMALLINT:
-	case LogicalTypeId::INTEGER:
-	case LogicalTypeId::BIGINT:
-	case LogicalTypeId::HUGEINT:
-	case LogicalTypeId::UTINYINT:
-	case LogicalTypeId::USMALLINT:
-	case LogicalTypeId::UINTEGER:
-	case LogicalTypeId::UBIGINT:
-	case LogicalTypeId::UHUGEINT:
-	case LogicalTypeId::DECIMAL:
-	case LogicalTypeId::DATE:
-	case LogicalTypeId::TIME:
-	case LogicalTypeId::TIMESTAMP:
-	case LogicalTypeId::TIMESTAMP_SEC:
-	case LogicalTypeId::TIMESTAMP_MS:
-	case LogicalTypeId::TIMESTAMP_NS:
-	case LogicalTypeId::TIMESTAMP_TZ:
-	case LogicalTypeId::UUID:
-		return true;
-	case LogicalTypeId::VARCHAR:
-		return StringType::GetCollation(type).empty();
-	default:
-		return false;
-	}
+	auto id = type.id();
+	return type.IsIntegral() || LogicalType::TypeIsTimestamp(type) || id == LogicalTypeId::BOOLEAN ||
+	       id == LogicalTypeId::DECIMAL || id == LogicalTypeId::DATE || id == LogicalTypeId::TIME ||
+	       id == LogicalTypeId::UUID || (id == LogicalTypeId::VARCHAR && StringType::GetCollation(type).empty());
 }
 
 static bool CollectGroupScopeColumnRefs(Expression &expr, vector<BoundColumnRefExpression *> &refs) {
@@ -4580,7 +4228,7 @@ bool BuildWindowGroupScopeLineage(const CreateMVPlanFacts &facts, const vector<s
 		return decline("unsupported plan shape");
 	}
 	for (const auto &node : facts.plan_nodes_post_order) {
-		switch (node.plan_node->type) {
+		switch (node->type) {
 		case LogicalOperatorType::LOGICAL_CREATE_TABLE:
 		case LogicalOperatorType::LOGICAL_PROJECTION:
 		case LogicalOperatorType::LOGICAL_FILTER:
@@ -4638,13 +4286,10 @@ bool BuildWindowGroupScopeLineage(const CreateMVPlanFacts &facts, const vector<s
 		}
 	}
 
-	vector<LogicalOperator *> ancestors;
-	if (!CollectOperatorAncestors(*facts.root, window, ancestors)) {
-		return decline("window is not under the plan root");
-	}
 	bool aggregate_above_window = false;
 	vector<Expression *> consumers;
-	for (auto *ancestor : ancestors) {
+	for (auto *ancestor = facts.positions.at(&window).parent; ancestor;
+	     ancestor = facts.positions.at(ancestor).parent) {
 		switch (ancestor->type) {
 		case LogicalOperatorType::LOGICAL_CREATE_TABLE:
 			break;
@@ -4720,14 +4365,9 @@ bool BuildWindowGroupScopeLineage(const CreateMVPlanFacts &facts, const vector<s
 			consumed.insert(std::to_string(binding.table_index.index) + ":" + StringUtil::Lower(name));
 			return;
 		}
-		auto proj_it = facts.projections_by_index.find(binding.table_index);
-		if (proj_it == facts.projections_by_index.end() ||
-		    binding.column_index.GetIndex() >= proj_it->second->expressions.size()) {
-			consumed_ok = false;
-			return;
-		}
+		auto *projection = ProjectionExpression(facts, binding);
 		vector<BoundColumnRefExpression *> refs;
-		if (!CollectGroupScopeColumnRefs(*proj_it->second->expressions[binding.column_index.GetIndex()], refs)) {
+		if (!projection || !CollectGroupScopeColumnRefs(*projection, refs)) {
 			consumed_ok = false;
 			return;
 		}
@@ -5361,15 +5001,14 @@ void ResolveWindowOutputNames(const CreateMVPlanFacts &facts, vector<string> &pa
 		return;
 	}
 
-	auto spine = ViewOutputSpine(facts.root, /*include_distinct=*/true);
 	vector<string> resolved;
 	for (auto &partition_column : partition_columns) {
 		if (partition_column.find('=') != string::npos) {
 			string source;
-			auto output = spine.projections.empty()
+			auto output = !facts.output_projection
 			                  ? string()
-			                  : FindQuotedWindowOutput(facts, *spine.projections.front(), output_names,
-			                                           partition_column, order, source);
+			                  : FindQuotedWindowOutput(facts, *facts.output_projection, output_names, partition_column,
+			                                           order, source);
 			if (!output.empty()) {
 				// Preserve that this key needed quoted-name resolution even
 				// if the underlying physical column has an ordinary name.
@@ -5426,19 +5065,12 @@ void ResolveWindowOutputNames(const CreateMVPlanFacts &facts, vector<string> &pa
 
 void ResolveAggregateGroupColumnsThroughJoinKeys(const CreateMVPlanFacts &facts, vector<string> &aggregate_columns,
                                                  const vector<string> &output_names) {
-	if (aggregate_columns.empty()) {
-		return;
-	}
 	auto *top_projection = facts.first_projection;
-	if (!top_projection) {
+	if (aggregate_columns.empty() || !top_projection || facts.join_refs.empty()) {
 		return;
 	}
 	auto parents = facts.join_parents;
-	if (facts.join_refs.empty()) {
-		return;
-	}
-
-	unordered_map<string, string> output_by_parent;
+	column_binding_map_t<string> output_by_parent;
 	for (idx_t expr_i = 0; expr_i < top_projection->expressions.size(); expr_i++) {
 		auto &expr = top_projection->expressions[expr_i];
 		auto *bcr = GetColumnRefThroughCasts(expr.get());
@@ -5449,10 +5081,7 @@ void ResolveAggregateGroupColumnsThroughJoinKeys(const CreateMVPlanFacts &facts,
 		if (output_col.empty() || IncrementalTableNames::IsInternalColumn(output_col)) {
 			continue;
 		}
-		string parent = FindBindingParent(parents, BindingKey(*bcr));
-		if (!output_by_parent.count(parent)) {
-			output_by_parent[parent] = output_col;
-		}
+		output_by_parent.emplace(FindBindingParent(parents, bcr->Binding()), output_col);
 	}
 
 	for (auto &group_col : aggregate_columns) {
@@ -5468,7 +5097,7 @@ void ResolveAggregateGroupColumnsThroughJoinKeys(const CreateMVPlanFacts &facts,
 			    !StringUtil::CIEquals(ref->GetName().GetIdentifierName(), group_col)) {
 				continue;
 			}
-			string parent = FindBindingParent(parents, BindingKey(*ref));
+			auto parent = FindBindingParent(parents, ref->Binding());
 			auto out_it = output_by_parent.find(parent);
 			if (out_it != output_by_parent.end()) {
 				group_col = out_it->second;
@@ -5478,25 +5107,15 @@ void ResolveAggregateGroupColumnsThroughJoinKeys(const CreateMVPlanFacts &facts,
 		if (ContainsCI(output_names, group_col)) {
 			continue;
 		}
-		string suffix = group_col;
-		while (true) {
-			auto underscore = suffix.find('_');
-			if (underscore == string::npos || underscore + 1 >= suffix.size()) {
-				break;
-			}
-			suffix = suffix.substr(underscore + 1);
-			string matched_output;
-			for (auto &output_col : output_names) {
-				if (StringUtil::CIEquals(output_col, suffix)) {
-					if (!matched_output.empty()) {
-						matched_output.clear();
-						break;
-					}
-					matched_output = output_col;
-				}
-			}
-			if (!matched_output.empty()) {
-				group_col = matched_output;
+		for (auto i = group_col.find('_'); i != string::npos && i + 1 < group_col.size();
+		     i = group_col.find('_', i + 1)) {
+			auto suffix = group_col.substr(i + 1);
+			auto matches = [&](const string &name) {
+				return StringUtil::CIEquals(name, suffix);
+			};
+			auto match = std::find_if(output_names.begin(), output_names.end(), matches);
+			if (match != output_names.end() && std::none_of(match + 1, output_names.end(), matches)) {
+				group_col = *match;
 				break;
 			}
 		}
@@ -6038,7 +5657,7 @@ bool PlanNeedsOriginalSqlForLpts(const CreateMVPlanFacts &facts) {
 	}
 	if (facts.analysis.found_semi_anti_join && facts.windows.empty() && !FindViewOutputAggregate(facts.root)) {
 		for (auto &node : facts.plan_nodes_post_order) {
-			auto *join = dynamic_cast<LogicalJoin *>(node.plan_node);
+			auto *join = dynamic_cast<LogicalJoin *>(node);
 			if (join && join->join_type == JoinType::MARK) {
 				// LPTS can retain distinct right payloads and fan out a projected EXISTS.
 				return true;
@@ -6482,12 +6101,12 @@ RefreshMetadata::LeftJoinSecondaryMeta BuildLeftJoinSecondaryDeltaSQL(Binder &bi
 		if (!join || join->join_type != JoinType::LEFT || join->children.size() != 2) {
 			continue;
 		}
-		auto *subtree = GetPlanNodeFacts(facts, join->children[1].get());
-		if (!subtree) {
-			return {};
-		}
-		join_inner_tables.emplace(
-		    join, std::set<TableIndex>(subtree->subtree_table_indices.begin(), subtree->subtree_table_indices.end()));
+		auto &indices = join_inner_tables[join];
+		facts.VisitSubtree(*join->children[1], [&](LogicalOperator &node) {
+			if (node.type == LogicalOperatorType::LOGICAL_GET) {
+				indices.insert(node.Cast<LogicalGet>().table_index);
+			}
+		});
 	}
 	size_t level = 0;
 	for (auto *oj : facts.comparison_joins) {

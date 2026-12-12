@@ -645,21 +645,6 @@ void InlineMaterializedCteRefs(ClientContext &context, Binder &binder, unique_pt
 // never be folded.
 // ===========================================================================
 
-// Replace every BoundColumnRef matching `target` in `expr` with a constant whose
-// foldable child references (those in `consts`) have been substituted first.
-static void SubstituteConstants(unique_ptr<Expression> &expr, const column_binding_map_t<Value> &consts) {
-	if (expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
-		auto &bcr = expr->Cast<BoundColumnRefExpression>();
-		auto it = consts.find(bcr.Binding());
-		if (it != consts.end()) {
-			expr = make_uniq<BoundConstantExpression>(it->second.DefaultCastAs(bcr.GetReturnType()));
-		}
-		return;
-	}
-	ExpressionIterator::EnumerateChildren(*expr,
-	                                      [&](unique_ptr<Expression> &child) { SubstituteConstants(child, consts); });
-}
-
 // Fold a (constant) expression to a Value. CASE is evaluated lazily: only the
 // taken branch is folded, so an untaken branch that is itself non-foldable — the
 // scalar-subquery guard's `error(...)` THEN branch — is never inspected.
@@ -688,7 +673,13 @@ static bool TryFoldConstExpr(ClientContext &context, Expression &expr, Value &re
 static bool SubstituteAndFold(ClientContext &context, const Expression &expr, const column_binding_map_t<Value> &consts,
                               Value &result) {
 	auto copy = expr.Copy();
-	SubstituteConstants(copy, consts);
+	ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(
+	    copy, [&](BoundColumnRefExpression &ref, unique_ptr<Expression> &child) {
+		    auto it = consts.find(ref.Binding());
+		    if (it != consts.end()) {
+			    child = make_uniq<BoundConstantExpression>(it->second.DefaultCastAs(ref.GetReturnType()));
+		    }
+	    });
 	return TryFoldConstExpr(context, *copy, result);
 }
 
@@ -1720,22 +1711,6 @@ static void RewriteOuterJoinSupport(ClientContext &context, Binder &binder, uniq
 	OPENIVM_DEBUG_PRINT("[PlanRewrite] Added presence columns for %zu nested outer JOIN scopes\n", nested_outer.size());
 }
 
-struct PlanRewriteContext {
-	ClientContext &context;
-	Binder &binder;
-	unique_ptr<LogicalOperator> &plan;
-	vector<string> &planner_names;
-	const PlanRewriteNeeds &needs;
-};
-
-using PlanRewritePass = void (*)(PlanRewriteContext &);
-
-struct PlanRewritePassEntry {
-	const char *name;
-	PlanRewritePass rewrite;
-	bool PlanRewriteNeeds::*required;
-};
-
 bool IsRunningWindowCandidate(const BoundWindowExpression &window) {
 	if (!window.AggregateFunction() || window.Partitions().size() != 1 || window.OrderBy().size() != 1 ||
 	    window.OrderBy()[0].type != OrderType::ASCENDING || window.Filter() || window.Distinct() ||
@@ -1753,7 +1728,7 @@ bool IsRunningWindowCandidate(const BoundWindowExpression &window) {
 
 // Seed inputs are maintenance state even when omitted from the public projection.
 // ROWS positions share the aggregate's sort, identifying its actual final peer.
-static void RewritePassRunningWindowState(PlanRewriteContext &context) {
+static void RewritePassRunningWindowState(ClientContext &context, LogicalOperator &plan) {
 	vector<LogicalProjection *> projections;
 	idx_t position_count = 0, input_count = 0;
 	bool changed = false;
@@ -1809,7 +1784,7 @@ static void RewritePassRunningWindowState(PlanRewriteContext &context) {
 				have_position = true;
 				vector<LogicalType> order_types {expression.OrderBy()[0].expression->GetReturnType()};
 				vector<LogicalType> argument_order_types;
-				FunctionBinder function_binder(context.context);
+				FunctionBinder function_binder(context);
 				auto position = function_binder.BindWindowFunction(
 				    RowNumberFun::GetFunction(), vector<unique_ptr<Expression>>(),
 				    vector<pair<Identifier, unique_ptr<Expression>>>(), order_types, argument_order_types);
@@ -1831,97 +1806,79 @@ static void RewritePassRunningWindowState(PlanRewriteContext &context) {
 		}
 		return eligible;
 	};
-	visit(*context.plan);
+	visit(plan);
 	if (changed) {
-		context.plan->ResolveOperatorTypes();
+		plan.ResolveOperatorTypes();
 		OPENIVM_DEBUG_PRINT("[PlanRewrite] Added running-window seed inputs and %llu peer positions\n", position_count);
-	}
-}
-
-static void RunRewritePipeline(PlanRewriteContext &rewrite_context) {
-	const PlanRewritePassEntry passes[] = {
-	    {"inline_cte_refs", [](PlanRewriteContext &c) { InlineMaterializedCteRefs(c.context, c.binder, c.plan); },
-	     &PlanRewriteNeeds::inline_cte_refs},
-	    {"fold_constant_scalar_subqueries",
-	     [](PlanRewriteContext &c) { FoldConstantScalarSubqueries(c.context, c.plan); },
-	     &PlanRewriteNeeds::fold_constant_scalar_subqueries},
-	    {"aggregate_filters", [](PlanRewriteContext &c) { RewriteAggregateFilters(c.context, c.plan); },
-	     &PlanRewriteNeeds::aggregate_filters},
-	    {"distinct",
-	     [](PlanRewriteContext &c) {
-		     if (RewriteDistinct(c.binder, c.plan, c.plan)) {
-			     c.planner_names.push_back(openivm::DISTINCT_COUNT_COL);
-		     }
-		     InjectHiddenGroupKeys(c.plan);
-	     },
-	     &PlanRewriteNeeds::distinct},
-	    {"derived_aggregates",
-	     [](PlanRewriteContext &c) {
-		     Optimizer opt(c.binder, c.context);
-		     RewriteDerivedAggregates(c.context, c.plan, opt);
-	     },
-	     &PlanRewriteNeeds::derived_aggregates},
-	    {"group_count_star",
-	     [](PlanRewriteContext &c) {
-		     InjectHiddenGroupKeys(c.plan);
-		     InjectGroupCountStar(c.plan);
-	     },
-	     &PlanRewriteNeeds::has_aggregate},
-	    {"hidden_aggregate_propagation", [](PlanRewriteContext &c) { PropagateHiddenAggregateColumns(c.plan); },
-	     &PlanRewriteNeeds::derived_aggregates},
-	    {"outer_join_support",
-	     [](PlanRewriteContext &c) {
-		     if (c.needs.blocking_set_operation) {
-			     OPENIVM_DEBUG_PRINT("[PlanRewrite] Skipped outer-join state across blocking set operation\n");
-			     return;
-		     }
-		     RewriteOuterJoinSupport(c.context, c.binder, c.plan, c.needs.has_aggregate);
-	     },
-	     &PlanRewriteNeeds::outer_join_support},
-	    {"semi_anti_subqueries",
-	     [](PlanRewriteContext &c) {
-		     Optimizer optimizer(c.binder, c.context);
-		     FilterPushdown filter_pushdown(optimizer, false,
-		                                    FilterPushdown::ProjectionMode::PRESERVE_COMPUTED_EXPRESSIONS);
-		     c.plan = filter_pushdown.Rewrite(std::move(c.plan));
-		     if (RewriteBottomUp(c.plan, TryRewriteMarkFilter)) {
-			     Deliminator deliminator(c.context);
-			     c.plan = deliminator.Optimize(std::move(c.plan));
-		     }
-		     RewriteSafeSemiAntiDelimGets(c.context, c.plan);
-		     RewriteBottomUp(c.plan, TryRewriteSemiAntiProbeKeyProjection);
-	     },
-	     &PlanRewriteNeeds::semi_anti_subqueries},
-	    {"running_window_state", RewritePassRunningWindowState, &PlanRewriteNeeds::running_window_state},
-	};
-
-	for (const auto &pass : passes) {
-		if (!(rewrite_context.needs.*pass.required)) {
-			OPENIVM_DEBUG_PRINT("[PlanRewrite] Pass skipped: %s\n", pass.name);
-			continue;
-		}
-		OPENIVM_DEBUG_PRINT("[PlanRewrite] Pass start: %s\n", pass.name);
-		pass.rewrite(rewrite_context);
-		OPENIVM_DEBUG_PRINT("[PlanRewrite] Pass done: %s\n", pass.name);
 	}
 }
 
 void PlanRewrite(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan,
                  vector<string> &planner_names, const PlanRewriteNeeds &needs) {
 	OPENIVM_DEBUG_PRINT("[PlanRewrite] Starting\n");
-	PlanRewriteContext rewrite_context {context, binder, plan, planner_names, needs};
-	RunRewritePipeline(rewrite_context);
+	auto run = [](bool enabled, const char *name, auto rewrite) {
+		if (!enabled) {
+			OPENIVM_DEBUG_PRINT("[PlanRewrite] Pass skipped: %s\n", name);
+			return;
+		}
+		OPENIVM_DEBUG_PRINT("[PlanRewrite] Pass start: %s\n", name);
+		rewrite();
+		OPENIVM_DEBUG_PRINT("[PlanRewrite] Pass done: %s\n", name);
+	};
+	run(needs.inline_cte_refs, "inline_cte_refs", [&] { InlineMaterializedCteRefs(context, binder, plan); });
+	run(needs.fold_constant_scalar_subqueries, "fold_constant_scalar_subqueries",
+	    [&] { FoldConstantScalarSubqueries(context, plan); });
+	run(needs.aggregate_filters, "aggregate_filters", [&] { RewriteAggregateFilters(context, plan); });
+	run(needs.distinct, "distinct", [&] {
+		if (RewriteDistinct(binder, plan, plan)) {
+			planner_names.push_back(openivm::DISTINCT_COUNT_COL);
+		}
+		InjectHiddenGroupKeys(plan);
+	});
+	run(needs.derived_aggregates, "derived_aggregates", [&] {
+		Optimizer opt(binder, context);
+		RewriteDerivedAggregates(context, plan, opt);
+	});
+	run(needs.has_aggregate, "group_count_star", [&] {
+		InjectHiddenGroupKeys(plan);
+		InjectGroupCountStar(plan);
+	});
+	run(needs.derived_aggregates, "hidden_aggregate_propagation", [&] { PropagateHiddenAggregateColumns(plan); });
+	run(needs.outer_join_support, "outer_join_support", [&] {
+		if (needs.blocking_set_operation) {
+			OPENIVM_DEBUG_PRINT("[PlanRewrite] Skipped outer-join state across blocking set operation\n");
+			return;
+		}
+		RewriteOuterJoinSupport(context, binder, plan, needs.has_aggregate);
+	});
+	run(needs.semi_anti_subqueries, "semi_anti_subqueries", [&] {
+		Optimizer optimizer(binder, context);
+		FilterPushdown pushdown(optimizer, false, FilterPushdown::ProjectionMode::PRESERVE_COMPUTED_EXPRESSIONS);
+		plan = pushdown.Rewrite(std::move(plan));
+		if (RewriteBottomUp(plan, TryRewriteMarkFilter)) {
+			Deliminator deliminator(context);
+			plan = deliminator.Optimize(std::move(plan));
+		}
+		RewriteSafeSemiAntiDelimGets(context, plan);
+		RewriteBottomUp(plan, TryRewriteSemiAntiProbeKeyProjection);
+	});
+	run(needs.running_window_state, "running_window_state", [&] { RewritePassRunningWindowState(context, *plan); });
 	OPENIVM_DEBUG_PRINT("[PlanRewrite] Done\n");
 }
 
-using DerivedOutputProjectionMap = unordered_map<TableIndex, const LogicalProjection *>;
-
-static const Expression *ResolveDerivedOutputPassThrough(const Expression &expr,
-                                                         const DerivedOutputProjectionMap &projections,
-                                                         vector<ColumnBinding> *binding_path = nullptr) {
+const Expression *ResolveDerivedOutputPassThrough(const Expression &expr, const DerivedOutputProjectionMap &projections,
+                                                  vector<ColumnBinding> *binding_path, bool *has_cast) {
 	auto current = &expr;
 	column_binding_set_t visited;
-	while (current->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+	while (true) {
+		if (has_cast && BoundCastExpression::IsCast(*current)) {
+			*has_cast = true;
+			current = &BoundCastExpression::Child(current->Cast<BoundFunctionExpression>());
+			continue;
+		}
+		if (current->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return current;
+		}
 		auto &column = current->Cast<BoundColumnRefExpression>();
 		if (!visited.insert(column.Binding()).second) {
 			return nullptr;
@@ -1938,7 +1895,6 @@ static const Expression *ResolveDerivedOutputPassThrough(const Expression &expr,
 		}
 		current = projection->second->expressions[column.Binding().column_index].get();
 	}
-	return current;
 }
 
 static constexpr const char *NESTED_VALUE_COLUMN = "openivm_value";
@@ -2467,32 +2423,10 @@ DerivedAggregateOutputInfo ExtractDerivedAggregateOutputs(ClientContext &context
 // StripHavingFilter: remove HAVING filter, return predicate using output aliases
 // ============================================================================
 
-/// Collect every BOUND_COLUMN_REF binding referenced by the expression tree.
-static void CollectFilterBindings(Expression &expr, std::set<pair<TableIndex, ProjectionIndex>> &out) {
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-		auto &col = expr.Cast<BoundColumnRefExpression>();
-		out.insert({col.Binding().table_index, col.Binding().column_index});
-		return;
-	}
-	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { CollectFilterBindings(child, out); });
-}
-
 string StripHavingFilter(ClientContext &context, unique_ptr<LogicalOperator> &plan, vector<string> &output_names) {
-	// Find PROJECTION → FILTER → AGGREGATE pattern. Only descend through transparent
-	// operators (PROJECTION, FILTER, ORDER, LIMIT, DISTINCT) and — for MATERIALIZED_CTE —
-	// the outer query (children[1]) only. Stripping a FILTER that's nested inside a
-	// MATERIALIZED_CTE body, a UNION branch, or below a JOIN would extract a predicate
-	// whose bindings and output_names don't line up with the view's top-level columns
-	// (e.g. the CTE's internal SUM output would be aliased to the outer's I_NAME column,
-	// producing a view WHERE clause like `(I_NAME > 100)` on a VARCHAR).
+	// Stop at the first HAVING on the output path. Never lift a predicate from a join input,
+	// set operation arm or materialized CTE definition into an unrelated output schema.
 	auto spine = FindOutputSpine(plan.get(), [](const LogicalOperator &op) {
-		// Only descend through transparent operators. Stop at JOIN, UNION, GET, AGGREGATE, etc.
-		// AGGREGATE is intentionally excluded: HAVING is always a FILTER *above* its AGGREGATE,
-		// never inside it. Descending into AGGREGATE children would find a nested HAVING from
-		// an inner subquery or a DISTINCT-rewrite-introduced outer AGGREGATE, and erroneously
-		// expose openivm_having_N columns that are invisible in the outer output.
-		// Materialized CTE: only descend into the outer query (children[1]); a FILTER
-		// in the CTE body is the CTE's own HAVING and must stay where it is.
 		if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 			return op.children.empty() || op.children[0]->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
 		}
@@ -2506,110 +2440,60 @@ string StripHavingFilter(ClientContext &context, unique_ptr<LogicalOperator> &pl
 	    filter_node->children[0]->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		return "";
 	}
-	// The spine's projections lead from the view output down to the projection directly
-	// above HAVING. A visible alias is safe only when every projection on this path
-	// passes the aggregate output through unchanged.
-	auto &proj_chain = spine.projections;
-
-	// Build binding → alias map from output expressions that are pure pass-throughs.
-	// If an upper projection transforms an aggregate (for example COALESCE(sum, 0)),
-	// HAVING must use a hidden raw aggregate column instead of the transformed alias.
+	auto &filter = filter_node->Cast<LogicalFilter>();
 	column_binding_map_t<string> binding_to_alias;
-	LogicalProjection *proj_ptr = nullptr;
 	if (parent && parent->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		// The spine pushes every projection it passes, so the parent is the last one.
-		proj_ptr = &parent->Cast<LogicalProjection>();
+		// Only pure pass-throughs name the original aggregate value. For example,
+		// COALESCE(sum, 0) cannot supply a HAVING predicate that reads the raw SUM.
 		auto projections = spine.ProjectionMap();
-		auto *output_projection = proj_chain.front();
-		for (idx_t i = 0; i < output_projection->expressions.size() && i < output_names.size(); i++) {
-			auto *resolved = ResolveDerivedOutputPassThrough(*output_projection->expressions[i], projections);
+		auto &outputs = spine.projections.front()->expressions;
+		for (idx_t i = 0; i < outputs.size() && i < output_names.size(); i++) {
+			auto *resolved = ResolveDerivedOutputPassThrough(*outputs[i], projections);
 			if (resolved && resolved->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
 				binding_to_alias[resolved->Cast<BoundColumnRefExpression>().Binding()] = output_names[i];
 			}
 		}
-	}
 
-	// Expose aggregate outputs referenced by the HAVING predicate but missing from
-	// the SELECT list (e.g. HAVING COUNT(*) > N when COUNT(*) isn't in SELECT, or
-	// HAVING SUM(COALESCE(x, 0)) > ... when only SUM(x) is selected). Without this
-	// the predicate SQL falls back to the raw aggregate text, which re-references
-	// base-table columns that aren't in the data table.
-	auto &filter = filter_node->Cast<LogicalFilter>();
-	if (proj_ptr) {
-		auto &agg_child = filter_node->children[0]->Cast<LogicalAggregate>();
-		std::set<pair<TableIndex, ProjectionIndex>> filter_bindings;
+		// Carry missing aggregate columns through every projection in stable binding order.
+		auto &agg = filter.children[0]->Cast<LogicalAggregate>();
+		std::set<ProjectionIndex> hidden;
 		for (auto &expr : filter.expressions) {
-			CollectFilterBindings(*expr, filter_bindings);
+			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+			    *expr, [&](const BoundColumnRefExpression &ref) {
+				    auto binding = ref.Binding();
+				    if (binding.table_index == agg.aggregate_index && binding.column_index < agg.expressions.size() &&
+				        !binding_to_alias.count(binding)) {
+					    hidden.insert(binding.column_index);
+				    }
+			    });
 		}
 		idx_t next_hidden = 0;
-		bool added_hidden_having_column = false;
-		idx_t hidden_start_idx = proj_ptr->expressions.size();
-		for (auto &b : filter_bindings) {
-			ColumnBinding binding {TableIndex(b.first), ProjectionIndex(b.second)};
-			if (binding_to_alias.find(binding) != binding_to_alias.end()) {
-				continue;
-			}
-			// Only expose aggregate-output bindings. Group bindings should already be in
-			// the projection; a raw column ref here would indicate an unexpected plan.
-			if (b.first != agg_child.aggregate_index) {
-				continue;
-			}
-			if (b.second >= agg_child.expressions.size()) {
-				continue;
-			}
-			string hidden_name = "openivm_having_" + std::to_string(next_hidden++);
-			auto col_type = agg_child.expressions[b.second]->GetReturnType();
-			proj_ptr->expressions.push_back(
-			    make_uniq<BoundColumnRefExpression>(Identifier(hidden_name), col_type, binding));
-			output_names.push_back(hidden_name);
-			binding_to_alias[binding] = hidden_name;
-			added_hidden_having_column = true;
-		}
-		if (added_hidden_having_column) {
-			proj_ptr->ResolveOperatorTypes();
-			// proj_ptr (the projection directly above the FILTER) is not necessarily the
-			// view's output projection: e.g. `rollup AS (... GROUP BY ... HAVING ...)
-			// SELECT ..., COALESCE(agg, 0) ... FROM rollup` plans as an outer projection
-			// on top of the HAVING aggregate. Propagate the new hidden columns up through
-			// every projection between proj_ptr and the root so they reach the data table
-			// the user view's HAVING WHERE clause reads from. Transparent operators
-			// (ORDER/LIMIT/DISTINCT/FILTER) pass column bindings through unchanged, so only
-			// projections need extending.
-			// proj_chain.back() == proj_ptr carries the freshly added hidden columns.
-			vector<LogicalProjection *> upper_chain(proj_chain.begin(), proj_chain.end() - 1);
-			for (idx_t i = hidden_start_idx; i < proj_ptr->expressions.size(); i++) {
-				auto &hidden = *proj_ptr->expressions[i];
-				PropagateHiddenBindingThroughProjectionPath(
-				    upper_chain, ColumnBinding(TableIndex(proj_ptr->table_index), ProjectionIndex(i)),
-				    hidden.GetReturnType(), hidden.GetName().GetIdentifierName());
-			}
+		for (auto index : hidden) {
+			ColumnBinding binding(agg.aggregate_index, index);
+			auto name = "openivm_having_" + std::to_string(next_hidden++);
+			PropagateHiddenBindingThroughProjectionPath(spine.projections, binding,
+			                                            agg.expressions[index]->GetReturnType(), name);
+			output_names.push_back(name);
+			binding_to_alias[binding] = name;
 		}
 	}
 
 	// Extract HAVING predicate as SQL.
 	DerivedOutputProjectionMap no_projections;
 	OutputExpressionRenderer renderer(context, binding_to_alias, no_projections, true);
-	string having_sql;
-	for (idx_t i = 0; i < filter.expressions.size(); i++) {
-		string predicate_sql;
-		renderer.Render(*filter.expressions[i], predicate_sql);
-		having_sql += (i > 0 ? " AND " : "") + predicate_sql;
-	}
+	auto having_sql = StringUtil::Join(filter.expressions, " AND ", [&](const unique_ptr<Expression> &expr) {
+		string predicate;
+		renderer.Render(*expr, predicate);
+		return predicate;
+	});
 
-	// Remove the FILTER node from the plan.
-	if (parent) {
-		for (auto &child : parent->children) {
-			if (child.get() == filter_node) {
-				child = std::move(filter_node->children[0]);
-				break;
-			}
-		}
-	} else {
-		plan = std::move(filter_node->children[0]);
-	}
-	if (plan) {
-		plan->ResolveOperatorTypes();
-	}
+	// The output spine follows the last (consumer) child of a CTE and the only child otherwise.
+	auto &filter_slot =
+	    parent ? parent->children[parent->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ? 1 : 0] : plan;
+	D_ASSERT(filter_slot.get() == filter_node);
+	auto aggregate = std::move(filter.children[0]);
+	filter_slot = std::move(aggregate);
+	plan->ResolveOperatorTypes();
 
 	OPENIVM_DEBUG_PRINT("[StripHavingFilter] Extracted HAVING predicate: %s\n", having_sql.c_str());
 	return having_sql;

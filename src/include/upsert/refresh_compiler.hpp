@@ -126,10 +126,6 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
                                SqlDialect dialect = SqlDialect::DUCKDB,
                                NonFiniteRepairGuard repair_guard = NonFiniteRepairGuard::NONE,
                                const AggregateRepairQueryRenderer &render_repair_query = {});
-string CompileProjectionsFilters(const string &view_name, const vector<string> &column_names,
-                                 const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
-                                 const string &catalog_prefix = "", bool insert_only = false,
-                                 string *appended_rows = nullptr, const RowIdentity &identity = {});
 string CompileProjectionDelta(const string &data_table, const string &delta_view, const vector<string> &column_names,
                               const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
                               bool insert_only = false, string *appended_rows = nullptr,
@@ -206,39 +202,30 @@ string BuildDistinctSelectionCreateSQL(const string &target_table, const Refresh
                                        const string &candidate_table);
 string BuildDistinctAuxStateCreateSQL(const string &target_table, const RefreshMetadata::DistinctAuxMeta &meta,
                                       const string &source_relation, bool replace);
-string CompileCountDistinctIncremental(const string &view_name, const string &aux_table, const string &delta_source,
-                                       const string &last_update, const vector<string> &group_cols,
-                                       const vector<string> &group_source_exprs, const string &distinct_col,
-                                       const string &distinct_expr, const string &output_col,
-                                       const string &count_star_col, const string &filter_sql,
+struct TrackedSourceInput {
+	string table_sql;
+	string delta_sql;
+	string last_update;
+};
+
+string CompileCountDistinctIncremental(const string &view_name, const RefreshMetadata::CountDistinctAuxMeta &meta,
+                                       const TrackedSourceInput &source, const string &count_star_col,
                                        const vector<string> &column_names, const vector<LogicalType> &column_types,
-                                       SqlDialect dialect, const string &catalog_prefix = "");
-string BuildCountDistinctAuxStateCreateSQL(const string &target_table, const string &source_relation,
-                                           const vector<string> &group_cols, const vector<string> &group_source_exprs,
-                                           const string &distinct_col, const string &distinct_expr,
-                                           const string &filter_sql, bool replace);
+                                       SqlDialect dialect, const string &catalog_prefix);
+string BuildCountDistinctAuxStateCreateSQL(const string &target_table,
+                                           const RefreshMetadata::CountDistinctAuxMeta &meta,
+                                           const string &source_relation, bool replace);
 
 RowIdentity BindRefreshRowIdentity(ClientContext &context, SqlDialect dialect, const string &relation,
                                    const string &alias, const vector<string> &columns,
                                    const vector<string> &expressions = {});
-string CompileSemiAntiRecompute(const string &view_name, const string &aux_table, SemiAntiJoinType join_type,
-                                const string &left_table, const string &left_alias, const string &right_table,
-                                const string &right_alias, const string &predicate, const string &post_filter,
-                                const string &right_filter, const vector<string> &left_cols,
-                                const vector<string> &left_exprs, const vector<string> &output_cols,
-                                const string &left_delta_source, const string &right_delta_source,
-                                const string &left_last_update, const string &right_last_update,
-                                const string &catalog_prefix = "", bool null_aware = false,
-                                const string &null_aware_left_col = "", const string &null_aware_right_expr = "",
-                                bool distinct_output = false, const string &right_stats_table = "",
-                                bool single_action_merge = false, bool has_right_delta = true,
-                                bool drop_temp_tables = true, const RowIdentity &identity = {});
-string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const string &left_source, const string &left_alias,
-                                      const string &right_source, const string &right_alias, const string &predicate,
-                                      const string &post_filter, const string &right_filter,
-                                      const vector<string> &left_cols, const vector<string> &left_exprs, bool replace,
-                                      bool null_aware = false, const string &null_aware_right_expr = "",
-                                      const RowIdentity &identity = {});
+string CompileSemiAntiRecompute(const string &view_name, const RefreshMetadata::SemiAntiAuxMeta &meta,
+                                const TrackedSourceInput &left, const TrackedSourceInput &right,
+                                const string &catalog_prefix, bool single_action_merge, bool has_right_delta,
+                                bool drop_temp_tables, const RowIdentity &identity);
+string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const RefreshMetadata::SemiAntiAuxMeta &meta,
+                                      const string &left_source, const string &right_source, bool replace,
+                                      const RowIdentity &identity);
 // A derived semi/anti input (SemiAntiAuxMeta::derived_left / derived_right) is stored as
 // "(SELECT <cols> FROM ... [WHERE ...])" over tracked relations, its leaves.
 enum class SemiAntiInputShape : uint8_t { UNSUPPORTED, NONLINEAR, LINEAR };
@@ -281,27 +268,15 @@ string BuildSemiAntiInputDelta(const string &input, const vector<string> &cols,
                                const string &old_rows = "", const string &catalog_prefix = "",
                                const SemiAntiInputScope *scope = nullptr, const RowIdentity &identity = {});
 // The right side's row and NULL-key counts of an uncorrelated NOT IN (SemiAntiRightStatsTable).
-string BuildSemiAntiRightStatsCreateSQL(const string &target_table, const string &right_source,
-                                        const string &right_alias, const string &right_filter,
-                                        const string &null_aware_right_expr, bool replace);
+string BuildSemiAntiRightStatsCreateSQL(const string &target_table, const RefreshMetadata::SemiAntiAuxMeta &meta,
+                                        const string &right_source, bool replace);
 // The data rows of the visible aux tuples (a full refresh recomputes them from the rebuilt aux state).
-string BuildSemiAntiDataRowsSQL(const string &aux_table, SemiAntiJoinType join_type, const vector<string> &output_cols,
-                                bool null_aware = false, const string &null_aware_left_col = "",
-                                bool distinct_output = false);
-string BuildSemiAntiInitialDataSQL(const string &data_table, const string &aux_table, SemiAntiJoinType join_type,
-                                   const vector<string> &left_cols, const vector<string> &output_cols,
-                                   bool null_aware = false, const string &null_aware_left_col = "",
-                                   bool distinct_output = false);
-
-string CompileFilteredGroupCount(const string &view_name, const string &aux_table, const string &delta_source,
-                                 const string &last_update, const string &group_col, const string &sum_col,
-                                 const string &source_group_expr, const string &source_sum_expr,
-                                 const string &filter_sql, const string &output_col, const string &comparison_op,
-                                 const string &threshold_sql, const string &catalog_prefix = "");
-string BuildFilteredGroupCountAuxStateCreateSQL(const string &target_table, const string &source_table,
-                                                const string &group_col, const string &sum_col,
-                                                const string &source_group_expr, const string &source_sum_expr,
-                                                const string &filter_sql, bool replace);
+string BuildSemiAntiDataRowsSQL(const string &aux_table, const RefreshMetadata::SemiAntiAuxMeta &meta);
+string CompileFilteredGroupCount(const string &view_name, const RefreshMetadata::FilteredGroupCountAuxMeta &meta,
+                                 const TrackedSourceInput &source, const string &catalog_prefix);
+string BuildFilteredGroupCountAuxStateCreateSQL(const string &target_table,
+                                                const RefreshMetadata::FilteredGroupCountAuxMeta &meta,
+                                                const string &source_table, bool replace);
 
 } // namespace duckdb
 

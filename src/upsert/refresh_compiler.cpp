@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <limits>
 
 namespace duckdb {
@@ -254,16 +255,7 @@ static constexpr const char *EXTEND_FLAG = "openivm_extend";
 static bool MatchesSourceName(const QualifiedName &name, const QualifiedName &source) {
 	auto &path = name.Path();
 	auto &parts = source.Path();
-	if (parts.empty() || path.size() < parts.size()) {
-		return false;
-	}
-	for (idx_t part = 0; part < parts.size(); part++) {
-		if (!StringUtil::CIEquals(path[path.size() - parts.size() + part].GetIdentifierName(),
-		                          parts[part].GetIdentifierName())) {
-			return false;
-		}
-	}
-	return true;
+	return !parts.empty() && path.size() >= parts.size() && std::equal(parts.rbegin(), parts.rend(), path.rbegin());
 }
 
 // What a subtree reads of the substituted delta: nothing, only rows derived row by row from
@@ -459,10 +451,7 @@ private:
 		} else {
 			return true;
 		}
-		vector<string> columns;
-		for (const auto &alias : aliases) {
-			columns.push_back(alias.GetIdentifierName());
-		}
+		auto columns = IdentifiersToStrings(aliases);
 		string cols = SqlUtils::JoinQuotedColumns(columns);
 		const string current_name = "openivm_distinct_current";
 		const string changed_name = "openivm_distinct_changed";
@@ -490,9 +479,9 @@ private:
 	void FilterByAnyMarker(SelectNode &select) {
 		bool filter = pending_markers.back();
 		pending_markers.pop_back();
-		ForEachExpression(select, [](ParsedExpression &expression) {
+		ForEachExpression(select, [](unique_ptr<ParsedExpression> &expression) {
 			ParsedExpressionIterator::VisitExpressionMutable<ColumnRefExpression>(
-			    expression, [](ColumnRefExpression &column) {
+			    *expression, [](ColumnRefExpression &column) {
 				    if (!column.IsQualified() &&
 				        StringUtil::CIEquals(column.GetColumnName().GetIdentifierName(), MARK_JOIN_MARKER)) {
 					    column.ColumnNamesMutable() = {Identifier(ANY_MARKER)};
@@ -597,20 +586,9 @@ private:
 					}
 				}
 				bool supported = true;
-				auto null_extend = [&](unique_ptr<ParsedExpression> &expression) {
+				ForEachExpression(select, [&](unique_ptr<ParsedExpression> &expression) {
 					supported = supported && NullExtendColumns(expression, aliases, columns, flag);
-				};
-				for (auto &expression : select.select_list) {
-					null_extend(expression);
-				}
-				for (auto &expression : select.groups.group_expressions) {
-					null_extend(expression);
-				}
-				for (auto expression : {&select.where_clause, &select.having, &select.qualify}) {
-					if (*expression) {
-						null_extend(*expression);
-					}
-				}
+				});
 				if (!supported) {
 					return false;
 				}
@@ -737,21 +715,22 @@ private:
 
 	bool HasSubquery(SelectNode &select) {
 		bool found = false;
-		ForEachExpression(select, [&](ParsedExpression &expression) { found = found || expression.HasSubquery(); });
+		ForEachExpression(
+		    select, [&](unique_ptr<ParsedExpression> &expression) { found = found || expression->HasSubquery(); });
 		return found;
 	}
 
 	template <class CALLBACK>
 	static void ForEachExpression(SelectNode &select, CALLBACK &&callback) {
 		for (auto &expression : select.select_list) {
-			callback(*expression);
+			callback(expression);
 		}
 		for (auto &expression : select.groups.group_expressions) {
-			callback(*expression);
+			callback(expression);
 		}
 		for (auto expression : {&select.where_clause, &select.having, &select.qualify}) {
 			if (*expression) {
-				callback(**expression);
+				callback(*expression);
 			}
 		}
 	}
@@ -768,9 +747,9 @@ private:
 		}
 		auto &select = node.Cast<SelectNode>();
 		bool found = select.from_table && AnyTable(*select.from_table, leaf);
-		ForEachExpression(select, [&](ParsedExpression &expression) {
+		ForEachExpression(select, [&](unique_ptr<ParsedExpression> &expression) {
 			ParsedExpressionIterator::VisitExpressionClassMutable(
-			    expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
+			    *expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
 				    found = found || AnyTable(*subquery.Cast<SubqueryExpression>().Subquery()->node, leaf);
 			    });
 		});
@@ -845,9 +824,9 @@ private:
 		}
 		bool window = false;
 		vector<reference<const FunctionExpression>> functions;
-		ForEachExpression(select, [&](ParsedExpression &expression) {
-			window = window || expression.IsWindow();
-			CollectFunctions(expression, functions);
+		ForEachExpression(select, [&](unique_ptr<ParsedExpression> &expression) {
+			window = window || expression->IsWindow();
+			CollectFunctions(*expression, functions);
 		});
 		return !window && AreConsistentScalarFunctions(context, functions);
 	}
@@ -866,9 +845,9 @@ private:
 		}
 		auto &select = node.Cast<SelectNode>();
 		auto result = select.from_table ? TaintOf(*select.from_table) : DeltaTaint::NONE;
-		ForEachExpression(select, [&](ParsedExpression &expression) {
+		ForEachExpression(select, [&](unique_ptr<ParsedExpression> &expression) {
 			ParsedExpressionIterator::VisitExpressionClassMutable(
-			    expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
+			    *expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
 				    if (TaintOf(*subquery.Cast<SubqueryExpression>().Subquery()->node) != DeltaTaint::NONE) {
 					    result = DeltaTaint::DERIVED;
 				    }
@@ -1466,95 +1445,69 @@ static string SubstituteDerivedOutputColumns(const string &expression_sql,
 	return result;
 }
 
-static string BuildAvgFormula(const string &sum_expr, const string &count_expr) {
-	return sum_expr + "::DOUBLE / NULLIF(" + count_expr + ", 0)";
-}
+// Each AVG/STDDEV/VARIANCE alias has a sum and count. The optional
+// sum-of-squares helper's prefix identifies the final variance formula.
+struct DerivedAggregate {
+	string sum;
+	string count;
+	string sum_sq;
+	const VarianceHelper *variance_helper = nullptr;
 
-// NULL when there are too few rows (none for population, one or fewer for sample), matching the native
-// aggregates. GREATEST clamps tiny negative variances from floating-point cancellation before sqrt().
-// Per-alias flags decoded from a STDDEV/VARIANCE sum-of-squares prefix.
-struct VarianceKind {
-	bool needs_sqrt;    // true if stddev (not variance)
-	bool is_population; // true if population variant
-};
-
-static string BuildGuardedVarianceFormula(const string &sum_expr, const string &sum_sq_expr, const string &count_expr,
-                                          const VarianceKind &kind) {
-	string denom = kind.is_population ? count_expr : "(" + count_expr + " - 1)";
-	string variance = "GREATEST(((" + sum_sq_expr + ") - (" + sum_expr + ") * (" + sum_expr + ") / (" + count_expr +
-	                  ")) / " + denom + ", 0::DOUBLE)";
-	return "CASE WHEN " + count_expr + " > " + (kind.is_population ? "0" : "1") + " THEN " +
-	       (kind.needs_sqrt ? "sqrt(" + variance + ")" : variance) + " ELSE NULL END";
-}
-
-/// Detect AVG and STDDEV/VARIANCE decomposition columns from the column list.
-/// AVG(x) is stored as openivm_sum_<alias>, openivm_count_<alias>, and <alias>.
-/// STDDEV/VARIANCE(x) adds a sum-of-squares column with a prefix encoding the
-/// function type:
-///   openivm_sum_sq_  = stddev_samp (apply sqrt, denominator N-1)
-///   openivm_var_sq_  = var_samp    (no sqrt, denominator N-1)
-///   openivm_sum_sqp_ = stddev_pop  (apply sqrt, denominator N)
-///   openivm_var_sqp_ = var_pop     (no sqrt, denominator N)
-struct DerivedAggDecomposition {
-	unordered_set<string> derived_cols;        // aliases to skip in MERGE
-	unordered_map<string, string> sum_cols;    // alias → openivm_sum_<alias>
-	unordered_map<string, string> sum_sq_cols; // alias → openivm_*_sq*_<alias>
-	unordered_map<string, string> count_cols;  // alias → openivm_count_<alias>
-	// Per-alias flags decoded from the sum_sq prefix; set for every alias in sum_sq_cols
-	unordered_map<string, VarianceKind> variance_kinds;
-};
-
-/// Try to match a column against a prefix. Returns the alias suffix if matched,
-/// empty string otherwise.
-static string MatchPrefix(const string &col, const string &prefix) {
-	if (col.size() > prefix.size() && col.substr(0, prefix.size()) == prefix) {
-		return col.substr(prefix.size());
+	template <class Value>
+	string Formula(Value value) const {
+		auto sum_expr = value(sum);
+		auto count_expr = value(count);
+		if (!variance_helper) {
+			return sum_expr + "::DOUBLE / NULLIF(" + count_expr + ", 0)";
+		}
+		// Native variance is NULL for insufficient rows. Clamp tiny negative
+		// variances caused by floating-point cancellation before sqrt().
+		string denom = variance_helper->is_population ? count_expr : "(" + count_expr + " - 1)";
+		string variance = "GREATEST(((" + value(sum_sq) + ") - (" + sum_expr + ") * (" + sum_expr + ") / (" +
+		                  count_expr + ")) / " + denom + ", 0::DOUBLE)";
+		return "CASE WHEN " + count_expr + " > " + (variance_helper->is_population ? "0" : "1") + " THEN " +
+		       (variance_helper->needs_sqrt ? "sqrt(" + variance + ")" : variance) + " ELSE NULL END";
 	}
-	return "";
-}
+};
 
-static bool IsDecomposedAggregateType(const string &aggregate_type) {
-	static const unordered_set<string> DECOMPOSED_TYPES = {"avg",      "stddev",   "stddev_samp", "stddev_pop",
-	                                                       "variance", "var_samp", "var_pop"};
-	return DECOMPOSED_TYPES.count(aggregate_type);
-}
-
-static DerivedAggDecomposition DetectDerivedAggColumns(const vector<string> &columns) {
-	enum class HelperKind { SUM_SQ, SUM, COUNT };
-	struct HelperPrefix {
-		const char *prefix;
-		HelperKind kind;
-		VarianceKind variance;
+static unordered_map<string, DerivedAggregate> DetectDerivedAggColumns(const vector<string> &columns) {
+	auto matches = [](const string &col, const char *prefix) {
+		return col.size() > strlen(prefix) && StringUtil::StartsWith(col, prefix);
 	};
-	// Sum-of-squares prefixes extend openivm_sum_/openivm_var_, so they must match before SUM.
-	static const HelperPrefix PREFIXES[] = {
-	    {openivm::SUM_SQP_COL_PREFIX, HelperKind::SUM_SQ, {true, true}},
-	    {openivm::VAR_SQP_COL_PREFIX, HelperKind::SUM_SQ, {false, true}},
-	    {openivm::SUM_SQ_COL_PREFIX, HelperKind::SUM_SQ, {true, false}},
-	    {openivm::VAR_SQ_COL_PREFIX, HelperKind::SUM_SQ, {false, false}},
-	    {openivm::SUM_COL_PREFIX, HelperKind::SUM, {false, false}},
-	    {openivm::COUNT_COL_PREFIX, HelperKind::COUNT, {false, false}},
-	};
-	DerivedAggDecomposition result;
+	// Preserve the scalar UPDATE order by indexing aliases on their sum
+	// helpers only. The STDDEV sum-of-squares prefixes extend openivm_sum_.
+	unordered_map<string, DerivedAggregate> result;
 	for (auto &col : columns) {
-		for (auto &entry : PREFIXES) {
-			string alias = MatchPrefix(col, entry.prefix);
-			if (alias.empty()) {
+		if (matches(col, openivm::SUM_COL_PREFIX) && !matches(col, openivm::SUM_SQ_COL_PREFIX) &&
+		    !matches(col, openivm::SUM_SQP_COL_PREFIX)) {
+			result[col.substr(strlen(openivm::SUM_COL_PREFIX))].sum = col;
+		}
+	}
+	for (auto &col : columns) {
+		if (matches(col, openivm::COUNT_COL_PREFIX)) {
+			auto entry = result.find(col.substr(strlen(openivm::COUNT_COL_PREFIX)));
+			if (entry != result.end()) {
+				entry->second.count = col;
+			}
+			continue;
+		}
+		for (auto &helper : VARIANCE_HELPERS) {
+			if (!matches(col, helper.prefix)) {
 				continue;
 			}
-			if (entry.kind == HelperKind::SUM_SQ) {
-				result.sum_sq_cols[alias] = col;
-				result.variance_kinds[alias] = entry.variance;
-			} else {
-				(entry.kind == HelperKind::SUM ? result.sum_cols : result.count_cols)[alias] = col;
+			auto entry = result.find(col.substr(strlen(helper.prefix)));
+			if (entry != result.end()) {
+				entry->second.sum_sq = col;
+				entry->second.variance_helper = &helper;
 			}
 			break;
 		}
 	}
-	// A column is derived if it has at least SUM + COUNT
-	for (auto &entry : result.sum_cols) {
-		if (result.count_cols.count(entry.first)) {
-			result.derived_cols.insert(entry.first);
+	for (auto it = result.begin(); it != result.end();) {
+		if (it->second.count.empty()) {
+			it = result.erase(it);
+		} else {
+			++it;
 		}
 	}
 	return result;
@@ -1852,110 +1805,75 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	auto decomp = DetectDerivedAggColumns(aggregates);
 	auto sum_null_count_cols = DetectIndexedStateColumns(column_names, openivm::SUM_COUNT_COL_PREFIX, options.dialect);
 
-	// Detect AVG/STDDEV-derived columns that can't be maintained incrementally.
-	//
-	// Case 1 — "orphan derived": hidden openivm_sum_<alias> + openivm_count_<alias> exist
-	// but no user-visible column has that alias. Happens when the user wraps
-	// AVG/STDDEV in a non-pass-through expression at the top SELECT so the
-	// top-level alias diverges from the CTE's alias (query_0540 shape:
-	// CTE `avg_bal` → top `ROUND(avg_bal, 2) AS avg`). The MERGE formula
-	// `avg = openivm_sum_avg / openivm_count_avg` can't reconstruct ROUND without
-	// re-deriving.
-	//
-	// Case 2 — "computed over derived": the view has derived aggregates AND a
-	// non-derived, non-hidden, non-key, non-multiplicity column with no matching
-	// aggregate_types entry. That column is a pure SELECT-list expression over
-	// the aggregates (query_1307 shape: `ROUND(avg_b / NULLIF(std_b, 0), 4) AS cv`).
-	// There is no aggregate function producing it, so summing deltas is wrong.
-	//
-	// Group-recompute (delete affected groups, re-insert via the full view query)
-	// is correct in both cases because it preserves the expression semantics.
-	unordered_set<string> aggregate_set(aggregates.begin(), aggregates.end());
-	bool has_orphan_derived = false;
-	for (auto &alias : decomp.derived_cols) {
-		if (!aggregate_set.count(SqlUtils::QuoteIdentifier(alias, options.dialect)) && !aggregate_set.count(alias)) {
-			has_orphan_derived = true;
+	// A renamed projection such as ROUND(avg_bal, 2) AS avg cannot be
+	// reconstructed from the helpers for avg_bal without an output binding.
+	bool needs_output_bindings = false;
+	for (auto &entry : decomp) {
+		auto &alias = entry.first;
+		if (!aggregate_raw_names.count(SqlUtils::QuoteIdentifier(alias, options.dialect)) &&
+		    !aggregate_raw_names.count(alias)) {
+			needs_output_bindings = true;
 			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] Orphan derived alias '%s' → group-recompute\n",
 			                    alias.c_str());
 			break;
 		}
 	}
-	// Case 2 — "computed over aggregates": the plan has MORE aggregate expressions
-	// than the view has user-visible aggregate columns (excluding keys, hidden,
-	// derived, multiplicity). Happens when SELECT-list expressions *consume*
-	// aggregates without exposing them directly — e.g. query_1307
-	// (`ROUND(avg_b / NULLIF(std_b, 0), 4) AS cv` alongside avg_b and std_b) or
-	// query_1987 (`ROUND(SUM(C_BALANCE) / NULLIF(COUNT(C_ID), 0), 2) AS avg_bal`,
-	// one output column but two underlying aggregates).
-	//
-	// Detection: count non-key, non-hidden, non-derived columns vs. the number of
-	// aggregate_types entries that are NOT decomposed (AVG/STDDEV become hidden
-	// columns, so those entries do not correspond to user columns). If the type
-	// count exceeds the column count, at least one aggregate is consumed inside a
-	// computed expression — sum-of-deltas is wrong for that expression.
-	bool has_computed_over_derived = false;
+
+	// Plan metadata predates decomposition. Align the remaining aggregate
+	// types with visible outputs once, unless explicit bindings supersede it.
+	vector<string> plain_types;
+	for (auto &type : aggregate_types) {
+		if (!IsDerivedAggregate(type)) {
+			plain_types.push_back(type);
+		}
+	}
+	unordered_map<string, string> col_agg_type;
+	const bool explicit_inputs = options.derived_output_expressions_complete && !options.aggregate_inputs.empty();
+	if (explicit_inputs) {
+		for (auto &input : options.aggregate_inputs) {
+			col_agg_type[SqlUtils::QuoteIdentifier(input.output_column, options.dialect)] = input.aggregate_type;
+		}
+	}
 	if (!aggregate_types.empty()) {
-		// Pass 1 — "type excess": more non-decomposed aggregate types than
-		// aggregate columns (INCLUDING hidden helpers like openivm_match_count and
-		// openivm_*) means at least one aggregate is consumed inside a computed
-		// expression (query_1987 `ROUND(SUM(x) / COUNT(y), 2) AS avg_bal`, two
-		// underlying aggregates but one output column). Hidden helper columns get
-		// counted because they DO correspond to aggregate_types entries (e.g.
-		// RewriteLeftJoinMatchCount adds a real COUNT to the plan).
-		auto non_decomposed_type_count =
-		    static_cast<idx_t>(std::count_if(aggregate_types.begin(), aggregate_types.end(),
-		                                     [](const string &t) { return !IsDecomposedAggregateType(t); }));
-		idx_t total_agg_col_count = 0;
+		idx_t slots = 0, visible = 0, type_idx = 0;
 		for (auto &column : aggregates) {
-			// Derived user columns (avg_b, std_b) don't consume aggregate_types slots —
-			// their hidden openivm_sum_* / openivm_count_* companions do.
-			// Decomposed aggregate hidden columns are counted against the decomposed
-			// aggregate_types entries (avg, stddev) which we *did not* count above.
-			// (SUM_COL_PREFIX also covers the SUM_SQ/SUM_SQP sum-of-squares helpers.)
-			// Same — the COUNT half of an AVG/STDDEV decomposition.
-			// SUM NULL-state counts are injected after AnalyzePlan captures
-			// aggregate_types, so they do not consume a metadata slot.
-			// openivm_match_count / openivm_right_match_count are added by
-			// RewriteLeftJoinMatchCount *after* AnalyzePlan captures aggregate_types,
-			// so aggregate_types does NOT include them. Exclude them here for a
-			// like-with-like comparison.
-			if (decomp.derived_cols.count(column) || StringUtil::StartsWith(column, openivm::SUM_COL_PREFIX) ||
-			    StringUtil::StartsWith(column, openivm::COUNT_COL_PREFIX) ||
-			    StringUtil::StartsWith(column, openivm::SUM_COUNT_COL_PREFIX) || column == openivm::MATCH_COUNT_COL ||
-			    column == openivm::RIGHT_MATCH_COUNT_COL) {
+			if (decomp.count(column)) {
 				continue;
 			}
-			total_agg_col_count++;
+			// Decomposition helpers, NULL-state counts and outer-join match
+			// counters don't consume slots in the original aggregate metadata.
+			if (!StringUtil::StartsWith(column, openivm::SUM_COL_PREFIX) &&
+			    !StringUtil::StartsWith(column, openivm::COUNT_COL_PREFIX) &&
+			    !StringUtil::StartsWith(column, openivm::SUM_COUNT_COL_PREFIX) && column != openivm::MATCH_COUNT_COL &&
+			    column != openivm::RIGHT_MATCH_COUNT_COL) {
+				slots++;
+			}
+			if (column.find("openivm_") != string::npos && column.find(openivm::SORT_VALUE_PREFIX) == string::npos) {
+				continue;
+			}
+			// An extra visible column may be an expression over derived
+			// aggregates, such as ROUND(avg_b / NULLIF(std_b, 0), 4).
+			visible++;
+			if (!decomp.empty() && visible == plain_types.size() + 1) {
+				needs_output_bindings = true;
+				OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] Column orphan '%s' over derived aggregates "
+				                    "→ group-recompute\n",
+				                    column.c_str());
+			}
+			if (!explicit_inputs && !quoted_derived_output_expressions.count(column) && type_idx < plain_types.size()) {
+				col_agg_type[column] = plain_types[type_idx++];
+			}
 		}
-		if (non_decomposed_type_count > total_agg_col_count) {
-			has_computed_over_derived = true;
+		// Conversely, SUM(x) / COUNT(y) consumes two types for a single slot.
+		if (plain_types.size() > slots) {
+			needs_output_bindings = true;
 			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] %llu non-decomposed aggregate types > %llu agg columns "
 			                    "→ group-recompute\n",
-			                    (unsigned long long)non_decomposed_type_count, (unsigned long long)total_agg_col_count);
+			                    (unsigned long long)plain_types.size(), (unsigned long long)slots);
 		}
-		// Pass 2 — "column orphan": when derived aggregates exist, any non-derived,
-		// non-hidden column that has no aggregate_types entry to consume (after
-		// skipping decomposed ones) is a computed expression over the derived
-		// aggregates (query_1307 `ROUND(avg_b / NULLIF(std_b, 0), 4) AS cv`).
-		if (!has_computed_over_derived && !decomp.derived_cols.empty()) {
-			idx_t probe_idx = 0;
-			for (auto &column : aggregates) {
-				if (decomp.derived_cols.count(column) || (column.find("openivm_") != string::npos &&
-				                                          column.find(openivm::SORT_VALUE_PREFIX) == string::npos)) {
-					continue;
-				}
-				while (probe_idx < aggregate_types.size() && IsDecomposedAggregateType(aggregate_types[probe_idx])) {
-					probe_idx++;
-				}
-				if (probe_idx >= aggregate_types.size()) {
-					has_computed_over_derived = true;
-					OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] Column orphan '%s' over derived aggregates "
-					                    "→ group-recompute\n",
-					                    column.c_str());
-					break;
-				}
-				probe_idx++;
-			}
+		if (!explicit_inputs) {
+			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] agg_type map: %zu entries from %zu types, %zu aggregates\n",
+			                    col_agg_type.size(), aggregate_types.size(), aggregates.size());
 		}
 	}
 
@@ -1964,28 +1882,21 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	// the same expression map, keep these shapes on the exact affected-group
 	// recompute path.
 	const string match_count_col = SqlUtils::QuoteIdentifier(string(openivm::MATCH_COUNT_COL));
-	const bool has_match_count = aggregate_set.count(match_count_col) > 0;
+	const bool has_match_count = aggregate_raw_names.count(match_count_col) > 0;
 	if (has_match_count && (use_derived_output_merge || (insert_only && has_minmax))) {
 		needs_group_recompute = true;
 		OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] LEFT JOIN fast-path formula is not supported for '%s' "
 		                    "→ group-recompute\n",
 		                    view_name.c_str());
 	}
-	if (has_orphan_derived || has_computed_over_derived) {
-		// Metadata can contain a formula for one projection while omitting a
-		// renamed AVG. Every output needs a known aggregate or finalizer.
-		bool all_outputs_bound = false;
-		if (use_derived_output_merge) {
-			unordered_set<string> bound_outputs;
-			for (auto &input : options.aggregate_inputs) {
-				bound_outputs.insert(SqlUtils::QuoteIdentifier(input.output_column, options.dialect));
-			}
-			all_outputs_bound = std::all_of(aggregates.begin(), aggregates.end(), [&](const string &column) {
-				return bound_outputs.count(column) || decomp.derived_cols.count(column) ||
-				       quoted_derived_output_expressions.count(column);
-			});
-		}
-		needs_group_recompute |= !all_outputs_bound;
+	if (needs_output_bindings) {
+		// A formula for one projection is insufficient if a renamed AVG
+		// remains unbound. Inferred positional types cannot prove coverage.
+		auto bound = [&](const string &column) {
+			return (explicit_inputs && col_agg_type.count(column)) || decomp.count(column) ||
+			       quoted_derived_output_expressions.count(column);
+		};
+		needs_group_recompute |= !use_derived_output_merge || !std::all_of(aggregates.begin(), aggregates.end(), bound);
 	}
 
 	// has_minmax=true is set by TWO unrelated conditions in the classifier:
@@ -2011,36 +1922,6 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		                    "computed aggregate case → group-recompute\n");
 	}
 
-	// Build per-column aggregate type map from metadata (for insert-only MIN/MAX).
-	// aggregate_types aligns with aggregate expressions in the rewritten plan:
-	// one entry per BoundAggregateExpression (excludes AVG/STDDEV-derived cols which are projections).
-	// Build per-column aggregate type map from aggregate_types metadata.
-	// aggregate_types has one entry per ORIGINAL aggregate expression (before plan rewrites).
-	// Decomposed aggregates (avg, stddev, variance) are replaced by hidden columns in the
-	// plan rewrite, so we skip their entries to keep the mapping aligned with user-visible columns.
-	unordered_map<string, string> col_agg_type;
-	if (options.derived_output_expressions_complete && !options.aggregate_inputs.empty()) {
-		for (auto &input : options.aggregate_inputs) {
-			col_agg_type[SqlUtils::QuoteIdentifier(input.output_column, options.dialect)] = input.aggregate_type;
-		}
-	} else if (!aggregate_types.empty()) {
-		idx_t type_idx = 0;
-		for (auto &column : aggregates) {
-			if (quoted_derived_output_expressions.count(column) || decomp.derived_cols.count(column) ||
-			    (column.find("openivm_") != string::npos && column.find(openivm::SORT_VALUE_PREFIX) == string::npos)) {
-				continue;
-			}
-			// Skip decomposed aggregate_types entries (avg → SUM+COUNT hidden cols)
-			while (type_idx < aggregate_types.size() && IsDecomposedAggregateType(aggregate_types[type_idx])) {
-				type_idx++;
-			}
-			if (type_idx < aggregate_types.size()) {
-				col_agg_type[column] = aggregate_types[type_idx++];
-			}
-		}
-		OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] agg_type map: %zu entries from %zu types, %zu aggregates\n",
-		                    col_agg_type.size(), aggregate_types.size(), aggregates.size());
-	}
 	auto agg_type_of = [&](const string &column) {
 		auto entry = col_agg_type.find(column);
 		return entry == col_agg_type.end() ? string() : entry->second;
@@ -2206,92 +2087,85 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		       (upsert_types.empty() ? sign_fixup : "");
 	}
 
-	// CTE: consolidate deltas per group
-	string cte_select_string = "select ";
-	cte_select_string += projected_keys + ", ";
-	for (auto &column : aggregates) {
-		if (quoted_derived_output_expressions.count(column)) {
-			continue;
-		}
-		if (is_insert_only_extremum(column)) {
-			// Insert-only MIN: consolidate with MIN (new min can only be <= current)
-			// Insert-only MAX: consolidate with MAX (new max can only be >= current)
-			cte_select_string += "\n\t" + agg_type_of(column) + "(" + column + ") as " + column + ", ";
-		} else {
-			// Z-set bag-aware sum: weight w∈ℤ scales the column value before SUM.
-			cte_select_string = cte_select_string + "\n\tsum(" + string(openivm::MULTIPLICITY_COL) + " * " + column +
-			                    ") as " + column + ", ";
-		}
-	}
-	cte_select_string.erase(cte_select_string.size() - 2, 2);
-	cte_select_string += "\n";
-	string cte_from_string = "from " + delta_view;
-	if (!delta_ts_filter.empty()) {
-		cte_from_string += " WHERE " + delta_ts_filter;
-	}
-	cte_from_string += "\n";
-	string cte_group_by_string = "group by " + group_keys;
-
-	string cte_body = cte_select_string + cte_from_string + cte_group_by_string;
-
-	// MERGE updates existing groups and inserts new groups.
-	// Uses IS NOT DISTINCT FROM for NULL-safe key matching.
+	// Consolidate each group once, then build both MERGE actions from
+	// the same aggregate state in the same column order.
+	string cte_body = "select " + projected_keys;
 	string on_clause = group_match("v.", "d.");
-
-	auto &derived_cols = decomp.derived_cols;
-	auto &d_sum_cols = decomp.sum_cols;
-	auto &d_sum_sq_cols = decomp.sum_sq_cols;
-	auto &d_count_cols = decomp.count_cols;
-
+	string mc_new;
+	if (has_match_count) {
+		mc_new = "(COALESCE(v." + match_count_col + ", 0) + d." + match_count_col + ")";
+	}
+	auto delta = [](const string &column) {
+		return "d." + column;
+	};
 	unordered_map<string, string> updated_column_expressions;
 	unordered_map<string, string> inserted_column_expressions;
 	for (auto &key : keys) {
-		updated_column_expressions[key] = "d." + SqlUtils::QuoteIdentifier(key, options.dialect);
-		inserted_column_expressions[key] = "d." + SqlUtils::QuoteIdentifier(key, options.dialect);
+		auto value = delta(SqlUtils::QuoteIdentifier(key, options.dialect));
+		updated_column_expressions[key] = value;
+		inserted_column_expressions[key] = value;
 	}
 	for (auto &column : aggregates) {
 		if (quoted_derived_output_expressions.count(column)) {
 			continue;
 		}
-		const string &raw_column = aggregate_raw_names.at(column);
-		if (derived_cols.count(column)) {
-			string sum_col = d_sum_cols.count(column) ? d_sum_cols.at(column) : "";
-			string count_col = d_count_cols.count(column) ? d_count_cols.at(column) : "";
-			if (sum_col.empty() || count_col.empty()) {
-				updated_column_expressions[raw_column] = BuildUpdatedAggregateColumn(column);
-				inserted_column_expressions[raw_column] = "d." + column;
+		auto type = agg_type_of(column);
+		// Insert-only extrema use MIN/MAX directly. Additive state is
+		// weighted by the signed multiplicity of each delta row.
+		bool extremum = insert_only && (type == "min" || type == "max");
+		auto consolidated =
+		    extremum ? type + "(" + column + ")" : "sum(" + string(openivm::MULTIPLICITY_COL) + " * " + column + ")";
+		cte_body += ", \n\t" + consolidated + " as " + column;
+
+		const auto &raw_column = aggregate_raw_names.at(column);
+		auto &update = updated_column_expressions[raw_column];
+		auto &insert = inserted_column_expressions[raw_column];
+		update = BuildUpdatedAggregateColumn(column);
+		insert = delta(column);
+		if (has_match_count) {
+			// Larson & Zhou: COUNT(*) and preserved-side aggregates still
+			// count the NULL-padded row after the last right match disappears.
+			// The hidden COUNT(*) has no aggregate type entry.
+			if (column == match_count_col) {
+				update = mc_new;
 				continue;
 			}
-			if (d_sum_sq_cols.count(column)) {
-				string sum_sq_col = d_sum_sq_cols.at(column);
-				auto &kind = decomp.variance_kinds.at(column);
-				updated_column_expressions[raw_column] = BuildGuardedVarianceFormula(
-				    BuildUpdatedAggregateColumn(sum_col), BuildUpdatedAggregateColumn(sum_sq_col),
-				    BuildUpdatedAggregateColumn(count_col), kind);
-				inserted_column_expressions[raw_column] =
-				    BuildGuardedVarianceFormula("d." + sum_col, "d." + sum_sq_col, "d." + count_col, kind);
-			} else {
-				updated_column_expressions[raw_column] =
-				    BuildAvgFormula(BuildUpdatedAggregateColumn(sum_col), BuildUpdatedAggregateColumn(count_col));
-				inserted_column_expressions[raw_column] = BuildAvgFormula("d." + sum_col, "d." + count_col);
+			if (type == "count_star" || column == openivm::COUNT_STAR_COL || is_preserved_side(raw_column)) {
+				continue;
 			}
 		} else {
-			inserted_column_expressions[raw_column] = "d." + column;
-			string agg_type = agg_type_of(column);
-			auto sum_count = sum_null_count_cols.find(column);
-			if (sum_count != sum_null_count_cols.end()) {
-				updated_column_expressions[raw_column] = BuildNullableSum(
-				    BuildUpdatedAggregateColumn(column), BuildUpdatedAggregateColumn(sum_count->second));
-				inserted_column_expressions[raw_column] = BuildNullableSum("d." + column, "d." + sum_count->second);
-			} else if (insert_only && agg_type == "min") {
-				updated_column_expressions[raw_column] = BuildNullSafeExtremumUpdate(column, "LEAST");
-			} else if (insert_only && agg_type == "max") {
-				updated_column_expressions[raw_column] = BuildNullSafeExtremumUpdate(column, "GREATEST");
-			} else {
-				updated_column_expressions[raw_column] = BuildUpdatedAggregateColumn(column);
+			auto derived = decomp.find(column);
+			if (derived != decomp.end()) {
+				update = derived->second.Formula(BuildUpdatedAggregateColumn);
+				insert = derived->second.Formula(delta);
+				continue;
 			}
 		}
+		auto sum_count = sum_null_count_cols.find(column);
+		if (sum_count != sum_null_count_cols.end()) {
+			update = BuildNullableSum(update, BuildUpdatedAggregateColumn(sum_count->second));
+			insert = BuildNullableSum(insert, delta(sum_count->second));
+		} else if (!has_match_count && extremum) {
+			update = BuildNullSafeExtremumUpdate(column, type == "min" ? "LEAST" : "GREATEST");
+		}
+		if (has_match_count) {
+			// Gate right-side aggregates on matches. Keep the stored value
+			// (including folded constants) if the group stays unmatched, but
+			// reset it on loss of the last match. Computed right-side expressions
+			// needing different resets are classified for group recompute.
+			bool count = type == "count" || StringUtil::StartsWith(column, openivm::COUNT_COL_PREFIX) ||
+			             StringUtil::StartsWith(column, openivm::SUM_COUNT_COL_PREFIX);
+			string empty = count ? "0" : "NULL";
+			update = "CASE WHEN " + mc_new + " > 0 THEN " + update + " WHEN COALESCE(v." + match_count_col +
+			         ", 0) = 0 THEN v." + column + " ELSE " + empty + " END";
+			insert = "CASE WHEN d." + match_count_col + " > 0 THEN " + insert + " ELSE " + empty + " END";
+		}
 	}
+	cte_body += "\nfrom " + delta_view;
+	if (!delta_ts_filter.empty()) {
+		cte_body += " WHERE " + delta_ts_filter;
+	}
+	cte_body += "\ngroup by " + group_keys;
 
 	string group_count = group_count_column.empty() ? "" : updated_column_expressions.at(group_count_column);
 	for (auto &key : keys) {
@@ -2316,187 +2190,85 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		}
 	}
 
-	vector<string> floating_states;
-	for (idx_t i = 0; i < column_names.size() && i < options.column_types.size(); i++) {
-		auto &name = column_names[i];
-		auto column = SqlUtils::QuoteIdentifier(name, options.dialect);
-		auto aggregate = col_agg_type.find(column);
-		bool extremum = aggregate != col_agg_type.end() && (aggregate->second == "min" || aggregate->second == "max");
-		if (options.column_types[i].IsFloating() && !keys_set.count(name) &&
-		    !quoted_derived_output_expressions.count(column) && !derived_cols.count(column) &&
-		    updated_column_expressions.count(name) && !extremum) {
-			floating_states.push_back(name);
-		}
-	}
-	auto defer_nonfinite_finalization = [&](const unordered_map<string, string> &values, const string &expression) {
-		if (floating_states.empty() || options.view_query_sql.empty()) {
-			return expression;
-		}
-		auto nonfinite = NonFiniteAggregatePredicate(
-		    floating_states, [&](const string &column) { return values.at(column); }, options.dialect);
-		// The repair evaluates the output against fresh state. Do not evaluate
-		// expressions such as casts against the transient NaN from signed updates.
-		return "CASE WHEN " + nonfinite + " THEN NULL ELSE " + expression + " END";
-	};
-
-	// Delta evaluates the selected MERGE action. Reuse its lookup when the key
+	// Delta can finalize in the selected MERGE action when the key
 	// needs no stored representative or outer-join state.
 	const bool finalize_in_actions = options.spark_merge_actions && insert_only && !has_match_count &&
 	                                 group_sign_counts.empty() && negative_zero_counts.empty() &&
 	                                 !quoted_derived_output_expressions.empty();
+	vector<string> floating_states;
+	for (idx_t i = 0; i < column_names.size() && i < options.column_types.size(); i++) {
+		auto &name = column_names[i];
+		auto input = updated_column_expressions.find(name);
+		if (input == updated_column_expressions.end() || keys_set.count(name)) {
+			continue;
+		}
+		if (options.column_types[i].IsFloating()) {
+			auto column = SqlUtils::QuoteIdentifier(name, options.dialect);
+			auto type = agg_type_of(column);
+			if (!decomp.count(column) && type != "min" && type != "max") {
+				floating_states.push_back(name);
+			}
+		} else if (!quoted_derived_output_expressions.empty() &&
+		           options.column_types[i].id() == LogicalTypeId::BIGINT) {
+			// SUM(delta) widens COUNT to HUGEINT. Finalize with the stored
+			// input types so type-sensitive functions keep their semantics.
+			input->second = "CAST(" + input->second + " AS BIGINT)";
+			if (finalize_in_actions) {
+				auto &insert = inserted_column_expressions.at(name);
+				insert = "CAST(" + insert + " AS BIGINT)";
+			}
+		}
+	}
+
 	auto render_finalized = [&](const string &expression, const unordered_map<string, string> &values,
-	                            const string &count) {
+	                            const string &count, bool repaired = false) {
 		auto rendered = options.render_derived_output ? options.render_derived_output(expression, values)
 		                                              : SubstituteDerivedOutputColumns(expression, values);
 		// Groups whose count reaches zero are removed after the merge.
-		return count.empty() ? rendered : "CASE WHEN " + count + " > 0 THEN " + rendered + " ELSE NULL END";
+		if (!count.empty()) {
+			rendered = "CASE WHEN " + count + " > 0 THEN " + rendered + " ELSE NULL END";
+		}
+		// Defer casts and other expressions on a transient NaN until repair.
+		if (!repaired && !floating_states.empty() && !options.view_query_sql.empty()) {
+			auto nonfinite = NonFiniteAggregatePredicate(
+			    floating_states, [&](const string &column) { return values.at(column); }, options.dialect);
+			rendered = "CASE WHEN " + nonfinite + " THEN NULL ELSE " + rendered + " END";
+		}
+		return rendered;
 	};
-
-	string merge_source = "refresh_cte";
-	if (!quoted_derived_output_expressions.empty()) {
-		// SUM(delta) can widen COUNT's BIGINT state to HUGEINT. Finalize with
-		// the stored input types so type-sensitive functions keep their semantics.
-		for (idx_t i = 0; i < column_names.size() && i < options.column_types.size(); i++) {
-			auto &name = column_names[i];
-			auto input = updated_column_expressions.find(name);
-			if (input != updated_column_expressions.end() && !keys_set.count(name) &&
-			    options.column_types[i].id() == LogicalTypeId::BIGINT) {
-				input->second = "CAST(" + input->second + " AS BIGINT)";
-				if (finalize_in_actions) {
-					auto &insert = inserted_column_expressions.at(name);
-					insert = "CAST(" + insert + " AS BIGINT)";
-				}
-			}
-		}
-		if (!finalize_in_actions) {
-			vector<string> projections {"d.*"};
-			for (auto &column : aggregates) {
-				auto derived = quoted_derived_output_expressions.find(column);
-				if (derived != quoted_derived_output_expressions.end()) {
-					auto expression = render_finalized(derived->second, updated_column_expressions, group_count);
-					projections.push_back(defer_nonfinite_finalization(updated_column_expressions, expression) +
-					                      " AS " + column);
-				}
-			}
-			// DuckDB may evaluate INSERT expressions for matched rows. Use the
-			// actual resulting state for the derived value in both actions.
-			merge_source = "(SELECT " + StringUtil::Join(projections, ", ") + " FROM refresh_cte d LEFT JOIN " +
-			               data_table + " v ON " + on_clause + ")";
-		}
-	}
 	const string inserted_count =
 	    finalize_in_actions && !group_count_column.empty() ? inserted_column_expressions.at(group_count_column) : "";
-	// Build update_set and insert_vals in the SAME column order as aggregates.
-	// Derived columns (AVG, STDDEV, VARIANCE) get their formula inline rather
-	// than being appended at the end — this ensures INSERT column/value alignment.
-	string update_set;
-	string insert_vals;
+	// Keep projected values and state in physical order so INSERT columns match their values.
+	vector<string> projections {"d.*"}, assignments, inserts;
 	for (auto &column : aggregates) {
-		if (!update_set.empty()) {
-			update_set += ", ";
-			insert_vals += ", ";
-		}
 		auto derived = quoted_derived_output_expressions.find(column);
-		if (derived != quoted_derived_output_expressions.end()) {
-			update_set += column + " = ";
-			if (finalize_in_actions) {
-				update_set += defer_nonfinite_finalization(
-				    updated_column_expressions,
-				    render_finalized(derived->second, updated_column_expressions, group_count));
-				insert_vals += defer_nonfinite_finalization(
-				    inserted_column_expressions,
-				    render_finalized(derived->second, inserted_column_expressions, inserted_count));
-			} else {
-				update_set += "d." + column;
-				insert_vals += "d." + column;
-			}
+		if (derived == quoted_derived_output_expressions.end()) {
+			const auto &name = aggregate_raw_names.at(column);
+			assignments.push_back(column + " = " + updated_column_expressions.at(name));
+			inserts.push_back(inserted_column_expressions.at(name));
+			continue;
+		}
+		auto updated = render_finalized(derived->second, updated_column_expressions, group_count);
+		if (finalize_in_actions) {
+			assignments.push_back(column + " = " + updated);
+			inserts.push_back(render_finalized(derived->second, inserted_column_expressions, inserted_count));
 		} else {
-			const string &raw_column = aggregate_raw_names.at(column);
-			update_set += column + " = " + updated_column_expressions.at(raw_column);
-			insert_vals += inserted_column_expressions.at(raw_column);
+			// DuckDB may evaluate INSERT expressions for matched rows. Project
+			// the actual resulting state once for both actions.
+			projections.push_back(updated + " AS " + column);
+			assignments.push_back(column + " = " + delta(column));
+			inserts.push_back(delta(column));
 		}
 	}
+	string merge_source = "refresh_cte";
+	if (!finalize_in_actions && !quoted_derived_output_expressions.empty()) {
+		merge_source = "(SELECT " + StringUtil::Join(projections, ", ") + " FROM refresh_cte d LEFT JOIN " +
+		               data_table + " v ON " + on_clause + ")";
+	}
+	auto update_set = StringUtil::Join(assignments, ", ");
+	auto insert_vals = StringUtil::Join(inserts, ", ");
 	string insert_cols = SqlUtils::JoinQuotedColumns(keys, options.dialect) + ", " + StringUtil::Join(aggregates, ", ");
 
-	if (has_match_count) {
-		// Larson & Zhou LEFT JOIN MERGE: single WHEN MATCHED with CASE WHEN expressions.
-		//
-		// Column classification under LEFT JOIN:
-		//   (a) count_star — COUNT(*) counts every LEFT JOIN output row, including the
-		//       NULL-padded row emitted when a left-side row has no match. It is
-		//       left-side-driven: a matched→unmatched transition *does not zero* it;
-		//       instead, count_star = #left_rows_in_group (= #NULL-padded rows).
-		//       Always apply the normal aggregate update — no CASE gating.
-		//   (b) right-side aggregates — COUNT(right_col), SUM(right_col), AVG(right_col),
-		//       etc. When mc_new = 0, these must reset to 0/NULL because the NULL-padded
-		//       row contributes NULL for right_col. Use the CASE gating.
-		//   (c) left-side (preserved-side) aggregates — SUM(left_col), AVG(left_col), etc.
-		//       Identified by is_preserved_side() below and given the ungated update like
-		//       (a), since they don't change when mc_new transitions. Separately, the
-		//       classifier (OuterJoinAggregateNeedsRecompute in parser_plan_helpers.cpp)
-		//       sends computed aggregate children (e.g. SUM(COALESCE(r.x, 0))) and
-		//       non-pass-through projection wrappers over non-group bindings (e.g.
-		//       COALESCE(SUM(r.x), 0)) to GROUP_RECOMPUTE, so those never reach this code.
-		string mc_new = "(COALESCE(v." + match_count_col + ", 0) + d." + match_count_col + ")";
-		update_set.clear();
-		insert_vals.clear();
-		for (auto &col : aggregates) {
-			if (!update_set.empty()) {
-				update_set += ", ";
-				insert_vals += ", ";
-			}
-			if (col == match_count_col) {
-				update_set += col + " = " + mc_new;
-				insert_vals += "d." + col;
-				continue;
-			}
-			string agg_type = agg_type_of(col);
-			// Match the hidden openivm_count_star column by NAME as well: it has no col_agg_type entry,
-			// so the agg_type test alone never caught it and it fell through to the gated branch, which
-			// zeroes it on a >0 -> 0 match transition. It counts LEFT JOIN OUTPUT rows, so the
-			// NULL-padded row keeps it at 1 and it must follow the left side.
-			if (agg_type == "count_star" || col == string(openivm::COUNT_STAR_COL) ||
-			    is_preserved_side(aggregate_raw_names.at(col))) {
-				// count_star and preserved/left-side COUNT columns are left-side-driven: a right-side
-				// match_count transition must NOT zero them. Always apply the normal aggregate update.
-				update_set += col + " = " + BuildUpdatedAggregateColumn(col);
-				insert_vals += "d." + col;
-				continue;
-			}
-			// Determine if this column should be 0 (count-like) or NULL (sum-like) when unmatched.
-			// Check both the aggregate_types metadata AND the hidden column prefix
-			// (hidden openivm_count_* columns from AVG/STDDEV decomposition don't have agg_type entries).
-			bool is_count = (agg_type == "count" || col.find(string(openivm::COUNT_COL_PREFIX)) == 0 ||
-			                 col.find(string(openivm::SUM_COUNT_COL_PREFIX)) == 0);
-			string null_val = is_count ? "0" : "NULL";
-			// Three-way CASE:
-			//   mc_new > 0: group has matches (now or after delta). Normal aggregate update.
-			//   v.match_count = 0: group was unmatched and stays unmatched (mc_new implied 0).
-			//     Preserve v.col — the CREATE-time value already reflects the NULL-padded row
-			//     semantics for this column, including any projection-folded constants like
-			//     SUM(COALESCE(x, 0)) = 0 or COUNT(right_col) = 0. Resetting to null_val would
-			//     wipe legitimate folded values (a SUM(COALESCE(o.x, 0)) stored as 0 at CREATE
-			//     must not become NULL after a zero-net delta pass). Covered by the Fix E cases in
-			//     test/sql/left_join.test.
-			//   else: transition from matched to unmatched (v.mc > 0, d.mc = -v.mc). Right-side
-			//     data is gone; reset to null_val. Folded projections such as
-			//     SUM(COALESCE(r.x, 0)) or COALESCE(SUM(r.x), 0) would need 0 instead of NULL
-			//     here, but the classifier (OuterJoinAggregateNeedsRecompute) sends those
-			//     shapes to GROUP_RECOMPUTE, so this branch never sees them.
-			// New groups insert the delta value when matched and null_val otherwise.
-			string matched_update = BuildUpdatedAggregateColumn(col);
-			string matched_insert = "d." + col;
-			auto sum_count = sum_null_count_cols.find(col);
-			if (sum_count != sum_null_count_cols.end()) {
-				matched_update = BuildNullableSum(matched_update, BuildUpdatedAggregateColumn(sum_count->second));
-				matched_insert = BuildNullableSum(matched_insert, "d." + sum_count->second);
-			}
-			update_set += col + " = CASE WHEN " + mc_new + " > 0 THEN " + matched_update + " WHEN COALESCE(v." +
-			              match_count_col + ", 0) = 0 THEN v." + col + " ELSE " + null_val + " END";
-			insert_vals +=
-			    "CASE WHEN d." + match_count_col + " > 0 THEN " + matched_insert + " ELSE " + null_val + " END";
-		}
-	}
 	// Delete empty groups — a group is empty iff its row count is 0. We can only detect
 	// this when the MV has a COUNT-type aggregate (either an explicit COUNT(*) / COUNT(x),
 	// or a hidden count from AVG/STDDEV decomposition). For MVs with only SUM-style
@@ -2546,10 +2318,6 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			                    "empty-group cleanup so NULL-padded groups are not deleted\n");
 		}
 	}
-	auto empty_group = [&](const std::function<string(const string &)> &count) {
-		return StringUtil::Join(count_cols, count_cols.size(), " and ",
-		                        [&](const string &col) { return "COALESCE(" + count(col) + ", 0) = 0"; });
-	};
 	// Without LEFT JOIN gating every count column takes its plain updated value, so the MERGE itself
 	// removes emptied groups and skips empty new ones instead of a later scan of the whole data table.
 	// Every other count counts a subset of COUNT(*)'s rows, so COUNT(*) alone decides emptiness; one
@@ -2572,7 +2340,8 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			inputs[name] = prefix + DialectQuoteIdent(name, options.dialect);
 		}
 		for (auto &output : quoted_derived_output_expressions) {
-			repaired_outputs[aggregate_raw_names.at(output.first)] = render_finalized(output.second, inputs, "");
+			repaired_outputs[aggregate_raw_names.at(output.first)] =
+			    render_finalized(output.second, inputs, "", /*repaired=*/true);
 		}
 	}
 	auto repair = CompileNonFiniteAggregateRepair(data_table, options.view_query_sql, delta_view, delta_ts_filter,
@@ -2627,8 +2396,9 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	}
 
 	if (!count_cols.empty() && !merge_removes_empty_groups) {
-		upsert_query +=
-		    "\ndelete from " + data_table + " where " + empty_group([](const string &col) { return col; }) + ";\n";
+		auto empty_group = StringUtil::Join(count_cols, count_cols.size(), " and ",
+		                                    [&](const string &col) { return "COALESCE(" + col + ", 0) = 0"; });
+		upsert_query += "\ndelete from " + data_table + " where " + empty_group + ";\n";
 	}
 	return upsert_query;
 }
@@ -2663,7 +2433,7 @@ bool ScalarAggregateNeedsOutputBindings(const vector<string> &column_names,
 	// Legacy metadata omitted direct decomposed outputs. A single unresolved column can
 	// use the one matching pair of helpers; multiple pairs can also have swapped aliases.
 	auto decomp = DetectDerivedAggColumns(column_names);
-	return decomp.derived_cols.size() != 1 || !decomp.derived_cols.count(*unbound);
+	return decomp.size() != 1 || !decomp.count(*unbound);
 }
 
 string CompileSimpleAggregates(const string &view_name, const vector<string> &column_names,
@@ -2704,55 +2474,44 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 
 	auto decomp = DetectDerivedAggColumns(column_names);
 	auto sum_null_count_cols = DetectIndexedStateColumns(column_names, openivm::SUM_COUNT_COL_PREFIX, dialect);
-	auto &d_derived = decomp.derived_cols;
-	auto &d_sum = decomp.sum_cols;
-	auto &d_sum_sq = decomp.sum_sq_cols;
-	auto &d_count = decomp.count_cols;
 	if (derived_outputs.complete) {
 		for (auto &input : derived_outputs.inputs) {
 			// A real additive output can have the same name as a decomposed helper's suffix.
-			d_derived.erase(input.output_column);
+			decomp.erase(input.output_column);
 		}
 	}
 
-	// Single CTE consolidates all delta columns in one pass.
-	string cte = "WITH openivm_delta AS (\n  SELECT ";
-	string update_set;
-	bool first = true;
-
-	for (auto &raw_col : column_names) {
-		if (raw_col == mul || d_derived.count(raw_col) || derived_columns.count(raw_col)) {
-			continue; // skip multiplicity and derived columns (AVG, STDDEV, VARIANCE)
-		}
-		string column = SqlUtils::QuoteIdentifier(raw_col, dialect);
-		string delta_column = SqlUtils::QuoteIdentifier("d_" + raw_col, dialect);
-		if (!first) {
-			cte += ",\n    ";
-			update_set += ",\n  ";
-		}
-		first = false;
-		// Z-set bag-aware sum: weight w∈ℤ scales the column value before SUM.
-		cte += "SUM(" + mul + " * " + column + ") AS " + delta_column;
-		string updated = "COALESCE(" + column + ", 0) + COALESCE((SELECT " + delta_column + " FROM openivm_delta), 0)";
-		auto sum_count = sum_null_count_cols.find(column);
-		if (sum_count != sum_null_count_cols.end()) {
-			auto &count_col = sum_count->second;
-			updated = BuildNullableSum(updated, "COALESCE(" + count_col + ", 0) + COALESCE((SELECT d_" + count_col +
-			                                        " FROM openivm_delta), 0)");
-		}
-		update_set += column + " = " + updated;
-	}
-	cte += "\n  FROM " + delta_view + ts_where + "\n)\n";
-
-	string result = first ? "" : cte + "UPDATE " + data_table + " SET\n  " + update_set + ";\n";
-
-	// Only the additive state can lose information during the signed update.
-	vector<string> floating_states;
-	for (idx_t i = 0; i < column_names.size() && i < column_types.size(); i++) {
+	// Consolidate additive state in one CTE. Only those inputs can lose
+	// information during the signed update and need non-finite repair.
+	vector<string> deltas, updates, floating_states;
+	auto updated = [](const string &column, const string &delta) {
+		return "COALESCE(" + column + ", 0) + COALESCE((SELECT " + delta + " FROM openivm_delta), 0)";
+	};
+	for (idx_t i = 0; i < column_names.size(); i++) {
 		auto &name = column_names[i];
-		if (column_types[i].IsFloating() && !d_derived.count(name) && !derived_columns.count(name)) {
+		if (decomp.count(name) || derived_columns.count(name)) {
+			continue;
+		}
+		if (i < column_types.size() && column_types[i].IsFloating()) {
 			floating_states.push_back(name);
 		}
+		if (name == mul) {
+			continue;
+		}
+		auto column = SqlUtils::QuoteIdentifier(name, dialect);
+		auto delta = SqlUtils::QuoteIdentifier("d_" + name, dialect);
+		deltas.push_back("SUM(" + mul + " * " + column + ") AS " + delta);
+		auto value = updated(column, delta);
+		auto count = sum_null_count_cols.find(column);
+		if (count != sum_null_count_cols.end()) {
+			value = BuildNullableSum(value, updated(count->second, "d_" + count->second));
+		}
+		updates.push_back(column + " = " + value);
+	}
+	string result;
+	if (!updates.empty()) {
+		result = "WITH openivm_delta AS (\n  SELECT " + StringUtil::Join(deltas, ",\n    ") + "\n  FROM " + delta_view +
+		         ts_where + "\n)\nUPDATE " + data_table + " SET\n  " + StringUtil::Join(updates, ",\n  ") + ";\n";
 	}
 	auto repair = CompileNonFiniteAggregateRepair(data_table, view_query_sql, delta_view, delta_ts_filter, column_names,
 	                                              {}, floating_states, repair_guard, dialect, render_repair_query);
@@ -2763,23 +2522,13 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 	result += repair;
 
 	// Recompute derived columns (AVG, STDDEV/VARIANCE) from updated hidden columns
-	for (auto &entry : d_sum) {
+	for (auto &entry : decomp) {
 		auto &alias = entry.first;
-		auto sum_col = SqlUtils::QuoteIdentifier(entry.second, dialect);
-		if (!d_derived.count(alias) || derived_columns.count(alias) ||
+		if (derived_columns.count(alias) ||
 		    std::find(column_names.begin(), column_names.end(), alias) == column_names.end()) {
 			continue;
 		}
-		string count_col = SqlUtils::QuoteIdentifier(d_count[alias], dialect);
-		string formula;
-		if (d_sum_sq.count(alias)) {
-			// STDDEV/VARIANCE: recompute from sum, sum_sq, count
-			formula = BuildGuardedVarianceFormula(sum_col, SqlUtils::QuoteIdentifier(d_sum_sq.at(alias), dialect),
-			                                      count_col, decomp.variance_kinds.at(alias));
-		} else {
-			// AVG: recompute from sum/count
-			formula = BuildAvgFormula(sum_col, count_col);
-		}
+		auto formula = entry.second.Formula([&](const string &col) { return SqlUtils::QuoteIdentifier(col, dialect); });
 		result +=
 		    "UPDATE " + data_table + " SET " + SqlUtils::QuoteIdentifier(alias, dialect) + " = " + formula + ";\n";
 	}
@@ -2796,16 +2545,6 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 	}
 
 	return result;
-}
-
-string CompileProjectionsFilters(const string &view_name, const vector<string> &column_names,
-                                 const vector<LogicalType> &column_types, const string &delta_ts_filter,
-                                 const string &catalog_prefix, bool insert_only, string *appended_rows,
-                                 const RowIdentity &identity) {
-	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
-	string delta_view = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
-	return CompileProjectionDelta(data_table, delta_view, column_names, column_types, delta_ts_filter, insert_only,
-	                              appended_rows, identity);
 }
 
 string CompileProjectionDelta(const string &data_table, const string &delta_view, const vector<string> &column_names,

@@ -72,9 +72,8 @@ public:
 	static TableCatalogEntry &GetTable(ClientContext &context, const string &catalog, const string &schema,
 	                                   const string &name);
 	// Visit real relation references, excluding CTE names in their lexical scope.
-	static void VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback);
 	static void VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback,
-	                                  bool *has_table_function);
+	                                  bool *has_table_function = nullptr);
 	static void RewriteSourceReferences(SQLStatement &statement,
 	                                    const std::function<void(unique_ptr<TableRef> &)> &callback);
 	// Add a proven predicate at the base scan of a linear SELECT/CTE chain.
@@ -97,6 +96,10 @@ public:
 	// Every expression of a query node that can hold a subquery: the SELECT list, GROUP BY, WHERE, HAVING
 	// and QUALIFY of a SELECT, then the node's modifiers.
 	static void ForEachNodeExpression(QueryNode &node, const std::function<void(ParsedExpression &)> &callback);
+	// Visit a FROM tree in its current scope, handing off nested queries to their own scope.
+	static void VisitFrom(unique_ptr<TableRef> &ref, const std::function<void(unique_ptr<TableRef> &)> &table,
+	                      const std::function<void(ParsedExpression &)> &expression,
+	                      const std::function<void(QueryNode &)> &query);
 	static vector<MatcherToken> TokenizeSQL(const string &sql, SqlDialect dialect);
 	static vector<string> SplitSQLStatements(const string &sql, SqlDialect dialect = SqlDialect::DUCKDB);
 	static string SQLStatementPreview(const string &statement);
@@ -170,16 +173,15 @@ public:
 	static bool IsDelta(const string &name);
 	/// The columns other than the multiplicity column, in their original order.
 	static vector<string> WithoutMultiplicity(const vector<string> &columns);
-	static string JoinQuotedColumns(const vector<string> &columns);
-	static string JoinQuotedColumns(const vector<string> &columns, SqlDialect dialect);
-	static string JoinQualifiedQuotedColumns(const vector<string> &columns, const string &alias);
-	static string JoinQualifiedQuotedColumns(const vector<string> &columns, const string &alias, SqlDialect dialect);
+	static string JoinQuotedColumns(const vector<string> &columns, SqlDialect dialect = SqlDialect::DUCKDB);
+	static string JoinQualifiedQuotedColumns(const vector<string> &columns, const string &alias,
+	                                         SqlDialect dialect = SqlDialect::DUCKDB);
 	/// `alias.col AS col, ...`: qualified columns that keep their unqualified output names.
-	static string JoinQualifiedAliasedColumns(const vector<string> &columns, const string &alias);
-	static string JoinQualifiedAliasedColumns(const vector<string> &columns, const string &alias, SqlDialect dialect);
+	static string JoinQualifiedAliasedColumns(const vector<string> &columns, const string &alias,
+	                                          SqlDialect dialect = SqlDialect::DUCKDB);
 	static string BuildAllNullPredicate(const vector<string> &columns);
-	static string BuildAnyNullPredicate(const vector<string> &columns, const string &prefix = "");
-	static string BuildAnyNullPredicate(const vector<string> &columns, const string &prefix, SqlDialect dialect);
+	static string BuildAnyNullPredicate(const vector<string> &columns, const string &prefix = "",
+	                                    SqlDialect dialect = SqlDialect::DUCKDB);
 	static string BuildNullSafeMatch(const vector<string> &columns, const string &lhs_alias, const string &rhs_alias);
 	// Repeat each input row count times, preserving an empty result for nonpositive counts.
 	static string BuildRowRepetitionSQL(const string &count, const string &alias, SqlDialect dialect);
@@ -189,9 +191,7 @@ public:
 	static string BuildPreviousSourceRowsSQL(const string &current, const string &delta, const string &delta_ts_filter,
 	                                         const vector<string> &columns = {}, const string &candidate_join = "");
 	static string BuildNullSafeKeyPredicate(const vector<string> &columns, const string &left_prefix,
-	                                        const string &right_prefix);
-	static string BuildNullSafeKeyPredicate(const vector<string> &columns, const string &left_prefix,
-	                                        const string &right_prefix, SqlDialect dialect);
+	                                        const string &right_prefix, SqlDialect dialect = SqlDialect::DUCKDB);
 	/// Cast specs retain the legacy single-target-type representation while encoding nested/TRY_CAST expressions.
 	static string BuildCastSpec(const string &target_type, bool try_cast);
 	static string ComposeCastSpecs(const string &outer_cast_spec, const string &inner_cast_spec);
