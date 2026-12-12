@@ -58,12 +58,6 @@ struct RefreshPublicationScope {
 	string signed_rows;
 };
 
-struct ViewLocation {
-	string catalog_name;
-	string schema_name;
-	bool cross_system;
-};
-
 //! Resolves the (catalog, schema, cross_system) tuple for `view_name` by
 //! consulting the active ClientContext's default catalog/schema, falling
 //! back to information_schema if the entry isn't present in that default.
@@ -85,14 +79,7 @@ struct RefreshTarget {
 	const string &SourceSchema() const {
 		return attached_db_schema_name.empty() ? view_schema_name : attached_db_schema_name;
 	}
-	RefreshTarget ForView(const string &node, const ViewLocation &location) const {
-		return {node,
-		        location.catalog_name,
-		        location.schema_name,
-		        location.cross_system,
-		        attached_db_catalog_name,
-		        attached_db_schema_name};
-	}
+	RefreshTarget ForView(Connection &con, const string &node) const;
 };
 RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &con, const string &view_name);
 
@@ -302,9 +289,6 @@ bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection 
                                           const vector<string> &delta_table_names, const string &data_table,
                                           const string &view_query_sql, string &upsert_query,
                                           RefreshPublicationScope *publication_scope = nullptr);
-
-ViewLocation ResolveViewLocation(Connection &con, const string &view_name, const string &fallback_catalog,
-                                 const string &fallback_schema);
 
 DuckLakeSourceLocation ResolveDuckLakeSourceLocation(Connection &con, const RefreshTarget &target,
                                                      const string &table_name);

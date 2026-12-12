@@ -1619,12 +1619,15 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 	return resolved;
 }
 
-ViewLocation ResolveViewLocation(Connection &con, const string &view_name, const string &fallback_catalog,
-                                 const string &fallback_schema) {
-	auto location = RefreshMetadata(con).GetStoredViewLocation(view_name, fallback_catalog, fallback_schema);
-	auto current_database = SqlUtils::CurrentDatabase(con);
-	return {location.catalog_name, location.schema_name,
-	        !location.catalog_name.empty() && !current_database.empty() && location.catalog_name != current_database};
+RefreshTarget RefreshTarget::ForView(Connection &con, const string &node) const {
+	auto location = RefreshMetadata(con).GetStoredViewLocation(node, view_catalog_name, view_schema_name);
+	auto current = SqlUtils::CurrentDatabase(con);
+	auto result = *this;
+	result.view_name = node;
+	result.view_catalog_name = location.catalog_name;
+	result.view_schema_name = location.schema_name;
+	result.cross_system = !location.catalog_name.empty() && !current.empty() && location.catalog_name != current;
+	return result;
 }
 
 DuckLakeSourceLocation ResolveDuckLakeSourceLocation(Connection &con, const RefreshTarget &target,

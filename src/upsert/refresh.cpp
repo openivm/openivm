@@ -1194,6 +1194,19 @@ static vector<string> PipelineTargets(const FunctionParameters &parameters) {
 	return targets;
 }
 
+static vector<string> RefreshOrder(ClientContext &context, Connection &con, RefreshMetadata &metadata,
+                                   const FunctionParameters &parameters, bool pipeline, const RefreshTarget &target) {
+	auto mode = StringUtil::Lower(SqlUtils::GetStringSetting(context, "openivm_cascade_refresh", "downstream"));
+	if (!pipeline) {
+		return metadata.CascadeOrder(target.view_name, mode);
+	}
+	auto targets = PipelineTargets(parameters);
+	for (auto &name : targets) {
+		name = ResolveViewCatalogFromContext(context, con, name).view_name;
+	}
+	return metadata.GetPipelineRefreshOrder(targets, mode);
+}
+
 // Keep native hooks atomic when their writes belong to the MV catalog. Hooks
 // touching another catalog use the same durable retry boundary as DuckLake.
 static bool AfterHookNeedsStaging(Connection &con, const string &hook_sql, const string &view_catalog) {
@@ -1346,20 +1359,14 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 	auto metadata_catalog = SqlUtils::RequireCurrentDatabase(con, "OpenIVM could not resolve metadata catalog: %s");
 	target.cross_system = !target.view_catalog_name.empty() && metadata_catalog != target.view_catalog_name;
 
-	// Check cascade mode
-	auto cascade_mode = StringUtil::Lower(SqlUtils::GetStringSetting(context, "openivm_cascade_refresh", "downstream"));
-
 	RefreshMetadata metadata(con);
 	if (!pipeline && parameters.values.size() > 1) {
 		target.view_name = metadata.FindViewKey(target.view_catalog_name, target.view_schema_name,
 		                                        metadata.GetViewSQLName(target.view_name));
 	}
+	// Check cascade mode
+	auto order = RefreshOrder(context, con, metadata, parameters, pipeline, target);
 	if (pipeline) {
-		auto targets = PipelineTargets(parameters);
-		for (auto &name : targets) {
-			name = ResolveViewCatalogFromContext(context, con, name).view_name;
-		}
-		auto order = metadata.GetPipelineRefreshOrder(targets, cascade_mode);
 		// Rebind every selected definition before any refresh. A dropped source or an
 		// incompatible schema must not be discovered after earlier nodes have committed.
 		// Binding finds those errors, so the check stops there: optimizing and building a
@@ -1377,22 +1384,13 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 			}
 			BindQueryOrThrow(con, public_query, display_name);
 		}
-		for (auto &node : order) {
-			auto location = ResolveViewLocation(con, node, target.view_catalog_name, target.view_schema_name);
-			OPENIVM_DEBUG_PRINT("[PIPELINE] Refreshing '%s'\n", node.c_str());
-			RefreshNodeWithHooks(context, con, target.ForView(node, location));
-		}
-		return;
 	}
 
 	// Ancestors refresh first (this may populate our delta tables), dependents after.
 	// Cascaded nodes run their hooks exactly like the named view.
-	for (auto &node : metadata.CascadeOrder(target.view_name, cascade_mode)) {
-		auto location = node == target.view_name
-		                    ? ViewLocation {target.view_catalog_name, target.view_schema_name, target.cross_system}
-		                    : ResolveViewLocation(con, node, target.view_catalog_name, target.view_schema_name);
-		OPENIVM_DEBUG_PRINT("[CASCADE] Refreshing '%s'\n", node.c_str());
-		RefreshNodeWithHooks(context, con, target.ForView(node, location));
+	for (auto &node : order) {
+		OPENIVM_DEBUG_PRINT("[%s] Refreshing '%s'\n", pipeline ? "PIPELINE" : "CASCADE", node.c_str());
+		RefreshNodeWithHooks(context, con, !pipeline && node == target.view_name ? target : target.ForView(con, node));
 	}
 }
 
@@ -1740,18 +1738,7 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		return "SELECT true AS Success";
 	}
 	RefreshMetadata metadata(metadata_con);
-	auto cascade_mode = StringUtil::Lower(SqlUtils::GetStringSetting(context, "openivm_cascade_refresh", "downstream"));
-
-	vector<string> refresh_order;
-	if (pipeline) {
-		auto targets = PipelineTargets(parameters);
-		for (auto &name : targets) {
-			name = ResolveViewCatalogFromContext(context, metadata_con, name).view_name;
-		}
-		refresh_order = metadata.GetPipelineRefreshOrder(targets, cascade_mode);
-	} else {
-		refresh_order = metadata.CascadeOrder(target.view_name, cascade_mode);
-	}
+	auto refresh_order = RefreshOrder(context, metadata_con, metadata, parameters, pipeline, target);
 
 	// Switch to each view's collation as its statements execute: a hook or concurrent SET GLOBAL may have moved it.
 	auto caller_collation = SessionCollation::Capture(context);
@@ -1762,13 +1749,13 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		if (!seen.insert(node).second) {
 			continue;
 		}
-		auto location = ResolveViewLocation(metadata_con, node, target.view_catalog_name, target.view_schema_name);
-		if (location.cross_system) {
+		ordered_nodes.push_back(target.ForView(metadata_con, node));
+		auto &entry = ordered_nodes.back();
+		if (entry.cross_system) {
 			throw NotImplementedException(
 			    "Transactional native refresh cannot include cross-catalog dependent view '%s'",
-			    DisplayViewName(metadata, location.schema_name, node));
+			    DisplayViewName(metadata, entry.view_schema_name, node));
 		}
-		ordered_nodes.push_back(target.ForView(node, location));
 	}
 
 	bool hook_before = false; // shapes read now hold only for nodes before any hook
