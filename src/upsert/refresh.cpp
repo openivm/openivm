@@ -437,10 +437,13 @@ private:
 	}
 };
 
+static constexpr idx_t MAX_REFRESH_CACHE_SQL_BYTES = idx_t {4} * 1024 * 1024;
+
 static bool CacheableFullRefreshInsert(const string &statement, const string &view_name) {
 	constexpr char prefix[] = "INSERT INTO ";
 	constexpr idx_t prefix_length = sizeof(prefix) - 1;
-	if (statement.size() > 4 * 1024 * 1024 || !StringUtil::CIEquals(statement.substr(0, prefix_length), prefix)) {
+	if (statement.size() > MAX_REFRESH_CACHE_SQL_BYTES ||
+	    !StringUtil::CIEquals(statement.substr(0, prefix_length), prefix)) {
 		return false;
 	}
 	idx_t end = 0;
@@ -491,7 +494,7 @@ static string ParameterizeRefreshDelta(Connection &con, const string &statement,
                                        const vector<Value> &watermarks, vector<Value> &parameters,
                                        unique_ptr<TableDescription> &append_target) {
 	auto &context = *con.context;
-	if (statement.size() > 4 * 1024 * 1024 || statement.find("INSERT INTO ") == string::npos ||
+	if (statement.size() > MAX_REFRESH_CACHE_SQL_BYTES || statement.find("INSERT INTO ") == string::npos ||
 	    std::none_of(watermarks.begin(), watermarks.end(),
 	                 [&](const Value &watermark) { return statement.find(watermark.ToString()) != string::npos; })) {
 		return {};
