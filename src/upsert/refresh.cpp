@@ -279,9 +279,15 @@ static string ReadFullRefreshPlanSignature(Connection &con, RefreshMetadata &met
 	return signature;
 }
 
+class RefreshPlanCachePrepareException : public Exception {
+public:
+	explicit RefreshPlanCachePrepareException(const string &message) : Exception(ExceptionType::EXECUTOR, message) {
+	}
+};
+
 class RefreshPlanCache : public ClientContextState {
 public:
-	explicit RefreshPlanCache(ClientContext &caller) : connection(*caller.db) {
+	explicit RefreshPlanCache(ClientContext &caller) : connection(*caller.db), caller(caller) {
 	}
 
 	Connection connection;
@@ -339,7 +345,9 @@ public:
 			                 : Value();
 			Settings::Set<EnableOptimizerSetting>(context, SetScope::SESSION, Value::BOOLEAN(false));
 			try {
-				prepared = connection.Prepare(sql);
+				const bool fail_prepare = MetadataLocator::TestPoint(caller, "refresh_cache_prepare_error");
+				prepared = connection.Prepare(
+				    fail_prepare ? "SELECT __openivm_missing_prepare_test_column FROM range(1)" : sql);
 			} catch (...) {
 				RestoreOptimizer(settings, saved);
 				throw;
@@ -350,8 +358,9 @@ public:
 			auto &error = prepared->GetErrorObject();
 			if (error.Type() == ExceptionType::PARSER || error.Type() == ExceptionType::BINDER ||
 			    error.Type() == ExceptionType::NOT_IMPLEMENTED) {
-				profiler.AddStep("refresh_plan_cache_bypass", start, "DuckDB could not prepare the generic statement");
-				return connection.Query(statement);
+				// PREPARE errors invalidate the active DuckDB transaction. Retry only after
+				// rolling back every earlier statement in this attempt.
+				throw RefreshPlanCachePrepareException(error.RawMessage());
 			}
 			return make_uniq<QueryResult>(error);
 		}
@@ -372,6 +381,7 @@ public:
 	}
 
 private:
+	ClientContext &caller;
 	static constexpr idx_t MAX_CACHED_PLANS = 4;
 	struct Entry {
 		string catalog;
@@ -548,7 +558,7 @@ static string ParameterizeRefreshDelta(Connection &con, const string &statement,
 static void RefreshViewAttempt(ClientContext &context, const string &view_catalog_name, const string &view_schema_name,
                                const string &vn, bool cross_system, const string &attached_db_catalog_name,
                                const string &attached_db_schema_name, bool skip_empty_refresh, const string &after_hook,
-                               idx_t attempt, bool allow_reclassification) {
+                               idx_t attempt, bool allow_reclassification, bool allow_plan_cache) {
 	MVProfiler profiler(context, "total_refresh", vn, view_catalog_name);
 	profiler.AddMeasuredStep("acquire_locks", 0, "database mutation gate pre-acquired");
 	Connection probe_con(*context.db.get());
@@ -666,7 +676,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	// HasError()). Rollback-then-throw keeps the WAL clean and leaves the DB valid.
 	shared_ptr<RefreshPlanCache> plan_cache;
 	vector<Value> plan_watermarks;
-	if (!cross_system && allow_reclassification && view_record &&
+	if (allow_plan_cache && !cross_system && allow_reclassification && view_record &&
 	    SqlUtils::GetBoolSetting(context, "openivm_cache_refresh_plans", false)) {
 		auto type = probe_meta.GetViewType(vn);
 		if (precomputed_delta_activity &&
@@ -1314,6 +1324,9 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		profiler.AddTotal();
 		profiler.Flush();
 		return;
+	} catch (const RefreshPlanCachePrepareException &) {
+		rollback_open_transaction();
+		throw;
 	} catch (SimulatedCrashException &) {
 		// A crashed process loses its open transaction and runs no compensation; the
 		// interruption marker and any lease remain for recovery to handle.
@@ -1377,14 +1390,18 @@ static void RefreshViewSerialized(ClientContext &context, const string &view_cat
                                   const string &view_schema_name, const string &vn, bool cross_system,
                                   const string &attached_db_catalog_name, const string &attached_db_schema_name,
                                   bool skip_empty_refresh, const string &after_hook, bool allow_reclassification) {
-	for (idx_t attempt = 0;; attempt++) {
+	bool allow_plan_cache = true;
+	idx_t attempt = 0;
+	while (true) {
 		try {
 			RefreshViewAttempt(context, view_catalog_name, view_schema_name, vn, cross_system, attached_db_catalog_name,
-			                   attached_db_schema_name, skip_empty_refresh, after_hook, attempt,
-			                   allow_reclassification);
+			                   attached_db_schema_name, skip_empty_refresh, after_hook, attempt, allow_reclassification,
+			                   allow_plan_cache);
 			return;
+		} catch (const RefreshPlanCachePrepareException &) {
+			allow_plan_cache = false;
 		} catch (ConcurrentSourceChangeException &ex) {
-			if (attempt + 1 >= MAX_CONCURRENT_SOURCE_ATTEMPTS) {
+			if (++attempt >= MAX_CONCURRENT_SOURCE_ATTEMPTS) {
 				ErrorData error(ex);
 				string message = error.RawMessage() + " in each of " + to_string(MAX_CONCURRENT_SOURCE_ATTEMPTS) +
 				                 " attempts. No change was lost: the next refresh starts from the last stored "

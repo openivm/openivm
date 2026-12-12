@@ -1,5 +1,6 @@
 # name: test/sql/full_refresh_plan_cache.test
 # description: A cached native full-refresh plan reads fresh data and is invalidated on DDL and settings changes
+# group: [sql]
 
 require openivm
 
@@ -125,3 +126,30 @@ SELECT (SELECT count(*) FROM (FROM plan_large_rebuild EXCEPT ALL FROM expected))
        (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM plan_large_rebuild));
 ----
 0	0
+
+# A bind error while preparing aborts DuckDB's data transaction. The uncached
+# retry must start a fresh transaction and commit a single refresh.
+statement ok
+SET threads = 2;
+SET openivm_test_fail_point = 'refresh_cache_prepare_error';
+INSERT INTO plan_left VALUES (10, 10, NULL);
+INSERT INTO plan_right VALUES (10, 10);
+PRAGMA refresh('plan_large_rebuild');
+RESET openivm_test_fail_point;
+
+query II
+WITH expected AS (
+    SELECT i, plan_transform(v) AS v FROM plan_left
+    INTERSECT ALL SELECT i, plan_transform(v) AS v FROM plan_right
+)
+SELECT (SELECT count(*) FROM (FROM plan_large_rebuild EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM plan_large_rebuild));
+----
+0	0
+
+query II
+SELECT count(*) FILTER (WHERE last_outcome = 'attempted'), sum(committed_count)
+FROM openivm_compiled_programs
+WHERE view_sql_name = 'plan_large_rebuild' AND operation = 'refresh';
+----
+0	3

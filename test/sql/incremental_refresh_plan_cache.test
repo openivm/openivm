@@ -1,5 +1,6 @@
 # name: test/sql/incremental_refresh_plan_cache.test
 # description: A native projection reuses its delta insert plan with updated cutoff values
+# group: [sql]
 
 require openivm
 
