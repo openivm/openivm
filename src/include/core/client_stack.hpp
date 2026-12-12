@@ -1,10 +1,13 @@
 #pragma once
 
+#include "duckdb/common/exception.hpp"
+
 #include <exception>
 #include <functional>
 
 #if !defined(DUCKDB_NO_THREADS) && !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #define OPENIVM_CLIENT_STACK_THREAD
+#include <cstring>
 #include <pthread.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -32,7 +35,8 @@ inline void *RunClientStackJob(void *argument) {
 // The binder recurses once per expression level, so deep view SQL needs the stack DuckDB binds with on
 // the client thread. Pipeline tasks and OpenIVM's own threads can run with far less (512 KB on macOS),
 // so work that binds there runs here: to completion, on a thread with the client thread's stack size,
-// rethrowing its exception. Windows gives every thread 1 MB, the client thread included.
+// rethrowing its exception, or not at all if that thread cannot start. Windows gives every thread 1 MB,
+// the client thread included, and wasm or thread-less builds have no threads, so those run it inline.
 inline void RunWithClientStack(const std::function<void()> &work) {
 #ifdef OPENIVM_CLIENT_STACK_THREAD
 	size_t stack_size = 8 * 1024 * 1024;
@@ -44,12 +48,15 @@ inline void RunWithClientStack(const std::function<void()> &work) {
 	stack_size = (stack_size + page_size - 1) / page_size * page_size;
 	ClientStackJob job {work, nullptr};
 	pthread_attr_t attributes;
-	if (pthread_attr_init(&attributes) == 0) {
+	auto result = pthread_attr_init(&attributes);
+	if (result == 0) {
 		pthread_t thread;
-		auto created = pthread_attr_setstacksize(&attributes, stack_size) == 0 &&
-		               pthread_create(&thread, &attributes, RunClientStackJob, &job) == 0;
+		result = pthread_attr_setstacksize(&attributes, stack_size);
+		if (result == 0) {
+			result = pthread_create(&thread, &attributes, RunClientStackJob, &job);
+		}
 		pthread_attr_destroy(&attributes);
-		if (created) {
+		if (result == 0) {
 			pthread_join(thread, nullptr);
 			if (job.error) {
 				std::rethrow_exception(job.error);
@@ -57,9 +64,12 @@ inline void RunWithClientStack(const std::function<void()> &work) {
 			return;
 		}
 	}
-#endif
-	// Without a thread of our own, bind on the current stack as before.
+	// Binding on the current stack instead could overflow it and take the process down.
+	throw IOException("OpenIVM could not start a thread with a %llu-byte stack to bind on: %s",
+	                  static_cast<unsigned long long>(stack_size), strerror(result));
+#else
 	work();
+#endif
 }
 
 } // namespace duckdb

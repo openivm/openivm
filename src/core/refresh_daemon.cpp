@@ -5,6 +5,7 @@
 #include "core/openivm_debug.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/sql_utils.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/printer.hpp"
 #include "duckdb/main/connection.hpp"
 
@@ -166,11 +167,16 @@ void RefreshDaemon::Run(shared_ptr<State> state) {
 			OPENIVM_DEBUG_PRINT("[REFRESH DAEMON] Database closed; stopping\n");
 			break;
 		}
-		// Refreshes bind each view's SQL, as deep as the view's.
-		RunWithClientStack([&]() {
-			CycleState() = state.get();
-			RunCycle(*state, *db);
-		});
+		// Refreshes bind each view's SQL, as deep as the view's. RunCycle reports its own failures;
+		// a cycle that cannot get a thread is skipped and retried on the next wake.
+		try {
+			RunWithClientStack([&]() {
+				CycleState() = state.get();
+				RunCycle(*state, *db);
+			});
+		} catch (std::exception &e) {
+			Printer::Print("Warning: OpenIVM skipped a scheduled refresh cycle: " + ErrorData(e).Message());
+		}
 	}
 	OPENIVM_DEBUG_PRINT("[REFRESH DAEMON] Stopped\n");
 }
