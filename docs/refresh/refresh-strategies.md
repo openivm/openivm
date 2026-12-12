@@ -92,8 +92,9 @@ statement shape, settings, or a catalog dependency require a new plan.
 DuckDB's generic plans skip cost-based optimization when prepared. Other
 statements in the refresh still use normal planning. Profiling records
 `refresh_plan_cache_prepare`, `refresh_plan_cache_hit`, and the reason when
-DuckDB cannot reuse a candidate plan. The compiled SQL archive retains
-self-contained SQL with literal cutoffs for replay.
+DuckDB cannot reuse a candidate plan. The compiled SQL archive preserves each
+refresh's historical SQL and literal cutoffs for inspection. Refresh a live view
+with `PRAGMA refresh` so OpenIVM uses its current watermarks.
 
 ## Adaptive cost model (experimental)
 
