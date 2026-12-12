@@ -61,47 +61,46 @@ struct ProjectionSourceOccurrence {
 	TableIndex table_index {0};
 };
 
-struct ProjectionLineageEdge {
-	OccurrenceColumnRef from;
-	OccurrenceColumnRef to;
-};
-
-struct CreateMVPlanNodeFacts {
-	LogicalOperator *plan_node = nullptr;
-	vector<idx_t> child_ids;
-	vector<idx_t> group_column_search_ids;
-	vector<TableIndex> subtree_table_indices;
-	vector<string> subtree_base_tables;
-	bool subtree_base_tables_complete = true;
+// All descendants occupy [first, index) in post-order. Keeping the bounds here
+// avoids copying lists of scans and candidate projections into each ancestor.
+struct PlanPosition {
+	idx_t first;
+	idx_t index;
+	LogicalOperator *parent;
 	bool contains_table_function = false;
+
+	bool Contains(idx_t node_id) const {
+		return node_id >= first && node_id < index;
+	}
 };
 
 struct CreateMVPlanFacts {
 	LogicalOperator *root = nullptr;
-	vector<CreateMVPlanNodeFacts> plan_nodes_post_order;
+	vector<LogicalOperator *> plan_nodes_post_order;
+	unordered_map<const LogicalOperator *, PlanPosition> positions;
 	idx_t max_table_index = 0;
 	PlanAnalysis analysis;
 	unordered_map<string, SourceTableInfo> source_table_info;
 	case_insensitive_map_t<idx_t> source_name_counts;
 	unordered_map<string, DuckLakeSourceTableInfo> ducklake_table_info;
 	LogicalProjection *first_projection = nullptr;
+	// The output can be in a CTE consumer even when its producer was visited first.
+	LogicalProjection *output_projection = nullptr;
 	vector<LogicalProjection *> projections;
 	vector<LogicalAggregate *> aggregates;
 	vector<LogicalComparisonJoin *> comparison_joins;
 	vector<LogicalJoin *> outer_joins;
 	vector<LogicalWindow *> windows;
-	unordered_map<const LogicalOperator *, idx_t> plan_node_ids;
 	unordered_map<TableIndex, LogicalProjection *> projections_by_index;
 	unordered_map<TableIndex, LogicalGet *> gets_by_index;
 	unordered_map<TableIndex, LogicalSetOperation *> setops_by_index;
 	unordered_map<TableIndex, LogicalCTERef *> cte_refs_by_table_index;
 	unordered_map<TableIndex, LogicalOperator *> cte_defs_by_index;
-	unordered_map<string, string> join_parents;
+	column_binding_map_t<ColumnBinding> join_parents;
 	vector<BoundColumnRefExpression *> join_refs;
-	unordered_set<string> single_delim_key_bindings;
+	column_binding_set_t single_delim_key_bindings;
 	unordered_map<TableIndex, ProjectionSourceOccurrence> occurrence_by_index;
 	vector<ProjectionSourceOccurrence> source_occurrences;
-	vector<ProjectionLineageEdge> projection_lineage_edges;
 	bool has_union_before_aggregate = false;
 	bool has_unsupported_set_operation = false;
 	bool has_pivot = false;
@@ -113,6 +112,26 @@ struct CreateMVPlanFacts {
 	bool has_computed_sum_aggregate_projection = false;
 	bool has_top_level_redundant_distinct = false;
 	bool has_descendant_distinct = false;
+
+	template <class FUNC>
+	void VisitSubtree(const LogicalOperator &op, FUNC visit) const {
+		auto &pos = positions.at(&op);
+		for (idx_t i = pos.first; i <= pos.index; i++) {
+			visit(*plan_nodes_post_order[i]);
+		}
+	}
+
+	template <class FUNC>
+	void VisitSources(const LogicalOperator &op, FUNC visit) const {
+		VisitSubtree(op, [&](LogicalOperator &node) {
+			if (node.type == LogicalOperatorType::LOGICAL_GET) {
+				auto source = occurrence_by_index.find(node.Cast<LogicalGet>().table_index);
+				if (source != occurrence_by_index.end()) {
+					visit(source->second);
+				}
+			}
+		});
+	}
 };
 
 void PreserveBinaryCollationsForSerialization(LogicalOperator &plan);
@@ -144,8 +163,6 @@ bool ResolvesToOutputBinding(TableIndex table_index, ProjectionIndex column_inde
                              size_t group_count, const CreateMVPlanFacts &facts, bool through_casts, int depth = 0);
 bool ProducesAtMostOneRow(LogicalOperator &node);
 bool IsRedundantDistinctOverGroupKeys(LogicalOperator &node);
-void AddJoinKeyColumn(const unique_ptr<Expression> &expr,
-                      unordered_map<TableIndex, unordered_set<ProjectionIndex>> &join_key_cols);
 bool OuterJoinAggregateNeedsRecompute(const CreateMVPlanFacts &facts, TableIndex group_index);
 // delta_view_catalog_prefix must be the same prefix the view's delta table was created with
 // (internal_catalog_prefix). Without it the generated INSERT targets an unqualified delta table,
@@ -219,9 +236,9 @@ string ExtractFullOuterJoinMetadata(const CreateMVPlanFacts &facts);
 vector<RefreshMetadata::FullOuterScope> BuildFullOuterScopes(const CreateMVPlanFacts &facts);
 void ValidateMaterializedViewOutputNames(const vector<string> &original_names, const vector<string> &output_names,
                                          idx_t visible_count);
-vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<string> &planner_names);
+void DeduplicateOutputNames(vector<string> &names, bool case_sensitive = false);
 vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<string> &planner_names,
-                                  bool preserve_spark_names);
+                                  bool preserve_spark_names = false);
 /// The user-facing view's column names: the query's own names, except that an expression written without an
 /// alias keeps its derived output name (`SUM(v)` -> `sum_v`). Internal tables keep the derived names throughout.
 vector<string> PreparePublicOutputNames(ClientContext &context, const QueryNode &query,

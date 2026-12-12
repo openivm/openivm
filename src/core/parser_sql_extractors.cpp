@@ -71,22 +71,14 @@ static bool ReadOutputs(SelectNode &select, vector<string> &names, vector<string
 	return !names.empty();
 }
 
-static void CollectSelects(QueryNode &node, vector<SelectNode *> &result);
-
-static void CollectSourceSelects(TableRef &ref, vector<SelectNode *> &result) {
-	if (ref.type == TableReferenceType::SUBQUERY) {
-		CollectSelects(*ref.Cast<SubqueryRef>().subquery->node, result);
-	} else if (ref.type == TableReferenceType::JOIN) {
-		auto &join = ref.Cast<JoinRef>();
-		CollectSourceSelects(*join.left, result);
-		CollectSourceSelects(*join.right, result);
-	}
-}
-
 static void CollectSelects(QueryNode &node, vector<SelectNode *> &result) {
 	if (auto select = AsSelect(node)) {
 		result.push_back(select);
-		CollectSourceSelects(*select->from_table, result);
+		for (auto *input : SqlUtils::JoinInputs(*select->from_table)) {
+			if (input->type == TableReferenceType::SUBQUERY) {
+				CollectSelects(*input->Cast<SubqueryRef>().subquery->node, result);
+			}
+		}
 	} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 		for (auto &child : node.Cast<SetOperationNode>().children) {
 			CollectSelects(*child, result);
@@ -148,10 +140,7 @@ static bool ReadsRelations(QueryNode &node);
 // Whether an expression has a subquery that reads a relation (one that reads none is a constant).
 static bool ReadsRelations(ParsedExpression &expression) {
 	bool reads = false;
-	ParsedExpressionIterator::VisitExpressionClassMutable(
-	    expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
-		    reads = reads || ReadsRelations(*subquery.Cast<SubqueryExpression>().Subquery()->node);
-	    });
+	SqlUtils::VisitSubqueries(expression, [&](QueryNode &node) { reads = reads || ReadsRelations(node); });
 	return reads;
 }
 
@@ -163,18 +152,14 @@ static bool ReadsRelations(QueryNode &node) {
 	return reads;
 }
 
-// Calls leaf on every relation slot a query reads, through joins, FROM subqueries, expression
-// subqueries and set operations; leaf may replace the slot. With on_cte, CTE bodies are visited too,
-// each after on_cte receives its name.
-static void ForEachRelation(QueryNode &root, const std::function<void(unique_ptr<TableRef> &)> &leaf,
-                            const std::function<void(const Identifier &)> &on_cte = nullptr) {
-	std::function<void(QueryNode &)> visit_node;
-	std::function<void(unique_ptr<TableRef> &)> visit_ref;
+// Visit this query's inputs, handing off nested queries to their own CTE scope.
+// The caller handles leaf slots (including table functions) and can replace them.
+static void VisitQueryInputs(QueryNode &node, const std::function<void(unique_ptr<TableRef> &)> &leaf,
+                             const std::function<void(QueryNode &)> &visit_node) {
 	auto visit_expression = [&](ParsedExpression &expression) {
-		ParsedExpressionIterator::VisitExpressionClassMutable(
-		    expression, ExpressionClass::SUBQUERY,
-		    [&](ParsedExpression &subquery) { visit_node(*subquery.Cast<SubqueryExpression>().Subquery()->node); });
+		SqlUtils::VisitSubqueries(expression, visit_node);
 	};
+	std::function<void(unique_ptr<TableRef> &)> visit_ref;
 	visit_ref = [&](unique_ptr<TableRef> &ref) {
 		if (ref->type == TableReferenceType::JOIN) {
 			auto &join = ref->Cast<JoinRef>();
@@ -189,23 +174,25 @@ static void ForEachRelation(QueryNode &root, const std::function<void(unique_ptr
 			leaf(ref);
 		}
 	};
-	visit_node = [&](QueryNode &node) {
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			visit_node(*child);
+		}
+	} else if (auto *select = AsSelect(node)) {
+		visit_ref(select->from_table);
+	}
+	SqlUtils::ForEachNodeExpression(node, visit_expression);
+}
+
+static void ForEachRelation(QueryNode &node, const std::function<void(unique_ptr<TableRef> &)> &leaf,
+                            const std::function<void(const Identifier &)> &on_cte = nullptr) {
+	if (on_cte) {
 		for (auto &entry : node.cte_map.map) {
-			if (on_cte) {
-				on_cte(entry.first);
-				visit_node(*entry.second->query_node);
-			}
+			on_cte(entry.first);
+			ForEachRelation(*entry.second->query_node, leaf, on_cte);
 		}
-		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
-			for (auto &child : node.Cast<SetOperationNode>().children) {
-				visit_node(*child);
-			}
-		} else if (node.type == QueryNodeType::SELECT_NODE) {
-			visit_ref(node.Cast<SelectNode>().from_table);
-		}
-		SqlUtils::ForEachNodeExpression(node, visit_expression);
-	};
-	visit_node(root);
+	}
+	VisitQueryInputs(node, leaf, [&](QueryNode &child) { ForEachRelation(child, leaf, on_cte); });
 }
 
 // Replaces each plain DuckDB view a query reads, also in its expression subqueries, with the view's
@@ -256,13 +243,11 @@ static bool ExpressionsReadRelations(SelectNode &select) {
 }
 
 static void CollectAliases(TableRef &ref, case_insensitive_set_t &aliases) {
-	if (ref.type == TableReferenceType::JOIN) {
-		CollectAliases(*ref.Cast<JoinRef>().left, aliases);
-		CollectAliases(*ref.Cast<JoinRef>().right, aliases);
-	} else if (!ref.alias.empty()) {
-		aliases.insert(ref.alias.GetIdentifierName());
-	} else if (ref.type == TableReferenceType::BASE_TABLE) {
-		aliases.insert(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+	for (auto *input : SqlUtils::JoinInputs(ref)) {
+		auto name = SqlUtils::RelationAlias(*input);
+		if (!name.empty()) {
+			aliases.insert(name);
+		}
 	}
 }
 
@@ -271,13 +256,12 @@ static TableRef *StarSource(TableRef &ref, const string &relation) {
 	if (relation.empty()) {
 		return &ref;
 	}
-	if (ref.type == TableReferenceType::JOIN) {
-		auto left = StarSource(*ref.Cast<JoinRef>().left, relation);
-		return left ? left : StarSource(*ref.Cast<JoinRef>().right, relation);
+	for (auto *input : SqlUtils::JoinInputs(ref)) {
+		if (StringUtil::CIEquals(SqlUtils::RelationAlias(*input), relation)) {
+			return input;
+		}
 	}
-	case_insensitive_set_t aliases;
-	CollectAliases(ref, aliases);
-	return aliases.count(relation) ? &ref : nullptr;
+	return nullptr;
 }
 
 // SELECT * over a FROM tree as qualified column references, so that same-named columns of
@@ -317,13 +301,12 @@ static bool ExpandStar(TableRef &ref, const std::function<vector<string>(const s
 		}
 		return true;
 	}
-	case_insensitive_set_t aliases;
-	CollectAliases(ref, aliases);
-	if (aliases.size() != 1) {
+	auto alias = SqlUtils::RelationAlias(ref);
+	if (alias.empty()) {
 		return false;
 	}
 	for (auto &name : table_columns(ref.ToString())) {
-		exprs.push_back(SqlUtils::QuoteIdentifier(*aliases.begin()) + "." + SqlUtils::QuoteIdentifier(name));
+		exprs.push_back(SqlUtils::QuoteIdentifier(alias) + "." + SqlUtils::QuoteIdentifier(name));
 		names.push_back(name);
 	}
 	return true;
@@ -592,12 +575,86 @@ bool ExtractFilteredGroupCount(const string &sql, const vector<string> &output_n
 	return false;
 }
 
+static string ColumnQualifier(const ParsedExpression &expression) {
+	if (expression.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return "";
+	}
+	auto &names = expression.Cast<ColumnRefExpression>().ColumnNames();
+	return names.size() == 2 ? names.front().GetIdentifierName() : "";
+}
+
+static void CollectReferencedNames(ParsedExpression &expression, case_insensitive_set_t &names) {
+	ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(expression, [&](const ColumnRefExpression &column) {
+		for (auto &part : column.ColumnNames()) {
+			names.insert(part.GetIdentifierName());
+		}
+	});
+}
+
+static bool PlainLookupSelect(const SelectNode *select) {
+	return select && select->from_table && !select->from_table->sample && select->modifiers.empty() &&
+	       select->groups.grouping_sets.empty() && select->aggregate_handling == AggregateHandling::STANDARD_HANDLING &&
+	       !select->having && !select->qualify && !select->sample;
+}
+
+static bool ReadLookupSource(SelectNode *right, string &alias) {
+	string unused_table;
+	return PlainLookupSelect(right) && right->where_clause && right->cte_map.map.empty() &&
+	       right->select_list.size() == 1 && right->select_list[0]->GetExpressionClass() == ExpressionClass::CONSTANT &&
+	       ReadSource(*right->from_table, unused_table, alias);
+}
+
+using LookupKeys = vector<pair<const ParsedExpression *, const ParsedExpression *>>;
+
+static void AddConjunct(unique_ptr<ParsedExpression> &condition, unique_ptr<ParsedExpression> term) {
+	if (condition) {
+		term = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(condition), std::move(term));
+	}
+	condition = std::move(term);
+}
+
+// A projected EXISTS needs distinct keys to preserve row counts. NOT EXISTS discards
+// every matched row and can therefore keep duplicate keys and right-only filters.
+static unique_ptr<ParsedExpression> AddLookupJoin(SelectNode &select, SelectNode &right, const string &name,
+                                                  const LookupKeys &keys, const vector<ParsedExpression *> &filters,
+                                                  bool anti) {
+	Identifier alias(name);
+	auto key_name = [&](idx_t i) {
+		return anti ? Identifier(name + "_" + to_string(i)) : alias;
+	};
+	auto input = make_uniq<SelectNode>();
+	input->from_table = right.from_table->Copy();
+	auto join = make_uniq<JoinRef>();
+	join->type = JoinType::LEFT;
+	join->left = std::move(select.from_table);
+	for (idx_t i = 0; i < keys.size(); i++) {
+		auto key = keys[i].second->Copy();
+		key->SetAlias(key_name(i));
+		input->select_list.push_back(std::move(key));
+		AddConjunct(join->condition,
+		            make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL, keys[i].first->Copy(),
+		                                            make_uniq<ColumnRefExpression>(key_name(i), alias)));
+	}
+	for (auto *filter : filters) {
+		AddConjunct(input->where_clause, filter->Copy());
+	}
+	if (!anti) {
+		input->modifiers.push_back(make_uniq<DistinctModifier>());
+	}
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = std::move(input);
+	join->right = make_uniq<SubqueryRef>(std::move(statement), alias);
+	select.from_table = std::move(join);
+	auto test =
+	    make_uniq<OperatorExpression>(anti ? ExpressionType::OPERATOR_IS_NULL : ExpressionType::OPERATOR_IS_NOT_NULL);
+	test->GetChildrenMutable().push_back(make_uniq<ColumnRefExpression>(key_name(0), alias));
+	return std::move(test);
+}
+
 bool RewriteProjectedExistsLookups(SelectStatement &statement, bool &exceeds_join_limit,
                                    const DescribeLookupSource &describe) {
 	auto select = AsSelect(*statement.node);
-	if (!select || !select->from_table || select->from_table->sample || !select->modifiers.empty() ||
-	    !select->groups.grouping_sets.empty() || select->aggregate_handling != AggregateHandling::STANDARD_HANDLING ||
-	    select->having || select->qualify || select->sample) {
+	if (!PlainLookupSelect(select)) {
 		return false;
 	}
 	string unused_table, left_alias;
@@ -652,40 +709,24 @@ bool RewriteProjectedExistsLookups(SelectStatement &statement, bool &exceeds_joi
 			return false;
 		}
 		auto right = AsSelect(*exists.Subquery()->node);
-		if (!right || !right->from_table || right->from_table->sample || !right->where_clause ||
-		    right->where_clause->GetExpressionType() != ExpressionType::COMPARE_EQUAL || !right->modifiers.empty() ||
-		    !right->groups.grouping_sets.empty() || right->aggregate_handling != AggregateHandling::STANDARD_HANDLING ||
-		    right->having || right->qualify || right->sample || !right->cte_map.map.empty() ||
-		    right->select_list.size() != 1 ||
-		    right->select_list[0]->GetExpressionClass() != ExpressionClass::CONSTANT) {
-			return false;
-		}
 		string right_alias;
-		if (!ReadSource(*right->from_table, unused_table, right_alias) ||
+		if (!ReadLookupSource(right, right_alias) ||
+		    right->where_clause->GetExpressionType() != ExpressionType::COMPARE_EQUAL ||
 		    StringUtil::CIEquals(left_alias, right_alias)) {
 			return false;
 		}
 		auto &comparison = right->where_clause->Cast<ComparisonExpression>();
-		auto qualified_key = [](const ParsedExpression &expr, const string &alias) -> const ColumnRefExpression * {
-			if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
-				return nullptr;
-			}
-			auto &column = expr.Cast<ColumnRefExpression>();
-			const auto &names = column.ColumnNames();
-			return names.size() == 2 && StringUtil::CIEquals(names.front().GetIdentifierName(), alias) ? &column
-			                                                                                           : nullptr;
-		};
 		const ParsedExpression *lhs = &comparison.Left();
 		const ParsedExpression *rhs = &comparison.Right();
-		if (!qualified_key(*lhs, left_alias)) {
+		if (!StringUtil::CIEquals(ColumnQualifier(*lhs), left_alias)) {
 			std::swap(lhs, rhs);
 		}
-		auto left_key = qualified_key(*lhs, left_alias);
-		auto right_key = qualified_key(*rhs, right_alias);
-		if (!left_key || !right_key) {
+		if (left_alias.empty() || right_alias.empty() || !StringUtil::CIEquals(ColumnQualifier(*lhs), left_alias) ||
+		    !StringUtil::CIEquals(ColumnQualifier(*rhs), right_alias)) {
 			return false;
 		}
-		lookups.push_back({*expression, checks[0], *right, *left_key, *right_key});
+		lookups.push_back(
+		    {*expression, checks[0], *right, lhs->Cast<ColumnRefExpression>(), rhs->Cast<ColumnRefExpression>()});
 	}
 	if (lookups.empty()) {
 		return false;
@@ -696,24 +737,14 @@ bool RewriteProjectedExistsLookups(SelectStatement &statement, bool &exceeds_joi
 		return false;
 	}
 	case_insensitive_set_t referenced_names;
-	auto record_names = [&](const ParsedExpression &expr) {
-		ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(expr, [&](const ColumnRefExpression &column) {
-			for (auto &part : column.ColumnNames()) {
-				referenced_names.insert(part.GetIdentifierName());
-			}
-		});
-	};
 	for (auto &expression : select->select_list) {
-		record_names(*expression);
+		CollectReferencedNames(*expression, referenced_names);
 	}
 	if (select->where_clause) {
-		bool has_subquery = false;
-		ParsedExpressionIterator::VisitExpression<SubqueryExpression>(
-		    *select->where_clause, [&](const SubqueryExpression &) { has_subquery = true; });
-		if (has_subquery || contains_star(*select->where_clause)) {
+		if (select->where_clause->HasSubquery() || contains_star(*select->where_clause)) {
 			return false;
 		}
-		record_names(*select->where_clause);
+		CollectReferencedNames(*select->where_clause, referenced_names);
 	}
 	idx_t fact_leaf_bound = 0;
 	const auto left_types = describe(*select, *select->from_table, &fact_leaf_bound);
@@ -746,27 +777,9 @@ bool RewriteProjectedExistsLookups(SelectStatement &statement, bool &exceeds_joi
 		do {
 			name = "openivm_exists_lookup_" + to_string(next_lookup++);
 		} while (StringUtil::CIEquals(name, left_alias) || left_types.count(name) || referenced_names.count(name));
-		Identifier key_name(name);
-		auto keys = make_uniq<SelectNode>();
-		keys->from_table = lookup.right.from_table->Copy();
-		auto key = lookup.right_key.Copy();
-		key->SetAlias(key_name);
-		keys->select_list.push_back(std::move(key));
-		keys->modifiers.push_back(make_uniq<DistinctModifier>());
-		auto key_stmt = make_uniq<SelectStatement>();
-		key_stmt->node = std::move(keys);
-		auto joined_key = make_uniq<ColumnRefExpression>(key_name, key_name);
-		auto join = make_uniq<JoinRef>();
-		join->type = JoinType::LEFT;
-		join->left = std::move(select->from_table);
-		join->right = make_uniq<SubqueryRef>(std::move(key_stmt), key_name);
-		join->condition =
-		    make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL, lookup.left_key.Copy(), joined_key->Copy());
-		select->from_table = std::move(join);
-		auto present = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL);
-		present->GetChildrenMutable().push_back(std::move(joined_key));
 		lookup.projection.SetAlias(lookup.projection.GetName());
-		lookup.check.when_expr = std::move(present);
+		lookup.check.when_expr = AddLookupJoin(*select, lookup.right, name, {{&lookup.left_key, &lookup.right_key}}, {},
+		                                       /*anti=*/false);
 	}
 	OPENIVM_DEBUG_PRINT("[CREATE MV] Rewrote %zu projected EXISTS lookups to distinct-key LEFT joins\n",
 	                    lookups.size());
@@ -791,22 +804,6 @@ static optional_ptr<SubqueryExpression> NotExistsSubquery(ParsedExpression &expr
 }
 
 // The qualifier of a two-part column reference, or empty.
-static string ColumnQualifier(const ParsedExpression &expression) {
-	if (expression.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
-		return "";
-	}
-	auto &names = expression.Cast<ColumnRefExpression>().ColumnNames();
-	return names.size() == 2 ? names.front().GetIdentifierName() : "";
-}
-
-static void CollectReferencedNames(ParsedExpression &expression, case_insensitive_set_t &names) {
-	ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(expression, [&](const ColumnRefExpression &column) {
-		for (auto &part : column.ColumnNames()) {
-			names.insert(part.GetIdentifierName());
-		}
-	});
-}
-
 // `select ... FROM sources WHERE ... AND NOT EXISTS (SELECT <constant> FROM r WHERE r.k = s.k [AND <r-only>])`
 // becomes `FROM sources LEFT JOIN (SELECT r.k AS key FROM r [WHERE <r-only>]) lookup ON s.k = lookup.key WHERE ...
 // AND lookup.key IS NULL`. An equality never matches a NULL key, so the matched rows the filter removes are exactly
@@ -837,9 +834,7 @@ static unique_ptr<SelectNode> WithEnclosingCtes(const SelectNode &select,
 
 static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup, const DescribeLookupSource &describe,
                                        const vector<const CommonTableExpressionMap *> &scopes) {
-	if (!select.from_table || !select.where_clause || select.from_table->sample || !select.modifiers.empty() ||
-	    !select.groups.grouping_sets.empty() || select.aggregate_handling != AggregateHandling::STANDARD_HANDLING ||
-	    select.having || select.qualify || select.sample) {
+	if (!PlainLookupSelect(&select) || !select.where_clause) {
 		return false;
 	}
 	for (auto &expression : select.select_list) {
@@ -865,7 +860,7 @@ static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup, c
 	struct Lookup {
 		ParsedExpression *conjunct;
 		SelectNode *right;
-		vector<pair<const ParsedExpression *, const ParsedExpression *>> keys; // (outer key, right key)
+		LookupKeys keys; // (outer key, right key)
 		vector<ParsedExpression *> right_filters;
 	};
 	vector<Lookup> lookups;
@@ -873,13 +868,8 @@ static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup, c
 	for (auto conjunct : conjuncts) {
 		auto exists = NotExistsSubquery(*conjunct);
 		auto right = exists ? AsSelect(*exists->Subquery()->node) : nullptr;
-		string unused_table, right_alias;
-		if (!right || !right->from_table || !right->where_clause || right->from_table->sample ||
-		    !right->modifiers.empty() || !right->groups.grouping_sets.empty() ||
-		    right->aggregate_handling != AggregateHandling::STANDARD_HANDLING || right->having || right->qualify ||
-		    right->sample || !right->cte_map.map.empty() || right->select_list.size() != 1 ||
-		    right->select_list[0]->GetExpressionClass() != ExpressionClass::CONSTANT ||
-		    !ReadSource(*right->from_table, unused_table, right_alias) || outer_aliases.count(right_alias)) {
+		string right_alias;
+		if (!ReadLookupSource(right, right_alias) || outer_aliases.count(right_alias)) {
 			kept.push_back(conjunct);
 			continue;
 		}
@@ -888,10 +878,7 @@ static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup, c
 		Conjuncts(*right->where_clause, inner);
 		bool supported = true;
 		for (auto term : inner) {
-			bool has_subquery = false;
-			ParsedExpressionIterator::VisitExpression<SubqueryExpression>(
-			    *term, [&](const SubqueryExpression &) { has_subquery = true; });
-			if (has_subquery) {
+			if (term->HasSubquery()) {
 				supported = false;
 				break;
 			}
@@ -966,9 +953,9 @@ static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup, c
 		return false;
 	}
 	lookups = std::move(accepted);
-	vector<unique_ptr<ParsedExpression>> filters;
+	unique_ptr<ParsedExpression> filters;
 	for (auto conjunct : kept) {
-		filters.push_back(conjunct->Copy());
+		AddConjunct(filters, conjunct->Copy());
 	}
 	for (auto &lookup : lookups) {
 		// Neither the lookup alias nor its key columns may collide with a name the branch reads or its sources expose.
@@ -986,72 +973,15 @@ static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup, c
 			}
 			return true;
 		};
-		string name = "openivm_anti_lookup_" + to_string(next_lookup);
-		next_lookup++;
-		while (!available(name)) {
-			name = "openivm_anti_lookup_" + to_string(next_lookup);
-			next_lookup++;
-		}
-		Identifier alias(name);
-		auto keys = make_uniq<SelectNode>();
-		keys->from_table = lookup.right->from_table->Copy();
-		unique_ptr<ParsedExpression> condition;
-		for (idx_t i = 0; i < lookup.keys.size(); i++) {
-			Identifier key_name(name + "_" + to_string(i));
-			auto key = lookup.keys[i].second->Copy();
-			key->SetAlias(key_name);
-			keys->select_list.push_back(std::move(key));
-			auto equal = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL, lookup.keys[i].first->Copy(),
-			                                             make_uniq<ColumnRefExpression>(key_name, alias));
-			if (condition) {
-				condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(condition),
-				                                             std::move(equal));
-			} else {
-				condition = std::move(equal);
-			}
-		}
-		for (auto filter : lookup.right_filters) {
-			keys->where_clause =
-			    keys->where_clause
-			        ? unique_ptr<ParsedExpression>(make_uniq<ConjunctionExpression>(
-			              ExpressionType::CONJUNCTION_AND, std::move(keys->where_clause), filter->Copy()))
-			        : filter->Copy();
-		}
-		auto key_stmt = make_uniq<SelectStatement>();
-		key_stmt->node = std::move(keys);
-		auto join = make_uniq<JoinRef>();
-		join->type = JoinType::LEFT;
-		join->left = std::move(select.from_table);
-		join->right = make_uniq<SubqueryRef>(std::move(key_stmt), alias);
-		join->condition = std::move(condition);
-		select.from_table = std::move(join);
-		auto unmatched = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL);
-		unmatched->GetChildrenMutable().push_back(make_uniq<ColumnRefExpression>(Identifier(name + "_0"), alias));
-		filters.push_back(std::move(unmatched));
+		string name;
+		do {
+			name = "openivm_anti_lookup_" + to_string(next_lookup++);
+		} while (!available(name));
+		AddConjunct(filters,
+		            AddLookupJoin(select, *lookup.right, name, lookup.keys, lookup.right_filters, /*anti=*/true));
 	}
-	select.where_clause = std::move(filters[0]);
-	for (idx_t i = 1; i < filters.size(); i++) {
-		select.where_clause = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
-		                                                       std::move(select.where_clause), std::move(filters[i]));
-	}
+	select.where_clause = std::move(filters);
 	return true;
-}
-
-static bool RewriteUnionAntiExists(QueryNode &node, bool union_all_branch, idx_t &next_lookup,
-                                   const DescribeLookupSource &describe,
-                                   const vector<const CommonTableExpressionMap *> &scopes);
-
-static bool RewriteUnionAntiExists(TableRef &ref, idx_t &next_lookup, const DescribeLookupSource &describe,
-                                   const vector<const CommonTableExpressionMap *> &scopes) {
-	if (ref.type == TableReferenceType::SUBQUERY) {
-		return RewriteUnionAntiExists(*ref.Cast<SubqueryRef>().subquery->node, false, next_lookup, describe, scopes);
-	}
-	if (ref.type == TableReferenceType::JOIN) {
-		auto &join = ref.Cast<JoinRef>();
-		bool left = RewriteUnionAntiExists(*join.left, next_lookup, describe, scopes);
-		return RewriteUnionAntiExists(*join.right, next_lookup, describe, scopes) || left;
-	}
-	return false;
 }
 
 // `scopes` holds the CTE maps of the enclosing nodes, outermost first; `node`'s own map is added for its children.
@@ -1081,7 +1011,12 @@ static bool RewriteUnionAntiExists(QueryNode &node, bool union_all_branch, idx_t
 	}
 	if (auto select = AsSelect(node)) {
 		if (select->from_table) {
-			rewritten = RewriteUnionAntiExists(*select->from_table, next_lookup, describe, inner_scopes) || rewritten;
+			for (auto *input : SqlUtils::JoinInputs(*select->from_table)) {
+				if (input->type == TableReferenceType::SUBQUERY) {
+					auto &query = *input->Cast<SubqueryRef>().subquery->node;
+					rewritten |= RewriteUnionAntiExists(query, false, next_lookup, describe, inner_scopes);
+				}
+			}
 		}
 		if (union_all_branch) {
 			// The branch's own WITH is part of `select` itself.
@@ -1139,35 +1074,40 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 			if (!join.condition && join.using_columns.empty()) {
 				return false;
 			}
-			string table;
-			string alias;
 			// A WHERE that reads other relations makes the left side a derived input over them.
 			bool where_reads_relations = select->where_clause && ReadsRelations(*select->where_clause);
-			if (!ReadSource(*join.left, table, alias) || !ReadSource(*join.right, table, alias) ||
-			    where_reads_relations) {
-				// A side that is not one tracked table (an inlined plain view, a subquery or a join)
-				// takes the [NOT] EXISTS form, which maintains derived inputs.
-				case_insensitive_set_t left_aliases;
-				case_insensitive_set_t right_aliases;
+			bool derived = where_reads_relations || !ReadSource(*join.left, meta.left_table, meta.left_alias) ||
+			               !ReadSource(*join.right, meta.right_table, meta.right_alias);
+			case_insensitive_set_t left_aliases;
+			if (derived && (where_reads_relations || !join.condition)) {
 				CollectAliases(*join.left, left_aliases);
-				CollectAliases(*join.right, right_aliases);
-				string condition;
-				if (join.condition) {
-					condition = join.condition->ToString();
-				} else if (left_aliases.size() == 1 && right_aliases.size() == 1) {
-					vector<string> equalities;
-					for (auto &column : join.using_columns) {
-						auto quoted = SqlUtils::QuoteIdentifier(column);
-						equalities.push_back(SqlUtils::QuoteIdentifier(*left_aliases.begin()) + "." + quoted + " = " +
-						                     SqlUtils::QuoteIdentifier(*right_aliases.begin()) + "." + quoted);
+			}
+			if (join.condition) {
+				meta.predicate = join.condition->ToString();
+			} else {
+				if (derived) {
+					case_insensitive_set_t right_aliases;
+					CollectAliases(*join.right, right_aliases);
+					if (left_aliases.size() != 1 || right_aliases.size() != 1) {
+						return false;
 					}
-					condition = StringUtil::Join(equalities, " AND ");
-				} else {
-					return false;
+					meta.left_alias = *left_aliases.begin();
+					meta.right_alias = *right_aliases.begin();
 				}
+				vector<string> equalities;
+				for (const auto &column : join.using_columns) {
+					auto quoted = SqlUtils::QuoteIdentifier(column);
+					equalities.push_back(SqlUtils::QuoteIdentifier(meta.left_alias) + "." + quoted + " = " +
+					                     SqlUtils::QuoteIdentifier(meta.right_alias) + "." + quoted);
+				}
+				meta.predicate = StringUtil::Join(equalities, " AND ");
+				OPENIVM_DEBUG_PRINT("[SEMI/ANTI] Expanded USING predicate: %s\n", meta.predicate.c_str());
+			}
+			if (derived) {
+				// The [NOT] EXISTS form maintains derived inputs such as a view, subquery or join.
 				auto rewritten = unique_ptr_cast<QueryNode, SelectNode>(select->Copy());
 				auto exists = string(join.type == JoinType::ANTI ? "NOT " : "") + "EXISTS (SELECT 1 FROM " +
-				              join.right->ToString() + " WHERE " + condition + ")";
+				              join.right->ToString() + " WHERE " + meta.predicate + ")";
 				auto left = join.left->Copy();
 				string where = exists;
 				if (where_reads_relations) {
@@ -1193,23 +1133,7 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 				out = SemiAntiExtract();
 				return ExtractSemiAntiQuery(rewritten->ToString(), out, table_columns, plain_view_sql);
 			}
-			if (!ReadSource(*join.left, meta.left_table, meta.left_alias) ||
-			    !ReadSource(*join.right, meta.right_table, meta.right_alias)) {
-				return false;
-			}
 			meta.join_type = join.type == JoinType::SEMI ? SemiAntiJoinType::SEMI : SemiAntiJoinType::ANTI;
-			if (join.condition) {
-				meta.predicate = join.condition->ToString();
-			} else {
-				vector<string> equalities;
-				for (const auto &column : join.using_columns) {
-					auto quoted = SqlUtils::QuoteIdentifier(column);
-					equalities.push_back(SqlUtils::QuoteIdentifier(meta.left_alias) + "." + quoted + " = " +
-					                     SqlUtils::QuoteIdentifier(meta.right_alias) + "." + quoted);
-				}
-				meta.predicate = StringUtil::Join(equalities, " AND ");
-				OPENIVM_DEBUG_PRINT("[SEMI/ANTI] Expanded USING predicate: %s\n", meta.predicate.c_str());
-			}
 			meta.post_filter = ExprSQL(select->where_clause);
 			return true;
 		}
@@ -1475,44 +1399,21 @@ struct CteInliner {
 			scope.erase(entry.first.GetIdentifierName());
 			scope.emplace(entry.first.GetIdentifierName(), info);
 		}
-		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
-			for (auto &child : node.Cast<SetOperationNode>().children) {
-				Inline(*child, scope);
-			}
-		} else if (node.type == QueryNodeType::SELECT_NODE) {
-			Inline(node.Cast<SelectNode>().from_table, scope);
-		} else {
+		if (node.type != QueryNodeType::SET_OPERATION_NODE && node.type != QueryNodeType::SELECT_NODE) {
 			supported = false;
 			return;
 		}
-		SqlUtils::ForEachNodeExpression(node, [&](ParsedExpression &expression) { Inline(expression, scope); });
+		VisitQueryInputs(
+		    node, [&](unique_ptr<TableRef> &ref) { InlineSource(ref, scope); },
+		    [&](QueryNode &child) { Inline(child, scope); });
 		node.cte_map.map.clear();
 	}
 
-	void Inline(ParsedExpression &expression, const Scope &scope) {
-		ParsedExpressionIterator::VisitExpressionClassMutable(
-		    expression, ExpressionClass::SUBQUERY,
-		    [&](ParsedExpression &subquery) { Inline(*subquery.Cast<SubqueryExpression>().Subquery()->node, scope); });
-	}
-
-	void Inline(unique_ptr<TableRef> &ref, const Scope &scope) {
-		if (ref->type == TableReferenceType::JOIN) {
-			auto &join = ref->Cast<JoinRef>();
-			Inline(join.left, scope);
-			Inline(join.right, scope);
-			if (join.condition) {
-				Inline(*join.condition, scope);
-			}
-			return;
-		}
-		if (ref->type == TableReferenceType::SUBQUERY) {
-			Inline(*ref->Cast<SubqueryRef>().subquery->node, scope);
-			return;
-		}
+	void InlineSource(unique_ptr<TableRef> &ref, const Scope &scope) {
 		if (ref->type == TableReferenceType::TABLE_FUNCTION) {
 			auto &function = ref->Cast<TableFunctionRef>();
 			if (function.function) {
-				Inline(*function.function, scope);
+				SqlUtils::VisitSubqueries(*function.function, [&](QueryNode &query) { Inline(query, scope); });
 			}
 			return;
 		}

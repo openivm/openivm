@@ -1,4 +1,5 @@
 #include "core/plan_rewrite.hpp"
+#include "core/vector_utils.hpp"
 
 #include "core/openivm_constants.hpp"
 #include "core/incremental_checker.hpp"
@@ -49,9 +50,32 @@
 
 namespace duckdb {
 
+void ForEachPlanOperator(LogicalOperator &root, const std::function<void(LogicalOperator &)> &visit) {
+	vector<LogicalOperator *> pending {&root};
+	while (!pending.empty()) {
+		auto &node = *pending.back();
+		pending.pop_back();
+		visit(node);
+		for (auto it = node.children.rbegin(); it != node.children.rend(); ++it) {
+			pending.push_back(it->get());
+		}
+	}
+}
+
+void VisitPlanColumnRefs(LogicalOperator &root, const ColumnRefRewrite &rewrite) {
+	struct Visitor : LogicalOperatorVisitor {
+		explicit Visitor(const ColumnRefRewrite &callback) : callback(callback) {
+		}
+		unique_ptr<Expression> VisitReplace(BoundColumnRefExpression &ref, unique_ptr<Expression> *) override {
+			return callback(ref);
+		}
+		const ColumnRefRewrite &callback;
+	};
+	Visitor(rewrite).VisitOperator(root);
+}
+
 // A column reference to each output of op, whose types must already be resolved.
-static vector<unique_ptr<Expression>> OutputColumnRefs(LogicalOperator &op) {
-	auto bindings = op.GetColumnBindings();
+static vector<unique_ptr<Expression>> OutputColumnRefs(LogicalOperator &op, const vector<ColumnBinding> &bindings) {
 	vector<unique_ptr<Expression>> refs;
 	for (idx_t i = 0; i < bindings.size(); i++) {
 		refs.push_back(make_uniq<BoundColumnRefExpression>(op.types[i], bindings[i]));
@@ -96,7 +120,7 @@ static bool RewriteDistinct(Binder &binder, unique_ptr<LogicalOperator> &node, u
 		child->Cast<LogicalSetOperation>().setop_all = true;
 	}
 	child->ResolveOperatorTypes();
-	auto groups = OutputColumnRefs(*child);
+	auto groups = OutputColumnRefs(*child, child->GetColumnBindings());
 	vector<unique_ptr<Expression>> aggregates;
 	aggregates.push_back(MakeCountStar(openivm::DISTINCT_COUNT_COL));
 	auto agg_node = MakeGroupedAggregate(binder, std::move(groups), std::move(aggregates), std::move(child));
@@ -281,7 +305,8 @@ static bool TryRewriteSemiAntiProbeKeyProjection(unique_ptr<LogicalOperator> &no
 		projection->children.push_back(std::move(source));
 		projection->ResolveOperatorTypes();
 
-		auto distinct = make_uniq<LogicalDistinct>(OutputColumnRefs(*projection), DistinctType::DISTINCT);
+		auto distinct = make_uniq<LogicalDistinct>(OutputColumnRefs(*projection, projection->GetColumnBindings()),
+		                                           DistinctType::DISTINCT);
 		distinct->children.push_back(std::move(projection));
 		distinct->ResolveOperatorTypes();
 
@@ -645,21 +670,6 @@ void InlineMaterializedCteRefs(ClientContext &context, Binder &binder, unique_pt
 // never be folded.
 // ===========================================================================
 
-// Replace every BoundColumnRef matching `target` in `expr` with a constant whose
-// foldable child references (those in `consts`) have been substituted first.
-static void SubstituteConstants(unique_ptr<Expression> &expr, const column_binding_map_t<Value> &consts) {
-	if (expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
-		auto &bcr = expr->Cast<BoundColumnRefExpression>();
-		auto it = consts.find(bcr.Binding());
-		if (it != consts.end()) {
-			expr = make_uniq<BoundConstantExpression>(it->second.DefaultCastAs(bcr.GetReturnType()));
-		}
-		return;
-	}
-	ExpressionIterator::EnumerateChildren(*expr,
-	                                      [&](unique_ptr<Expression> &child) { SubstituteConstants(child, consts); });
-}
-
 // Fold a (constant) expression to a Value. CASE is evaluated lazily: only the
 // taken branch is folded, so an untaken branch that is itself non-foldable — the
 // scalar-subquery guard's `error(...)` THEN branch — is never inspected.
@@ -688,7 +698,13 @@ static bool TryFoldConstExpr(ClientContext &context, Expression &expr, Value &re
 static bool SubstituteAndFold(ClientContext &context, const Expression &expr, const column_binding_map_t<Value> &consts,
                               Value &result) {
 	auto copy = expr.Copy();
-	SubstituteConstants(copy, consts);
+	ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(
+	    copy, [&](BoundColumnRefExpression &ref, unique_ptr<Expression> &child) {
+		    auto it = consts.find(ref.Binding());
+		    if (it != consts.end()) {
+			    child = make_uniq<BoundConstantExpression>(it->second.DefaultCastAs(ref.GetReturnType()));
+		    }
+	    });
 	return TryFoldConstExpr(context, *copy, result);
 }
 
@@ -780,24 +796,6 @@ static bool TryEvalConstantSubtree(ClientContext &context, LogicalOperator &node
 	}
 }
 
-// Replaces a set of column bindings with constants everywhere in a plan.
-class ConstantBindingReplacer : public LogicalOperatorVisitor {
-public:
-	explicit ConstantBindingReplacer(const column_binding_map_t<Value> &values) : values(values) {
-	}
-	using LogicalOperatorVisitor::VisitReplace;
-	unique_ptr<Expression> VisitReplace(BoundColumnRefExpression &expr, unique_ptr<Expression> *expr_ptr) override {
-		auto entry = values.find(expr.Binding());
-		if (entry != values.end()) {
-			return make_uniq<BoundConstantExpression>(entry->second.DefaultCastAs(expr.GetReturnType()));
-		}
-		return nullptr;
-	}
-
-private:
-	const column_binding_map_t<Value> &values;
-};
-
 // Find the first CROSS_PRODUCT (bottom-up) with a provably-constant single-row
 // side, fold that side's output columns to constants plan-wide, and drop the
 // cross product. Returns true if a fold was applied.
@@ -825,8 +823,13 @@ static bool FoldConstantScalarSubqueriesOnce(ClientContext &context, unique_ptr<
 		if (!std::all_of(bindings.begin(), bindings.end(), [&](const ColumnBinding &b) { return values.count(b); })) {
 			continue;
 		}
-		ConstantBindingReplacer replacer(values);
-		replacer.VisitOperator(*root);
+		// Replaces a set of column bindings with constants everywhere in a plan.
+		VisitPlanColumnRefs(*root, [&](BoundColumnRefExpression &ref) -> unique_ptr<Expression> {
+			auto entry = values.find(ref.Binding());
+			return entry == values.end()
+			           ? nullptr
+			           : make_uniq<BoundConstantExpression>(entry->second.DefaultCastAs(ref.GetReturnType()));
+		});
 		for (auto &b : bindings) {
 			auto value = values.find(b);
 			D_ASSERT(value != values.end());
@@ -848,15 +851,11 @@ void FoldConstantScalarSubqueries(ClientContext &context, unique_ptr<LogicalOper
 	// CTE_REF (the full CREATE plan keeps multi-referenced CTEs materialized) can still
 	// be resolved to a constant.
 	unordered_map<TableIndex, LogicalOperator *> cte_defs;
-	std::function<void(LogicalOperator &)> collect = [&](LogicalOperator &n) {
+	ForEachPlanOperator(*plan, [&](LogicalOperator &n) {
 		if (n.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && n.children.size() == 2) {
 			cte_defs[n.Cast<LogicalMaterializedCTE>().table_index] = n.children[0].get();
 		}
-		for (auto &c : n.children) {
-			collect(*c);
-		}
-	};
-	collect(*plan);
+	});
 	// Loop to a fixpoint: stacked scalar subqueries appear as nested CROSS_PRODUCTs.
 	while (FoldConstantScalarSubqueriesOnce(context, plan, plan, cte_defs)) {
 	}
@@ -1228,30 +1227,20 @@ static void PropagateHiddenAggregateColumns(unique_ptr<LogicalOperator> &plan) {
 	}
 }
 
-struct OuterJoinBindings {
-	bool found = false;
-	bool is_full_outer = false;
-	ColumnBinding preserved_key_binding;
-	LogicalType preserved_key_type;
-	ColumnBinding right_key_binding;
-	LogicalType right_key_type;
-	ColumnBinding null_side_binding;
-	LogicalType null_side_type;
-	ColumnBinding left_side_binding;
-	LogicalType left_side_type;
+struct OuterJoinKey {
+	ColumnBinding binding;
+	LogicalType type;
+
+	explicit OuterJoinKey(const Expression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			binding = expr.Cast<BoundColumnRefExpression>().Binding();
+			type = expr.GetReturnType();
+		}
+	}
 };
 
 static bool IsOuterJoin(JoinType join_type) {
 	return join_type == JoinType::LEFT || join_type == JoinType::RIGHT || join_type == JoinType::OUTER;
-}
-
-static void ReadColumnRefBinding(const unique_ptr<Expression> &expr, ColumnBinding &binding, LogicalType &type) {
-	if (expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-		return;
-	}
-	auto &ref = expr->Cast<BoundColumnRefExpression>();
-	binding = ref.Binding();
-	type = ref.GetReturnType();
 }
 
 // Projection aliases form a DAG. Cache by operator as well as binding so a
@@ -1285,7 +1274,7 @@ static bool IsPreservedKeyBinding(LogicalOperator &plan, const ColumnBinding &bi
 		}
 	} else if (plan.type == LogicalOperatorType::LOGICAL_GET) {
 		auto columns = plan.GetColumnBindings();
-		preserved = std::find(columns.begin(), columns.end(), binding) != columns.end();
+		preserved = VectorContains(columns, binding);
 	} else {
 		auto *join = dynamic_cast<LogicalJoin *>(&plan);
 		for (idx_t child_idx = 0; child_idx < plan.children.size(); child_idx++) {
@@ -1330,27 +1319,29 @@ static bool IsPreservedKeyExpression(LogicalOperator &plan, Expression &expressi
 	}
 }
 
-static LogicalComparisonJoin *FindProjectionKeyJoin(LogicalOperator &plan, ProjectionKeyBindingCache &cache) {
+static LogicalComparisonJoin *FindOuterKeyJoin(LogicalOperator &plan, ProjectionKeyBindingCache *cache) {
 	if (plan.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		auto &join = plan.Cast<LogicalComparisonJoin>();
 		if (IsOuterJoin(join.join_type) && !join.conditions.empty()) {
-			if (join.join_type == JoinType::OUTER) {
+			// A downstream lookup key can change when an earlier optional row is
+			// removed. Both old and replacement rows must share the refresh scope.
+			if (!cache || join.join_type == JoinType::OUTER) {
 				return &join;
 			}
 			auto preserved_child = join.join_type == JoinType::RIGHT ? 1 : 0;
 			auto &key = preserved_child == 0 ? join.conditions[0].LeftReference() : join.conditions[0].RightReference();
 			if (key->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
 			    IsPreservedKeyBinding(*join.children[preserved_child], key->Cast<BoundColumnRefExpression>().Binding(),
-			                          cache)) {
+			                          *cache)) {
 				return &join;
 			}
 			// Retain a usable outer key to keep its selective refresh scope. Only
 			// descend when that key cannot be propagated or depends on nullable inputs.
-			return FindProjectionKeyJoin(*join.children[preserved_child], cache);
+			return FindOuterKeyJoin(*join.children[preserved_child], cache);
 		}
 	}
 	for (auto &child : plan.children) {
-		if (auto join = FindProjectionKeyJoin(*child, cache)) {
+		if (auto join = FindOuterKeyJoin(*child, cache)) {
 			return join;
 		}
 	}
@@ -1359,49 +1350,7 @@ static LogicalComparisonJoin *FindProjectionKeyJoin(LogicalOperator &plan, Proje
 
 LogicalComparisonJoin *FindProjectionKeyJoin(LogicalOperator &plan) {
 	ProjectionKeyBindingCache cache;
-	return FindProjectionKeyJoin(plan, cache);
-}
-
-static OuterJoinBindings FindFirstOuterJoinBindings(LogicalOperator *plan, bool has_aggregate) {
-	OuterJoinBindings bindings;
-	if (!has_aggregate) {
-		// A downstream lookup key can change when an earlier optional row is
-		// removed. Both old and replacement rows must share the refresh scope.
-		plan = FindProjectionKeyJoin(*plan);
-		if (!plan) {
-			return bindings;
-		}
-	}
-
-	std::function<bool(LogicalOperator *)> find = [&](LogicalOperator *node) {
-		if (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
-			auto &join = node->Cast<LogicalComparisonJoin>();
-			if (IsOuterJoin(join.join_type) && !join.conditions.empty()) {
-				auto &condition = join.conditions[0];
-				bindings.found = true;
-				bindings.is_full_outer = join.join_type == JoinType::OUTER;
-
-				auto &preserved_key =
-				    join.join_type == JoinType::RIGHT ? condition.RightReference() : condition.LeftReference();
-				ReadColumnRefBinding(preserved_key, bindings.preserved_key_binding, bindings.preserved_key_type);
-				ReadColumnRefBinding(condition.RightReference(), bindings.right_key_binding, bindings.right_key_type);
-
-				auto &null_side =
-				    join.join_type == JoinType::RIGHT ? condition.LeftReference() : condition.RightReference();
-				ReadColumnRefBinding(null_side, bindings.null_side_binding, bindings.null_side_type);
-				ReadColumnRefBinding(condition.LeftReference(), bindings.left_side_binding, bindings.left_side_type);
-				return true;
-			}
-		}
-		for (auto &child : node->children) {
-			if (find(child.get())) {
-				return true;
-			}
-		}
-		return false;
-	};
-	find(plan);
-	return bindings;
+	return FindOuterKeyJoin(plan, &cache);
 }
 
 static void PropagateBindingThroughOperatorPath(ClientContext &context, Binder &binder,
@@ -1422,7 +1371,7 @@ static void PropagateBindingThroughOperatorPath(ClientContext &context, Binder &
 	vector<PathEntry> path;
 	std::function<bool(LogicalOperator *)> find_path = [&](LogicalOperator *node) -> bool {
 		auto bindings = node->GetColumnBindings();
-		if (std::find(bindings.begin(), bindings.end(), binding) != bindings.end()) {
+		if (VectorContains(bindings, binding)) {
 			return true;
 		}
 		for (idx_t child_idx = 0; child_idx < node->children.size(); child_idx++) {
@@ -1486,7 +1435,7 @@ static void PropagateBindingThroughOperatorPath(ClientContext &context, Binder &
 			setop.ResolveOperatorTypes();
 		} else if (entry.op->type == LogicalOperatorType::LOGICAL_FILTER) {
 			auto &map = entry.op->Cast<LogicalFilter>().projection_map;
-			if (!map.empty() && std::find(map.begin(), map.end(), current.column_index) == map.end()) {
+			if (!map.empty() && !VectorContains(map, current.column_index)) {
 				map.push_back(current.column_index);
 			}
 			entry.op->ResolveOperatorTypes();
@@ -1520,31 +1469,24 @@ static void PropagateBindingThroughOperatorPath(ClientContext &context, Binder &
 /// Add openivm_left_key (and openivm_right_key for FULL OUTER) projection at
 /// the top of the plan.
 static void RewriteLeftJoinKey(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan,
-                               OuterJoinBindings outer_join) {
-	bool is_full_outer = outer_join.is_full_outer;
-	auto &key_binding = outer_join.preserved_key_binding;
-	auto &key_type = outer_join.preserved_key_type;
-	auto &right_key_binding = outer_join.right_key_binding;
-	auto &right_key_type = outer_join.right_key_type;
-
+                               OuterJoinKey key, OuterJoinKey other, bool is_full_outer) {
 	// Outer-join key bindings originate inside the join subtree. User projections,
 	// filters with projection maps, and CTE/projection stacks can hide either key
 	// before the top of the plan. Push both keys through the operator path first,
 	// then build one final projection that exposes user columns plus hidden keys.
-	PropagateBindingThroughOperatorPath(context, binder, plan, key_binding, key_type);
+	PropagateBindingThroughOperatorPath(context, binder, plan, key.binding, key.type);
 	if (is_full_outer) {
-		PropagateBindingThroughOperatorPath(context, binder, plan, right_key_binding, right_key_type);
+		PropagateBindingThroughOperatorPath(context, binder, plan, other.binding, other.type);
 	}
 
-	auto proj_exprs = OutputColumnRefs(*plan);
+	auto proj_exprs = OutputColumnRefs(*plan, plan->GetColumnBindings());
 
 	// Always add openivm_left_key as a separate extra column.
-	proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(openivm::LEFT_KEY_COL, key_type, key_binding));
+	proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(openivm::LEFT_KEY_COL, key.type, key.binding));
 
 	// For FULL OUTER: also add openivm_right_key in the same projection.
 	if (is_full_outer) {
-		proj_exprs.push_back(
-		    make_uniq<BoundColumnRefExpression>(openivm::RIGHT_KEY_COL, right_key_type, right_key_binding));
+		proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(openivm::RIGHT_KEY_COL, other.type, other.binding));
 	}
 
 	// Use a table index that won't conflict (high number)
@@ -1564,7 +1506,7 @@ static void RewriteLeftJoinKey(ClientContext &context, Binder &binder, unique_pt
 /// from each side (Larson & Zhou / Zhang & Larson). When match_count=0,
 /// aggregate columns from that side should be NULL.
 static void RewriteLeftJoinMatchCount(ClientContext &context, unique_ptr<LogicalOperator> &plan,
-                                      const OuterJoinBindings &outer_join) {
+                                      const OuterJoinKey &nullable, const OuterJoinKey &preserved, bool is_full_outer) {
 	// Only applies to aggregate plans (PROJECTION → [PROJECTION ...] → AGGREGATE → ...).
 	// For SIMPLE_PROJECTION outer JOINs, match count isn't needed (partial recompute via keys).
 	auto spine = FindOutputSpine(plan.get(), [](const LogicalOperator &) { return false; });
@@ -1579,31 +1521,30 @@ static void RewriteLeftJoinMatchCount(ClientContext &context, unique_ptr<Logical
 	// The classifier recomputes affected groups for a LEFT JOIN aggregate without a match count.
 	auto agg_input = agg.children[0]->GetColumnBindings();
 	auto visible = [&](const ColumnBinding &binding) {
-		return std::find(agg_input.begin(), agg_input.end(), binding) != agg_input.end();
+		return VectorContains(agg_input, binding);
 	};
-	if (!visible(outer_join.null_side_binding) ||
-	    (outer_join.is_full_outer && !visible(outer_join.left_side_binding))) {
+	if (!visible(nullable.binding) || (is_full_outer && !visible(preserved.binding))) {
 		OPENIVM_DEBUG_PRINT("[PlanRewrite] Outer-join bindings are not visible at the aggregate; no match count\n");
 		return;
 	}
 	// Expose the COUNT through every projection between the aggregate and the root. PIVOT and other
 	// planner rewrites can introduce several projection layers; adding the hidden binding only to the
 	// top projection leaves LPTS with a reference to a column that no child CTE emits.
-	auto add_count = [&](ColumnBinding input, const LogicalType &input_type, const char *alias) {
+	auto add_count = [&](const OuterJoinKey &input, const char *alias) {
 		ColumnBinding binding(agg.aggregate_index, ProjectionIndex(agg.expressions.size()));
 		agg.expressions.push_back(
-		    MakeAggregate(context, "count", make_uniq<BoundColumnRefExpression>(input_type, input), alias));
+		    MakeAggregate(context, "count", make_uniq<BoundColumnRefExpression>(input.type, input.binding), alias));
 		agg.ResolveOperatorTypes();
 		PropagateHiddenBindingThroughProjectionPath(projection_path, binding, agg.expressions.back()->GetReturnType(),
 		                                            alias);
 	};
 	// COUNT(null_side_key) tracks right-side matches; FULL OUTER also tracks left-side matches.
-	add_count(outer_join.null_side_binding, outer_join.null_side_type, openivm::MATCH_COUNT_COL);
-	if (outer_join.is_full_outer) {
-		add_count(outer_join.left_side_binding, outer_join.left_side_type, openivm::RIGHT_MATCH_COUNT_COL);
+	add_count(nullable, openivm::MATCH_COUNT_COL);
+	if (is_full_outer) {
+		add_count(preserved, openivm::RIGHT_MATCH_COUNT_COL);
 	}
 	OPENIVM_DEBUG_PRINT("[PlanRewrite] Added openivm_match_count%s for outer join aggregate\n",
-	                    outer_join.is_full_outer ? " + openivm_right_match_count" : "");
+	                    is_full_outer ? " + openivm_right_match_count" : "");
 }
 
 static ColumnBinding AddScopePresence(Binder &binder, unique_ptr<LogicalOperator> &plan,
@@ -1611,10 +1552,7 @@ static ColumnBinding AddScopePresence(Binder &binder, unique_ptr<LogicalOperator
                                       const Expression *key = nullptr) {
 	child->ResolveOperatorTypes();
 	auto bindings = child->GetColumnBindings();
-	vector<unique_ptr<Expression>> expressions;
-	for (idx_t i = 0; i < bindings.size(); i++) {
-		expressions.push_back(make_uniq<BoundColumnRefExpression>(child->types[i], bindings[i]));
-	}
+	auto expressions = OutputColumnRefs(*child, bindings);
 	auto present = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
 	present->SetAlias(Identifier(name));
 	expressions.push_back(std::move(present));
@@ -1642,17 +1580,21 @@ static void RewriteOuterJoinSupport(ClientContext &context, Binder &binder, uniq
 	// DISTINCT is rewritten before this pass. A projection key pushed through
 	// its counting aggregate would reference a column absent from the group.
 	has_aggregate = has_aggregate || SpineAggregate(FindAggregateOutputSpine(plan.get()));
-	auto outer_join = FindFirstOuterJoinBindings(plan.get(), has_aggregate);
-	if (!outer_join.found) {
+	auto *key_join = has_aggregate ? FindOuterKeyJoin(*plan, nullptr) : FindProjectionKeyJoin(*plan);
+	if (!key_join) {
 		return;
 	}
-
+	auto &key_condition = key_join->conditions.front();
+	OuterJoinKey preserved(*key_condition.LeftReference()), nullable(*key_condition.RightReference());
+	if (key_join->join_type == JoinType::RIGHT) {
+		std::swap(preserved, nullable);
+	}
 	if (has_aggregate) {
-		RewriteLeftJoinMatchCount(context, plan, outer_join);
+		RewriteLeftJoinMatchCount(context, plan, nullable, preserved, key_join->join_type == JoinType::OUTER);
 		return;
 	}
 
-	RewriteLeftJoinKey(context, binder, plan, outer_join);
+	RewriteLeftJoinKey(context, binder, plan, preserved, nullable, key_join->join_type == JoinType::OUTER);
 
 	// Nested outer joins can change an ancestor's computed key when they start
 	// NULL-padding. Presence columns let key discovery retain only rows from
@@ -1662,18 +1604,14 @@ static void RewriteOuterJoinSupport(ClientContext &context, Binder &binder, uniq
 		return;
 	}
 	vector<LogicalComparisonJoin *> nested_outer;
-	std::function<void(LogicalOperator &)> collect = [&](LogicalOperator &node) {
+	ForEachPlanOperator(*selected, [&](LogicalOperator &node) {
 		if (node.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 			auto &join = node.Cast<LogicalComparisonJoin>();
 			if (&join != selected && IsOuterJoin(join.join_type)) {
 				nested_outer.push_back(&join);
 			}
 		}
-		for (auto &child : node.children) {
-			collect(*child);
-		}
-	};
-	collect(*selected);
+	});
 	if (nested_outer.empty()) {
 		return;
 	}
@@ -1720,22 +1658,6 @@ static void RewriteOuterJoinSupport(ClientContext &context, Binder &binder, uniq
 	OPENIVM_DEBUG_PRINT("[PlanRewrite] Added presence columns for %zu nested outer JOIN scopes\n", nested_outer.size());
 }
 
-struct PlanRewriteContext {
-	ClientContext &context;
-	Binder &binder;
-	unique_ptr<LogicalOperator> &plan;
-	vector<string> &planner_names;
-	const PlanRewriteNeeds &needs;
-};
-
-using PlanRewritePass = void (*)(PlanRewriteContext &);
-
-struct PlanRewritePassEntry {
-	const char *name;
-	PlanRewritePass rewrite;
-	bool PlanRewriteNeeds::*required;
-};
-
 bool IsRunningWindowCandidate(const BoundWindowExpression &window) {
 	if (!window.AggregateFunction() || window.Partitions().size() != 1 || window.OrderBy().size() != 1 ||
 	    window.OrderBy()[0].type != OrderType::ASCENDING || window.Filter() || window.Distinct() ||
@@ -1753,7 +1675,7 @@ bool IsRunningWindowCandidate(const BoundWindowExpression &window) {
 
 // Seed inputs are maintenance state even when omitted from the public projection.
 // ROWS positions share the aggregate's sort, identifying its actual final peer.
-static void RewritePassRunningWindowState(PlanRewriteContext &context) {
+static void RewritePassRunningWindowState(ClientContext &context, LogicalOperator &plan) {
 	vector<LogicalProjection *> projections;
 	idx_t position_count = 0, input_count = 0;
 	bool changed = false;
@@ -1809,7 +1731,7 @@ static void RewritePassRunningWindowState(PlanRewriteContext &context) {
 				have_position = true;
 				vector<LogicalType> order_types {expression.OrderBy()[0].expression->GetReturnType()};
 				vector<LogicalType> argument_order_types;
-				FunctionBinder function_binder(context.context);
+				FunctionBinder function_binder(context);
 				auto position = function_binder.BindWindowFunction(
 				    RowNumberFun::GetFunction(), vector<unique_ptr<Expression>>(),
 				    vector<pair<Identifier, unique_ptr<Expression>>>(), order_types, argument_order_types);
@@ -1831,97 +1753,79 @@ static void RewritePassRunningWindowState(PlanRewriteContext &context) {
 		}
 		return eligible;
 	};
-	visit(*context.plan);
+	visit(plan);
 	if (changed) {
-		context.plan->ResolveOperatorTypes();
+		plan.ResolveOperatorTypes();
 		OPENIVM_DEBUG_PRINT("[PlanRewrite] Added running-window seed inputs and %llu peer positions\n", position_count);
-	}
-}
-
-static void RunRewritePipeline(PlanRewriteContext &rewrite_context) {
-	const PlanRewritePassEntry passes[] = {
-	    {"inline_cte_refs", [](PlanRewriteContext &c) { InlineMaterializedCteRefs(c.context, c.binder, c.plan); },
-	     &PlanRewriteNeeds::inline_cte_refs},
-	    {"fold_constant_scalar_subqueries",
-	     [](PlanRewriteContext &c) { FoldConstantScalarSubqueries(c.context, c.plan); },
-	     &PlanRewriteNeeds::fold_constant_scalar_subqueries},
-	    {"aggregate_filters", [](PlanRewriteContext &c) { RewriteAggregateFilters(c.context, c.plan); },
-	     &PlanRewriteNeeds::aggregate_filters},
-	    {"distinct",
-	     [](PlanRewriteContext &c) {
-		     if (RewriteDistinct(c.binder, c.plan, c.plan)) {
-			     c.planner_names.push_back(openivm::DISTINCT_COUNT_COL);
-		     }
-		     InjectHiddenGroupKeys(c.plan);
-	     },
-	     &PlanRewriteNeeds::distinct},
-	    {"derived_aggregates",
-	     [](PlanRewriteContext &c) {
-		     Optimizer opt(c.binder, c.context);
-		     RewriteDerivedAggregates(c.context, c.plan, opt);
-	     },
-	     &PlanRewriteNeeds::derived_aggregates},
-	    {"group_count_star",
-	     [](PlanRewriteContext &c) {
-		     InjectHiddenGroupKeys(c.plan);
-		     InjectGroupCountStar(c.plan);
-	     },
-	     &PlanRewriteNeeds::has_aggregate},
-	    {"hidden_aggregate_propagation", [](PlanRewriteContext &c) { PropagateHiddenAggregateColumns(c.plan); },
-	     &PlanRewriteNeeds::derived_aggregates},
-	    {"outer_join_support",
-	     [](PlanRewriteContext &c) {
-		     if (c.needs.blocking_set_operation) {
-			     OPENIVM_DEBUG_PRINT("[PlanRewrite] Skipped outer-join state across blocking set operation\n");
-			     return;
-		     }
-		     RewriteOuterJoinSupport(c.context, c.binder, c.plan, c.needs.has_aggregate);
-	     },
-	     &PlanRewriteNeeds::outer_join_support},
-	    {"semi_anti_subqueries",
-	     [](PlanRewriteContext &c) {
-		     Optimizer optimizer(c.binder, c.context);
-		     FilterPushdown filter_pushdown(optimizer, false,
-		                                    FilterPushdown::ProjectionMode::PRESERVE_COMPUTED_EXPRESSIONS);
-		     c.plan = filter_pushdown.Rewrite(std::move(c.plan));
-		     if (RewriteBottomUp(c.plan, TryRewriteMarkFilter)) {
-			     Deliminator deliminator(c.context);
-			     c.plan = deliminator.Optimize(std::move(c.plan));
-		     }
-		     RewriteSafeSemiAntiDelimGets(c.context, c.plan);
-		     RewriteBottomUp(c.plan, TryRewriteSemiAntiProbeKeyProjection);
-	     },
-	     &PlanRewriteNeeds::semi_anti_subqueries},
-	    {"running_window_state", RewritePassRunningWindowState, &PlanRewriteNeeds::running_window_state},
-	};
-
-	for (const auto &pass : passes) {
-		if (!(rewrite_context.needs.*pass.required)) {
-			OPENIVM_DEBUG_PRINT("[PlanRewrite] Pass skipped: %s\n", pass.name);
-			continue;
-		}
-		OPENIVM_DEBUG_PRINT("[PlanRewrite] Pass start: %s\n", pass.name);
-		pass.rewrite(rewrite_context);
-		OPENIVM_DEBUG_PRINT("[PlanRewrite] Pass done: %s\n", pass.name);
 	}
 }
 
 void PlanRewrite(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan,
                  vector<string> &planner_names, const PlanRewriteNeeds &needs) {
 	OPENIVM_DEBUG_PRINT("[PlanRewrite] Starting\n");
-	PlanRewriteContext rewrite_context {context, binder, plan, planner_names, needs};
-	RunRewritePipeline(rewrite_context);
+	auto run = [](bool enabled, const char *name, auto rewrite) {
+		if (!enabled) {
+			OPENIVM_DEBUG_PRINT("[PlanRewrite] Pass skipped: %s\n", name);
+			return;
+		}
+		OPENIVM_DEBUG_PRINT("[PlanRewrite] Pass start: %s\n", name);
+		rewrite();
+		OPENIVM_DEBUG_PRINT("[PlanRewrite] Pass done: %s\n", name);
+	};
+	run(needs.inline_cte_refs, "inline_cte_refs", [&] { InlineMaterializedCteRefs(context, binder, plan); });
+	run(needs.fold_constant_scalar_subqueries, "fold_constant_scalar_subqueries",
+	    [&] { FoldConstantScalarSubqueries(context, plan); });
+	run(needs.aggregate_filters, "aggregate_filters", [&] { RewriteAggregateFilters(context, plan); });
+	run(needs.distinct, "distinct", [&] {
+		if (RewriteDistinct(binder, plan, plan)) {
+			planner_names.push_back(openivm::DISTINCT_COUNT_COL);
+		}
+		InjectHiddenGroupKeys(plan);
+	});
+	run(needs.derived_aggregates, "derived_aggregates", [&] {
+		Optimizer opt(binder, context);
+		RewriteDerivedAggregates(context, plan, opt);
+	});
+	run(needs.has_aggregate, "group_count_star", [&] {
+		InjectHiddenGroupKeys(plan);
+		InjectGroupCountStar(plan);
+	});
+	run(needs.derived_aggregates, "hidden_aggregate_propagation", [&] { PropagateHiddenAggregateColumns(plan); });
+	run(needs.outer_join_support, "outer_join_support", [&] {
+		if (needs.blocking_set_operation) {
+			OPENIVM_DEBUG_PRINT("[PlanRewrite] Skipped outer-join state across blocking set operation\n");
+			return;
+		}
+		RewriteOuterJoinSupport(context, binder, plan, needs.has_aggregate);
+	});
+	run(needs.semi_anti_subqueries, "semi_anti_subqueries", [&] {
+		Optimizer optimizer(binder, context);
+		FilterPushdown pushdown(optimizer, false, FilterPushdown::ProjectionMode::PRESERVE_COMPUTED_EXPRESSIONS);
+		plan = pushdown.Rewrite(std::move(plan));
+		if (RewriteBottomUp(plan, TryRewriteMarkFilter)) {
+			Deliminator deliminator(context);
+			plan = deliminator.Optimize(std::move(plan));
+		}
+		RewriteSafeSemiAntiDelimGets(context, plan);
+		RewriteBottomUp(plan, TryRewriteSemiAntiProbeKeyProjection);
+	});
+	run(needs.running_window_state, "running_window_state", [&] { RewritePassRunningWindowState(context, *plan); });
 	OPENIVM_DEBUG_PRINT("[PlanRewrite] Done\n");
 }
 
-using DerivedOutputProjectionMap = unordered_map<TableIndex, const LogicalProjection *>;
-
-static const Expression *ResolveDerivedOutputPassThrough(const Expression &expr,
-                                                         const DerivedOutputProjectionMap &projections,
-                                                         vector<ColumnBinding> *binding_path = nullptr) {
+const Expression *ResolveDerivedOutputPassThrough(const Expression &expr, const DerivedOutputProjectionMap &projections,
+                                                  vector<ColumnBinding> *binding_path, bool *has_cast) {
 	auto current = &expr;
 	column_binding_set_t visited;
-	while (current->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+	while (true) {
+		if (has_cast && BoundCastExpression::IsCast(*current)) {
+			*has_cast = true;
+			current = &BoundCastExpression::Child(current->Cast<BoundFunctionExpression>());
+			continue;
+		}
+		if (current->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return current;
+		}
 		auto &column = current->Cast<BoundColumnRefExpression>();
 		if (!visited.insert(column.Binding()).second) {
 			return nullptr;
@@ -1938,7 +1842,6 @@ static const Expression *ResolveDerivedOutputPassThrough(const Expression &expr,
 		}
 		current = projection->second->expressions[column.Binding().column_index].get();
 	}
-	return current;
 }
 
 static constexpr const char *NESTED_VALUE_COLUMN = "openivm_value";
@@ -1974,26 +1877,17 @@ static bool IsNestedZeroCountName(const string &name) {
 }
 
 // The operator in `op`'s subtree that defines `table` (a projection, or an aggregate's aggregate index).
-static LogicalOperator *FindBindingSource(LogicalOperator &op, TableIndex table) {
-	if ((op.type == LogicalOperatorType::LOGICAL_PROJECTION && op.Cast<LogicalProjection>().table_index == table) ||
-	    (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
-	     op.Cast<LogicalAggregate>().aggregate_index == table)) {
+// The operator in one of `op`'s child subtrees that outputs `table` (copied plan branches can repeat a table index,
+// so a column is looked up only below the operator reading it).
+static LogicalOperator *FindBindingSource(LogicalOperator &op, TableIndex table, bool below = false) {
+	if (!below &&
+	    ((op.type == LogicalOperatorType::LOGICAL_PROJECTION && op.Cast<LogicalProjection>().table_index == table) ||
+	     (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+	      op.Cast<LogicalAggregate>().aggregate_index == table))) {
 		return &op;
 	}
 	for (auto &child : op.children) {
 		if (auto *source = FindBindingSource(*child, table)) {
-			return source;
-		}
-	}
-	return nullptr;
-}
-
-// The operator in one of `op`'s child subtrees that outputs `table` (copied plan branches can repeat a table index,
-// so a column is looked up only below the operator reading it).
-static LogicalOperator *FindChildBindingSource(LogicalOperator &op, TableIndex table) {
-	for (auto &child : op.children) {
-		auto *source = FindBindingSource(*child, table);
-		if (source) {
 			return source;
 		}
 	}
@@ -2024,7 +1918,7 @@ static OutputDefinition ResolveOutputDefinition(LogicalOperator &holder, idx_t i
 		}
 		result.reference = expression.get();
 		result.binding = expression->Cast<BoundColumnRefExpression>().Binding();
-		op = FindChildBindingSource(*op, result.binding.table_index);
+		op = FindBindingSource(*op, result.binding.table_index, true);
 		if (!op) {
 			break;
 		}
@@ -2033,76 +1927,28 @@ static OutputDefinition ResolveOutputDefinition(LogicalOperator &holder, idx_t i
 	return OutputDefinition();
 }
 
-static void CollectColumnBindings(const Expression &expression, vector<ColumnBinding> &bindings) {
-	if (expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-		bindings.push_back(expression.Cast<BoundColumnRefExpression>().Binding());
-	}
-	ExpressionIterator::EnumerateChildren(expression,
-	                                      [&](const Expression &child) { CollectColumnBindings(child, bindings); });
-}
-
-static idx_t CountBindingUses(LogicalOperator &op, ColumnBinding binding) {
-	idx_t uses = 0;
-	// Every expression the operator holds: projections, groups, join conditions, orders, ...
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expression) {
-		vector<ColumnBinding> bindings;
-		CollectColumnBindings(**expression, bindings);
-		uses += NumericCast<idx_t>(std::count(bindings.begin(), bindings.end(), binding));
-	});
-	for (auto &child : op.children) {
-		uses += CountBindingUses(*child, binding);
-	}
-	return uses;
-}
-
-// A projection column below `reader` that nothing reads any more no longer needs its value: make it a plain NULL
-// (which needs no nested type, which some targets cannot cast to), then release whatever it read in turn.
-static void DropUnreadInput(LogicalOperator &root, LogicalOperator &reader, ColumnBinding input) {
-	auto *source = FindChildBindingSource(reader, input.table_index);
-	if (!source || source->type != LogicalOperatorType::LOGICAL_PROJECTION ||
-	    input.column_index.GetIndex() >= source->expressions.size() || CountBindingUses(root, input) != 0) {
-		return;
-	}
-	auto &expression = source->expressions[input.column_index.GetIndex()];
-	vector<ColumnBinding> inputs;
-	CollectColumnBindings(*expression, inputs);
-	auto alias = expression->GetAlias();
-	expression = make_uniq<BoundConstantExpression>(Value(LogicalType::INTEGER));
-	expression->SetAlias(alias);
-	for (auto &next : inputs) {
-		DropUnreadInput(root, *source, next);
-	}
-}
-
 // Make the hidden nested zero-sign count `definition` count nothing, including an argument computed below it (the
 // optimizer may compute parts of it, e.g. struct_extract, in a projection below).
-static void NeutralizeNestedZeroCount(LogicalOperator &root, const OutputDefinition &definition) {
-	auto &count = (*definition.expression)->Cast<BoundAggregateExpression>();
-	auto &argument = count.GetChildrenMutable()[0];
-	vector<ColumnBinding> inputs;
-	CollectColumnBindings(*argument, inputs);
-	argument = make_uniq<BoundConstantExpression>(Value(LogicalType::INTEGER));
-	for (auto &input : inputs) {
-		DropUnreadInput(root, *definition.holder, input);
-	}
-}
-
-static bool IsNestedZeroCountHolder(const LogicalOperator &op) {
-	return op.type == LogicalOperatorType::LOGICAL_PROJECTION ||
-	       op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
-}
-
-// Every output aliased as a nested zero-sign count, resolved to where it is computed.
-static void CollectNestedZeroCounts(LogicalOperator &op, vector<OutputDefinition> &counts) {
-	if (IsNestedZeroCountHolder(op)) {
-		for (idx_t i = 0; i < op.expressions.size(); i++) {
-			if (IsNestedZeroCountName(op.expressions[i]->GetAlias().GetIdentifierName())) {
-				counts.push_back(ResolveOutputDefinition(op, i));
-			}
+// A projection column below `reader` that nothing reads any more no longer needs its value: make it a plain NULL
+// (which needs no nested type, which some targets cannot cast to), then release whatever it read in turn.
+static void ReleaseExpression(LogicalOperator &reader, unique_ptr<Expression> &expr,
+                              column_binding_map_t<idx_t> &uses) {
+	vector<ColumnBinding> unused;
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(*expr, [&](const BoundColumnRefExpression &ref) {
+		if (--uses.at(ref.Binding()) == 0) {
+			unused.push_back(ref.Binding());
 		}
-	}
-	for (auto &child : op.children) {
-		CollectNestedZeroCounts(*child, counts);
+	});
+	expr = make_uniq<BoundConstantExpression>(Value(LogicalType::INTEGER));
+	for (auto &binding : unused) {
+		auto *source = FindBindingSource(reader, binding.table_index, true);
+		if (source && source->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+		    binding.column_index < source->expressions.size()) {
+			auto &input = source->expressions[binding.column_index];
+			auto alias = input->GetAlias();
+			ReleaseExpression(*source, input, uses);
+			input->SetAlias(alias);
+		}
 	}
 }
 
@@ -2147,14 +1993,10 @@ void LowerNegativeSignWitness(ClientContext &context, LogicalOperator &root, Sql
 		}
 		expression->SetAlias(alias);
 	};
-	std::function<void(LogicalOperator &)> visit = [&](LogicalOperator &op) {
+	ForEachPlanOperator(root, [&](LogicalOperator &op) {
 		LogicalOperatorVisitor::EnumerateExpressions(op,
 		                                             [&](unique_ptr<Expression> *expression) { lower(*expression); });
-		for (auto &child : op.children) {
-			visit(*child);
-		}
-	};
-	visit(root);
+	});
 }
 
 void NeutralizeNestedZeroCounts(LogicalOperator &root, const vector<string> &root_names) {
@@ -2180,7 +2022,31 @@ void NeutralizeNestedZeroCounts(LogicalOperator &root, const vector<string> &roo
 			counts.push_back(ResolveOutputDefinition(*source, outputs[i].column_index.GetIndex()));
 		}
 	}
-	CollectNestedZeroCounts(root, counts);
+	// Every output aliased as a nested zero-sign count, resolved to where it is computed.
+	ForEachPlanOperator(root, [&](LogicalOperator &op) {
+		if (op.type == LogicalOperatorType::LOGICAL_PROJECTION ||
+		    op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+			for (idx_t i = 0; i < op.expressions.size(); i++) {
+				if (IsNestedZeroCountName(op.expressions[i]->GetAlias().GetIdentifierName())) {
+					counts.push_back(ResolveOutputDefinition(op, i));
+				}
+			}
+		}
+	});
+	if (counts.empty()) {
+		return;
+	}
+	column_binding_map_t<idx_t> uses;
+	// Every expression the operator holds: projections, groups, join conditions, orders, ...
+	ForEachPlanOperator(root, [&](LogicalOperator &op) {
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+			if (!expr || !*expr) {
+				return;
+			}
+			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+			    **expr, [&](const BoundColumnRefExpression &ref) { uses[ref.Binding()]++; });
+		});
+	});
 	// DuckDB binds equal aggregates once, so a user COUNT with the same argument can read the same definition. Only
 	// a definition that nothing but hidden counts read is neutralized; a shared one keeps computing its real value.
 	unordered_map<Expression *, std::set<const Expression *>> hidden_references;
@@ -2199,10 +2065,10 @@ void NeutralizeNestedZeroCounts(LogicalOperator &root, const vector<string> &roo
 		    !neutralized.insert(count.expression->get()).second) {
 			continue;
 		}
-		if (CountBindingUses(root, count.binding) > hidden_references[count.expression->get()].size()) {
+		if (uses[count.binding] > hidden_references[count.expression->get()].size()) {
 			continue;
 		}
-		NeutralizeNestedZeroCount(root, count);
+		ReleaseExpression(*count.holder, aggregate.GetChildrenMutable()[0], uses);
 	}
 }
 
@@ -2444,8 +2310,7 @@ DerivedAggregateOutputInfo ExtractDerivedAggregateOutputs(ClientContext &context
 		     binding_to_column.at(expression.Cast<BoundColumnRefExpression>().Binding()) == output_names[i]) ||
 		    (!recoverable_sums && ((IncrementalTableNames::IsInternalColumn(output_names[i]) &&
 		                            !StringUtil::StartsWith(output_names[i], openivm::SORT_VALUE_PREFIX)) ||
-		                           (!scalar_aggregate && std::find(decomposed_outputs.begin(), decomposed_outputs.end(),
-		                                                           output_names[i]) != decomposed_outputs.end())))) {
+		                           (!scalar_aggregate && VectorContains(decomposed_outputs, output_names[i]))))) {
 			continue;
 		}
 		string expression_sql;
@@ -2467,32 +2332,10 @@ DerivedAggregateOutputInfo ExtractDerivedAggregateOutputs(ClientContext &context
 // StripHavingFilter: remove HAVING filter, return predicate using output aliases
 // ============================================================================
 
-/// Collect every BOUND_COLUMN_REF binding referenced by the expression tree.
-static void CollectFilterBindings(Expression &expr, std::set<pair<TableIndex, ProjectionIndex>> &out) {
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-		auto &col = expr.Cast<BoundColumnRefExpression>();
-		out.insert({col.Binding().table_index, col.Binding().column_index});
-		return;
-	}
-	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { CollectFilterBindings(child, out); });
-}
-
 string StripHavingFilter(ClientContext &context, unique_ptr<LogicalOperator> &plan, vector<string> &output_names) {
-	// Find PROJECTION → FILTER → AGGREGATE pattern. Only descend through transparent
-	// operators (PROJECTION, FILTER, ORDER, LIMIT, DISTINCT) and — for MATERIALIZED_CTE —
-	// the outer query (children[1]) only. Stripping a FILTER that's nested inside a
-	// MATERIALIZED_CTE body, a UNION branch, or below a JOIN would extract a predicate
-	// whose bindings and output_names don't line up with the view's top-level columns
-	// (e.g. the CTE's internal SUM output would be aliased to the outer's I_NAME column,
-	// producing a view WHERE clause like `(I_NAME > 100)` on a VARCHAR).
+	// Stop at the first HAVING on the output path. Never lift a predicate from a join input,
+	// set operation arm or materialized CTE definition into an unrelated output schema.
 	auto spine = FindOutputSpine(plan.get(), [](const LogicalOperator &op) {
-		// Only descend through transparent operators. Stop at JOIN, UNION, GET, AGGREGATE, etc.
-		// AGGREGATE is intentionally excluded: HAVING is always a FILTER *above* its AGGREGATE,
-		// never inside it. Descending into AGGREGATE children would find a nested HAVING from
-		// an inner subquery or a DISTINCT-rewrite-introduced outer AGGREGATE, and erroneously
-		// expose openivm_having_N columns that are invisible in the outer output.
-		// Materialized CTE: only descend into the outer query (children[1]); a FILTER
-		// in the CTE body is the CTE's own HAVING and must stay where it is.
 		if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 			return op.children.empty() || op.children[0]->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
 		}
@@ -2506,110 +2349,60 @@ string StripHavingFilter(ClientContext &context, unique_ptr<LogicalOperator> &pl
 	    filter_node->children[0]->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		return "";
 	}
-	// The spine's projections lead from the view output down to the projection directly
-	// above HAVING. A visible alias is safe only when every projection on this path
-	// passes the aggregate output through unchanged.
-	auto &proj_chain = spine.projections;
-
-	// Build binding → alias map from output expressions that are pure pass-throughs.
-	// If an upper projection transforms an aggregate (for example COALESCE(sum, 0)),
-	// HAVING must use a hidden raw aggregate column instead of the transformed alias.
+	auto &filter = filter_node->Cast<LogicalFilter>();
 	column_binding_map_t<string> binding_to_alias;
-	LogicalProjection *proj_ptr = nullptr;
 	if (parent && parent->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		// The spine pushes every projection it passes, so the parent is the last one.
-		proj_ptr = &parent->Cast<LogicalProjection>();
+		// Only pure pass-throughs name the original aggregate value. For example,
+		// COALESCE(sum, 0) cannot supply a HAVING predicate that reads the raw SUM.
 		auto projections = spine.ProjectionMap();
-		auto *output_projection = proj_chain.front();
-		for (idx_t i = 0; i < output_projection->expressions.size() && i < output_names.size(); i++) {
-			auto *resolved = ResolveDerivedOutputPassThrough(*output_projection->expressions[i], projections);
+		auto &outputs = spine.projections.front()->expressions;
+		for (idx_t i = 0; i < outputs.size() && i < output_names.size(); i++) {
+			auto *resolved = ResolveDerivedOutputPassThrough(*outputs[i], projections);
 			if (resolved && resolved->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
 				binding_to_alias[resolved->Cast<BoundColumnRefExpression>().Binding()] = output_names[i];
 			}
 		}
-	}
 
-	// Expose aggregate outputs referenced by the HAVING predicate but missing from
-	// the SELECT list (e.g. HAVING COUNT(*) > N when COUNT(*) isn't in SELECT, or
-	// HAVING SUM(COALESCE(x, 0)) > ... when only SUM(x) is selected). Without this
-	// the predicate SQL falls back to the raw aggregate text, which re-references
-	// base-table columns that aren't in the data table.
-	auto &filter = filter_node->Cast<LogicalFilter>();
-	if (proj_ptr) {
-		auto &agg_child = filter_node->children[0]->Cast<LogicalAggregate>();
-		std::set<pair<TableIndex, ProjectionIndex>> filter_bindings;
+		// Carry missing aggregate columns through every projection in stable binding order.
+		auto &agg = filter.children[0]->Cast<LogicalAggregate>();
+		std::set<ProjectionIndex> hidden;
 		for (auto &expr : filter.expressions) {
-			CollectFilterBindings(*expr, filter_bindings);
+			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+			    *expr, [&](const BoundColumnRefExpression &ref) {
+				    auto binding = ref.Binding();
+				    if (binding.table_index == agg.aggregate_index && binding.column_index < agg.expressions.size() &&
+				        !binding_to_alias.count(binding)) {
+					    hidden.insert(binding.column_index);
+				    }
+			    });
 		}
 		idx_t next_hidden = 0;
-		bool added_hidden_having_column = false;
-		idx_t hidden_start_idx = proj_ptr->expressions.size();
-		for (auto &b : filter_bindings) {
-			ColumnBinding binding {TableIndex(b.first), ProjectionIndex(b.second)};
-			if (binding_to_alias.find(binding) != binding_to_alias.end()) {
-				continue;
-			}
-			// Only expose aggregate-output bindings. Group bindings should already be in
-			// the projection; a raw column ref here would indicate an unexpected plan.
-			if (b.first != agg_child.aggregate_index) {
-				continue;
-			}
-			if (b.second >= agg_child.expressions.size()) {
-				continue;
-			}
-			string hidden_name = "openivm_having_" + std::to_string(next_hidden++);
-			auto col_type = agg_child.expressions[b.second]->GetReturnType();
-			proj_ptr->expressions.push_back(
-			    make_uniq<BoundColumnRefExpression>(Identifier(hidden_name), col_type, binding));
-			output_names.push_back(hidden_name);
-			binding_to_alias[binding] = hidden_name;
-			added_hidden_having_column = true;
-		}
-		if (added_hidden_having_column) {
-			proj_ptr->ResolveOperatorTypes();
-			// proj_ptr (the projection directly above the FILTER) is not necessarily the
-			// view's output projection: e.g. `rollup AS (... GROUP BY ... HAVING ...)
-			// SELECT ..., COALESCE(agg, 0) ... FROM rollup` plans as an outer projection
-			// on top of the HAVING aggregate. Propagate the new hidden columns up through
-			// every projection between proj_ptr and the root so they reach the data table
-			// the user view's HAVING WHERE clause reads from. Transparent operators
-			// (ORDER/LIMIT/DISTINCT/FILTER) pass column bindings through unchanged, so only
-			// projections need extending.
-			// proj_chain.back() == proj_ptr carries the freshly added hidden columns.
-			vector<LogicalProjection *> upper_chain(proj_chain.begin(), proj_chain.end() - 1);
-			for (idx_t i = hidden_start_idx; i < proj_ptr->expressions.size(); i++) {
-				auto &hidden = *proj_ptr->expressions[i];
-				PropagateHiddenBindingThroughProjectionPath(
-				    upper_chain, ColumnBinding(TableIndex(proj_ptr->table_index), ProjectionIndex(i)),
-				    hidden.GetReturnType(), hidden.GetName().GetIdentifierName());
-			}
+		for (auto index : hidden) {
+			ColumnBinding binding(agg.aggregate_index, index);
+			auto name = "openivm_having_" + std::to_string(next_hidden++);
+			PropagateHiddenBindingThroughProjectionPath(spine.projections, binding,
+			                                            agg.expressions[index]->GetReturnType(), name);
+			output_names.push_back(name);
+			binding_to_alias[binding] = name;
 		}
 	}
 
 	// Extract HAVING predicate as SQL.
 	DerivedOutputProjectionMap no_projections;
 	OutputExpressionRenderer renderer(context, binding_to_alias, no_projections, true);
-	string having_sql;
-	for (idx_t i = 0; i < filter.expressions.size(); i++) {
-		string predicate_sql;
-		renderer.Render(*filter.expressions[i], predicate_sql);
-		having_sql += (i > 0 ? " AND " : "") + predicate_sql;
-	}
+	auto having_sql = StringUtil::Join(filter.expressions, " AND ", [&](const unique_ptr<Expression> &expr) {
+		string predicate;
+		renderer.Render(*expr, predicate);
+		return predicate;
+	});
 
-	// Remove the FILTER node from the plan.
-	if (parent) {
-		for (auto &child : parent->children) {
-			if (child.get() == filter_node) {
-				child = std::move(filter_node->children[0]);
-				break;
-			}
-		}
-	} else {
-		plan = std::move(filter_node->children[0]);
-	}
-	if (plan) {
-		plan->ResolveOperatorTypes();
-	}
+	// The output spine follows the last (consumer) child of a CTE and the only child otherwise.
+	auto &filter_slot =
+	    parent ? parent->children[parent->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ? 1 : 0] : plan;
+	D_ASSERT(filter_slot.get() == filter_node);
+	auto aggregate = std::move(filter.children[0]);
+	filter_slot = std::move(aggregate);
+	plan->ResolveOperatorTypes();
 
 	OPENIVM_DEBUG_PRINT("[StripHavingFilter] Extracted HAVING predicate: %s\n", having_sql.c_str());
 	return having_sql;

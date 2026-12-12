@@ -8,6 +8,7 @@
 #include "core/refresh_locks.hpp"
 #include "core/sql_utils.hpp"
 #include "core/published_view.hpp"
+#include "duckdb/common/encryption_state.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -50,15 +51,6 @@ namespace duckdb {
 // Returns the value as a string, or `fallback` when it is NULL.
 static string StringOr(const Value &value, const string &fallback) {
 	return value.IsNull() ? fallback : value.ToString();
-}
-
-// Returns the first `count` values of the result's first row, or `count` NULLs when it has no rows.
-static vector<Value> FirstRowValues(QueryResult &result, idx_t count) {
-	vector<Value> values(count);
-	for (idx_t column = 0; result.RowCount() > 0 && column < count; column++) {
-		values[column] = result.Collection().GetValue(column, 0);
-	}
-	return values;
 }
 
 namespace {
@@ -589,12 +581,9 @@ string RefreshMetadata::FindViewKey(const string &catalog, const string &schema,
 
 // Returns the lowercase hex encoding of the lowercased identifier's bytes.
 static string HexEncodeLower(const string &identifier) {
-	const char *hex = "0123456789abcdef";
-	string encoded;
-	for (unsigned char c : StringUtil::Lower(identifier)) {
-		encoded += hex[c >> 4];
-		encoded += hex[c & 15];
-	}
+	auto lower = StringUtil::Lower(identifier);
+	string encoded(lower.size() * 2, '\0');
+	CryptoHash::ToHex(const_data_ptr_cast(lower.data()), lower.size(), encoded.data());
 	return encoded;
 }
 
@@ -783,86 +772,48 @@ const RefreshMetadata::ViewRecord *RefreshMetadata::Record(const string &view_na
 	                                                                                       : nullptr;
 }
 
-const case_insensitive_map_t<Value> *RefreshMetadata::RecordDelta(const string &view_name, const string &table_name,
-                                                                  const string &column, bool &answered) const {
-	answered = false;
+optional<Value> RefreshMetadata::CachedValue(const string &view_name, const string &column, const string *delta) const {
 	auto record = Record(view_name);
-	if (!record || IsVolatileDeltaColumn(column)) {
-		return nullptr;
+	if (!record || (delta ? IsVolatileDeltaColumn(column) : IsVolatileViewColumn(column))) {
+		return {};
+	}
+	auto lookup = [&](const case_insensitive_map_t<Value> &row) -> optional<Value> {
+		auto entry = row.find(column);
+		if (entry == row.end()) {
+			return {};
+		}
+		return entry->second;
+	};
+	if (!delta) {
+		return lookup(record->view);
 	}
 	for (auto &row : record->deltas) {
 		auto name = row.find("table_name");
 		if (name == row.end()) {
-			return nullptr;
+			return {};
 		}
-		if (!name->second.IsNull() && name->second.ToString() == table_name) {
-			answered = row.find(column) != row.end();
-			return answered ? &row : nullptr;
-		}
-	}
-	// Without a row, SQL would also read NULL.
-	answered = true;
-	return nullptr;
-}
-
-bool RefreshMetadata::RecordValues(const string &view_name, const string &table_name, const vector<string> &columns,
-                                   vector<Value> &values) const {
-	values.clear();
-	auto record = Record(view_name);
-	if (!record) {
-		return false;
-	}
-	for (auto &column : columns) {
-		if (table_name.empty()) {
-			auto entry = record->view.find(column);
-			if (entry == record->view.end() || IsVolatileViewColumn(column)) {
-				return false;
-			}
-			values.push_back(entry->second);
-			continue;
-		}
-		bool answered;
-		auto row = RecordDelta(view_name, table_name, column, answered);
-		if (!answered) {
-			return false;
-		}
-		values.push_back(row ? row->at(column) : Value());
-	}
-	return true;
-}
-
-Value RefreshMetadata::ReadOptionalViewValue(const string &view_name, const string &column) {
-	if (auto record = Record(view_name)) {
-		auto entry = record->view.find(column);
-		if (entry != record->view.end()) {
-			return entry->second;
+		if (!name->second.IsNull() && name->second.ToString() == *delta) {
+			return lookup(row);
 		}
 	}
-	auto result = con.Query("SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::VIEWS_TABLE) +
-	                        " WHERE " + ViewKeyPredicate(view_name));
-	if (result->HasError() || result->RowCount() == 0) {
-		return Value();
-	}
-	return result->Collection().GetValue(0, 0);
+	return Value();
 }
 
 Value RefreshMetadata::GetPublishedQuery(const string &view_name) {
-	return ReadOptionalViewValue(view_name, "published_query");
+	return ReadViewValue(view_name, "published_query", true);
 }
 
-Value RefreshMetadata::ReadViewValue(const string &view_name, const string &column) {
-	if (auto record = Record(view_name)) {
-		auto entry = record->view.find(column);
-		if (entry != record->view.end() && !IsVolatileViewColumn(column)) {
-			return entry->second;
-		}
+Value RefreshMetadata::ReadViewValue(const string &view_name, const string &column, bool optional_column) {
+	if (auto cached = CachedValue(view_name, column)) {
+		return *cached;
 	}
-	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
-	    con,
-	    "SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
-	        ViewKeyPredicate(view_name),
-	    "Could not read IVM metadata column '%s' for materialized view '%s': %s", column, KeyDisplayName(view_name));
-	return result->RowCount() == 0 ? Value() : result->Collection().GetValue(0, 0);
+	auto result = con.Query("SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::VIEWS_TABLE) +
+	                        " WHERE " + ViewKeyPredicate(view_name));
+	if (result->HasError() && !optional_column) {
+		throw InvalidInputException("Could not read IVM metadata column '%s' for materialized view '%s': %s", column,
+		                            KeyDisplayName(view_name), result->GetError());
+	}
+	return result->HasError() || result->RowCount() == 0 ? Value() : result->Collection().GetValue(0, 0);
 }
 
 string RefreshMetadata::ReadViewString(const string &view_name, const string &column) {
@@ -875,10 +826,8 @@ bool RefreshMetadata::ReadViewBool(const string &view_name, const string &column
 }
 
 Value RefreshMetadata::ReadDeltaValue(const string &view_name, const string &table_name, const string &column) {
-	bool answered;
-	auto row = RecordDelta(view_name, table_name, column, answered);
-	if (answered) {
-		return row ? row->at(column) : Value();
+	if (auto cached = CachedValue(view_name, column, &table_name)) {
+		return *cached;
 	}
 	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
 	    con,
@@ -890,17 +839,11 @@ Value RefreshMetadata::ReadDeltaValue(const string &view_name, const string &tab
 }
 
 Value RefreshMetadata::GetFullRefreshPlan(const string &view_name) {
-	return ReadOptionalViewValue(view_name, "full_refresh_plan");
+	return ReadViewValue(view_name, "full_refresh_plan", true);
 }
 
 Value RefreshMetadata::GetCreationSearchPath(const string &view_name) const {
-	if (auto record = Record(view_name)) {
-		auto path = record->view.find("creation_search_path");
-		if (path != record->view.end()) {
-			return path->second;
-		}
-	}
-	return Value();
+	return CachedValue(view_name, "creation_search_path").value_or(Value());
 }
 
 string RefreshMetadata::GetViewQuery(const string &view_name) {
@@ -918,9 +861,8 @@ string RefreshMetadata::GetViewQuery(const string &view_name, Value &search_path
 }
 
 RefreshType RefreshMetadata::GetViewType(const string &view_name) {
-	vector<Value> type;
-	if (RecordValues(view_name, "", {"type"}, type)) {
-		return ParseViewType(view_name, type[0]);
+	if (auto type = CachedValue(view_name, "type")) {
+		return ParseViewType(view_name, *type);
 	}
 	auto result =
 	    con.Query("SELECT type FROM " + string(openivm::VIEWS_TABLE) + " WHERE " + ViewKeyPredicate(view_name));
@@ -1055,12 +997,6 @@ string RefreshMetadata::SourceDeltaTableName(const string &source_schema, const 
 
 // Legacy rows derive the physical name; new rows store it because a colocated
 // delta may already occupy the preferred name of a moved source.
-static void AssignIfSet(const Value &value, string &target) {
-	if (!value.IsNull()) {
-		target = value.ToString();
-	}
-}
-
 static void SetSourceDelta(const string &delta_key, const string &schema, const string &delta_schema,
                            const string &stored_name, string &delta_schema_name, string &delta_table_name) {
 	delta_schema_name = delta_schema.empty() ? schema : delta_schema;
@@ -1391,27 +1327,29 @@ RefreshMetadata::SourceLocation RefreshMetadata::GetSourceLocation(const string 
                                                                    const string &fallback_catalog,
                                                                    const string &fallback_schema) {
 	SourceLocation loc;
-	loc.catalog_name = fallback_catalog;
-	loc.schema_name = fallback_schema;
-	string delta_schema;
-	string delta_table_name;
-	vector<Value> values;
-	if (!RecordValues(view_name, table_name, {"source_catalog", "source_schema", "delta_schema", "delta_table_name"},
-	                  values)) {
+	auto catalog = CachedValue(view_name, "source_catalog", &table_name);
+	auto schema = CachedValue(view_name, "source_schema", &table_name);
+	auto delta_schema = CachedValue(view_name, "delta_schema", &table_name);
+	auto delta_name = CachedValue(view_name, "delta_table_name", &table_name);
+	if (!catalog || !schema || !delta_schema || !delta_name) {
 		auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
 		    con,
 		    "SELECT source_catalog, source_schema, delta_schema, delta_table_name FROM " +
 		        string(openivm::DELTA_TABLES_TABLE) + " WHERE " + DeltaSourceKeyPredicate(view_name, table_name),
 		    "Could not read IVM source location for materialized view '%s' and table '%s': %s", view_name, table_name);
-		values = FirstRowValues(*result, 4);
+		auto get = [&](idx_t i) {
+			return result->RowCount() ? result->Collection().GetValue(i, 0) : Value();
+		};
+		catalog = get(0);
+		schema = get(1);
+		delta_schema = get(2);
+		delta_name = get(3);
 	}
-	AssignIfSet(values[0], loc.catalog_name);
-	AssignIfSet(values[1], loc.schema_name);
-	AssignIfSet(values[2], delta_schema);
-	AssignIfSet(values[3], delta_table_name);
+	loc.catalog_name = StringOr(*catalog, fallback_catalog);
+	loc.schema_name = StringOr(*schema, fallback_schema);
 	loc.table_name = SourceTableName(table_name, loc.catalog_name, loc.schema_name);
-	SetSourceDelta(loc.table_name, loc.schema_name, delta_schema, delta_table_name, loc.delta_schema_name,
-	               loc.delta_table_name);
+	SetSourceDelta(loc.table_name, loc.schema_name, StringOr(*delta_schema, ""), StringOr(*delta_name, ""),
+	               loc.delta_schema_name, loc.delta_table_name);
 	return loc;
 }
 
@@ -1420,7 +1358,7 @@ string RefreshMetadata::GetInternalSchema(const string &view_name) {
 }
 
 Value RefreshMetadata::GetDefaultCollation(const string &view_name) {
-	auto collation = ReadOptionalViewValue(view_name, "default_collation");
+	auto collation = ReadViewValue(view_name, "default_collation", true);
 	if (collation.IsNull() && GetViewType(view_name) == RefreshType::WINDOW_PARTITION) {
 		// DuckLake window views can predate the general collation column and still store their creation collation.
 		return GetWindowCreationCollation(view_name);
@@ -1459,18 +1397,18 @@ RefreshMetadata::StoredViewLocation RefreshMetadata::GetInternalLocation(const s
 RefreshMetadata::StoredViewLocation RefreshMetadata::GetStoredViewLocation(const string &view_name,
                                                                            const string &fallback_catalog,
                                                                            const string &fallback_schema) {
-	StoredViewLocation loc {fallback_catalog, fallback_schema};
-	vector<Value> values;
-	if (!RecordValues(view_name, "", {"view_catalog", "view_schema"}, values)) {
+	auto catalog = CachedValue(view_name, "view_catalog");
+	auto schema = CachedValue(view_name, "view_schema");
+	if (!catalog || !schema) {
 		auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
 		    con,
 		    "SELECT view_catalog, view_schema FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
 		        ViewKeyPredicate(view_name),
 		    "Could not read IVM stored location for materialized view '%s': %s", view_name);
-		values = FirstRowValues(*result, 2);
+		catalog = result->RowCount() ? result->Collection().GetValue(0, 0) : Value();
+		schema = result->RowCount() ? result->Collection().GetValue(1, 0) : Value();
 	}
-	AssignIfSet(values[0], loc.catalog_name);
-	AssignIfSet(values[1], loc.schema_name);
+	StoredViewLocation loc {StringOr(*catalog, fallback_catalog), StringOr(*schema, fallback_schema)};
 	if (loc.catalog_name.empty()) {
 		loc.catalog_name = SqlUtils::CurrentDatabase(con);
 	}
@@ -1511,45 +1449,38 @@ vector<RefreshMetadata::DeltaSource> RefreshMetadata::GetDeltaSources(const stri
                                                                       const string &fallback_schema) {
 	static const vector<string> COLUMNS = {"table_name",    "catalog_type", "source_catalog",
 	                                       "source_schema", "delta_schema", "delta_table_name"};
-	vector<vector<Value>> rows;
-	auto record = Record(view_name);
-	for (idx_t row = 0; record && row < record->deltas.size(); row++) {
-		vector<Value> values;
-		for (auto &column : COLUMNS) {
-			auto entry = record->deltas[row].find(column);
-			if (entry == record->deltas[row].end()) {
-				record = nullptr;
-				break;
-			}
-			values.push_back(entry->second);
-		}
-		rows.push_back(std::move(values));
-	}
-	if (!record) {
-		auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
-		    con,
-		    "SELECT " + StringUtil::Join(COLUMNS, ", ") + " FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
-		        ViewKeyPredicate(view_name) + " ORDER BY table_name",
-		    "Could not read IVM delta source metadata for materialized view '%s': %s", view_name);
-		rows.assign(result->RowCount(), vector<Value>());
-		for (idx_t row = 0; row < result->RowCount(); row++) {
-			for (idx_t column = 0; column < COLUMNS.size(); column++) {
-				rows[row].push_back(result->Collection().GetValue(column, row));
-			}
-		}
-	}
 	vector<DeltaSource> sources;
-	for (auto &values : rows) {
+	auto append = [&](auto get) {
 		DeltaSource source;
-		source.table_name = values[0].ToString();
-		source.catalog_type = StringOr(values[1], "duckdb");
-		source.catalog_name = StringOr(values[2], fallback_catalog);
-		source.schema_name = StringOr(values[3], fallback_schema);
-		auto delta_schema = StringOr(values[4], "");
-		auto delta_name = StringOr(values[5], "");
+		source.table_name = get(0).ToString();
+		source.catalog_type = StringOr(get(1), "duckdb");
+		source.catalog_name = StringOr(get(2), fallback_catalog);
+		source.schema_name = StringOr(get(3), fallback_schema);
+		auto delta_schema = StringOr(get(4), "");
+		auto delta_name = StringOr(get(5), "");
 		SetSourceDelta(SourceTableName(source.table_name, source.catalog_name, source.schema_name), source.schema_name,
 		               delta_schema, delta_name, source.delta_schema_name, source.delta_table_name);
 		sources.push_back(std::move(source));
+	};
+	if (auto record = Record(view_name)) {
+		for (auto &row : record->deltas) {
+			if (!std::all_of(COLUMNS.begin(), COLUMNS.end(), [&](const string &name) { return row.count(name); })) {
+				break;
+			}
+			append([&](idx_t i) -> const Value & { return row.at(COLUMNS[i]); });
+		}
+		if (sources.size() == record->deltas.size()) {
+			return sources;
+		}
+		sources.clear();
+	}
+	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
+	    con,
+	    "SELECT " + StringUtil::Join(COLUMNS, ", ") + " FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
+	        ViewKeyPredicate(view_name) + " ORDER BY table_name",
+	    "Could not read IVM delta source metadata for materialized view '%s': %s", view_name);
+	for (auto &row : result->Collection().GetRows()) {
+		append([&](idx_t i) { return row.GetValue(i); });
 	}
 	return sources;
 }
@@ -2067,16 +1998,10 @@ string RefreshMetadata::GetGroupRecomputeAffectedQuery(const string &view_name) 
 }
 
 GroupRecomputeAffectedMode RefreshMetadata::GetGroupRecomputeAffectedMode(const string &view_name) {
-	auto value = ReadViewValue(view_name, "group_recompute_affected_mode");
-	if (value.IsNull()) {
-		return GroupRecomputeAffectedMode::CURRENT_DIFF;
-	}
-	string text = value.ToString();
-	for (auto mode :
-	     {GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS, GroupRecomputeAffectedMode::UNION_DELTA_KEYS,
-	      GroupRecomputeAffectedMode::SOURCE_DELTA, GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER}) {
-		if (StringUtil::CIEquals(text, GroupRecomputeAffectedModeName(mode))) {
-			return mode;
+	auto text = ReadViewString(view_name, "group_recompute_affected_mode");
+	for (idx_t i = 0; i < std::size(GROUP_RECOMPUTE_MODE_NAMES); i++) {
+		if (StringUtil::CIEquals(text, GROUP_RECOMPUTE_MODE_NAMES[i])) {
+			return static_cast<GroupRecomputeAffectedMode>(i);
 		}
 	}
 	return GroupRecomputeAffectedMode::CURRENT_DIFF;
@@ -2602,6 +2527,30 @@ static vector<string> WriteEach(const vector<T> &values) {
 	return objects;
 }
 
+// Keep usable entries even when the array is incomplete. Callers that need
+// proof of a complete lineage must also check the return value.
+template <class T, class VALID>
+static bool ReadEach(const string &json, const string &key, vector<T> &values, VALID valid) {
+	bool complete;
+	for (auto &object : MetadataJson::ExtractJsonObjectsFromArray(json, key, complete)) {
+		T value;
+		if (MetadataJson::Read(object, value) && valid(value)) {
+			values.push_back(std::move(value));
+		} else {
+			complete = false;
+		}
+	}
+	return complete;
+}
+
+template <class T>
+static bool ReadLineagePath(const string &json, const string &key, vector<T> &values) {
+	if (!ReadEach(json, key, values, [](const T &) { return true; })) {
+		values.clear();
+	}
+	return !values.empty();
+}
+
 // One entry of the lineage_json `items` array, selected by its "k".
 static string ReadRefreshLineageEntry(const string &json, const string &kind) {
 	for (auto &object : MetadataJson::ExtractJsonObjectsFromArray(json, "items")) {
@@ -2640,29 +2589,14 @@ DerivedAggregateOutputInfo RefreshMetadata::GetDerivedAggregateOutputs(const str
 	if (!has_complete_prefix && !StringUtil::StartsWith(json, "{\"complete\":false,\"outputs\":[")) {
 		return info;
 	}
-	bool parsed_outputs_complete = false;
-	auto objects = MetadataJson::ExtractJsonObjectsFromArray(json, "outputs", parsed_outputs_complete);
-	info.complete = has_complete_prefix && parsed_outputs_complete && StringUtil::EndsWith(json, "]}");
-	for (auto &object : objects) {
-		DerivedAggregateOutput output;
-		if (MetadataJson::Read(object, output) && !output.output_column.empty() && !output.expression_sql.empty()) {
-			info.outputs.push_back(std::move(output));
-		} else {
-			info.complete = false;
-		}
-	}
-	bool parsed_inputs = false;
-	for (auto &object : MetadataJson::ExtractJsonObjectsFromArray(json, "inputs", parsed_inputs)) {
-		AggregateInput input;
-		if (MetadataJson::Read(object, input) && !input.output_column.empty() && !input.aggregate_type.empty()) {
-			info.inputs.push_back(std::move(input));
-		} else {
-			info.complete = false;
-		}
-	}
-	if (json.find("\"inputs\"") != string::npos && !parsed_inputs) {
-		info.complete = false;
-	}
+	bool outputs_ok = ReadEach(json, "outputs", info.outputs, [](const DerivedAggregateOutput &output) {
+		return !output.output_column.empty() && !output.expression_sql.empty();
+	});
+	bool inputs_ok = ReadEach(json, "inputs", info.inputs, [](const AggregateInput &input) {
+		return !input.output_column.empty() && !input.aggregate_type.empty();
+	});
+	info.complete = has_complete_prefix && outputs_ok && StringUtil::EndsWith(json, "]}") &&
+	                (inputs_ok || json.find("\"inputs\"") == string::npos);
 	return info;
 }
 
@@ -2754,20 +2688,7 @@ bool RefreshMetadata::GetWindowPartitionLineage(const string &view_name, WindowP
 	idx_t proof_version = 0;
 	MetadataJson::Reader(json).Index("input_delta_proof_version", proof_version, MetadataJson::Presence::OPTIONAL);
 	out.input_delta_proven = proof_version == 2;
-	bool complete;
-	auto objects = MetadataJson::ExtractJsonObjectsFromArray(json, "ops", complete);
-	if (!complete) {
-		return false;
-	}
-	for (auto &object : objects) {
-		WindowPartitionLineageOp op;
-		if (!MetadataJson::Read(object, op)) {
-			out.ops.clear();
-			return false;
-		}
-		out.ops.push_back(std::move(op));
-	}
-	return !out.ops.empty();
+	return ReadLineagePath(json, "ops", out.ops);
 }
 
 string RefreshMetadata::WindowPartitionLineageToJson(const WindowPartitionLineage &lineage) {
@@ -2813,19 +2734,8 @@ bool RefreshMetadata::GetProjectionKeyLineage(const string &view_name, Projectio
 				step.lookup_out = std::move(parts[3]);
 				arm.steps.push_back(std::move(step));
 			}
-		} else {
-			bool complete;
-			auto path = MetadataJson::ExtractJsonObjectsFromArray(object, "path", complete);
-			if (!complete || path.empty()) {
-				return false;
-			}
-			for (auto &entry : path) {
-				ProjectionKeyLineageStep step;
-				if (!MetadataJson::Read(entry, step)) {
-					return false;
-				}
-				arm.steps.push_back(std::move(step));
-			}
+		} else if (!ReadLineagePath(object, "path", arm.steps)) {
+			return false;
 		}
 		out.arms.push_back(std::move(arm));
 	}

@@ -5,23 +5,21 @@
 
 namespace duckdb {
 
+template <class T, class U>
+bool VectorContains(const vector<T> &entries, const U &entry) {
+	return std::find(entries.begin(), entries.end(), entry) != entries.end();
+}
+
 template <class T>
 void AddUnique(vector<T> &entries, T entry) {
-	for (auto &existing : entries) {
-		if (existing == entry) {
-			return;
-		}
+	if (!VectorContains(entries, entry)) {
+		entries.push_back(std::move(entry));
 	}
-	entries.push_back(std::move(entry));
 }
 
 inline bool ContainsCI(const vector<string> &values, const string &candidate) {
-	for (auto &value : values) {
-		if (StringUtil::CIEquals(value, candidate)) {
-			return true;
-		}
-	}
-	return false;
+	return std::any_of(values.begin(), values.end(),
+	                   [&](const string &value) { return StringUtil::CIEquals(value, candidate); });
 }
 
 // Append a non-empty candidate unless an entry already matches it case-insensitively.

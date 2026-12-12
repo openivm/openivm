@@ -125,57 +125,21 @@ static MaterializedViewTarget ResolveExistingMaterializedViewTarget(ClientContex
 	return target;
 }
 
-static bool IsJoinTreeNode(const LogicalOperator &op) {
-	return op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-	       op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT || op.type == LogicalOperatorType::LOGICAL_ANY_JOIN;
-}
-
-// The largest join tree anywhere in the plan, counted in the inputs the delta join rule rewrites it into.
-static idx_t MaxJoinTreeLeaves(const LogicalOperator &op, bool flatten_ducklake) {
-	idx_t result = IsJoinTreeNode(op) ? CountJoinDeltaInputs(op, flatten_ducklake) : 0;
-	for (auto &child : op.children) {
-		result = MaxValue(result, MaxJoinTreeLeaves(*child, flatten_ducklake));
-	}
-	return result;
-}
-
 static vector<RefreshMetadata::GroupRecomputeSourceOccurrence>
-BuildGroupRecomputeSourceOccurrences(const CreateMVPlanFacts &facts) {
+BuildGroupRecomputeSourceOccurrences(const CreateMVPlanFacts &facts, const string &source_key) {
 	vector<RefreshMetadata::GroupRecomputeSourceOccurrence> occurrences;
 	unordered_map<string, idx_t> occurrence_index;
 	for (auto &source : facts.source_occurrences) {
 		if (source.table.empty()) {
 			continue;
 		}
-		string key = StringUtil::Lower(source.table);
-		auto it = occurrence_index.find(key);
-		if (it == occurrence_index.end()) {
-			occurrence_index[key] = occurrences.size();
-			RefreshMetadata::GroupRecomputeSourceOccurrence occurrence;
-			occurrence.table_name = source.table;
-			occurrence.count = 1;
-			occurrences.push_back(std::move(occurrence));
-		} else {
-			occurrences[it->second].count++;
+		auto entry = occurrence_index.emplace(StringUtil::Lower(source.table), occurrences.size());
+		if (entry.second) {
+			occurrences.push_back({source.table, 0, source_key});
 		}
+		occurrences[entry.first->second].count++;
 	}
 	return occurrences;
-}
-
-static bool HasDuckLakeSourceForModel(const CreateMVPlanFacts &facts, const unordered_set<string> &table_names,
-                                      bool target_is_ducklake) {
-	if (!facts.ducklake_table_info.empty()) {
-		return true;
-	}
-	if (!target_is_ducklake) {
-		return false;
-	}
-	for (auto &table_name : table_names) {
-		if (StringUtil::StartsWith(table_name, openivm::DATA_TABLE_PREFIX)) {
-			return true;
-		}
-	}
-	return false;
 }
 
 static string UniqueInternalColumnName(const vector<string> &existing_cols, const string &base_name) {
@@ -857,14 +821,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		table_names.insert(entry.second.table_name);
 	}
 	if (remote_metadata && !table_names.empty()) {
-		vector<string> candidates;
-		for (auto &table : table_names) {
-			candidates.push_back(Value(PublishedSourceViewName(table)).ToSQLString());
-		}
+		auto candidates = StringUtil::Join(
+		    table_names, ", ", [](const string &table) { return Value(PublishedSourceViewName(table)).ToSQLString(); });
 		Connection dependency_con(*context.db);
 		auto parents = SqlUtils::QueryOrThrow(dependency_con,
 		                                      "SELECT view_name FROM " + metadata_location.Table(openivm::VIEWS_TABLE) +
-		                                          " WHERE view_name IN (" + StringUtil::Join(candidates, ", ") + ")",
+		                                          " WHERE view_name IN (" + candidates + ")",
 		                                      "Cannot resolve CREATE lifecycle dependencies: %s");
 		vector<string> parent_keys;
 		for (idx_t row = 0; row < parents->RowCount(); row++) {
@@ -932,7 +894,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	model_input.has_computed_minmax_aggregate_projection = has_computed_minmax_aggregate_projection;
 	model_input.has_computed_sum_aggregate_projection = has_computed_sum_aggregate_projection;
 	model_input.has_top_level_redundant_distinct = facts.has_top_level_redundant_distinct;
-	model_input.has_ducklake_source = HasDuckLakeSourceForModel(facts, table_names, target_is_ducklake);
+	model_input.has_ducklake_source =
+	    !facts.ducklake_table_info.empty() ||
+	    (target_is_ducklake && std::any_of(table_names.begin(), table_names.end(), [](const string &name) {
+		     return StringUtil::StartsWith(name, openivm::DATA_TABLE_PREFIX);
+	     }));
 	model_input.spark_expression_markers = facts.analysis.found_union_distinct && spark_expression_markers;
 	const bool distinct_at_top = IsDistinctAtTop(facts, output_names) && !facts.has_top_level_redundant_distinct;
 
@@ -1012,11 +978,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			                 : "";
 		    });
 		if (!view.aliases.empty()) {
-			vector<string> aliases;
-			for (auto &alias : view.aliases) {
-				aliases.push_back(SqlUtils::QuoteIdentifier(alias.GetIdentifierName()));
-			}
-			sql = "SELECT * FROM (" + sql + ") AS openivm_view(" + StringUtil::Join(aliases, ", ") + ")";
+			sql = "SELECT * FROM (" + sql + ") AS openivm_view(" +
+			      SqlUtils::JoinQuotedColumns(IdentifiersToStrings(view.aliases)) + ")";
 		}
 		return sql;
 	};
@@ -1354,7 +1317,14 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// CompileJoinDelta flattens DuckLake inputs through projection and filter wrappers for SIMPLE_PROJECTION.
 		const bool flatten_ducklake = refresh_type == RefreshType::SIMPLE_PROJECTION &&
 		                              SqlUtils::GetBoolSetting(context, "openivm_ducklake_nterm", true);
-		auto join_inputs = MaxJoinTreeLeaves(*facts.root, flatten_ducklake);
+		idx_t join_inputs = 0;
+		for (auto *op : facts.plan_nodes_post_order) {
+			if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+			    op->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+			    op->type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
+				join_inputs = MaxValue(join_inputs, CountJoinDeltaInputs(*op, flatten_ducklake));
+			}
+		}
 		if (join_inputs > openivm::MAX_JOIN_TABLES) { // mull-ignore: cxx_gt_to_ge
 			throw NotImplementedException("Cannot create materialized view '%s': it joins %llu tables, and incremental "
 			                              "maintenance supports at most %llu tables per join",
@@ -1398,7 +1368,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		    facts.source_occurrences.size() == 1 && time_travel_pins.Empty() && top_k_suffix.empty() &&
 		    output_names.size() == visible_output_count && metadata.GetViewQuery(view_name) == original_view_query &&
 		    std::all_of(facts.plan_nodes_post_order.begin(), facts.plan_nodes_post_order.end(), [](const auto &node) {
-			    auto type = node.plan_node->type;
+			    auto type = node->type;
 			    return type == LogicalOperatorType::LOGICAL_CREATE_TABLE ||
 			           type == LogicalOperatorType::LOGICAL_PROJECTION || type == LogicalOperatorType::LOGICAL_FILTER ||
 			           type == LogicalOperatorType::LOGICAL_GET;
@@ -1469,10 +1439,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	auto window_order_columns = std::move(view_model.window_order_columns);
 	bool has_minmax_metadata = view_model.has_minmax_metadata;
 	auto group_recompute_affected_mode = view_model.group_recompute_affected_mode;
-	auto group_recompute_source_occurrences = BuildGroupRecomputeSourceOccurrences(facts);
-	for (auto &source : group_recompute_source_occurrences) {
-		source.source_key = view_model.group_recompute_source_key;
-	}
+	auto group_recompute_source_occurrences =
+	    BuildGroupRecomputeSourceOccurrences(facts, view_model.group_recompute_source_key);
 	string full_outer_join_cols = std::move(view_model.full_outer_join_cols);
 
 	const bool ducklake_original_window = target_is_ducklake && ducklake_window_partition;
@@ -1771,23 +1739,17 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 	string window_order_cols_val = ViewListSqlLiteralOrNull(window_order_columns, true);
 	string agg_types_val = ViewListSqlLiteralOrNull(aggregate_types);
-	string having_val = (having_predicate.empty() || stored_query_retains_having)
-	                        ? "null"
-	                        : "'" + SqlUtils::EscapeSingleQuotes(having_predicate) + "'";
-	string group_recompute_mode_val = "'" + string(GroupRecomputeAffectedModeName(group_recompute_affected_mode)) + "'";
-	string group_recompute_source_occurrences_json =
-	    RefreshMetadata::GroupRecomputeSourceOccurrencesToJson(group_recompute_source_occurrences);
-	string group_recompute_source_occurrences_val =
+	auto optional_text = [](const string &value) {
+		return value.empty() ? string("null") : Value(value).ToSQLString();
+	};
+	auto having_val = stored_query_retains_having ? "null" : optional_text(having_predicate);
+	auto group_recompute_mode_val = Value(GroupRecomputeAffectedModeName(group_recompute_affected_mode)).ToSQLString();
+	auto group_recompute_source_occurrences_val =
 	    group_recompute_source_occurrences.empty()
 	        ? "null"
-	        : "'" + SqlUtils::EscapeSingleQuotes(group_recompute_source_occurrences_json) + "'";
-
-	string full_outer_join_cols_val = "null";
-	if (analysis.found_full_outer) {
-		if (!full_outer_join_cols.empty()) {
-			full_outer_join_cols_val = "'" + SqlUtils::EscapeSingleQuotes(full_outer_join_cols) + "'";
-		}
-	}
+	        : Value(RefreshMetadata::GroupRecomputeSourceOccurrencesToJson(group_recompute_source_occurrences))
+	              .ToSQLString();
+	auto full_outer_join_cols_val = analysis.found_full_outer ? optional_text(full_outer_join_cols) : "null";
 
 	if (refresh_type == RefreshType::FULL_REFRESH) {
 		D_ASSERT(!view_model.full_refresh_reason.empty());
@@ -1837,8 +1799,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    ", false, " + group_cols_val + ", " + window_order_cols_val + ", " + agg_types_val + ", " + having_val + ", " +
 	    group_recompute_mode_val + ", " + group_recompute_source_occurrences_val + ", " +
 	    (analysis.found_full_outer ? "true" : "false") + ", " + full_outer_join_cols_val + ", " +
-	    (internal_schema.empty() ? string("null") : Value(internal_schema).ToSQLString()) + ", " +
-	    Value(creation_collation).ToSQLString() + ", " +
+	    optional_text(internal_schema) + ", " + Value(creation_collation).ToSQLString() + ", " +
 	    (refresh_type == RefreshType::FULL_REFRESH && view_query != original_view_query
 	         ? Value(original_view_query).ToSQLString()
 	         : "null") +
@@ -1928,9 +1889,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		const auto &meta = view_model.count_distinct_aux;
 		emit_aux("create_mv_count_distinct_aux", meta.aux_table, "count_distinct_aux_meta_json",
 		         RefreshMetadata::ToJson(meta), [&](const string &aux_target) {
-			         return BuildCountDistinctAuxStateCreateSQL(
-			             aux_target, qualify_source(meta.source), meta.group_cols, meta.group_source_exprs,
-			             meta.distinct_col, meta.distinct_expr, meta.filter, replace_aux);
+			         return BuildCountDistinctAuxStateCreateSQL(aux_target, meta, qualify_source(meta.source),
+			                                                    replace_aux);
 		         });
 	}
 	if (view_model.HasFilteredGroupCountAux()) {
@@ -1938,30 +1898,25 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		const auto &meta = req.meta;
 		emit_aux("create_mv_filtered_group_count_aux", meta.aux_table, "aggregate_decomposition_json",
 		         RefreshMetadata::ToJson(meta), [&](const string &aux_target) {
-			         return BuildFilteredGroupCountAuxStateCreateSQL(
-			             aux_target, qualify_source(req.create_source), meta.group_col, meta.sum_col,
-			             meta.source_group_expr, meta.source_sum_expr, meta.filter, replace_aux);
+			         return BuildFilteredGroupCountAuxStateCreateSQL(aux_target, meta,
+			                                                         qualify_source(req.create_source), replace_aux);
 		         });
 	}
 	if (view_model.HasSemiAntiAux()) {
 		const auto &meta = view_model.semi_anti_aux;
+		auto left_source = SemiAntiInputRelation(meta.left_table, meta.derived_left, qualify_source);
+		auto right_source = SemiAntiInputRelation(meta.right_table, meta.derived_right, qualify_source);
 		emit_aux("create_mv_semi_anti_aux", meta.aux_table, "semi_anti_aux_meta_json", RefreshMetadata::ToJson(meta),
 		         [&](const string &aux_target) {
-			         auto left_source = SemiAntiInputRelation(meta.left_table, meta.derived_left, qualify_source);
 			         auto identity = BindRefreshRowIdentity(context, SqlDialect::DUCKDB, left_source, meta.left_alias,
 			                                                meta.left_cols, meta.left_exprs);
-			         return BuildSemiAntiAuxStateCreateSQL(
-			             aux_target, left_source, meta.left_alias,
-			             SemiAntiInputRelation(meta.right_table, meta.derived_right, qualify_source), meta.right_alias,
-			             meta.predicate, meta.post_filter, meta.right_filter, meta.left_cols, meta.left_exprs,
-			             replace_aux, meta.null_aware, meta.null_aware_right_expr, identity);
+			         return BuildSemiAntiAuxStateCreateSQL(aux_target, meta, left_source, right_source, replace_aux,
+			                                               identity);
 		         });
 		auto stats = RefreshMetadata::SemiAntiRightStatsTable(meta);
 		if (!stats.empty()) {
-			auto right_source = SemiAntiInputRelation(meta.right_table, meta.derived_right, qualify_source);
-			emit_initial_ctas(BuildSemiAntiRightStatsCreateSQL(get_aux_state_target(stats), right_source,
-			                                                   meta.right_alias, meta.right_filter,
-			                                                   meta.null_aware_right_expr, replace_aux));
+			emit_initial_ctas(
+			    BuildSemiAntiRightStatsCreateSQL(get_aux_state_target(stats), meta, right_source, replace_aux));
 			add_cleanup("DROP TABLE IF EXISTS " + internal_catalog_prefix + SqlUtils::QuoteIdentifier(stats));
 		}
 	}
@@ -2068,11 +2023,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		string delta_table_name_val = "null";
 		auto placement = source_delta_placements.find(source_entry.first);
 		if (placement != source_delta_placements.end()) {
-			delta_table_name_val = "'" + SqlUtils::EscapeSingleQuotes(placement->second.table_name) + "'";
-		}
-		if (placement != source_delta_placements.end() &&
-		    !StringUtil::CIEquals(placement->second.schema_name, source.schema_name)) {
-			delta_schema_val = "'" + SqlUtils::EscapeSingleQuotes(placement->second.schema_name) + "'";
+			delta_table_name_val = Value(placement->second.table_name).ToSQLString();
+			if (!StringUtil::CIEquals(placement->second.schema_name, source.schema_name)) {
+				delta_schema_val = Value(placement->second.schema_name).ToSQLString();
+			}
 		}
 
 		auto it = dl_table_info.find(source_entry.first);
@@ -2178,10 +2132,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 	if (view_model.HasSemiAntiAux()) {
 		const auto &meta = view_model.semi_anti_aux;
-		string aux_target = get_aux_state_target(meta.aux_table);
-		emit_initial_ctas(BuildSemiAntiInitialDataSQL(initial_load_target, aux_target, meta.join_type, meta.left_cols,
-		                                              meta.output_cols, meta.null_aware, meta.null_aware_left_col,
-		                                              meta.distinct_output));
+		emit_initial_ctas("create table " + initial_load_target + " as " +
+		                  BuildSemiAntiDataRowsSQL(get_aux_state_target(meta.aux_table), meta));
 	} else {
 		auto initial_query = time_travel_pins.StripFrom(context, view_query);
 		if (view_model.HasDistinctAux() &&

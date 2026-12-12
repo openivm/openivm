@@ -46,26 +46,17 @@ static bool NamesMatch(const string &left, const string &right) {
 	return true;
 }
 
-struct DependentView {
-	string name;
-	string catalog_name;
-	string schema_name;
-};
-
-static vector<DependentView> GetDependentViews(Connection &con, const string &delta_name, const string &source_catalog,
-                                               const string &source_schema) {
-	vector<DependentView> views;
+static vector<string> GetDependentViews(Connection &con, const string &delta_name, const string &source_catalog,
+                                        const string &source_schema) {
+	vector<string> views;
 	auto result =
 	    con.Query("SELECT DISTINCT view_name FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
 	              RefreshMetadata::SourcePredicate(delta_name, source_catalog, source_schema) + " ORDER BY 1");
 	if (result->HasError()) {
 		return views;
 	}
-	RefreshMetadata metadata(con);
-	for (idx_t i = 0; i < result->RowCount(); i++) {
-		auto name = result->Collection().GetValue(0, i).ToString();
-		auto location = metadata.GetStoredViewLocation(name);
-		views.push_back({std::move(name), std::move(location.catalog_name), std::move(location.schema_name)});
+	for (auto &row : result->Collection().GetRows()) {
+		views.push_back(row.GetValue(0).ToString());
 	}
 	return views;
 }
@@ -102,35 +93,11 @@ static void AddLocalTableAliases(TableRef &ref, const string &table_name, unorde
 	}
 	auto &base = ref.Cast<BaseTableRef>();
 	AddAlias(all_aliases, base.Table().GetIdentifierName());
-	auto source_name = SqlUtils::QuoteIdentifier(base.Table().GetIdentifierName());
-	if (!base.GetQualifiedName().Schema().GetIdentifierName().empty()) {
-		source_name =
-		    SqlUtils::QuoteIdentifier(base.GetQualifiedName().Schema().GetIdentifierName()) + "." + source_name;
-	}
-	if (!base.GetQualifiedName().Catalog().GetIdentifierName().empty()) {
-		source_name =
-		    SqlUtils::QuoteIdentifier(base.GetQualifiedName().Catalog().GetIdentifierName()) + "." + source_name;
-	}
-	if (!NamesMatch(source_name, table_name)) {
+	if (!NamesMatch(base.GetQualifiedName().ToString(), table_name)) {
 		return;
 	}
 	AddAlias(target_aliases, base.Table().GetIdentifierName());
 	AddAlias(target_aliases, ref.alias.GetIdentifierName());
-}
-
-static unordered_set<string> ApplyLocalAliases(const unordered_set<string> &inherited_target_aliases,
-                                               const unordered_set<string> &local_aliases,
-                                               const unordered_set<string> &local_target_aliases) {
-	auto visible = inherited_target_aliases;
-	for (auto &alias : local_aliases) {
-		if (!local_target_aliases.count(alias)) {
-			visible.erase(alias);
-		}
-	}
-	for (auto &alias : local_target_aliases) {
-		visible.insert(alias);
-	}
-	return visible;
 }
 
 static bool ColumnRefTargetsTable(const ColumnRefExpression &ref, const unordered_set<string> &aliases,
@@ -151,156 +118,102 @@ struct ColumnRename {
 	const string &table_name;
 	const string &old_name;
 	const string &new_name;
+
+	bool Matches(const string &source) const {
+		return !source.empty() && NamesMatch(source, table_name);
+	}
+
+	bool RenameFields(const string &source, std::initializer_list<string *> fields) const {
+		if (!Matches(source)) {
+			return false;
+		}
+		bool changed = false;
+		for (auto field : fields) {
+			if (StringUtil::CIEquals(*field, old_name)) {
+				*field = new_name;
+				changed = true;
+			}
+		}
+		return changed;
+	}
+
+	bool RewriteExpressions(const string &qualifier, std::initializer_list<string *> expressions,
+	                        vector<string> *additional = nullptr) const {
+		unordered_set<string> qualifiers;
+		AddAlias(qualifiers, qualifier);
+		bool changed = false;
+		for (auto expr : expressions) {
+			changed |= SqlUtils::RewriteColumnReferences(*expr, old_name, new_name, qualifiers, true);
+		}
+		if (additional) {
+			for (auto &expr : *additional) {
+				changed |= SqlUtils::RewriteColumnReferences(expr, old_name, new_name, qualifiers, true);
+			}
+		}
+		return changed;
+	}
 };
 
-static bool RewriteQueryNodeScoped(QueryNode &node, const ColumnRename &rename,
-                                   const unordered_set<string> &inherited_target_aliases);
-
-static bool RewriteExpressionScoped(unique_ptr<ParsedExpression> &expr, const ColumnRename &rename,
-                                    const unordered_set<string> &target_aliases, bool allow_unqualified) {
-	if (!expr) {
-		return false;
-	}
+static bool RewriteQueryNodeScoped(QueryNode &node, const ColumnRename &rename, unordered_set<string> targets) {
 	bool changed = false;
-	ParsedExpressionIterator::VisitExpressionMutable<SubqueryExpression>(*expr, [&](SubqueryExpression &subquery) {
-		if (subquery.Subquery() && subquery.Subquery()->node) {
-			changed |= RewriteQueryNodeScoped(*subquery.Subquery()->node, rename, target_aliases);
-		}
-	});
-	ParsedExpressionIterator::VisitExpressionMutable<ColumnRefExpression>(*expr, [&](ColumnRefExpression &ref) {
-		if (!ref.ColumnNames().empty() &&
-		    StringUtil::CIEquals(ref.ColumnNames().back().GetIdentifierName(), rename.old_name) &&
-		    ColumnRefTargetsTable(ref, target_aliases, allow_unqualified)) {
-			ref.ColumnNamesMutable().back() = Identifier(rename.new_name);
-			changed = true;
-		}
-	});
-	return changed;
-}
-
-static bool RewriteTableRefScoped(TableRef &ref, const ColumnRename &rename,
-                                  const unordered_set<string> &target_aliases, bool allow_unqualified) {
-	bool changed = false;
-	auto rewrite_expression = [&](unique_ptr<ParsedExpression> &expr) {
-		changed |= RewriteExpressionScoped(expr, rename, target_aliases, allow_unqualified);
+	auto visit_query = [&](QueryNode &child) {
+		changed |= RewriteQueryNodeScoped(child, rename, targets);
 	};
-	switch (ref.type) {
-	case TableReferenceType::EXPRESSION_LIST: {
-		auto &el_ref = ref.Cast<ExpressionListRef>();
-		for (auto &row : el_ref.values) {
-			for (auto &expr : row) {
-				rewrite_expression(expr);
-			}
-		}
-		break;
-	}
-	case TableReferenceType::JOIN: {
-		auto &join = ref.Cast<JoinRef>();
-		changed |= RewriteTableRefScoped(*join.left, rename, target_aliases, allow_unqualified);
-		changed |= RewriteTableRefScoped(*join.right, rename, target_aliases, allow_unqualified);
-		rewrite_expression(join.condition);
-		break;
-	}
-	case TableReferenceType::PIVOT: {
-		auto &pivot = ref.Cast<PivotRef>();
-		changed |= RewriteTableRefScoped(*pivot.source, rename, target_aliases, allow_unqualified);
-		for (auto &aggr : pivot.aggregates) {
-			rewrite_expression(aggr);
-		}
-		for (auto &pivot_col : pivot.pivots) {
-			for (auto &expr : pivot_col.pivot_expressions) {
-				rewrite_expression(expr);
-			}
-			for (auto &entry : pivot_col.entries) {
-				rewrite_expression(entry.expr);
-			}
-		}
-		break;
-	}
-	case TableReferenceType::SUBQUERY: {
-		auto &subquery = ref.Cast<SubqueryRef>();
-		if (subquery.subquery && subquery.subquery->node) {
-			changed |= RewriteQueryNodeScoped(*subquery.subquery->node, rename, target_aliases);
-		}
-		break;
-	}
-	case TableReferenceType::TABLE_FUNCTION: {
-		auto &tf_ref = ref.Cast<TableFunctionRef>();
-		rewrite_expression(tf_ref.function);
-		if (tf_ref.subquery && tf_ref.subquery->node) {
-			changed |= RewriteQueryNodeScoped(*tf_ref.subquery->node, rename, target_aliases);
-		}
-		break;
-	}
-	case TableReferenceType::SHOW_REF: {
-		auto &show = ref.Cast<ShowRef>();
-		if (show.query) {
-			changed |= RewriteQueryNodeScoped(*show.query, rename, target_aliases);
-		}
-		break;
-	}
-	case TableReferenceType::BASE_TABLE:
-	case TableReferenceType::EMPTY_FROM:
-	case TableReferenceType::COLUMN_DATA:
-	case TableReferenceType::DELIM_GET:
-	case TableReferenceType::CTE:
-	case TableReferenceType::BOUND_TABLE_REF:
-		break;
-	case TableReferenceType::INVALID:
-		throw InternalException("Invalid table reference while rewriting materialized view schema metadata");
-	}
-	return changed;
-}
-
-static bool RewriteQueryModifiersScoped(QueryNode &node, const ColumnRename &rename,
-                                        const unordered_set<string> &target_aliases, bool allow_unqualified) {
-	bool changed = false;
-	ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, [&](unique_ptr<ParsedExpression> &expr) {
-		changed |= RewriteExpressionScoped(expr, rename, target_aliases, allow_unqualified);
-	});
-	return changed;
-}
-
-static bool RewriteQueryNodeScoped(QueryNode &node, const ColumnRename &rename,
-                                   const unordered_set<string> &inherited_target_aliases) {
-	bool changed = false;
 	for (auto &kv : node.cte_map.map) {
-		changed |= RewriteQueryNodeScoped(*kv.second->query_node, rename, inherited_target_aliases);
+		visit_query(*kv.second->query_node);
 	}
-	switch (node.type) {
-	case QueryNodeType::SELECT_NODE: {
-		auto &select = node.Cast<SelectNode>();
-		unordered_set<string> local_aliases;
-		unordered_set<string> local_target_aliases;
-		AddLocalTableAliases(*select.from_table, rename.table_name, local_aliases, local_target_aliases);
-		auto target_aliases = ApplyLocalAliases(inherited_target_aliases, local_aliases, local_target_aliases);
-		bool allow_unqualified = !local_target_aliases.empty();
-		auto rewrite_expression = [&](unique_ptr<ParsedExpression> &expr) {
-			changed |= RewriteExpressionScoped(expr, rename, target_aliases, allow_unqualified);
-		};
-		for (auto &expr : select.select_list) {
-			rewrite_expression(expr);
+
+	// Local aliases shadow inherited names. Only a local target permits unqualified references.
+	unordered_set<string> local_targets;
+	if (node.type == QueryNodeType::SELECT_NODE) {
+		unordered_set<string> local;
+		AddLocalTableAliases(*node.Cast<SelectNode>().from_table, rename.table_name, local, local_targets);
+		for (auto &alias : local) {
+			targets.erase(alias);
 		}
-		for (auto &expr : select.groups.group_expressions) {
-			rewrite_expression(expr);
+		targets.insert(local_targets.begin(), local_targets.end());
+	} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			visit_query(*child);
 		}
-		rewrite_expression(select.where_clause);
-		rewrite_expression(select.having);
-		rewrite_expression(select.qualify);
-		changed |= RewriteTableRefScoped(*select.from_table, rename, target_aliases, allow_unqualified);
-		changed |= RewriteQueryModifiersScoped(node, rename, target_aliases, allow_unqualified);
-		break;
-	}
-	case QueryNodeType::SET_OPERATION_NODE: {
-		auto &setop = node.Cast<SetOperationNode>();
-		for (auto &child : setop.children) {
-			changed |= RewriteQueryNodeScoped(*child, rename, inherited_target_aliases);
-		}
-		changed |= RewriteQueryModifiersScoped(node, rename, inherited_target_aliases, false);
-		break;
-	}
-	default:
+	} else {
 		throw NotImplementedException("Query node type not implemented for schema metadata rewrite");
+	}
+
+	auto rewrite = [&](ParsedExpression &expr) {
+		SqlUtils::VisitSubqueries(expr, visit_query);
+		ParsedExpressionIterator::VisitExpressionMutable<ColumnRefExpression>(expr, [&](ColumnRefExpression &ref) {
+			if (!ref.ColumnNames().empty() &&
+			    StringUtil::CIEquals(ref.ColumnNames().back().GetIdentifierName(), rename.old_name) &&
+			    ColumnRefTargetsTable(ref, targets, !local_targets.empty())) {
+				ref.ColumnNamesMutable().back() = Identifier(rename.new_name);
+				changed = true;
+			}
+		});
+	};
+	SqlUtils::ForEachNodeExpression(node, rewrite);
+	if (node.type == QueryNodeType::SELECT_NODE) {
+		auto visit_table = [&](unique_ptr<TableRef> &ref) {
+			if (ref->type == TableReferenceType::PIVOT) {
+				for (auto &column : ref->Cast<PivotRef>().pivots) {
+					for (auto &expr : column.pivot_expressions) {
+						if (expr) {
+							rewrite(*expr);
+						}
+					}
+					for (auto &entry : column.entries) {
+						if (entry.expr) {
+							rewrite(*entry.expr);
+						}
+					}
+				}
+			} else if (ref->type == TableReferenceType::SHOW_REF && ref->Cast<ShowRef>().query) {
+				visit_query(*ref->Cast<ShowRef>().query);
+			} else if (ref->type == TableReferenceType::INVALID) {
+				throw InternalException("Invalid table reference while rewriting materialized view schema metadata");
+			}
+		};
+		SqlUtils::VisitFrom(node.Cast<SelectNode>().from_table, visit_table, rewrite, visit_query);
 	}
 	return changed;
 }
@@ -319,8 +232,7 @@ static void PreserveTopLevelOutputAliases(SelectStatement &stmt, const vector<st
 }
 
 static bool RewriteStoredViewQuery(ClientContext &context, Connection &con, RefreshMetadata &metadata,
-                                   const string &view_name, const string &table_name, const string &old_name,
-                                   const string &new_name, bool persist) {
+                                   const string &view_name, const ColumnRename &rename, bool persist) {
 	auto rewrite = [&](const string &column, const string &sql) {
 		if (sql.empty()) {
 			return false;
@@ -332,8 +244,7 @@ static bool RewriteStoredViewQuery(ClientContext &context, Connection &con, Refr
 			                       "' after column rename: stored query is not a SELECT");
 		}
 		auto &stmt = parser.statements[0]->Cast<SelectStatement>();
-		bool changed =
-		    RewriteQueryNodeScoped(*stmt.node, ColumnRename {table_name, old_name, new_name}, unordered_set<string>());
+		bool changed = RewriteQueryNodeScoped(*stmt.node, rename, {});
 		if (!changed) {
 			return false;
 		}
@@ -362,161 +273,104 @@ static bool RewriteStoredViewQuery(ClientContext &context, Connection &con, Refr
 	return rewrite("group_recompute_affected_query", metadata.GetGroupRecomputeAffectedQuery(view_name)) || changed;
 }
 
-static bool AuxSourceMatches(const string &source, const string &table_name) {
-	return !source.empty() && NamesMatch(source, table_name);
-}
-
-static unordered_set<string> SingleQualifier(const string &qualifier) {
-	unordered_set<string> qualifiers;
-	AddAlias(qualifiers, qualifier);
-	return qualifiers;
-}
-
-static bool RewriteDistinctAuxMetaFields(RefreshMetadata::DistinctAuxMeta &meta, const string &table_name,
-                                         const string &old_name, const string &new_name) {
-	if (!AuxSourceMatches(meta.source, table_name)) {
-		return false;
-	}
-	bool changed = false;
-	if (meta.source_exprs.size() != meta.cols.size()) {
-		meta.source_exprs = meta.cols;
-	}
-	auto qualifiers = SingleQualifier(meta.source);
-	for (auto &expr : meta.source_exprs) {
-		changed |= SqlUtils::RewriteColumnReferences(expr, old_name, new_name, qualifiers, true);
-	}
-	changed |= SqlUtils::RewriteColumnReferences(meta.filter, old_name, new_name, qualifiers, true);
-	return changed;
-}
-
-static bool RewriteFilteredGroupCountMetaFields(RefreshMetadata::FilteredGroupCountAuxMeta &meta,
-                                                const string &table_name, const string &old_name,
-                                                const string &new_name) {
-	if (!AuxSourceMatches(meta.source, table_name)) {
-		return false;
-	}
-	bool changed = false;
-	if (meta.source_group_expr.empty()) {
-		meta.source_group_expr = meta.group_col;
-	}
-	if (meta.source_sum_expr.empty()) {
-		meta.source_sum_expr = meta.sum_col;
-	}
-	auto qualifiers = SingleQualifier(meta.source);
-	changed |= SqlUtils::RewriteColumnReferences(meta.source_group_expr, old_name, new_name, qualifiers, true);
-	changed |= SqlUtils::RewriteColumnReferences(meta.source_sum_expr, old_name, new_name, qualifiers, true);
-	changed |= SqlUtils::RewriteColumnReferences(meta.filter, old_name, new_name, qualifiers, true);
-	return changed;
-}
-
-static bool RewriteSemiAntiAuxMetaFields(RefreshMetadata::SemiAntiAuxMeta &meta, const string &table_name,
-                                         const string &old_name, const string &new_name,
-                                         bool include_stable_left_predicate) {
-	bool changed = false;
-	if (AuxSourceMatches(meta.left_table, table_name)) {
-		auto qualifiers = SingleQualifier(meta.left_alias.empty() ? meta.left_table : meta.left_alias);
-		for (auto &expr : meta.left_exprs) {
-			changed |= SqlUtils::RewriteColumnReferences(expr, old_name, new_name, qualifiers, true);
-		}
-		changed |= SqlUtils::RewriteColumnReferences(meta.post_filter, old_name, new_name, qualifiers, true);
-		// The left side of predicate is evaluated against stable aux-state columns;
-		// left_exprs above maps renamed source columns back to those stable names.
-		if (include_stable_left_predicate) {
-			changed |= SqlUtils::RewriteColumnReferences(meta.predicate, old_name, new_name, qualifiers, true);
-		}
-	}
-	if (AuxSourceMatches(meta.right_table, table_name)) {
-		auto qualifiers = SingleQualifier(meta.right_alias.empty() ? meta.right_table : meta.right_alias);
-		changed |= SqlUtils::RewriteColumnReferences(meta.predicate, old_name, new_name, qualifiers, true);
-		changed |= SqlUtils::RewriteColumnReferences(meta.right_filter, old_name, new_name, qualifiers, true);
-		changed |= SqlUtils::RewriteColumnReferences(meta.null_aware_right_expr, old_name, new_name, qualifiers, true);
-	}
-	return changed;
-}
-
-// Rename a source column inside each aux-state metadata entry that reads table_name.
-static void RewriteAuxMetas(Connection &con, RefreshMetadata &metadata, const string &view_name,
-                            const string &table_name, const string &old_name, const string &new_name) {
+// A dependency probe uses the same source matching and expression walk as a rename,
+// but stops at the first match without writing to the catalog.
+static bool VisitAuxMetadata(RefreshMetadata &metadata, const string &view, const ColumnRename &rename,
+                             optional_ptr<Connection> writer = nullptr) {
+	bool updated = false;
 	RefreshMetadata::DistinctAuxMeta distinct;
-	if (metadata.GetDistinctAuxMeta(view_name, distinct) &&
-	    RewriteDistinctAuxMetaFields(distinct, table_name, old_name, new_name)) {
-		UpdateViewMetadataValue(con, view_name, "distinct_aux_meta_json",
-		                        RefreshMetadata::DistinctAuxMetaToJson(distinct));
+	if (metadata.GetDistinctAuxMeta(view, distinct) && rename.Matches(distinct.source)) {
+		if (distinct.source_exprs.size() != distinct.cols.size()) {
+			distinct.source_exprs = distinct.cols;
+		}
+		if (rename.RewriteExpressions(distinct.source, {&distinct.filter}, &distinct.source_exprs)) {
+			if (!writer) {
+				return true;
+			}
+			updated = true;
+			UpdateViewMetadataValue(*writer, view, "distinct_aux_meta_json",
+			                        RefreshMetadata::DistinctAuxMetaToJson(distinct));
+		}
 	}
 	RefreshMetadata::FilteredGroupCountAuxMeta filtered;
-	if (metadata.GetFilteredGroupCountAuxMeta(view_name, filtered) &&
-	    RewriteFilteredGroupCountMetaFields(filtered, table_name, old_name, new_name)) {
-		UpdateViewMetadataValue(con, view_name, "aggregate_decomposition_json", RefreshMetadata::ToJson(filtered));
-	}
-	RefreshMetadata::SemiAntiAuxMeta semi_anti;
-	if (metadata.GetSemiAntiAuxMeta(view_name, semi_anti) &&
-	    RewriteSemiAntiAuxMetaFields(semi_anti, table_name, old_name, new_name,
-	                                 /*include_stable_left_predicate=*/false)) {
-		UpdateViewMetadataValue(con, view_name, "semi_anti_aux_meta_json", RefreshMetadata::ToJson(semi_anti));
-	}
-}
-
-// Renames `field` when it names old_name; returns whether it did.
-static bool RenameIfMatches(string &field, const string &old_name, const string &new_name) {
-	if (!StringUtil::CIEquals(field, old_name)) {
-		return false;
-	}
-	field = new_name;
-	return true;
-}
-
-static bool RewriteWindowLineageFields(vector<RefreshMetadata::WindowPartitionLineageOp> &ops, const string &table_name,
-                                       const string &old_name, const string &new_name) {
-	bool changed = false;
-	for (auto &op : ops) {
-		if (AuxSourceMatches(op.source, table_name)) {
-			changed |= RenameIfMatches(op.source_col, old_name, new_name);
-			changed |= RenameIfMatches(op.order_col, old_name, new_name);
+	if (metadata.GetFilteredGroupCountAuxMeta(view, filtered) && rename.Matches(filtered.source)) {
+		if (!writer && (StringUtil::CIEquals(filtered.group_col, rename.old_name) ||
+		                StringUtil::CIEquals(filtered.sum_col, rename.old_name))) {
+			return true;
 		}
-		if (op.kind == WindowLineageKind::LOOKUP && AuxSourceMatches(op.lookup, table_name)) {
-			changed |= RenameIfMatches(op.lookup_col, old_name, new_name);
-			changed |= RenameIfMatches(op.lookup_out, old_name, new_name);
+		if (filtered.source_group_expr.empty()) {
+			filtered.source_group_expr = filtered.group_col;
+		}
+		if (filtered.source_sum_expr.empty()) {
+			filtered.source_sum_expr = filtered.sum_col;
+		}
+		if (rename.RewriteExpressions(filtered.source,
+		                              {&filtered.source_group_expr, &filtered.source_sum_expr, &filtered.filter})) {
+			if (!writer) {
+				return true;
+			}
+			updated = true;
+			UpdateViewMetadataValue(*writer, view, "aggregate_decomposition_json", RefreshMetadata::ToJson(filtered));
 		}
 	}
-	return changed;
-}
-
-static bool RewriteProjectionLineageFields(RefreshMetadata::ProjectionKeyLineage &lineage, const string &table_name,
-                                           const string &old_name, const string &new_name) {
-	bool changed =
-	    AuxSourceMatches(lineage.key_source, table_name) && RenameIfMatches(lineage.key_col, old_name, new_name);
-	for (auto &arm : lineage.arms) {
-		if (AuxSourceMatches(arm.source, table_name)) {
-			changed |= RenameIfMatches(arm.source_col, old_name, new_name);
-		}
-		for (auto &step : arm.steps) {
-			if (AuxSourceMatches(step.table, table_name)) {
-				changed |= RenameIfMatches(step.lookup_col, old_name, new_name);
-				changed |= RenameIfMatches(step.lookup_out, old_name, new_name);
+	RefreshMetadata::SemiAntiAuxMeta semi;
+	if (metadata.GetSemiAntiAuxMeta(view, semi)) {
+		bool changed = false;
+		if (rename.Matches(semi.left_table)) {
+			const auto &left = semi.left_alias.empty() ? semi.left_table : semi.left_alias;
+			changed = rename.RewriteExpressions(left, {&semi.post_filter}, &semi.left_exprs);
+			// The predicate reads stable left-side state names. Only check them during a dependency probe.
+			if (!writer && rename.RewriteExpressions(left, {&semi.predicate})) {
+				return true;
 			}
 		}
+		if (rename.Matches(semi.right_table)) {
+			changed |= rename.RewriteExpressions(semi.right_alias.empty() ? semi.right_table : semi.right_alias,
+			                                     {&semi.predicate, &semi.right_filter, &semi.null_aware_right_expr});
+		}
+		if (changed) {
+			if (!writer) {
+				return true;
+			}
+			updated = true;
+			UpdateViewMetadataValue(*writer, view, "semi_anti_aux_meta_json", RefreshMetadata::ToJson(semi));
+		}
 	}
-	return changed;
-}
 
-static bool RewriteLineageMeta(Connection &con, RefreshMetadata &metadata, const string &view_name,
-                               const string &table_name, const string &old_name, const string &new_name) {
 	vector<string> entries;
 	bool changed = false;
-	RefreshMetadata::WindowPartitionLineage window_lineage;
-	if (metadata.GetWindowPartitionLineage(view_name, window_lineage)) {
-		changed |= RewriteWindowLineageFields(window_lineage.ops, table_name, old_name, new_name);
-		entries.push_back(RefreshMetadata::WindowPartitionLineageToJson(window_lineage));
+	RefreshMetadata::WindowPartitionLineage window;
+	if (metadata.GetWindowPartitionLineage(view, window)) {
+		for (auto &op : window.ops) {
+			changed |= rename.RenameFields(op.source, {&op.source_col, &op.order_col});
+			if (op.kind == WindowLineageKind::LOOKUP) {
+				changed |= rename.RenameFields(op.lookup, {&op.lookup_col, &op.lookup_out});
+			}
+		}
+		if (!writer && changed) {
+			return true;
+		}
+		if (writer) {
+			entries.push_back(RefreshMetadata::WindowPartitionLineageToJson(window));
+		}
 	}
 	RefreshMetadata::ProjectionKeyLineage projection;
-	if (metadata.GetProjectionKeyLineage(view_name, projection)) {
-		changed |= RewriteProjectionLineageFields(projection, table_name, old_name, new_name);
-		entries.push_back(RefreshMetadata::ProjectionKeyLineageToJson(projection));
+	if (metadata.GetProjectionKeyLineage(view, projection)) {
+		changed |= rename.RenameFields(projection.key_source, {&projection.key_col});
+		for (auto &arm : projection.arms) {
+			changed |= rename.RenameFields(arm.source, {&arm.source_col});
+			for (auto &step : arm.steps) {
+				changed |= rename.RenameFields(step.table, {&step.lookup_col, &step.lookup_out});
+			}
+		}
+		if (writer) {
+			entries.push_back(RefreshMetadata::ProjectionKeyLineageToJson(projection));
+		}
 	}
-	if (changed) {
-		UpdateViewMetadataValue(con, view_name, "lineage_json", BuildRefreshLineageJson(entries));
+	if (writer && changed) {
+		UpdateViewMetadataValue(*writer, view, "lineage_json", BuildRefreshLineageJson(entries));
 	}
-	return changed;
+	return updated || changed;
 }
 
 static bool RewriteWindowGroupColumnSources(Connection &con, RefreshMetadata &metadata, const string &view_name,
@@ -524,60 +378,22 @@ static bool RewriteWindowGroupColumnSources(Connection &con, RefreshMetadata &me
 	optional<bool> requires_result_diff;
 	bool recovered = false;
 	auto group_columns = metadata.GetWindowPartitionColumns(view_name, &requires_result_diff, &recovered);
-	if (group_columns.empty()) {
-		return false;
-	}
-	vector<string> rewritten;
 	bool changed = false;
 	for (auto &token : group_columns) {
 		auto spec = RefreshMetadata::ParseWindowColumn(token);
 		if (StringUtil::CIEquals(spec.second, old_name)) {
 			changed = true;
 			bool tagged = RefreshMetadata::IsTaggedWindowColumn(token) || spec.second.find('=') != string::npos;
-			rewritten.push_back(RefreshMetadata::SerializeWindowColumn(spec.first, new_name, tagged));
-		} else {
-			rewritten.push_back(token);
+			token = RefreshMetadata::SerializeWindowColumn(spec.first, new_name, tagged);
 		}
 	}
 	if (changed) {
 		auto creation_collation = metadata.GetWindowCreationCollation(view_name);
-		UpdateViewMetadataValue(
-		    con, view_name, "group_columns",
-		    RefreshMetadata::SerializeWindowColumns(rewritten, requires_result_diff, recovered, creation_collation));
+		UpdateViewMetadataValue(con, view_name, "group_columns",
+		                        RefreshMetadata::SerializeWindowColumns(group_columns, requires_result_diff, recovered,
+		                                                                creation_collation));
 	}
 	return changed;
-}
-
-static bool AuxMetadataReferencesColumn(RefreshMetadata &metadata, const string &view_name, const string &table_name,
-                                        const string &col_name) {
-	RefreshMetadata::DistinctAuxMeta distinct;
-	if (metadata.GetDistinctAuxMeta(view_name, distinct) &&
-	    RewriteDistinctAuxMetaFields(distinct, table_name, col_name, col_name)) {
-		return true;
-	}
-	RefreshMetadata::FilteredGroupCountAuxMeta filtered;
-	if (metadata.GetFilteredGroupCountAuxMeta(view_name, filtered) && AuxSourceMatches(filtered.source, table_name)) {
-		if (StringUtil::CIEquals(filtered.group_col, col_name) || StringUtil::CIEquals(filtered.sum_col, col_name) ||
-		    RewriteFilteredGroupCountMetaFields(filtered, table_name, col_name, col_name)) {
-			return true;
-		}
-	}
-	RefreshMetadata::SemiAntiAuxMeta semi;
-	if (metadata.GetSemiAntiAuxMeta(view_name, semi) &&
-	    RewriteSemiAntiAuxMetaFields(semi, table_name, col_name, col_name, /*include_stable_left_predicate=*/true)) {
-		return true;
-	}
-	RefreshMetadata::WindowPartitionLineage window_lineage;
-	if (metadata.GetWindowPartitionLineage(view_name, window_lineage) &&
-	    RewriteWindowLineageFields(window_lineage.ops, table_name, col_name, col_name)) {
-		return true;
-	}
-	RefreshMetadata::ProjectionKeyLineage projection;
-	if (metadata.GetProjectionKeyLineage(view_name, projection) &&
-	    RewriteProjectionLineageFields(projection, table_name, col_name, col_name)) {
-		return true;
-	}
-	return false;
 }
 
 string FirstMVReferencingColumn(ClientContext &context, Connection &con, const string &delta_name,
@@ -586,12 +402,13 @@ string FirstMVReferencingColumn(ClientContext &context, Connection &con, const s
 	RefreshMetadata metadata(con);
 	auto qualified_source = SqlUtils::FullName(source_catalog, source_schema, table_name);
 	for (auto &view : GetDependentViews(con, delta_name, source_catalog, source_schema)) {
-		if (RewriteStoredViewQuery(context, con, metadata, view.name, qualified_source, col_name, col_name,
-		                           /*persist=*/false) ||
-		    AuxMetadataReferencesColumn(metadata, view.name, qualified_source, col_name)) {
+		ColumnRename probe {qualified_source, col_name, col_name};
+		if (RewriteStoredViewQuery(context, con, metadata, view, probe, false) ||
+		    VisitAuxMetadata(metadata, view, probe)) {
 			// Report the name the user created, not the internal storage key.
-			auto sql_name = metadata.GetViewSQLName(view.name);
-			return (view.schema_name.empty() ? string("main") : view.schema_name) + "." + sql_name;
+			auto schema = metadata.GetStoredViewLocation(view).schema_name;
+			auto sql_name = metadata.GetViewSQLName(view);
+			return (schema.empty() ? string("main") : schema) + "." + sql_name;
 		}
 	}
 	return "";
@@ -700,12 +517,11 @@ void RewriteDependentViewMetadataForRename(ClientContext &context, Connection &c
 		auto before = SqlUtils::QueryOrThrow(con, "SELECT * FROM openivm_views ORDER BY view_name",
 		                                     "Cannot snapshot materialized view rename metadata: %s");
 		for (auto &view : views) {
-			RewriteStoredViewQuery(context, con, metadata, view.name, qualified_source, old_name, new_name,
-			                       /*persist=*/true);
-			RewriteAuxMetas(con, metadata, view.name, qualified_source, old_name, new_name);
-			RewriteLineageMeta(con, metadata, view.name, qualified_source, old_name, new_name);
-			if (metadata.GetViewType(view.name) == RefreshType::WINDOW_PARTITION) {
-				RewriteWindowGroupColumnSources(con, metadata, view.name, old_name, new_name);
+			ColumnRename rename {qualified_source, old_name, new_name};
+			RewriteStoredViewQuery(context, con, metadata, view, rename, true);
+			VisitAuxMetadata(metadata, view, rename, con);
+			if (metadata.GetViewType(view) == RefreshType::WINDOW_PARTITION) {
+				RewriteWindowGroupColumnSources(con, metadata, view, old_name, new_name);
 			}
 		}
 		auto after = SqlUtils::QueryOrThrow(con, "SELECT * FROM openivm_views ORDER BY view_name",

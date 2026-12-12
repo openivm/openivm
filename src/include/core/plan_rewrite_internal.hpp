@@ -9,6 +9,18 @@
 
 namespace duckdb {
 
+class LogicalProjection;
+class BoundColumnRefExpression;
+using ColumnRefRewrite = std::function<unique_ptr<Expression>(BoundColumnRefExpression &)>;
+void ForEachPlanOperator(LogicalOperator &root, const std::function<void(LogicalOperator &)> &visit);
+void VisitPlanColumnRefs(LogicalOperator &root, const ColumnRefRewrite &rewrite);
+
+using DerivedOutputProjectionMap = unordered_map<TableIndex, const LogicalProjection *>;
+// Follow projected column references. Only cross casts when the caller tracks them for raw SUM state.
+const Expression *ResolveDerivedOutputPassThrough(const Expression &expr, const DerivedOutputProjectionMap &projections,
+                                                  vector<ColumnBinding> *binding_path = nullptr,
+                                                  bool *has_cast = nullptr);
+
 unique_ptr<BoundAggregateExpression> MakeAggregate(ClientContext &context, const string &name,
                                                    unique_ptr<Expression> child, const string &alias);
 unique_ptr<BoundAggregateExpression> MakeCountStar(const string &alias);

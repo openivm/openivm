@@ -24,6 +24,18 @@ unordered_map<string, string> IndexedStateColumnMap(const vector<string> &column
 // Maps each quoted output column to its quoted hidden `prefix<index>` state companion.
 unordered_map<string, string> DetectIndexedStateColumns(const vector<string> &columns, const string &prefix,
                                                         SqlDialect dialect);
+struct GroupSignCounts {
+	const vector<string> &columns;
+	const vector<LogicalType> &types;
+	unordered_map<string, string> scalar = IndexedStateColumnMap(columns, openivm::GROUP_SIGN_COUNT_COL_PREFIX);
+	unordered_map<string, string> negative =
+	    IndexedStateColumnMap(columns, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX);
+	unordered_map<string, string> positive =
+	    IndexedStateColumnMap(columns, openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX);
+
+	const LogicalType &KeyType(const string &key) const;
+};
+
 // The value of a quoted output column derived from the group keys, given an expression for each key; "" if it is
 // not derived.
 using DerivedKeyOutput = std::function<string(const string &, const unordered_map<string, string> &)>;
@@ -31,12 +43,8 @@ using DerivedKeyOutput = std::function<string(const string &, const unordered_ma
 // The count maps go from a raw key name to its raw count column (IndexedStateColumnMap); quoted when emitted.
 // `aggregates` are the other quoted columns, assigned to themselves so the update rewrites the complete row.
 string BuildGroupSignFixupSQL(const string &data_table, const vector<string> &keys, const vector<string> &aggregates,
-                              const unordered_map<string, string> &group_sign_counts,
-                              const unordered_map<string, string> &negative_zero_counts,
-                              const unordered_map<string, string> &positive_zero_counts,
-                              const std::function<LogicalType(const string &)> &key_type,
-                              const string &group_count_column, const string &delta_rows, SqlDialect dialect,
-                              const DerivedKeyOutput &derive = nullptr);
+                              const GroupSignCounts &counts, const string &group_count_column, const string &delta_rows,
+                              SqlDialect dialect, const DerivedKeyOutput &derive = nullptr);
 
 constexpr const char *DUCKLAKE_SNAPSHOT_PLACEHOLDER = "__OPENIVM_DUCKLAKE_SNAPSHOT_ID__";
 // Precedes the synthetic timestamp of DuckLake signed delta rows, so every row in the range counts.
@@ -50,11 +58,30 @@ struct RefreshPublicationScope {
 	string signed_rows;
 };
 
-struct ViewLocation {
-	string catalog_name;
-	string schema_name;
-	bool cross_system;
+//! Resolves the (catalog, schema, cross_system) tuple for `view_name` by
+//! consulting the active ClientContext's default catalog/schema, falling
+//! back to information_schema if the entry isn't present in that default.
+//! Setting `throw_if_not_found = true` raises a CatalogException when no
+//! view of the given short name exists in any attached catalog — used by
+//! the `openivm_compile_with_facts` bind to fail fast with a useful
+//! message.
+struct RefreshTarget {
+	string view_name;
+	string view_catalog_name;
+	string view_schema_name;
+	bool cross_system = false;
+	string attached_db_catalog_name;
+	string attached_db_schema_name;
+
+	const string &SourceCatalog() const {
+		return attached_db_catalog_name.empty() ? view_catalog_name : attached_db_catalog_name;
+	}
+	const string &SourceSchema() const {
+		return attached_db_schema_name.empty() ? view_schema_name : attached_db_schema_name;
+	}
+	RefreshTarget ForView(Connection &con, const string &node) const;
 };
+RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &con, const string &view_name);
 
 struct DuckLakeSourceLocation {
 	string catalog_name;
@@ -78,10 +105,8 @@ struct DuckLakeSourceSpec {
 
 string StripOpenIVMDataPrefix(const string &name);
 const DuckLakeSourceSpec *FindDuckLakeSourceSpec(const vector<DuckLakeSourceSpec> &specs, const string &table_name);
-bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, Connection &con, const string &view_name,
-                              const vector<string> &delta_table_names, const string &view_catalog_name,
-                              const string &view_schema_name, const string &attached_db_catalog_name,
-                              const string &attached_db_schema_name, vector<DuckLakeSourceSpec> &specs);
+bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+                              const vector<string> &delta_table_names, vector<DuckLakeSourceSpec> &specs);
 string BuildDuckLakeChangedValuesSQL(const DuckLakeSourceSpec &spec, const string &source_col,
                                      const string &source_cast, const string &output_col);
 
@@ -253,69 +278,36 @@ string BuildFullOuterAffectedGroupRefresh(RefreshMetadata &metadata, const strin
                                           const string &data_table, const string &view_query_sql,
                                           const string &delta_ts_filter, const string &catalog_prefix,
                                           const string &recompute_alias);
-string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_name, const vector<string> &column_names,
-                                const vector<LogicalType> &column_types, const vector<string> &delta_table_names,
-                                const string &data_table, const string &view_query_sql, const string &delta_ts_filter,
+string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_name,
+                                const vector<string> &delta_table_names, const string &data_table,
+                                const string &view_query_sql, const string &delta_ts_filter,
                                 const string &catalog_prefix, bool has_full_outer, bool has_left_join,
-                                bool skip_proj_delete, bool insert_only = false,
-                                const vector<string> &active_delta_table_names = {},
-                                bool can_use_runtime_delta_shape = false,
-                                ProjectionDeleteRetryPlan *delete_retry_plan = nullptr, string *appended_rows = nullptr,
-                                const RowIdentity &identity = {});
-bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection &con, const string &view_name,
+                                bool skip_proj_delete, bool insert_only, const vector<string> &active_delta_table_names,
+                                bool can_use_runtime_delta_shape, ProjectionDeleteRetryPlan *delete_retry_plan,
+                                string *appended_rows, const RowIdentity &identity);
+bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
                                           const vector<string> &delta_table_names, const string &data_table,
-                                          const string &view_query_sql, const string &view_catalog_name,
-                                          const string &view_schema_name, const string &attached_db_catalog_name,
-                                          const string &attached_db_schema_name, string &upsert_query,
+                                          const string &view_query_sql, string &upsert_query,
                                           RefreshPublicationScope *publication_scope = nullptr);
 
-ViewLocation ResolveViewLocation(Connection &con, const string &view_name, const string &fallback_catalog,
-                                 const string &fallback_schema);
-
-//! Resolves the (catalog, schema, cross_system) tuple for `view_name` by
-//! consulting the active ClientContext's default catalog/schema, falling
-//! back to information_schema if the entry isn't present in that default.
-//! Setting `throw_if_not_found = true` raises a CatalogException when no
-//! view of the given short name exists in any attached catalog — used by
-//! the `openivm_compile_with_facts` bind to fail fast with a useful
-//! message.
-struct ResolvedViewCatalog {
-	string view_name;
-	string view_catalog_name;
-	string view_schema_name;
-	bool cross_system = false;
-};
-ResolvedViewCatalog ResolveViewCatalogFromContext(ClientContext &context, Connection &con, const string &view_name);
-DuckLakeSourceLocation ResolveDuckLakeSourceLocation(Connection &con, const string &view_name, const string &table_name,
-                                                     const string &fallback_catalog, const string &fallback_schema,
-                                                     const string &attached_catalog, const string &attached_schema);
+DuckLakeSourceLocation ResolveDuckLakeSourceLocation(Connection &con, const RefreshTarget &target,
+                                                     const string &table_name);
 // Resolves each active source's delta rows; DuckLake sources read their snapshot range.
-vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &metadata, const string &view_name,
-                                                              Connection &con, const vector<string> &delta_table_names,
-                                                              const string &view_catalog_name,
-                                                              const string &view_schema_name,
-                                                              const string &attached_db_catalog_name,
-                                                              const string &attached_db_schema_name);
+vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &metadata, const RefreshTarget &target,
+                                                              Connection &con, const vector<string> &delta_table_names);
 optional<QualifiedName> ResolvePublicRefreshSource(RefreshMetadata &metadata, const string &source_name,
                                                    const string &catalog_name, const string &schema_name);
-openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const string &view_name, string &view_query_sql,
-                                                const vector<RefreshMetadata::DeltaSource> &delta_sources,
-                                                const string &view_catalog_name, const string &view_schema_name,
-                                                const string &attached_db_catalog_name,
-                                                const string &attached_db_schema_name);
+openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const RefreshTarget &target, string &view_query_sql,
+                                                const vector<RefreshMetadata::DeltaSource> &delta_sources);
 string DuckLakeSnapshotPlaceholder(const string &catalog_name);
 
 DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMetadata &metadata, Connection &con,
-                                             const string &view_name, RefreshType view_type,
-                                             const vector<string> &delta_table_names, const string &view_catalog_name,
-                                             const string &view_schema_name, const string &attached_db_catalog_name,
-                                             const string &attached_db_schema_name,
+                                             const RefreshTarget &target, RefreshType view_type,
+                                             const vector<string> &delta_table_names,
                                              const DeltaActivityResult *precomputed_delta_activity = nullptr,
                                              const openivm::CompileFacts *facts = nullptr);
-DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connection &con, const string &view_name,
-                                             const vector<string> &delta_table_names, const string &view_catalog_name,
-                                             const string &view_schema_name, const string &attached_db_catalog_name,
-                                             const string &attached_db_schema_name);
+DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+                                             const vector<string> &delta_table_names);
 DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, Connection &con, const string &view_name,
                                                     const string &table_name, const string &catalog_name,
                                                     const string &schema_name, int64_t last_snapshot_id,
@@ -325,19 +317,18 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, C
 DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeSourceLocation &loc, int64_t table_id,
                                                 int64_t after_snapshot_id, int64_t through_snapshot_id);
 
-string BuildWindowPartitionRefresh(
-    RefreshMetadata &metadata, Connection &con, const string &view_name, const string &view_query_sql,
-    const vector<string> &delta_table_names, const vector<string> &column_names,
-    const vector<LogicalType> &column_types, const string &data_table, const string &delta_ts_filter,
-    const string &internal_catalog_prefix, const string &view_catalog_name, const string &view_schema_name,
-    const string &attached_db_catalog_name, const string &attached_db_schema_name, bool cross_system, bool has_join,
-    optional_ptr<const DeltaActivityResult> activity, bool caller_transaction, bool emit_cascade_delta = false,
-    bool running_window_incremental = false, bool *uses_running_suffix = nullptr,
-    RefreshPublicationScope *publication_scope = nullptr, const string &views_metadata_table = "",
-    const RowIdentity &identity = {}, const std::function<string()> &window_input_delta_keys = nullptr);
-string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_name, const string &view_schema_name,
-                          const string &view_name, bool cross_system, const string &attached_db_catalog_name,
-                          const string &attached_db_schema_name, string *out_pre_meta = nullptr,
+string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+                                   const string &view_query_sql, const vector<string> &delta_table_names,
+                                   const vector<string> &column_names, const vector<LogicalType> &column_types,
+                                   const string &data_table, const string &delta_ts_filter,
+                                   const string &internal_catalog_prefix, bool has_join,
+                                   optional_ptr<const DeltaActivityResult> activity, bool caller_transaction,
+                                   bool emit_cascade_delta = false, bool running_window_incremental = false,
+                                   bool *uses_running_suffix = nullptr,
+                                   RefreshPublicationScope *publication_scope = nullptr,
+                                   const string &views_metadata_table = "", const RowIdentity &identity = {},
+                                   const std::function<string()> &window_input_delta_keys = nullptr);
+string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, string *out_pre_meta = nullptr,
                           string *out_post_meta = nullptr, RefreshCompileProfile *compile_profile = nullptr,
                           const DeltaActivityResult *precomputed_delta_activity = nullptr,
                           RefreshCostEstimate *out_adaptive_estimate = nullptr,

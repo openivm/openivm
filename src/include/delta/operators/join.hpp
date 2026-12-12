@@ -60,22 +60,15 @@ unique_ptr<LogicalOperator> &GetNodeAtPath(unique_ptr<LogicalOperator> &root, co
 void DemoteOuterJoinsForMask(LogicalOperator *node, const vector<JoinLeafInfo> &leaves, uint64_t mask,
                              RefreshType refresh_type);
 
-void UpdateParentProjectionMap(unique_ptr<LogicalOperator> &term, const JoinLeafInfo &leaf,
-                               const ColumnBinding &mul_binding, idx_t original_leaf_width);
-
-// The operators along leaf_path from root (exclusive of the leaf), outermost first.
-vector<LogicalOperator *> LeafPathAncestors(LogicalOperator &root, const vector<size_t> &leaf_path,
-                                            const char *context_label);
-// Where child_side's first column lands in a binary operator's output, honoring the left projection map.
-idx_t JoinChildOutputOffset(LogicalOperator &join, size_t child_side);
-
-void ShiftAncestorProjectionMap(const vector<LogicalOperator *> &ancestors, const vector<size_t> &leaf_path,
-                                size_t depth, idx_t insertion_idx, idx_t added);
-
-void AppendMultiplicityToAncestorProjectionMaps(unique_ptr<LogicalOperator> &term, const vector<size_t> &leaf_path,
-                                                const ColumnBinding &mul_binding, const char *context_label,
-                                                bool preserve_constant_sibling_child_outputs = false,
-                                                idx_t original_leaf_width = DConstants::INVALID_INDEX);
+// A flattened path can pass through filters and projections. A delim join may
+// need the full leaf output when the sibling is constant.
+enum class JoinLeafPath { REGULAR, FLATTENED, DELIM };
+ColumnBinding PropagateMultiplicity(LogicalOperator &term, const vector<size_t> &path, ColumnBinding binding,
+                                    JoinLeafPath kind, idx_t original_width = DConstants::INVALID_INDEX);
+ColumnBinding ReplaceLeafWithDelta(const DeltaOperatorInput &input, ClientContext &context, Binder &binder,
+                                   unique_ptr<LogicalOperator> &term, LogicalOperator *&term_root,
+                                   const JoinLeafInfo &leaf, DeltaSourceCache &source_cache,
+                                   JoinLeafPath kind = JoinLeafPath::REGULAR);
 
 // lhs * rhs, bound as DuckDB's multiplication operator.
 unique_ptr<Expression> BindBinaryOperator(Binder &binder, const string &op, unique_ptr<Expression> lhs,

@@ -1,6 +1,7 @@
 #include "core/sql_utils.hpp"
 
 #include "core/openivm_constants.hpp"
+#include "core/metadata_json.hpp"
 #include "core/openivm_debug.hpp"
 #include "duckdb.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -526,69 +527,83 @@ static void SourceVisitExpression(ParsedExpression &expression, const SourceRefV
 	    expression, [&](ParsedExpression &child) { SourceVisitExpression(child, visitor); });
 }
 
-static void SourceVisitTableRef(unique_ptr<TableRef> &ref, const SourceRefVisitor &visitor) {
-	switch (ref->type) {
-	case TableReferenceType::BASE_TABLE: {
-		auto &base_table = ref->Cast<BaseTableRef>();
-		bool unqualified = base_table.GetQualifiedName().Catalog().GetIdentifierName().empty() &&
-		                   base_table.GetQualifiedName().Schema().GetIdentifierName().empty();
-		if (unqualified && visitor.cte_names.find(base_table.Table().GetIdentifierName()) != visitor.cte_names.end()) {
-			break;
+void SqlUtils::VisitSubqueries(ParsedExpression &expr, const std::function<void(QueryNode &)> &visit) {
+	ParsedExpressionIterator::VisitExpressionMutable<SubqueryExpression>(expr, [&](SubqueryExpression &subquery) {
+		if (subquery.Subquery() && subquery.Subquery()->node) {
+			visit(*subquery.Subquery()->node);
 		}
-		visitor.callback(ref);
-		break;
+	});
+}
+
+vector<TableRef *> SqlUtils::JoinInputs(TableRef &ref) {
+	vector<TableRef *> inputs;
+	std::function<void(TableRef &)> collect = [&](TableRef &table) {
+		if (table.type == TableReferenceType::JOIN) {
+			auto &join = table.Cast<JoinRef>();
+			collect(*join.left);
+			collect(*join.right);
+		} else {
+			inputs.push_back(&table);
+		}
+	};
+	collect(ref);
+	return inputs;
+}
+
+string SqlUtils::RelationAlias(TableRef &ref) {
+	return ref.alias.empty() && ref.type == TableReferenceType::BASE_TABLE
+	           ? ref.Cast<BaseTableRef>().Table().GetIdentifierName()
+	           : ref.alias.GetIdentifierName();
+}
+
+void SqlUtils::VisitFrom(unique_ptr<TableRef> &ref, const std::function<void(unique_ptr<TableRef> &)> &table,
+                         const std::function<void(ParsedExpression &)> &expression,
+                         const std::function<void(QueryNode &)> &query) {
+	if (!ref) {
+		return;
 	}
+	switch (ref->type) {
 	case TableReferenceType::JOIN: {
 		auto &join = ref->Cast<JoinRef>();
-		if (join.left) {
-			SourceVisitTableRef(join.left, visitor);
-		}
-		if (join.right) {
-			SourceVisitTableRef(join.right, visitor);
-		}
+		VisitFrom(join.left, table, expression, query);
+		VisitFrom(join.right, table, expression, query);
 		if (join.condition) {
-			SourceVisitExpression(*join.condition, visitor);
-		}
-		break;
-	}
-	case TableReferenceType::SUBQUERY: {
-		auto &subquery = ref->Cast<SubqueryRef>();
-		if (subquery.subquery && subquery.subquery->node) {
-			SourceVisitQueryNode(*subquery.subquery->node, visitor);
+			expression(*join.condition);
 		}
 		break;
 	}
 	case TableReferenceType::PIVOT: {
 		auto &pivot = ref->Cast<PivotRef>();
-		if (pivot.source) {
-			SourceVisitTableRef(pivot.source, visitor);
-		}
+		VisitFrom(pivot.source, table, expression, query);
 		for (auto &aggregate : pivot.aggregates) {
-			SourceVisitExpression(*aggregate, visitor);
+			expression(*aggregate);
+		}
+		break;
+	}
+	case TableReferenceType::SUBQUERY:
+	case TableReferenceType::TABLE_FUNCTION: {
+		auto &subquery = ref->type == TableReferenceType::SUBQUERY ? ref->Cast<SubqueryRef>().subquery
+		                                                           : ref->Cast<TableFunctionRef>().subquery;
+		if (ref->type == TableReferenceType::TABLE_FUNCTION && ref->Cast<TableFunctionRef>().function) {
+			expression(*ref->Cast<TableFunctionRef>().function);
+		}
+		if (subquery && subquery->node) {
+			query(*subquery->node);
 		}
 		break;
 	}
 	case TableReferenceType::EXPRESSION_LIST:
-	case TableReferenceType::TABLE_FUNCTION: {
-		ParsedExpressionIterator::EnumerateTableRefChildren(*ref, [&](unique_ptr<ParsedExpression> &expression) {
-			if (expression) {
-				SourceVisitExpression(*expression, visitor);
+		ParsedExpressionIterator::EnumerateTableRefChildren(*ref, [&](unique_ptr<ParsedExpression> &expr) {
+			if (expr) {
+				expression(*expr);
 			}
 		});
-		if (ref->type == TableReferenceType::TABLE_FUNCTION) {
-			if (visitor.has_table_function) {
-				*visitor.has_table_function = true;
-			}
-			auto &function = ref->Cast<TableFunctionRef>();
-			if (function.subquery && function.subquery->node) {
-				SourceVisitQueryNode(*function.subquery->node, visitor);
-			}
-		}
 		break;
-	}
 	default:
 		break;
 	}
+	// The callback may replace the reference. Never descend into its replacement.
+	table(ref);
 }
 
 static void SourceVisitQueryNode(QueryNode &node, const SourceRefVisitor &visitor) {
@@ -596,65 +611,61 @@ static void SourceVisitQueryNode(QueryNode &node, const SourceRefVisitor &visito
 		(*visitor.node_callback)(node);
 	}
 	// Each CTE body sees preceding siblings, but not its own name.
-	SourceRefVisitor scoped {visitor.callback, visitor.cte_names, visitor.node_callback, visitor.has_table_function};
+	auto scoped = visitor;
 	for (auto &cte : node.cte_map.map) {
 		if (cte.second->query_node) {
 			SourceVisitQueryNode(*cte.second->query_node, scoped);
 		}
 		scoped.cte_names.insert(cte.first.GetIdentifierName());
 	}
+	auto visit_expression = [&](ParsedExpression &expr) {
+		SourceVisitExpression(expr, scoped);
+	};
+	auto visit_query = [&](QueryNode &child) {
+		SourceVisitQueryNode(child, scoped);
+	};
 	switch (node.type) {
 	case QueryNodeType::SELECT_NODE: {
-		auto &select = node.Cast<SelectNode>();
-		if (select.from_table) {
-			SourceVisitTableRef(select.from_table, scoped);
-		}
-		auto visit = [&](unique_ptr<ParsedExpression> &expression) {
-			if (expression) {
-				SourceVisitExpression(*expression, scoped);
+		auto visit_table = [&](unique_ptr<TableRef> &ref) {
+			if (ref->type == TableReferenceType::TABLE_FUNCTION && visitor.has_table_function) {
+				*visitor.has_table_function = true;
+			}
+			if (visitor.callback && ref->type == TableReferenceType::BASE_TABLE) {
+				const auto &name = ref->Cast<BaseTableRef>().GetQualifiedName();
+				if (!name.Catalog().empty() || !name.Schema().empty() ||
+				    !scoped.cte_names.count(name.Name().GetIdentifierName())) {
+					visitor.callback(ref);
+				}
 			}
 		};
-		for (auto &expression : select.select_list) {
-			visit(expression);
-		}
-		for (auto &expression : select.groups.group_expressions) {
-			visit(expression);
-		}
-		visit(select.where_clause);
-		visit(select.having);
-		visit(select.qualify);
+		SqlUtils::VisitFrom(node.Cast<SelectNode>().from_table, visit_table, visit_expression, visit_query);
 		break;
 	}
-	case QueryNodeType::SET_OPERATION_NODE: {
-		auto &set_operation = node.Cast<SetOperationNode>();
-		for (auto &child : set_operation.children) {
+	case QueryNodeType::SET_OPERATION_NODE:
+		for (auto &child : node.Cast<SetOperationNode>().children) {
 			if (child) {
-				SourceVisitQueryNode(*child, scoped);
+				visit_query(*child);
 			}
 		}
 		break;
-	}
 	case QueryNodeType::RECURSIVE_CTE_NODE: {
-		auto &recursive_cte = node.Cast<RecursiveCTENode>();
-		SourceRefVisitor recursive_scope {visitor.callback, scoped.cte_names, visitor.node_callback,
-		                                  visitor.has_table_function};
-		recursive_scope.cte_names.insert(recursive_cte.ctename.GetIdentifierName());
-		if (recursive_cte.left) {
-			SourceVisitQueryNode(*recursive_cte.left, recursive_scope);
-		}
-		if (recursive_cte.right) {
-			SourceVisitQueryNode(*recursive_cte.right, recursive_scope);
+		auto &cte = node.Cast<RecursiveCTENode>();
+		auto recursive_scope = scoped;
+		recursive_scope.cte_names.insert(cte.ctename.GetIdentifierName());
+		for (auto *child : {cte.left.get(), cte.right.get()}) {
+			if (child) {
+				SourceVisitQueryNode(*child, recursive_scope);
+			}
 		}
 		break;
 	}
 	case QueryNodeType::CTE_NODE: {
 		auto &cte = node.Cast<CTENode>();
 		if (cte.query) {
-			SourceVisitQueryNode(*cte.query, scoped);
+			visit_query(*cte.query);
 		}
 		if (cte.child) {
-			SourceRefVisitor child_scope {visitor.callback, scoped.cte_names, visitor.node_callback,
-			                              visitor.has_table_function};
+			auto child_scope = scoped;
 			child_scope.cte_names.insert(cte.ctename.GetIdentifierName());
 			SourceVisitQueryNode(*cte.child, child_scope);
 		}
@@ -663,11 +674,7 @@ static void SourceVisitQueryNode(QueryNode &node, const SourceRefVisitor &visito
 	default:
 		break;
 	}
-	ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, [&](unique_ptr<ParsedExpression> &expression) {
-		if (expression) {
-			SourceVisitExpression(*expression, scoped);
-		}
-	});
+	SqlUtils::ForEachNodeExpression(node, visit_expression);
 }
 
 static void SourceVisitStatement(SQLStatement &statement, const SourceRefVisitor &visitor) {
@@ -704,10 +711,6 @@ static void SourceVisitStatement(SQLStatement &statement, const SourceRefVisitor
 void SqlUtils::RewriteSourceReferences(SQLStatement &statement,
                                        const std::function<void(unique_ptr<TableRef> &)> &callback) {
 	SourceVisitStatement(statement, SourceRefVisitor {callback, {}});
-}
-
-void SqlUtils::VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback) {
-	VisitSourceReferences(statement, callback, nullptr);
 }
 
 void SqlUtils::VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback,
@@ -769,27 +772,39 @@ optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const Qua
 	return statement->ToString();
 }
 
+// Whether any SELECT of the query, including CTE bodies, set operations and subqueries, has HAVING.
+bool SqlUtils::HasHaving(QueryNode &root) {
+	bool found = false;
+	const std::function<void(QueryNode &)> check = [&](QueryNode &node) {
+		found = found || (node.type == QueryNodeType::SELECT_NODE && node.Cast<SelectNode>().having);
+	};
+	SourceVisitQueryNode(root, {nullptr, {}, &check});
+	return found;
+}
+
+bool SqlUtils::HasRowSelectionModifier(QueryNode &node, bool include_distinct_on) {
+	return std::any_of(node.modifiers.begin(), node.modifiers.end(), [&](const unique_ptr<ResultModifier> &modifier) {
+		return modifier->type == ResultModifierType::LIMIT_MODIFIER ||
+		       modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER ||
+		       (include_distinct_on && modifier->type == ResultModifierType::DISTINCT_MODIFIER &&
+		        !modifier->Cast<DistinctModifier>().distinct_on_targets.empty());
+	});
+}
+
 static bool HasRowSelection(SQLStatement &statement, bool include_windows, bool *has_set_operation = nullptr) {
 	bool found = false;
-	const std::function<void(unique_ptr<TableRef> &)> ignore_refs = [](unique_ptr<TableRef> &) {
-	};
 	const std::function<void(QueryNode &)> find_selection = [&](QueryNode &node) {
 		if (has_set_operation && node.type == QueryNodeType::SET_OPERATION_NODE) {
 			*has_set_operation = true;
 		}
-		for (auto &modifier : node.modifiers) {
-			found = found || modifier->type == ResultModifierType::LIMIT_MODIFIER ||
-			        modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER ||
-			        (include_windows && modifier->type == ResultModifierType::DISTINCT_MODIFIER &&
-			         !modifier->Cast<DistinctModifier>().distinct_on_targets.empty());
-		}
+		found = found || SqlUtils::HasRowSelectionModifier(node, include_windows);
 		if (include_windows && !found) {
 			// The stored SQL can represent DISTINCT ON as a row_number filter.
 			SqlUtils::ForEachNodeExpression(
 			    node, [&](ParsedExpression &expression) { found = found || expression.IsWindow(); });
 		}
 	};
-	SourceRefVisitor visitor {ignore_refs, {}, &find_selection};
+	SourceRefVisitor visitor {nullptr, {}, &find_selection};
 	SourceVisitStatement(statement, visitor);
 	return found;
 }
@@ -824,15 +839,7 @@ static bool IsIdentifierChar(char c) {
 
 // Trim whitespace without stripping non-ASCII identifier bytes on signed-char builds.
 string SqlUtils::TrimSQLFragment(const string &input) {
-	idx_t start = 0;
-	while (start < input.size() && std::isspace(static_cast<unsigned char>(input[start]))) {
-		start++;
-	}
-	idx_t end = input.size();
-	while (end > start && std::isspace(static_cast<unsigned char>(input[end - 1]))) {
-		end--;
-	}
-	return input.substr(start, end - start);
+	return TrimCopy(input);
 }
 
 string SqlUtils::IdentifierEqualsSQL(const string &left, const string &right) {
@@ -841,21 +848,10 @@ string SqlUtils::IdentifierEqualsSQL(const string &left, const string &right) {
 	auto fold = [](const string &expression) {
 		// A string literal (Value::ToSQLString) folds here instead of in every evaluation; quotes
 		// inside it are doubled, so folding the SQL text folds exactly the literal's value.
-		bool literal = expression.size() >= 2 && expression.front() == '\'' && expression.back() == '\'';
-		for (idx_t i = 1; literal && i + 1 < expression.size(); i++) {
-			if (expression[i] == '\'') {
-				literal = i + 2 < expression.size() && expression[i + 1] == '\'';
-				i++;
-			}
-		}
-		if (literal) {
-			string folded = expression;
-			for (auto &c : folded) {
-				if (c >= 'A' && c <= 'Z') {
-					c = static_cast<char>(c - 'A' + 'a');
-				}
-			}
-			return folded;
+		idx_t end = 0;
+		string value;
+		if (StringUtil::TryParseQuotedString(expression, end, value, '\'') && end == expression.size()) {
+			return StringUtil::Lower(expression);
 		}
 		return "translate(" + expression + ", 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')";
 	};
@@ -904,105 +900,66 @@ string SqlUtils::ComposeCastSpecs(const string &outer_cast_spec, const string &i
 	return string(CAST_EXPRESSION_PREFIX) + ApplyCastSpec(inner_expression, outer_cast_spec);
 }
 
-struct IdentifierSegmentSpan {
-	idx_t start;
-	idx_t end;
-	string value;
-};
-
-static bool ReadIdentifierSegmentSpan(const string &sql, idx_t &pos, IdentifierSegmentSpan &segment) {
+static bool ReadIdentifierPart(const string &sql, idx_t &pos, string &part) {
 	if (pos >= sql.size()) {
 		return false;
 	}
-	segment.start = pos;
-	segment.value.clear();
 	if (sql[pos] == '"' || sql[pos] == '`') {
-		auto quote = sql[pos++];
-		while (pos < sql.size()) {
-			if (sql[pos] == quote) {
-				if (pos + 1 < sql.size() && sql[pos + 1] == quote) {
-					segment.value += quote;
-					pos += 2;
-					continue;
-				}
-				pos++;
-				segment.end = pos;
-				return true;
-			}
-			segment.value += sql[pos++];
-		}
+		return StringUtil::TryParseQuotedString(sql, pos, part, sql[pos]);
+	}
+	if (!IsIdentStart(sql[pos]) && static_cast<unsigned char>(sql[pos]) < 128) {
 		return false;
 	}
-	if (!(static_cast<unsigned char>(sql[pos]) >= 128 || std::isalpha(static_cast<unsigned char>(sql[pos])) ||
-	      sql[pos] == '_')) {
-		return false;
-	}
+	auto start = pos;
 	while (pos < sql.size() && IsIdentifierChar(sql[pos])) {
-		segment.value += sql[pos++];
+		pos++;
 	}
-	segment.end = pos;
+	part = sql.substr(start, pos - start);
 	return true;
 }
 
+// Standalone names allow whitespace around dots and must consume the entire input.
 vector<string> SqlUtils::ParseQualifiedIdentifier(const string &name) {
 	vector<string> parts;
 	idx_t pos = 0;
-	while (true) {
+	do {
 		pos = SkipWhitespace(name, pos);
-		IdentifierSegmentSpan part;
-		if (!ReadIdentifierSegmentSpan(name, pos, part)) {
-			throw ParserException("Invalid qualified identifier '%s'", name);
+		string part;
+		if (!ReadIdentifierPart(name, pos, part)) {
+			break;
 		}
-		parts.push_back(std::move(part.value));
+		parts.push_back(std::move(part));
 		pos = SkipWhitespace(name, pos);
 		if (pos == name.size()) {
 			return parts;
 		}
-		if (name[pos++] != '.') {
-			throw ParserException("Invalid qualified identifier '%s'", name);
-		}
-	}
+	} while (name[pos++] == '.');
+	throw ParserException("Invalid qualified identifier '%s'", name);
 }
 
-static bool ReadQualifiedIdentifierSpans(const string &sql, idx_t start, idx_t &end,
-                                         vector<IdentifierSegmentSpan> &segments) {
-	idx_t pos = start;
-	IdentifierSegmentSpan segment;
-	if (!ReadIdentifierSegmentSpan(sql, pos, segment)) {
-		return false;
-	}
-	segments.push_back(std::move(segment));
-	while (pos < sql.size() && sql[pos] == '.') {
-		idx_t next = pos + 1;
-		IdentifierSegmentSpan next_segment;
-		if (!ReadIdentifierSegmentSpan(sql, next, next_segment)) {
+// Inside SQL, consume only adjacent name parts. For t.* leave the dot for the caller.
+static vector<string> ReadIdentifierParts(const string &sql, idx_t start, idx_t &end, idx_t &last_start) {
+	vector<string> parts;
+	while (start < sql.size()) {
+		auto pos = start;
+		string part;
+		if (!ReadIdentifierPart(sql, pos, part)) {
 			break;
 		}
-		pos = next;
-		segments.push_back(std::move(next_segment));
-	}
-	end = pos;
-	return true;
-}
-
-vector<string> SqlUtils::ReadQualifiedIdentifier(const string &sql, idx_t start, idx_t &end) {
-	vector<IdentifierSegmentSpan> spans;
-	vector<string> parts;
-	if (ReadQualifiedIdentifierSpans(sql, start, end, spans)) {
-		for (auto &span : spans) {
-			parts.push_back(std::move(span.value));
+		last_start = start;
+		end = pos;
+		parts.push_back(std::move(part));
+		if (pos == sql.size() || sql[pos] != '.') {
+			break;
 		}
+		start = pos + 1;
 	}
 	return parts;
 }
 
-static bool QualifierMatches(const vector<IdentifierSegmentSpan> &segments, const unordered_set<string> &qualifiers) {
-	for (idx_t i = 0; i + 1 < segments.size(); i++) {
-		if (qualifiers.count(StringUtil::Lower(segments[i].value))) {
-			return true;
-		}
-	}
-	return false;
+vector<string> SqlUtils::ReadQualifiedIdentifier(const string &sql, idx_t start, idx_t &end) {
+	idx_t last_start;
+	return ReadIdentifierParts(sql, start, end, last_start);
 }
 
 void SqlUtils::WriteFile(const string &filename, bool append, const string &compiled_query) {
@@ -1029,23 +986,31 @@ string SqlUtils::EscapeSingleQuotes(const string &input) {
 	return StringUtil::Replace(input, "'", "''");
 }
 
-void SqlUtils::ForEachNodeExpression(QueryNode &node, const std::function<void(ParsedExpression &)> &callback) {
-	if (node.type == QueryNodeType::SELECT_NODE) {
-		auto &select = node.Cast<SelectNode>();
-		for (auto &expression : select.select_list) {
-			callback(*expression);
-		}
-		for (auto &expression : select.groups.group_expressions) {
-			callback(*expression);
-		}
-		for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
-			if (*clause) {
-				callback(**clause);
-			}
+void SqlUtils::ForEachSelectExpression(SelectNode &node,
+                                       const std::function<void(unique_ptr<ParsedExpression> &)> &visit) {
+	for (auto &expr : node.select_list) {
+		visit(expr);
+	}
+	for (auto &expr : node.groups.group_expressions) {
+		visit(expr);
+	}
+	for (auto *expr : {&node.where_clause, &node.having, &node.qualify}) {
+		if (*expr) {
+			visit(*expr);
 		}
 	}
-	ParsedExpressionIterator::EnumerateQueryNodeModifiers(
-	    node, [&](unique_ptr<ParsedExpression> &expression) { callback(*expression); });
+}
+
+void SqlUtils::ForEachNodeExpression(QueryNode &node, const std::function<void(ParsedExpression &)> &callback) {
+	auto visit = [&](unique_ptr<ParsedExpression> &expr) {
+		if (expr) {
+			callback(*expr);
+		}
+	};
+	if (node.type == QueryNodeType::SELECT_NODE) {
+		ForEachSelectExpression(node.Cast<SelectNode>(), visit);
+	}
+	ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, visit);
 }
 
 optional_ptr<CatalogEntry> SqlUtils::TryGetEntry(ClientContext &context, CatalogType type, const string &catalog,
@@ -1193,58 +1158,31 @@ string SqlUtils::QualifiedPrefix(const string &catalog, const string &schema) {
 
 vector<string> SqlUtils::ParseColumnList(const string &raw) {
 	vector<string> columns;
-	string input = raw;
-	StringUtil::Trim(input);
-	if (input.empty()) {
-		return columns;
-	}
-	if (input.front() == '[') {
+	auto input = TrimCopy(raw);
+	if (!input.empty() && input.front() == '[') {
+		// Legacy metadata accepts a truncated list up to its last complete string.
 		size_t pos = 1;
-		while (pos < input.size()) {
-			while (pos < input.size() && (std::isspace(static_cast<unsigned char>(input[pos])) || input[pos] == ',')) {
-				pos++;
-			}
-			if (pos >= input.size() || input[pos] == ']') {
-				break;
-			}
+		for (MetadataJson::SkipSpace(input, pos, true); pos < input.size() && input[pos] != ']';
+		     MetadataJson::SkipSpace(input, pos, true)) {
 			if (input[pos] != '"') {
 				return {};
 			}
-			pos++;
 			string value;
-			while (pos < input.size()) {
-				char c = input[pos++];
-				if (c == '\\' && pos < input.size()) {
-					char esc = input[pos++];
-					value += (esc == 'n') ? '\n' : esc;
-					continue;
-				}
-				if (c == '"') {
-					columns.push_back(value);
-					break;
-				}
-				value += c;
+			if (!MetadataJson::ParseString(input, pos, value)) {
+				break;
 			}
+			columns.push_back(std::move(value));
 		}
 		return columns;
 	}
-
-	size_t start = 0;
-	while (start <= input.size()) {
-		size_t end = input.find(',', start);
-		string value = input.substr(start, end == string::npos ? string::npos : end - start);
+	for (auto &value : StringUtil::Split(input, ',')) {
 		StringUtil::Trim(value);
-		if ((value.size() >= 2 && value.front() == '"' && value.back() == '"') ||
-		    (value.size() >= 2 && value.front() == '\'' && value.back() == '\'')) {
+		if (value.size() >= 2 && value.front() == value.back() && (value.front() == '"' || value.front() == '\'')) {
 			value = value.substr(1, value.size() - 2);
 		}
 		if (!value.empty()) {
-			columns.push_back(value);
+			columns.push_back(std::move(value));
 		}
-		if (end == string::npos) {
-			break;
-		}
-		start = end + 1;
 	}
 	return columns;
 }
@@ -1265,14 +1203,8 @@ string SqlUtils::JsonQuote(const string &value) {
 	return result;
 }
 
-// Map each column through fn and join the results with sep.
-template <class FUNC>
-static string JoinEach(const vector<string> &columns, const string &sep, FUNC fn) {
-	return StringUtil::Join(columns, columns.size(), sep, fn);
-}
-
 string SqlUtils::JsonArray(const vector<string> &values) {
-	return "[" + JoinEach(values, ",", JsonQuote) + "]";
+	return "[" + StringUtil::Join(values, ",", JsonQuote) + "]";
 }
 
 string SqlUtils::DuckLakeTableFunction(const string &function_name, const string &catalog, const string &schema,
@@ -1341,49 +1273,48 @@ vector<string> SqlUtils::WithoutMultiplicity(const vector<string> &columns) {
 	return result;
 }
 
+string SqlUtils::SanitizeColumnName(const string &raw, const string &fallback, const string &extra) {
+	string clean;
+	for (unsigned char c : raw) {
+		if (std::isalnum(c) || extra.find(c) != string::npos) {
+			clean += static_cast<char>(c);
+		} else if (!clean.empty() && clean.back() != '_') {
+			clean += '_';
+		}
+	}
+	if (!clean.empty() && clean.back() == '_') {
+		clean.pop_back();
+	}
+	return clean.empty() ? fallback : clean;
+}
+
 string SqlUtils::QuoteIdentifier(const string &name, SqlDialect dialect) {
 	auto quoted = QuoteIdentifier(name);
 	return dialect == SqlDialect::SPARK && quoted != name ? DialectQuoteIdent(name, dialect) : quoted;
 }
 
-string SqlUtils::JoinQuotedColumns(const vector<string> &columns) {
-	return JoinQuotedColumns(columns, SqlDialect::DUCKDB);
-}
-
 string SqlUtils::JoinQuotedColumns(const vector<string> &columns, SqlDialect dialect) {
-	return JoinEach(columns, ", ", [&](const string &column) { return QuoteIdentifier(column, dialect); });
-}
-
-string SqlUtils::JoinQualifiedQuotedColumns(const vector<string> &columns, const string &alias) {
-	return JoinQualifiedQuotedColumns(columns, alias, SqlDialect::DUCKDB);
+	return StringUtil::Join(columns, ", ", [&](const string &column) { return QuoteIdentifier(column, dialect); });
 }
 
 string SqlUtils::JoinQualifiedQuotedColumns(const vector<string> &columns, const string &alias, SqlDialect dialect) {
-	return JoinEach(columns, ", ", [&](const string &c) { return alias + "." + QuoteIdentifier(c, dialect); });
-}
-
-string SqlUtils::JoinQualifiedAliasedColumns(const vector<string> &columns, const string &alias) {
-	return JoinQualifiedAliasedColumns(columns, alias, SqlDialect::DUCKDB);
+	return StringUtil::Join(columns, ", ", [&](const string &c) { return alias + "." + QuoteIdentifier(c, dialect); });
 }
 
 string SqlUtils::JoinQualifiedAliasedColumns(const vector<string> &columns, const string &alias, SqlDialect dialect) {
-	return JoinEach(columns, ", ", [&](const string &c) {
+	return StringUtil::Join(columns, ", ", [&](const string &c) {
 		auto column = QuoteIdentifier(c, dialect);
 		return alias + "." + column + " AS " + column;
 	});
 }
 
 string SqlUtils::BuildAllNullPredicate(const vector<string> &columns) {
-	return JoinEach(columns, " AND ", [](const string &c) { return QuoteIdentifier(c) + " IS NULL"; });
-}
-
-string SqlUtils::BuildAnyNullPredicate(const vector<string> &columns, const string &prefix) {
-	return BuildAnyNullPredicate(columns, prefix, SqlDialect::DUCKDB);
+	return StringUtil::Join(columns, " AND ", [](const string &c) { return QuoteIdentifier(c) + " IS NULL"; });
 }
 
 string SqlUtils::BuildAnyNullPredicate(const vector<string> &columns, const string &prefix, SqlDialect dialect) {
-	return JoinEach(columns, " OR ",
-	                [&](const string &c) { return prefix + QuoteIdentifier(c, dialect) + " IS NULL"; });
+	return StringUtil::Join(columns, " OR ",
+	                        [&](const string &c) { return prefix + QuoteIdentifier(c, dialect) + " IS NULL"; });
 }
 
 string SqlUtils::BuildRowRepetitionSQL(const string &count, const string &alias, SqlDialect dialect) {
@@ -1428,13 +1359,8 @@ string SqlUtils::BuildNullSafeMatch(const vector<string> &columns, const string 
 }
 
 string SqlUtils::BuildNullSafeKeyPredicate(const vector<string> &columns, const string &left_prefix,
-                                           const string &right_prefix) {
-	return BuildNullSafeKeyPredicate(columns, left_prefix, right_prefix, SqlDialect::DUCKDB);
-}
-
-string SqlUtils::BuildNullSafeKeyPredicate(const vector<string> &columns, const string &left_prefix,
                                            const string &right_prefix, SqlDialect dialect) {
-	return JoinEach(columns, " AND ", [&](const string &c) {
+	return StringUtil::Join(columns, " AND ", [&](const string &c) {
 		auto column = QuoteIdentifier(c, dialect);
 		return left_prefix + column + " IS NOT DISTINCT FROM " + right_prefix + column;
 	});
@@ -1530,7 +1456,7 @@ string SqlUtils::BuildRecomputedKeySignFixupSQL(const string &data_table, const 
 	if (sign_changes.empty()) {
 		return "";
 	}
-	auto assignments = JoinEach(columns, ", ", [](const string &column) {
+	auto assignments = StringUtil::Join(columns, ", ", [](const string &column) {
 		auto name = QuoteIdentifier(column);
 		return name + " = openivm_new." + name;
 	});
@@ -1571,45 +1497,42 @@ vector<string> SqlUtils::ReplaceEachPlainOccurrence(const string &haystack, cons
 bool SqlUtils::RewriteColumnReferences(string &sql, const string &old_name, const string &new_name,
                                        const unordered_set<string> &qualifiers, bool allow_unqualified) {
 	string rewritten;
-	rewritten.reserve(sql.size());
-	bool changed = false;
+	idx_t previous = 0;
 	for (idx_t i = 0; i < sql.size();) {
-		// Literals and comments are copied; quoted identifiers are column references.
-		idx_t skipped_end;
-		if (sql[i] != '"' && TryReadSkippableSqlSpan(sql, i, skipped_end)) {
-			rewritten.append(sql, i, skipped_end - i);
-			i = skipped_end;
-			continue;
-		}
-		if (sql[i] != '"' && !(std::isalpha(static_cast<unsigned char>(sql[i])) || sql[i] == '_')) {
-			rewritten += sql[i++];
-			continue;
-		}
-
-		idx_t end = i;
-		vector<IdentifierSegmentSpan> segments;
-		if (!ReadQualifiedIdentifierSpans(sql, i, end, segments)) {
-			rewritten += sql[i++];
-			continue;
-		}
-		auto &last = segments.back();
-		bool replace = StringUtil::CIEquals(last.value, old_name) &&
-		               ((segments.size() == 1 && allow_unqualified) || QualifierMatches(segments, qualifiers));
-		if (!replace) {
-			rewritten += sql.substr(i, end - i);
+		// Skip literals and comments but keep quoted identifiers.
+		idx_t end, last_start;
+		if (sql[i] != '"' && TryReadSkippableSqlSpan(sql, i, end)) {
 			i = end;
 			continue;
 		}
-		rewritten += sql.substr(i, last.start - i);
-		rewritten += QuoteIdentifier(new_name);
-		rewritten += sql.substr(last.end, end - last.end);
+		if (sql[i] != '"' && !IsIdentStart(sql[i])) {
+			i++;
+			continue;
+		}
+		auto parts = ReadIdentifierParts(sql, i, end, last_start);
+		if (parts.empty()) {
+			i++;
+			continue;
+		}
 		i = end;
-		changed = true;
+		if (!StringUtil::CIEquals(parts.back(), old_name)) {
+			continue;
+		}
+		auto matches = [&](const string &name) {
+			return qualifiers.count(StringUtil::Lower(name));
+		};
+		if (parts.size() == 1 ? allow_unqualified : std::any_of(parts.begin(), parts.end() - 1, matches)) {
+			rewritten.append(sql, previous, last_start - previous);
+			rewritten += QuoteIdentifier(new_name);
+			previous = end;
+		}
 	}
-	if (changed) {
-		sql = std::move(rewritten);
+	if (previous == 0) {
+		return false;
 	}
-	return changed;
+	rewritten.append(sql, previous, string::npos);
+	sql = std::move(rewritten);
+	return true;
 }
 
 struct TableReferenceMatch {
@@ -1619,20 +1542,13 @@ struct TableReferenceMatch {
 	string name;
 };
 
-static bool IsIdentifierTokenStart(char c) {
-	return std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '"';
-}
-
 static bool IsTableReferenceKeyword(const string &identifier) {
 	return StringUtil::CIEquals(identifier, "from") || StringUtil::CIEquals(identifier, "join") ||
 	       StringUtil::CIEquals(identifier, "update") || StringUtil::CIEquals(identifier, "into");
 }
 
 static idx_t ExtendPastTimeTravelClause(const string &sql, idx_t end) {
-	idx_t at_pos = end;
-	while (at_pos < sql.size() && std::isspace(static_cast<unsigned char>(sql[at_pos]))) {
-		at_pos++;
-	}
+	idx_t at_pos = SkipWhitespace(sql, end);
 	if (!StringUtil::CIStartsWith(sql.substr(at_pos), "AT (")) {
 		return end;
 	}
@@ -1660,19 +1576,13 @@ static vector<TableReferenceMatch> CollectTableReferenceMatches(const string &sq
 	}
 	// Keep component boundaries: a quoted dot is part of a name, not qualification.
 	auto target_parts = match_all ? vector<string>() : SqlUtils::ParseQualifiedIdentifier(table_name);
-	auto matches_table = [&](const vector<IdentifierSegmentSpan> &parts) {
-		if (parts.size() < target_parts.size()) {
-			return false;
-		}
-		for (idx_t part = 0; part < target_parts.size(); part++) {
-			if (!StringUtil::CIEquals(parts[parts.size() - target_parts.size() + part].value, target_parts[part])) {
-				return false;
-			}
-		}
-		return true;
+	auto matches_table = [&](const vector<string> &parts) {
+		return parts.size() >= target_parts.size() &&
+		       std::equal(target_parts.rbegin(), target_parts.rend(), parts.rbegin(),
+		                  [](const string &a, const string &b) { return StringUtil::CIEquals(a, b); });
 	};
-	bool in_single_quote = false;
 	bool expect_table = false;
+	bool in_single_quote = false;
 	for (idx_t i = 0; i < sql.size();) {
 		char c = sql[i];
 		if (c == '\'') {
@@ -1684,24 +1594,23 @@ static vector<TableReferenceMatch> CollectTableReferenceMatches(const string &sq
 			in_single_quote = !in_single_quote;
 			continue;
 		}
-		if (!in_single_quote && IsIdentifierTokenStart(c)) {
+		if (!in_single_quote && (c == '"' || IsIdentStart(c))) {
 			idx_t start = i;
-			idx_t end = i;
-			vector<IdentifierSegmentSpan> parts;
-			if (ReadQualifiedIdentifierSpans(sql, start, end, parts)) {
+			idx_t end;
+			auto parts = SqlUtils::ReadQualifiedIdentifier(sql, start, end);
+			if (!parts.empty()) {
 				// `FROM (SELECT ...` / `FROM (WITH ...`: an unquoted reserved word is never a table name.
-				bool reserved_word =
-				    parts.size() == 1 && sql[start] != '"' &&
-				    KeywordHelper::KeywordCategoryType(parts[0].value) == KeywordCategory::KEYWORD_RESERVED;
+				bool reserved_word = parts.size() == 1 && sql[start] != '"' &&
+				                     KeywordHelper::KeywordCategoryType(parts[0]) == KeywordCategory::KEYWORD_RESERVED;
 				if (expect_table && !reserved_word && matches_table(parts)) {
-					matches.push_back({start, include_time_travel_clause ? ExtendPastTimeTravelClause(sql, end) : end,
-					                   parts.back().value});
+					matches.push_back(
+					    {start, include_time_travel_clause ? ExtendPastTimeTravelClause(sql, end) : end, parts.back()});
 					i = matches.back().end;
 					expect_table = false;
 					continue;
 				}
 				i = end;
-				expect_table = parts.size() == 1 && sql[start] != '"' && IsTableReferenceKeyword(parts[0].value);
+				expect_table = parts.size() == 1 && sql[start] != '"' && IsTableReferenceKeyword(parts[0]);
 				continue;
 			}
 		}
@@ -1748,23 +1657,15 @@ string SqlUtils::FindTableReferenceOccurrence(const string &sql, const string &t
 
 // `t AS a`, `t a` and `t "a"` carry an alias; `t ON`, `t LEFT JOIN` and `t WHERE` do not.
 static bool HasTableAlias(const string &sql, idx_t pos) {
-	while (pos < sql.size() && std::isspace(static_cast<unsigned char>(sql[pos]))) {
-		pos++;
-	}
-	if (pos >= sql.size()) {
-		return false;
-	}
-	if (sql[pos] == '"') {
+	pos = SkipWhitespace(sql, pos);
+	if (pos < sql.size() && sql[pos] == '"') {
 		return true;
 	}
-	if (!std::isalpha(static_cast<unsigned char>(sql[pos])) && sql[pos] != '_') {
+	idx_t end;
+	string word;
+	if (!TryReadIdentifierToken(sql, pos, end, word)) {
 		return false;
 	}
-	idx_t end = pos;
-	while (end < sql.size() && (std::isalnum(static_cast<unsigned char>(sql[end])) || sql[end] == '_')) {
-		end++;
-	}
-	auto word = sql.substr(pos, end - pos);
 	if (StringUtil::CIEquals(word, "as")) {
 		return true;
 	}

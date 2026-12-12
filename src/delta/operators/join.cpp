@@ -303,6 +303,23 @@ unique_ptr<LogicalOperator> &GetNodeAtPath(unique_ptr<LogicalOperator> &root, co
 	return *current;
 }
 
+static bool IsDeltaJoinTreeNode(const LogicalOperator &op) {
+	return op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+	       op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT || op.type == LogicalOperatorType::LOGICAL_ANY_JOIN;
+}
+
+static bool IsDuckLakeWrapper(const LogicalOperator &op) {
+	return op.type == LogicalOperatorType::LOGICAL_PROJECTION || op.type == LogicalOperatorType::LOGICAL_FILTER;
+}
+
+static bool IsDuckLakeScan(const LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_GET) {
+		return false;
+	}
+	auto &get = op.Cast<LogicalGet>();
+	return get.function.GetName().GetIdentifierName() == "ducklake_scan" && get.function.function_info;
+}
+
 struct JoinPlanFacts {
 	vector<JoinLeafInfo> leaves;
 	vector<JoinLeafInfo> ducklake_leaves;
@@ -327,9 +344,6 @@ static void CollectJoinPlanFacts(LogicalOperator *node, vector<size_t> &path, bo
 			}
 		}
 	}
-	bool is_join_tree_node = node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-	                         node->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
-	                         node->type == LogicalOperatorType::LOGICAL_ANY_JOIN;
 	if (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		auto &join = node->Cast<LogicalComparisonJoin>();
 		switch (join.join_type) {
@@ -361,101 +375,53 @@ static void CollectJoinPlanFacts(LogicalOperator *node, vector<size_t> &path, bo
 			facts.only_inner_or_one_sided_outer_joins = false;
 		}
 	}
-	if ((collect_leaf || collect_ducklake_leaf) && is_join_tree_node) {
-		D_ASSERT(node->children.size() == 2);
-		for (size_t child_idx = 0; child_idx < 2; child_idx++) {
-			path.push_back(child_idx);
-			CollectJoinPlanFacts(node->children[child_idx].get(), path, collect_leaf, collect_ducklake_leaf, facts);
-			path.pop_back();
+	// A regular path ends at the first non-join. DuckLake can also cross
+	// projection/filter wrappers, while validation continues through every subtree.
+	if (!IsDeltaJoinTreeNode(*node)) {
+		auto get = node->type == LogicalOperatorType::LOGICAL_GET ? &node->Cast<LogicalGet>() : nullptr;
+		if (collect_leaf) {
+			facts.leaves.push_back({path, get, node});
+			collect_leaf = false;
 		}
-		return;
-	}
-	if (collect_leaf) {
-		auto *get = node->type == LogicalOperatorType::LOGICAL_GET ? dynamic_cast<LogicalGet *>(node) : nullptr;
-		facts.leaves.push_back({path, get, node});
-	}
-	if (collect_ducklake_leaf) {
-		if (node->type == LogicalOperatorType::LOGICAL_PROJECTION ||
-		    node->type == LogicalOperatorType::LOGICAL_FILTER) {
-			if (node->children.size() == 1) {
-				path.push_back(0);
-				CollectJoinPlanFacts(node->children[0].get(), path, false, true, facts);
-				path.pop_back();
-				return;
-			}
-			if (facts.ducklake_fallback_reason.empty()) {
-				facts.ducklake_fallback_reason = node->GetName() + " does not have exactly one child";
-			}
-		} else if (node->type == LogicalOperatorType::LOGICAL_GET) {
-			auto *get = dynamic_cast<LogicalGet *>(node);
-			if (get && get->function.GetName().GetIdentifierName() == "ducklake_scan" && get->function.function_info) {
+		if (collect_ducklake_leaf) {
+			if (IsDuckLakeScan(*node)) {
 				facts.ducklake_leaves.push_back({path, get, node});
 				return;
 			}
-			if (facts.ducklake_fallback_reason.empty()) {
-				facts.ducklake_fallback_reason = "non-DuckLake scan " + node->GetName();
+			collect_ducklake_leaf = IsDuckLakeWrapper(*node) && node->children.size() == 1;
+			if (!collect_ducklake_leaf && facts.ducklake_fallback_reason.empty()) {
+				facts.ducklake_fallback_reason =
+				    IsDuckLakeWrapper(*node) ? node->GetName() + " does not have exactly one child"
+				                             : (get ? "non-DuckLake scan " : "unsupported wrapper ") + node->GetName();
 			}
-		} else if (facts.ducklake_fallback_reason.empty()) {
-			facts.ducklake_fallback_reason = "unsupported wrapper " + node->GetName();
 		}
 	}
 	for (idx_t child_idx = 0; child_idx < node->children.size(); child_idx++) {
 		path.push_back(child_idx);
-		CollectJoinPlanFacts(node->children[child_idx].get(), path, false, false, facts);
+		CollectJoinPlanFacts(node->children[child_idx].get(), path, collect_leaf, collect_ducklake_leaf, facts);
 		path.pop_back();
 	}
 }
 
-static bool IsDeltaJoinTreeNode(const LogicalOperator &op) {
-	return op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-	       op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT || op.type == LogicalOperatorType::LOGICAL_ANY_JOIN;
-}
-
-static void CountJoinTreeLeaves(const LogicalOperator &op, idx_t &leaves, bool &all_scans) {
-	if (!IsDeltaJoinTreeNode(op)) {
-		leaves++;
-		all_scans = all_scans && op.type == LogicalOperatorType::LOGICAL_GET;
-		return;
+// A flattened count is usable only if every path ends at a DuckLake scan.
+static idx_t CountJoinLeaves(const LogicalOperator &op, bool flatten) {
+	if (!IsDeltaJoinTreeNode(op) && !(flatten && IsDuckLakeWrapper(op) && op.children.size() == 1)) {
+		return !flatten || IsDuckLakeScan(op) ? 1 : 0;
 	}
+	idx_t count = 0;
 	for (auto &child : op.children) {
-		CountJoinTreeLeaves(*child, leaves, all_scans);
-	}
-}
-
-// CollectJoinPlanFacts' DuckLake rule: look through single-child projections and filters down to DuckLake scans.
-static bool CountDuckLakeJoinLeaves(const LogicalOperator &op, idx_t &leaves) {
-	if (IsDeltaJoinTreeNode(op) ||
-	    ((op.type == LogicalOperatorType::LOGICAL_PROJECTION || op.type == LogicalOperatorType::LOGICAL_FILTER) &&
-	     op.children.size() == 1)) {
-		for (auto &child : op.children) {
-			if (!CountDuckLakeJoinLeaves(*child, leaves)) {
-				return false;
-			}
+		auto leaves = CountJoinLeaves(*child, flatten);
+		if (!leaves && flatten) {
+			return 0;
 		}
-		return true;
+		count += leaves;
 	}
-	if (op.type != LogicalOperatorType::LOGICAL_GET) {
-		return false;
-	}
-	auto &get = op.Cast<LogicalGet>();
-	if (get.function.GetName().GetIdentifierName() != "ducklake_scan" || !get.function.function_info) {
-		return false;
-	}
-	leaves++;
-	return true;
+	return count;
 }
 
 idx_t CountJoinDeltaInputs(const LogicalOperator &op, bool flatten_ducklake) {
-	idx_t leaves = 0;
-	bool all_scans = true;
-	CountJoinTreeLeaves(op, leaves, all_scans);
-	// Mirrors CompileJoinDelta's flattened_ducklake condition.
-	idx_t ducklake_leaves = 0;
-	if (flatten_ducklake && CountDuckLakeJoinLeaves(op, ducklake_leaves) && ducklake_leaves > 0 &&
-	    (ducklake_leaves != leaves || !all_scans)) {
-		return ducklake_leaves;
-	}
-	return leaves;
+	auto flattened = flatten_ducklake ? CountJoinLeaves(op, true) : 0;
+	return flattened ? flattened : CountJoinLeaves(op, false);
 }
 
 // Remove NULL-padding from inputs that do not carry this term's delta. FULL
@@ -801,8 +767,8 @@ static void GuardKeptOuterJoinsForMask(ClientContext &context, Connection &con, 
 	}
 }
 
-vector<LogicalOperator *> LeafPathAncestors(LogicalOperator &root, const vector<size_t> &leaf_path,
-                                            const char *context_label) {
+static vector<LogicalOperator *> LeafPathAncestors(LogicalOperator &root, const vector<size_t> &leaf_path,
+                                                   const char *context_label) {
 	vector<LogicalOperator *> ancestors;
 	ancestors.reserve(leaf_path.size());
 	LogicalOperator *node = &root;
@@ -819,7 +785,7 @@ vector<LogicalOperator *> LeafPathAncestors(LogicalOperator &root, const vector<
 	return ancestors;
 }
 
-idx_t JoinChildOutputOffset(LogicalOperator &join, size_t child_side) {
+static idx_t JoinChildOutputOffset(LogicalOperator &join, size_t child_side) {
 	if (child_side == 0) {
 		return 0;
 	}
@@ -830,148 +796,118 @@ idx_t JoinChildOutputOffset(LogicalOperator &join, size_t child_side) {
 	return join.children[0]->GetColumnBindings().size();
 }
 
-void ShiftAncestorProjectionMap(const vector<LogicalOperator *> &ancestors, const vector<size_t> &leaf_path,
-                                size_t depth, idx_t insertion_idx, idx_t added) {
-	if (added == 0 || depth == 0) {
+static vector<ProjectionIndex> *ChildProjectionMap(LogicalOperator &op, size_t side) {
+	if (auto *join = dynamic_cast<LogicalJoin *>(&op)) {
+		return side == 0 ? &join->left_projection_map : &join->right_projection_map;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+		return &op.Cast<LogicalFilter>().projection_map;
+	}
+	return nullptr;
+}
+
+static void ShiftProjectionMap(vector<ProjectionIndex> *map, idx_t insertion, idx_t added) {
+	if (!map || !added) {
 		return;
 	}
-	auto *parent = ancestors[depth - 1];
-	auto parent_side = leaf_path[depth - 1];
-	vector<ProjectionIndex> *projection_map = nullptr;
-	if (auto *join = dynamic_cast<LogicalJoin *>(parent)) {
-		projection_map = parent_side == 0 ? &join->left_projection_map : &join->right_projection_map;
-	} else if (auto *filter = dynamic_cast<LogicalFilter *>(parent)) {
-		projection_map = &filter->projection_map;
-	}
-	if (!projection_map) {
-		return;
-	}
-	for (auto &index : *projection_map) {
-		if (index >= insertion_idx) {
+	for (auto &index : *map) {
+		if (index >= insertion) {
 			index = ProjectionIndex(index.GetIndex() + added);
 		}
 	}
 }
 
-void AppendMultiplicityToAncestorProjectionMaps(unique_ptr<LogicalOperator> &term, const vector<size_t> &leaf_path,
-                                                const ColumnBinding &mul_binding, const char *context_label,
-                                                bool preserve_constant_sibling_child_outputs,
-                                                idx_t original_leaf_width) {
-	if (leaf_path.empty()) {
-		return;
-	}
-	auto ancestors = LeafPathAncestors(*term, leaf_path, context_label);
-	for (size_t depth = leaf_path.size(); depth-- > 0;) {
-		size_t child_side = leaf_path[depth];
-		auto *join = dynamic_cast<LogicalJoin *>(ancestors[depth]);
-		// A collected join path contains only child 0 or 1; <= would admit the invalid size() index.
-		if (join && child_side < join->children.size()) { // mull-ignore: cxx_lt_to_le
-			auto &proj_map = (child_side == 0) ? join->left_projection_map : join->right_projection_map;
-			bool immediate_parent = depth + 1 == leaf_path.size();
-			// A binary join's sibling is 1-child_side. Addition is either the same index for side 0 or the invalid
-			// index 2 for side 1; it cannot describe another valid planner shape.
-			bool preserve_full_child =
-			    preserve_constant_sibling_child_outputs && immediate_parent && ancestors[depth]->children.size() == 2 &&
-			    IsConstantLeafSubtree(ancestors[depth]->children[1 - child_side].get()); // mull-ignore: cxx_sub_to_add
-			auto child_bindings = ancestors[depth]->children[child_side]->GetColumnBindings();
-			auto shift_parent_projection = [&](idx_t insertion_idx, idx_t added) {
-				ShiftAncestorProjectionMap(ancestors, leaf_path, depth, insertion_idx, added);
-			};
-			auto mul_binding_it = std::find(child_bindings.begin(), child_bindings.end(), mul_binding);
-			idx_t mul_idx = mul_binding_it == child_bindings.end() ? DConstants::INVALID_INDEX
-			                                                       : idx_t(mul_binding_it - child_bindings.begin());
-			if (!proj_map.empty()) {
-				// Aggregate delta compilation inserts multiplicity among group bindings. This map still indexes
-				// the pre-rewrite child, so shift every selected data column at or after that insertion.
-				if (immediate_parent && original_leaf_width != DConstants::INVALID_INDEX &&
-				    child_bindings.size() == original_leaf_width + 1 && mul_idx != DConstants::INVALID_INDEX) {
-					for (auto &projected_idx : proj_map) {
-						if (projected_idx >= mul_idx) {
-							projected_idx = ProjectionIndex(projected_idx.GetIndex() + 1);
-						}
-					}
-				}
-				for (auto projected_idx : proj_map) {
-					// Equality is the first invalid binding index and is handled by this exception.
-					// mull-ignore-next: cxx_ge_to_gt
-					if (projected_idx >= child_bindings.size()) {
-						throw InternalException(
-						    "%s: projection map index %llu out of bounds for child %llu with %llu bindings",
-						    context_label, (idx_t)projected_idx, (idx_t)child_side, (idx_t)child_bindings.size());
-					}
-				}
-				if (mul_idx == DConstants::INVALID_INDEX) {
-					continue;
-				}
-				idx_t insertion_idx = proj_map.size() + JoinChildOutputOffset(*join, child_side);
-				// Appending to this join's own left_projection_map grows its LEFT
-				// contribution width, which shifts the absolute position where its RIGHT
-				// contribution starts within its own combined GetColumnBindings(). A
-				// grandparent ancestor may already have a projection map entry referencing
-				// (by that now-stale absolute position) a column from this join's right
-				// side; left as-is, that entry would silently start pointing at the
-				// newly-inserted column instead, dropping the real column it used to
-				// select. Appending to right_projection_map never has this effect: right
-				// contributions are always placed last, so a new entry there only ever
-				// extends the combined output with a brand-new highest index.
-				if (preserve_full_child) {
-					idx_t projectable_count = MinValue<idx_t>(mul_idx + 1, child_bindings.size());
-					idx_t added = 0;
-					for (idx_t binding_idx = 0; binding_idx < projectable_count; binding_idx++) {
-						if (std::find(proj_map.begin(), proj_map.end(), binding_idx) != proj_map.end()) {
-							continue;
-						}
-						proj_map.push_back(ProjectionIndex(binding_idx));
-						added++;
-						OPENIVM_DEBUG_PRINT("[%s] Preserved child col %lu in immediate %s proj_map\n", context_label,
-						                    (unsigned long)binding_idx, child_side == 0 ? "left" : "right");
-					}
-					shift_parent_projection(insertion_idx, added);
-				} else {
-					// proj_map entries are positions into the child's *current* combined
-					// GetColumnBindings(). Testing raw index membership of mul_idx against
-					// proj_map can alias onto an unrelated pre-existing entry that now shares
-					// the same numeric position after a deeper level's own map grew. Compare
-					// by column identity against what this ancestor currently exposes instead
-					// of trusting the raw index.
-					auto exposed = join->GetColumnBindings();
-					if (std::find(exposed.begin(), exposed.end(), mul_binding) == exposed.end()) {
-						proj_map.push_back(ProjectionIndex(mul_idx));
-						shift_parent_projection(insertion_idx, 1);
-						OPENIVM_DEBUG_PRINT("[%s] Added mul col %lu to ancestor %s proj_map\n", context_label,
-						                    (unsigned long)mul_idx, child_side == 0 ? "left" : "right");
-					}
-				}
-				join->ResolveOperatorTypes();
-				continue;
-			}
-
-			if (mul_idx == DConstants::INVALID_INDEX) {
-				continue;
-			}
-			// An empty map passes the child's bindings through unchanged, so the
-			// multiplicity is inserted in-place and shifts every later binding.
-			shift_parent_projection(mul_idx + JoinChildOutputOffset(*join, child_side), 1);
-			join->ResolveOperatorTypes();
+// Walk from the rewritten leaf towards the root. An insertion on the left shifts
+// the right child's positions in the next map, even if that map omits the new column.
+ColumnBinding PropagateMultiplicity(LogicalOperator &term, const vector<size_t> &path, ColumnBinding binding,
+                                    JoinLeafPath kind, idx_t original_width) {
+	bool flattened = kind == JoinLeafPath::FLATTENED;
+	auto label = flattened ? "DuckLakeJoin" : kind == JoinLeafPath::DELIM ? "DeltaDelimJoin" : "DeltaJoin";
+	auto ancestors = LeafPathAncestors(term, path, label);
+	for (size_t depth = path.size(); depth-- > 0;) {
+		auto &op = *ancestors[depth];
+		auto side = path[depth];
+		auto join = dynamic_cast<LogicalJoin *>(&op);
+		if (!flattened && !join) {
+			continue;
 		}
+		auto &child = *op.children[side];
+		auto bindings = child.GetColumnBindings();
+		auto found = std::find(bindings.begin(), bindings.end(), binding);
+		idx_t position = found - bindings.begin();
+		if (flattened && found == bindings.end()) {
+			throw InternalException("%s: multiplicity binding %s is not exposed by %s", label, binding.ToString(),
+			                        child.GetName());
+		}
+		if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			auto &projection = op.Cast<LogicalProjection>();
+			projection.expressions.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, binding));
+			binding =
+			    ColumnBinding(TableIndex(projection.table_index), ProjectionIndex(projection.expressions.size() - 1));
+			continue;
+		}
+		auto map = ChildProjectionMap(op, side);
+		if (!map && op.type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+			throw InternalException("DuckLakeJoin: unsupported ancestor %s in flattened path", op.GetName());
+		}
+		bool immediate = depth + 1 == path.size();
+		if (map && !flattened) {
+			// Aggregate deltas insert multiplicity between group keys and aggregate outputs.
+			if (immediate && original_width != DConstants::INVALID_INDEX && bindings.size() == original_width + 1 &&
+			    found != bindings.end()) {
+				ShiftProjectionMap(map, position, 1);
+			}
+			for (auto index : *map) {
+				if (index >= bindings.size()) { // mull-ignore: cxx_ge_to_gt
+					throw InternalException(
+					    "%s: projection map index %llu out of bounds for child %llu with %llu bindings", label,
+					    (idx_t)index, (idx_t)side, (idx_t)bindings.size());
+				}
+			}
+		}
+		if (found == bindings.end()) {
+			continue;
+		}
+		auto parent_map = depth ? ChildProjectionMap(*ancestors[depth - 1], path[depth - 1]) : nullptr;
+		auto offset = JoinChildOutputOffset(op, side);
+		if (!map || map->empty()) {
+			// A pass-through map exposes the new binding at the child's insertion point.
+			ShiftProjectionMap(parent_map, offset + position, 1);
+		} else {
+			auto width = map->size();
+			if (kind == JoinLeafPath::DELIM && immediate && op.children.size() == 2 &&
+			    IsConstantLeafSubtree(op.children[1 - side].get())) { // mull-ignore: cxx_sub_to_add
+				for (idx_t i = 0; i <= position; i++) {
+					if (std::find(map->begin(), map->end(), i) == map->end()) {
+						map->push_back(ProjectionIndex(i));
+					}
+				}
+			} else {
+				// Compare binding identity. A numeric position may have changed meaning at a lower join.
+				auto exposed = op.GetColumnBindings();
+				if (std::find(exposed.begin(), exposed.end(), binding) == exposed.end()) {
+					map->push_back(ProjectionIndex(position));
+				}
+			}
+			if (join) {
+				ShiftProjectionMap(parent_map, offset + width, map->size() - width);
+			}
+		}
+		op.ResolveOperatorTypes();
 	}
-}
-
-void UpdateParentProjectionMap(unique_ptr<LogicalOperator> &term, const JoinLeafInfo &leaf,
-                               const ColumnBinding &mul_binding, idx_t original_leaf_width) {
-	AppendMultiplicityToAncestorProjectionMaps(term, leaf.path, mul_binding, "DeltaJoin", false, original_leaf_width);
+	return binding;
 }
 
 // Replaces `leaf` inside `term` with its delta and returns the delta's multiplicity binding.
-static ColumnBinding ReplaceLeafWithDelta(const DeltaOperatorInput &input, ClientContext &context, Binder &binder,
-                                          unique_ptr<LogicalOperator> &term, LogicalOperator *&term_root,
-                                          const JoinLeafInfo &leaf, DeltaSourceCache &source_cache) {
+ColumnBinding ReplaceLeafWithDelta(const DeltaOperatorInput &input, ClientContext &context, Binder &binder,
+                                   unique_ptr<LogicalOperator> &term, LogicalOperator *&term_root,
+                                   const JoinLeafInfo &leaf, DeltaSourceCache &source_cache, JoinLeafPath kind) {
 	auto &leaf_node = GetNodeAtPath(term, leaf.path);
+	D_ASSERT(kind != JoinLeafPath::FLATTENED || leaf_node->type == LogicalOperatorType::LOGICAL_GET);
 	auto original_leaf_width = leaf_node->GetColumnBindings().size();
 	auto delta = CompileRegularLeafDelta(input, context, binder, leaf_node, term_root, source_cache);
 	leaf_node = std::move(delta.op);
-	UpdateParentProjectionMap(term, leaf, delta.mul_binding, original_leaf_width);
-	return delta.mul_binding;
+	return PropagateMultiplicity(*term, leaf.path, delta.mul_binding, kind, original_leaf_width);
 }
 
 // ============================================================================
@@ -1378,20 +1314,14 @@ static uint64_t ComputeFactsInsertOnlyMask(const openivm::CompileFacts &facts, c
 // such as VALUES) contributes no delta term.
 static idx_t CountChangingScans(const openivm::CompileFacts &facts, LogicalOperator &root) {
 	idx_t changing = 0;
-	vector<LogicalOperator *> pending = {&root};
-	while (!pending.empty()) {
-		auto *node = pending.back();
-		pending.pop_back();
-		if (node->type == LogicalOperatorType::LOGICAL_GET) {
-			auto &get = node->Cast<LogicalGet>();
+	ForEachPlanOperator(root, [&](LogicalOperator &node) {
+		if (node.type == LogicalOperatorType::LOGICAL_GET) {
+			auto &get = node.Cast<LogicalGet>();
 			if (get.GetTable() && !StringUtil::CIEquals(FactDeltaShape(facts, *get.GetTable()), "UNCHANGED")) {
 				changing++;
 			}
 		}
-		for (auto &child : node->children) {
-			pending.push_back(child.get());
-		}
-	}
+	});
 	return changing;
 }
 
@@ -1911,7 +1841,7 @@ DeltaPlanFragment CompileRegularLeafDelta(const DeltaOperatorInput &input, Clien
 		// positions (for example 1,2,3 when position 0 is filter-only). Delta
 		// compaction emits contiguous bindings. Rebind conditions and expressions
 		// above the leaf before replacing it; join projection maps are positional and
-		// remain the responsibility of UpdateParentProjectionMap.
+		// are adjusted by PropagateMultiplicity.
 		ReplaceJoinOutputBindings(*term_root, *leaf_node, original_bindings, delta_bindings);
 		return delta;
 	}
@@ -1959,18 +1889,9 @@ BuildRegularJoinTerms(DeltaOperatorInput input, ClientContext &context, Binder &
 			DemoteOuterJoinsForMask(term.get(), leaves, (1ULL << delta_leaf), input.context.model.type);
 		}
 
-		vector<ColumnBinding> mul_bindings;
-
-		for (size_t leaf = 0; leaf < leaves.size(); leaf++) {
-			if (leaf == delta_leaf) {
-				mul_bindings.push_back(
-				    ReplaceLeafWithDelta(input, context, binder, term, term_root, leaves[leaf], source_cache));
-				continue;
-			}
-			// leaf == delta_leaf continued above, so < and <= are identical here.
-			if (leaf < delta_leaf) { // mull-ignore: cxx_lt_to_le
-				continue;
-			}
+		vector<ColumnBinding> mul_bindings {
+		    ReplaceLeafWithDelta(input, context, binder, term, term_root, leaves[delta_leaf], source_cache)};
+		for (size_t leaf = delta_leaf + 1; leaf < leaves.size(); leaf++) {
 			if (unchanged_mask & (1ULL << leaf)) {
 				continue;
 			}
@@ -1987,7 +1908,8 @@ BuildRegularJoinTerms(DeltaOperatorInput input, ClientContext &context, Binder &
 			// The old-state UNION compacts sparse scan bindings, including scans with
 			// filter-only columns. Rebind parent conditions to the new positions.
 			ReplaceJoinOutputBindings(*term_root, *leaf_node, original_leaf_bindings, leaf_node->GetColumnBindings());
-			UpdateParentProjectionMap(term, leaves[leaf], old.mul_binding, original_leaf_width);
+			PropagateMultiplicity(*term, leaves[leaf].path, old.mul_binding, JoinLeafPath::REGULAR,
+			                      original_leaf_width);
 		}
 
 		terms.push_back(FinalizeJoinTerm(binder, std::move(term),

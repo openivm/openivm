@@ -752,9 +752,7 @@ string RefreshCostQuery(ClientContext &context, const FunctionParameters &parame
 	if (view_query.empty()) {
 		throw ParserException("View '" + view_name + "' not found in IVM metadata");
 	}
-	auto delta_activity =
-	    BuildDeltaActivityResult(metadata, con, view_name, metadata.GetDeltaTables(view_name),
-	                             resolved.view_catalog_name, resolved.view_schema_name, string(), string());
+	auto delta_activity = BuildDeltaActivityResult(metadata, con, resolved, metadata.GetDeltaTables(view_name));
 	RefreshCostEstimate estimate;
 	con.context->RunFunctionInTransaction(
 	    [&]() { estimate = EstimateViewRefreshCost(*con.context, view_query, view_name, delta_activity); });
@@ -782,22 +780,6 @@ string RefreshCostHistoryQuery(ClientContext &context, const FunctionParameters 
 	       " FROM " +
 	       RefreshMetadata::MetadataTable(con, openivm::HISTORY_TABLE) + " WHERE view_name = '" +
 	       SqlUtils::EscapeValue(view_name) + "' ORDER BY refresh_timestamp DESC LIMIT 20";
-}
-
-vector<StrategyCostEstimate> EstimatePerQuery(ClientContext &context, const string &view_name,
-                                              LogicalOperator &query_plan) {
-	(void)view_name;
-	(void)query_plan;
-	Value flag;
-	if (!context.TryGetCurrentSetting(Identifier("openivm_enable_view_matching"), flag) || flag.IsNull() ||
-	    !BooleanValue::Get(flag)) {
-		return {};
-	}
-	// TODO: reuse EstimateRefreshCost() for the static incremental/recompute components,
-	// then read pending_row_estimate from `openivm_delta_tables` and
-	// per-strategy regression from `openivm_refresh_history` (filtered by
-	// `strategy`) to score each MatchStrategy.
-	return {};
 }
 
 } // namespace duckdb

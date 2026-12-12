@@ -184,8 +184,7 @@ static bool CanUseCoalesceLineage(RefreshMetadata &metadata, const string &view_
                                   const RefreshMetadata::WindowPartitionLineage &lineage, const string &column,
                                   optional_ptr<const DeltaActivityResult> activity) {
 	if (!activity || activity->sources.size() != delta_tables.size() || lineage.coalesce_preserved_source.empty() ||
-	    std::find(lineage.coalesce_columns.begin(), lineage.coalesce_columns.end(), StringUtil::Lower(column)) ==
-	        lineage.coalesce_columns.end()) {
+	    !VectorContains(lineage.coalesce_columns, StringUtil::Lower(column))) {
 		return false;
 	}
 	auto preserved = ResolveDeltaMetadataKey(metadata, view_name, lineage.coalesce_preserved_source, delta_tables);
@@ -312,13 +311,14 @@ static LineageAffectedKeysResult BuildLineageAffectedKeyArms(
 	return covered && !arms.empty() ? LineageAffectedKeysResult::AVAILABLE : LineageAffectedKeysResult::UNAVAILABLE;
 }
 
-static LineageAffectedKeysResult BuildLineageStandardAffectedKeysSQL(
-    RefreshMetadata &metadata, Connection &con, const string &view_name, const string &view_query_sql,
-    const vector<string> &delta_table_names, const string &output_col, const string &key_collation,
-    const string &delta_ts_filter, const string &view_catalog_name, const string &view_schema_name,
-    const string &attached_db_catalog_name, const string &attached_db_schema_name, const string &data_table,
-    bool require_proof, optional_ptr<const DeltaActivityResult> activity,
-    const RefreshMetadata::WindowPartitionLineage &lineage, string &affected_keys_sql) {
+static LineageAffectedKeysResult
+BuildLineageStandardAffectedKeysSQL(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+                                    const string &view_query_sql, const vector<string> &delta_table_names,
+                                    const string &output_col, const string &key_collation,
+                                    const string &delta_ts_filter, const string &data_table, bool require_proof,
+                                    optional_ptr<const DeltaActivityResult> activity,
+                                    const RefreshMetadata::WindowPartitionLineage &lineage, string &affected_keys_sql) {
+	const auto &view_name = target.view_name;
 	if (lineage.ops.empty()) {
 		return LineageAffectedKeysResult::UNAVAILABLE;
 	}
@@ -336,9 +336,7 @@ static LineageAffectedKeysResult BuildLineageStandardAffectedKeysSQL(
 			key_ops.push_back(op);
 		}
 	}
-	TrackedSources sources {metadata, view_name, delta_table_names,
-	                        attached_db_catalog_name.empty() ? view_catalog_name : attached_db_catalog_name,
-	                        attached_db_schema_name.empty() ? view_schema_name : attached_db_schema_name};
+	TrackedSources sources {metadata, view_name, delta_table_names, target.SourceCatalog(), target.SourceSchema()};
 	if (has_linear) {
 		return BuildLinearAffectedKeysSQL(metadata, *con.context, view_name, view_query_sql, delta_table_names, key_ops,
 		                                  output_col, delta_ts_filter, sources, affected_keys_sql);
@@ -591,7 +589,7 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 			auto old_column = SqlUtils::QuoteIdentifier("openivm_old_value_" + to_string(i));
 			old_publication_columns += "openivm_old." + column + " AS " + old_column + ", ";
 			old_projection.push_back(old_column + " AS " + column);
-			if (std::find(row_keys.begin(), row_keys.end(), visible_columns[i]) != row_keys.end()) {
+			if (VectorContains(row_keys, visible_columns[i])) {
 				scope_projection.push_back("COALESCE(" + column + ", " + old_column + ") AS " + column);
 			}
 		}
@@ -646,18 +644,17 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 	return sql;
 }
 
-static bool BuildLineageDuckLakeAffectedKeysSQL(
-    RefreshMetadata &metadata, Connection &con, const string &view_name, const vector<string> &delta_table_names,
-    const string &proof_col, const string &output_col, const string &key_collation, const string &view_catalog_name,
-    const string &view_schema_name, const string &attached_db_catalog_name, const string &attached_db_schema_name,
-    const RefreshMetadata::WindowPartitionLineage &lineage, string &affected_keys_sql) {
+static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+                                                const vector<string> &delta_table_names, const string &proof_col,
+                                                const string &output_col, const string &key_collation,
+                                                const RefreshMetadata::WindowPartitionLineage &lineage,
+                                                string &affected_keys_sql) {
 	if ((lineage.proven_columns || delta_table_names.size() == 1) && !lineage.IsProven(proof_col)) {
 		return false;
 	}
 
 	vector<DuckLakeSourceSpec> specs;
-	if (!BuildDuckLakeSourceSpecs(metadata, con, view_name, delta_table_names, view_catalog_name, view_schema_name,
-	                              attached_db_catalog_name, attached_db_schema_name, specs)) {
+	if (!BuildDuckLakeSourceSpecs(metadata, con, target, delta_table_names, specs)) {
 		return false;
 	}
 	vector<string> required_sources;
@@ -766,15 +763,15 @@ static ReboundWindowPartition RebindWindowPartitionLineage(Connection &con, cons
 	return rebound;
 }
 
-static string BuildSingleSourceDuckLakeWindowRefresh(
-    RefreshMetadata &metadata, Connection &con, const string &view_name, const string &view_query_sql,
-    const vector<string> &partition_cols, const vector<string> &order_cols, const string &data_table,
-    const string &view_catalog_name, const string &view_schema_name, const string &attached_db_catalog_name,
-    const string &attached_db_schema_name, const string &base_name, const WindowOutput &output, bool direct_key,
-    RefreshPublicationScope *publication_scope) {
+static string BuildSingleSourceDuckLakeWindowRefresh(RefreshMetadata &metadata, Connection &con,
+                                                     const RefreshTarget &target, const string &view_query_sql,
+                                                     const vector<string> &partition_cols,
+                                                     const vector<string> &order_cols, const string &data_table,
+                                                     const string &base_name, const WindowOutput &output,
+                                                     bool direct_key, RefreshPublicationScope *publication_scope) {
+	const auto &view_name = target.view_name;
 	int64_t old_snap = metadata.GetLastSnapshotId(view_name, base_name);
-	auto loc = ResolveDuckLakeSourceLocation(con, view_name, base_name, view_catalog_name, view_schema_name,
-	                                         attached_db_catalog_name, attached_db_schema_name);
+	auto loc = ResolveDuckLakeSourceLocation(con, target, base_name);
 	auto snapshot_id = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
 	int64_t current_snap = snapshot_id >= 0 ? snapshot_id : old_snap;
 
@@ -926,20 +923,19 @@ static string BuildResultDiffPartitionRefreshSQL(const string &view_name, const 
 	       diff.cleanup;
 }
 
-static string BuildDuckLakeWindowRefreshWithLineage(
-    RefreshMetadata &metadata, Connection &con, const string &view_name, const string &view_query_sql,
-    const vector<string> &delta_table_names, const vector<string> &partition_cols, const string &proof_col,
-    const string &data_table, const string &view_catalog_name, const string &view_schema_name,
-    const string &attached_db_catalog_name, const string &attached_db_schema_name,
-    const RefreshMetadata::WindowPartitionLineage &lineage, const WindowOutput &output,
-    RefreshPublicationScope *publication_scope) {
+static string
+BuildDuckLakeWindowRefreshWithLineage(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+                                      const string &view_query_sql, const vector<string> &delta_table_names,
+                                      const vector<string> &partition_cols, const string &proof_col,
+                                      const string &data_table, const RefreshMetadata::WindowPartitionLineage &lineage,
+                                      const WindowOutput &output, RefreshPublicationScope *publication_scope) {
+	const auto &view_name = target.view_name;
 	string affected_keys;
 	D_ASSERT(partition_cols.size() == 1);
 	auto output_col = RefreshMetadata::ParseWindowColumn(partition_cols[0]).first;
-	if (!lineage.ops.empty() && BuildLineageDuckLakeAffectedKeysSQL(
-	                                metadata, con, view_name, delta_table_names, proof_col, output_col,
-	                                output.KeyCollation(output_col), view_catalog_name, view_schema_name,
-	                                attached_db_catalog_name, attached_db_schema_name, lineage, affected_keys)) {
+	if (!lineage.ops.empty() &&
+	    BuildLineageDuckLakeAffectedKeysSQL(metadata, con, target, delta_table_names, proof_col, output_col,
+	                                        output.KeyCollation(output_col), lineage, affected_keys)) {
 		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: WINDOW_PARTITION (DuckLake lineage change-feed, %zu "
 		                    "sources)\n",
 		                    delta_table_names.size());
@@ -956,18 +952,17 @@ static string BuildDuckLakeWindowRefreshWithLineage(
 	                                          publication_scope);
 }
 
-string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, const string &view_name,
+string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
                                    const string &view_query_sql, const vector<string> &delta_table_names,
                                    const vector<string> &column_names, const vector<LogicalType> &column_types,
                                    const string &data_table, const string &delta_ts_filter,
-                                   const string &internal_catalog_prefix, const string &view_catalog_name,
-                                   const string &view_schema_name, const string &attached_db_catalog_name,
-                                   const string &attached_db_schema_name, bool cross_system, bool has_join,
+                                   const string &internal_catalog_prefix, bool has_join,
                                    optional_ptr<const DeltaActivityResult> activity, bool caller_transaction,
                                    bool emit_cascade_delta, bool running_window_incremental, bool *uses_running_suffix,
                                    RefreshPublicationScope *publication_scope, const string &views_metadata_table,
                                    const RowIdentity &identity,
                                    const std::function<string()> &window_input_delta_keys) {
+	const auto &view_name = target.view_name;
 	// Metadata recovered for a legacy view commits with this refresh.
 	string recovered_metadata_sql;
 	auto program = [&]() -> string {
@@ -988,10 +983,10 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			bool use_data_modifying_ctes = false;
 			// DuckDB's data-modifying CTEs cannot be replayed by Spark. The compile bridge
 			// can target Spark even when its temporary catalog is native DuckDB.
-			if (!cross_system && dialect == SqlDialect::DUCKDB) {
+			if (!target.cross_system && dialect == SqlDialect::DUCKDB) {
 				con.context->RunFunctionInTransaction([&]() {
-					use_data_modifying_ctes =
-					    Catalog::GetCatalog(*con.context, Identifier(view_catalog_name)).SupportsMultipleDMLCTEs();
+					use_data_modifying_ctes = Catalog::GetCatalog(*con.context, Identifier(target.view_catalog_name))
+					                              .SupportsMultipleDMLCTEs();
 				});
 			}
 			return use_data_modifying_ctes;
@@ -1094,15 +1089,13 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			bool direct_key =
 			    lineage.IsProven(proof_col) && HasDirectDuckLakeWindowPartitionOps(lineage, ducklake_proof_spec);
 			if (delta_table_names.size() == 1 && (direct_key || (!require_proof && !lineage.proven_columns))) {
-				return BuildSingleSourceDuckLakeWindowRefresh(
-				    metadata, con, view_name, view_query_sql, ducklake_scope, order_cols, data_table, view_catalog_name,
-				    view_schema_name, attached_db_catalog_name, attached_db_schema_name, delta_table_names[0], output,
-				    direct_key, publication_scope);
+				return BuildSingleSourceDuckLakeWindowRefresh(metadata, con, target, view_query_sql, ducklake_scope,
+				                                              order_cols, data_table, delta_table_names[0], output,
+				                                              direct_key, publication_scope);
 			}
-			return BuildDuckLakeWindowRefreshWithLineage(metadata, con, view_name, view_query_sql, delta_table_names,
-			                                             ducklake_scope, proof_col, data_table, view_catalog_name,
-			                                             view_schema_name, attached_db_catalog_name,
-			                                             attached_db_schema_name, lineage, output, publication_scope);
+			return BuildDuckLakeWindowRefreshWithLineage(metadata, con, target, view_query_sql, delta_table_names,
+			                                             ducklake_scope, proof_col, data_table, lineage, output,
+			                                             publication_scope);
 		}
 		if (any_ducklake) {
 			OPENIVM_DEBUG_PRINT(
@@ -1129,9 +1122,8 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 						continue;
 					}
 					auto result = BuildLineageStandardAffectedKeysSQL(
-					    metadata, con, view_name, view_query_sql, delta_table_names, output_col,
-					    output.KeyCollation(output_col), delta_ts_filter, view_catalog_name, view_schema_name,
-					    attached_db_catalog_name, attached_db_schema_name, data_table, require_lineage, activity,
+					    metadata, con, target, view_query_sql, delta_table_names, output_col,
+					    output.KeyCollation(output_col), delta_ts_filter, data_table, require_lineage, activity,
 					    lineage, affected_keys_sql);
 					if (!composite || result == LineageAffectedKeysResult::AVAILABLE) {
 						lineage_result = result;
@@ -1170,7 +1162,8 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		    partition_cols.size(), lineage_result == LineageAffectedKeysResult::AVAILABLE ? "yes" : "no");
 		vector<string> running_window_column_names = column_names;
 		if (running_window_incremental) {
-			auto internal_location = metadata.GetInternalLocation(view_name, view_catalog_name, view_schema_name);
+			auto internal_location =
+			    metadata.GetInternalLocation(view_name, target.view_catalog_name, target.view_schema_name);
 			auto data_cols = metadata.GetTableColumns(internal_location.catalog_name, internal_location.schema_name,
 			                                          IncrementalTableNames::DataTableName(view_name));
 			if (!data_cols.empty()) {

@@ -35,22 +35,6 @@ static void AddVisibleGroupNames(vector<string> &group_columns, const vector<str
 	}
 }
 
-static void DeduplicateGroupColumns(vector<string> &group_columns) {
-	unordered_set<string> seen_group;
-	for (auto &name : group_columns) {
-		if (IncrementalTableNames::IsInternalColumn(name)) {
-			continue;
-		}
-		string candidate = name;
-		idx_t suffix = 1;
-		while (seen_group.count(candidate)) {
-			candidate = name + "_" + to_string(suffix++);
-		}
-		seen_group.insert(candidate);
-		name = candidate;
-	}
-}
-
 static bool ResolvesToAggregateValueBinding(TableIndex table_index, ProjectionIndex column_index,
                                             const CreateMVPlanFacts &facts) {
 	for (auto *aggregate : facts.aggregates) {
@@ -63,52 +47,24 @@ static bool ResolvesToAggregateValueBinding(TableIndex table_index, ProjectionIn
 	return false;
 }
 
-static idx_t GetVisibleOutputCount(const vector<string> &output_names, idx_t visible_output_count) {
-	idx_t visible_count = output_names.size();
-	if (visible_output_count != DConstants::INVALID_INDEX) {
-		visible_count = MinValue<idx_t>(visible_count, visible_output_count);
-	}
-	return visible_count;
-}
-
-static bool VisibleOutputResolvesToAggregateValue(const CreateMVPlanFacts &facts, const vector<ColumnBinding> &bindings,
-                                                  idx_t output_idx) {
-	if (facts.root) {
-		if (output_idx < bindings.size()) {
-			auto &binding = bindings[output_idx];
-			return ResolvesToAggregateValueBinding(binding.table_index, binding.column_index, facts);
-		}
-	}
-	if (!facts.first_projection || output_idx >= facts.first_projection->expressions.size()) {
-		return false;
-	}
-	auto *bcr = GetColumnRefThroughCasts(facts.first_projection->expressions[output_idx].get());
-	return bcr && ResolvesToAggregateValueBinding(bcr->Binding().table_index, bcr->Binding().column_index, facts);
-}
-
-static bool CanInspectVisibleOutputBinding(const CreateMVPlanFacts &facts, const vector<ColumnBinding> &bindings,
-                                           idx_t output_idx) {
-	if (facts.root && output_idx < bindings.size()) {
-		return true;
-	}
-	return facts.first_projection && output_idx < facts.first_projection->expressions.size();
-}
-
 static void AddVisibleNonAggregateOutputNames(vector<string> &group_columns, const CreateMVPlanFacts &facts,
                                               const vector<string> &output_names, idx_t visible_output_count) {
-	idx_t visible_count = GetVisibleOutputCount(output_names, visible_output_count);
 	auto bindings = facts.root ? facts.root->GetColumnBindings() : vector<ColumnBinding>();
-	for (idx_t output_idx = 0; output_idx < visible_count; output_idx++) {
-		auto &name = output_names[output_idx];
-		if (IncrementalTableNames::IsInternalColumn(name) ||
-		    VisibleOutputResolvesToAggregateValue(facts, bindings, output_idx)) {
-			continue;
+	auto is_aggregate = [&](idx_t i) {
+		if (i < bindings.size()) {
+			return ResolvesToAggregateValueBinding(bindings[i].table_index, bindings[i].column_index, facts);
 		}
-		if (!CanInspectVisibleOutputBinding(facts, bindings, output_idx) &&
-		    ContainsCI(facts.analysis.aggregate_columns, name)) {
-			continue;
+		if (facts.first_projection && i < facts.first_projection->expressions.size()) {
+			auto *ref = GetColumnRefThroughCasts(facts.first_projection->expressions[i].get());
+			return ref &&
+			       ResolvesToAggregateValueBinding(ref->Binding().table_index, ref->Binding().column_index, facts);
 		}
-		group_columns.push_back(name);
+		return ContainsCI(facts.analysis.aggregate_columns, output_names[i]);
+	};
+	for (idx_t i = 0; i < MinValue<idx_t>(output_names.size(), visible_output_count); i++) {
+		if (!IncrementalTableNames::IsInternalColumn(output_names[i]) && !is_aggregate(i)) {
+			group_columns.push_back(output_names[i]);
+		}
 	}
 }
 
@@ -122,20 +78,10 @@ static bool HasVisibleNonGroupNonAggregateOutput(const DeltaViewModel &model, co
 
 static bool GroupColumnsAreVisibleOutputs(const vector<string> &group_columns, const vector<string> &output_names,
                                           idx_t visible_output_count) {
-	if (group_columns.empty()) {
-		return false;
-	}
-	idx_t visible_count = GetVisibleOutputCount(output_names, visible_output_count);
-	unordered_set<string> visible_outputs;
-	for (idx_t output_idx = 0; output_idx < visible_count; output_idx++) {
-		visible_outputs.insert(StringUtil::Lower(output_names[output_idx]));
-	}
-	for (auto &group_col : group_columns) {
-		if (!visible_outputs.count(StringUtil::Lower(group_col))) {
-			return false;
-		}
-	}
-	return true;
+	auto end = output_names.begin() + MinValue<idx_t>(output_names.size(), visible_output_count);
+	case_insensitive_set_t visible(output_names.begin(), end);
+	return !group_columns.empty() && std::all_of(group_columns.begin(), group_columns.end(),
+	                                             [&](const string &name) { return visible.count(name); });
 }
 
 static void AddJoinKeyGroupColumns(const CreateMVPlanFacts &facts, const vector<string> &output_names,
@@ -146,35 +92,30 @@ static void AddJoinKeyGroupColumns(const CreateMVPlanFacts &facts, const vector<
 		return;
 	}
 
-	unordered_map<TableIndex, unordered_set<ProjectionIndex>> join_key_cols;
+	column_binding_set_t keys;
 	for (auto &cond : cjoin->conditions) {
 		if (!cond.IsComparison()) {
 			continue;
 		}
-		AddJoinKeyColumn(cond.LeftReference(), join_key_cols);
-		AddJoinKeyColumn(cond.RightReference(), join_key_cols);
+		for (auto *side : {cond.LeftReference().get(), cond.RightReference().get()}) {
+			if (side->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
+				keys.insert(side->Cast<BoundColumnRefExpression>().Binding());
+			}
+		}
 	}
-
-	auto &top_proj = *top_proj_ptr;
-	for (idx_t expr_i = 0; expr_i < top_proj.expressions.size(); expr_i++) {
-		auto &expr = top_proj.expressions[expr_i];
-		if (expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+	auto &expressions = top_proj_ptr->expressions;
+	for (idx_t i = 0; i < expressions.size(); i++) {
+		auto &expr = *expressions[i];
+		if (expr.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+		    !keys.count(expr.Cast<BoundColumnRefExpression>().Binding())) {
 			continue;
 		}
-		auto &bcr = expr->Cast<BoundColumnRefExpression>();
-		auto it = join_key_cols.find(bcr.Binding().table_index);
-		if (it == join_key_cols.end() || !it->second.count(bcr.Binding().column_index)) {
-			continue;
-		}
-
-		string col_name;
-		if (!expr->GetAlias().GetIdentifierName().empty()) {
-			col_name = expr->GetAlias().GetIdentifierName();
-		} else if (expr_i < output_names.size() && !output_names[expr_i].empty() &&
-		           !IncrementalTableNames::IsInternalColumn(output_names[expr_i])) {
-			col_name = output_names[expr_i];
-		} else {
-			col_name = bcr.GetName().GetIdentifierName();
+		auto col_name = expr.GetAlias().GetIdentifierName();
+		if (col_name.empty()) {
+			col_name = i < output_names.size() && !output_names[i].empty() &&
+			                   !IncrementalTableNames::IsInternalColumn(output_names[i])
+			               ? output_names[i]
+			               : expr.GetName().GetIdentifierName();
 		}
 		if (IncrementalTableNames::IsInternalColumn(col_name)) {
 			continue;
@@ -227,11 +168,6 @@ static string UnsupportedConstructReason(const DeltaViewModel &model, const Crea
 		return analysis.incompatible_reason.empty() ? "an unsupported construct" : analysis.incompatible_reason;
 	}
 	return "";
-}
-
-static bool HasStrategyReason(const DeltaViewModel &model, DeltaStrategyReason reason) {
-	return std::find(model.strategy_reasons.begin(), model.strategy_reasons.end(), reason) !=
-	       model.strategy_reasons.end();
 }
 
 // Output path through projections and the wrappers that keep a DISTINCT/aggregate at the top of the view.
@@ -343,7 +279,7 @@ static void BuildGroupColumns(DeltaViewModel &model, const CreateMVPlanFacts &fa
 		model.group_columns = DeriveGroupColumnNames(facts, group_index, group_count, output_names);
 	}
 
-	idx_t actual_visible_outputs = GetVisibleOutputCount(output_names, visible_output_count);
+	idx_t actual_visible_outputs = MinValue<idx_t>(output_names.size(), visible_output_count);
 	if (analysis.found_delim_join && analysis.found_aggregation && model.group_columns.empty() &&
 	    actual_visible_outputs > analysis.aggregate_types.size()) {
 		idx_t key_count = actual_visible_outputs - analysis.aggregate_types.size();
@@ -376,7 +312,7 @@ static void BuildGroupColumns(DeltaViewModel &model, const CreateMVPlanFacts &fa
 		             DeltaStrategyReason::REPEATED_CTE_AGGREGATE_GROUP_FALLBACK, "Repeated CTE aggregate under join");
 	}
 
-	DeduplicateGroupColumns(model.group_columns);
+	DeduplicateOutputNames(model.group_columns, true);
 
 	if (!analysis.found_asof_join && analysis.found_join && group_count > 0 && !has_union_over_agg) {
 		AddJoinKeyGroupColumns(facts, output_names, model.group_columns, model.strategy_reasons);
@@ -396,7 +332,7 @@ static void BuildGroupColumns(DeltaViewModel &model, const CreateMVPlanFacts &fa
 			                    "output columns for GROUP_RECOMPUTE\n",
 			                    model.group_columns.size());
 		}
-		DeduplicateGroupColumns(model.group_columns);
+		DeduplicateOutputNames(model.group_columns, true);
 	}
 
 	if (analysis.found_single_join && analysis.found_aggregation && !model.group_columns.empty()) {
@@ -702,8 +638,8 @@ static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaV
 	bool inner_aggregate_key = facts.source_occurrences.size() == 1 && facts.has_group_key_from_aggregate;
 	if (inner_aggregate_key || facts.analysis.found_asof_join || input.stored_query_has_top_k ||
 	    aggregate_filter_join || (input.stored_query_has_aggregate_filter && input.has_ducklake_source) ||
-	    HasStrategyReason(model, DeltaStrategyReason::JOIN_AGGREGATE_PROJECTION_FALLBACK) ||
-	    HasStrategyReason(model, DeltaStrategyReason::OUTER_JOIN_PRESERVED_TABLE_FUNCTION_RECOMPUTE)) {
+	    VectorContains(model.strategy_reasons, DeltaStrategyReason::JOIN_AGGREGATE_PROJECTION_FALLBACK) ||
+	    VectorContains(model.strategy_reasons, DeltaStrategyReason::OUTER_JOIN_PRESERVED_TABLE_FUNCTION_RECOMPUTE)) {
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::CURRENT_DIFF;
 	} else if (input.stored_query_has_aggregate_filter) {
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER;
@@ -783,7 +719,7 @@ bool IsDistinctAtTop(const CreateMVPlanFacts &facts, const vector<string> &outpu
 	// A rewritten DISTINCT is an aggregate that carries the DISTINCT support count.
 	return node->type == LogicalOperatorType::LOGICAL_DISTINCT ||
 	       (node->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
-	        std::find(output_names.begin(), output_names.end(), openivm::DISTINCT_COUNT_COL) != output_names.end());
+	        VectorContains(output_names, openivm::DISTINCT_COUNT_COL));
 }
 
 DeltaViewModel BuildDeltaViewModel(const DeltaViewModelInput &input) {
@@ -811,8 +747,7 @@ DeltaViewModel BuildDeltaViewModel(const DeltaViewModelInput &input) {
 
 	// Without the hidden match count (#205, #210) the outer-join MERGE cannot tell a
 	// NULL-padded group from a matched one; HAVING views never carry it.
-	const bool lacks_match_count = !analysis.found_having && std::find(output_names.begin(), output_names.end(),
-	                                                                   openivm::MATCH_COUNT_COL) == output_names.end();
+	const bool lacks_match_count = !analysis.found_having && !VectorContains(output_names, openivm::MATCH_COUNT_COL);
 	if ((analysis.found_left_join || analysis.found_full_outer) && analysis.found_aggregation &&
 	    (lacks_match_count || OuterJoinAggregateNeedsRecompute(facts, analysis.group_index))) {
 		model.has_minmax_metadata = true;
@@ -838,9 +773,9 @@ DeltaViewModel BuildDeltaViewModel(const DeltaViewModelInput &input) {
 	    !has_unsupported_construct && input.distinct_aux_candidate && has_nonredundant_distinct;
 	const bool semi_anti_stateful = !has_unsupported_construct && input.semi_anti_aux_candidate;
 	SelectRefreshType(model, analysis, input, has_nonredundant_distinct, distinct_stateful, semi_anti_stateful);
-	model.has_outer_join_keys =
-	    model.type == RefreshType::SIMPLE_PROJECTION && (analysis.found_left_join || analysis.found_full_outer) &&
-	    std::find(output_names.begin(), output_names.end(), openivm::LEFT_KEY_COL) != output_names.end();
+	model.has_outer_join_keys = model.type == RefreshType::SIMPLE_PROJECTION &&
+	                            (analysis.found_left_join || analysis.found_full_outer) &&
+	                            VectorContains(output_names, openivm::LEFT_KEY_COL);
 	if (model.type != RefreshType::FULL_REFRESH) {
 		model.full_refresh_reason.clear();
 	} else if (model.full_refresh_reason.empty()) {

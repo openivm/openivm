@@ -170,12 +170,10 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 		// The projection compiler supplies the exact rows appended to maintenance
 		// state, including bag expansion and the refresh timestamp filter. Reuse
 		// them instead of scanning and diffing the entire published relation.
-		vector<string> projection;
-		for (auto &column : columns) {
-			projection.push_back(column == openivm::PUBLISHED_ORDINAL_COL ? "CAST(0 AS BIGINT) AS " + quote(column)
-			                                                              : quote(column));
-		}
-		auto rows = "SELECT " + StringUtil::Join(projection, ", ") + " FROM (" + appended_rows + ") appended_rows";
+		auto projection = StringUtil::Join(columns, ", ", [&](const string &column) {
+			return column == openivm::PUBLISHED_ORDINAL_COL ? "CAST(0 AS BIGINT) AS " + quote(column) : quote(column);
+		});
+		auto rows = "SELECT " + projection + " FROM (" + appended_rows + ") appended_rows";
 		string sql = "INSERT INTO " + visible + " " + rows + ";\n";
 		if (write_delta) {
 			auto timestamp = timestamp_sql.empty() ? openivm::UTC_NOW_SQL : timestamp_sql;
@@ -288,14 +286,11 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	}
 	if (write_delta) {
 		string timestamp = timestamp_sql.empty() ? openivm::UTC_NOW_SQL : timestamp_sql;
-		vector<string> delta_columns;
-		for (auto &column : quoted_columns) {
-			delta_columns.push_back("c." + column);
-		}
+		auto delta_columns = StringUtil::Join(quoted_columns, ", ", [](const string &column) { return "c." + column; });
 		auto expansion = SqlUtils::BuildRowRepetitionSQL("abs(c." + weight + ")", "repetitions", dialect);
 		sql += "INSERT INTO " + delta + " (" + column_list + ", openivm_multiplicity, openivm_timestamp) SELECT " +
-		       StringUtil::Join(delta_columns, ", ") + ", CAST(sign(c." + weight + ") AS INTEGER), " + timestamp +
-		       " FROM " + (shared_storage ? "(" + grouped + ")" : changes) + " c" + expansion + consumer_filter + ";\n";
+		       delta_columns + ", CAST(sign(c." + weight + ") AS INTEGER), " + timestamp + " FROM " +
+		       (shared_storage ? "(" + grouped + ")" : changes) + " c" + expansion + consumer_filter + ";\n";
 	}
 	// Shared storage already contains the new rows. A separate publication
 	// replaces only affected bags, preserving its physical relation identity.

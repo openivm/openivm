@@ -3,6 +3,7 @@
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/plan_rewrite_internal.hpp"
+#include "core/sql_utils.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/function/function_binder.hpp"
@@ -74,46 +75,7 @@ unique_ptr<LogicalAggregate> MakeGroupedAggregate(Binder &binder, vector<unique_
 
 /// Keep [A-Za-z0-9_] and collapse other character runs into one '_' (no trailing '_'); `fallback` if nothing remains.
 static string SanitizeAliasSuffix(const string &raw, const string &fallback) {
-	string clean;
-	bool last_under = false;
-	for (unsigned char c : raw) {
-		if (std::isalnum(c) || c == '_') {
-			clean += static_cast<char>(c);
-			last_under = (c == '_');
-		} else if (!last_under && !clean.empty()) {
-			clean += '_';
-			last_under = true;
-		}
-	}
-	if (!clean.empty() && clean.back() == '_') {
-		clean.pop_back();
-	}
-	return clean.empty() ? fallback : clean;
-}
-
-static bool IsStddevOrVariance(const string &name) {
-	return name == "stddev" || name == "stddev_samp" || name == "stddev_pop" || name == "variance" ||
-	       name == "var_samp" || name == "var_pop";
-}
-
-static bool IsPopulationVariant(const string &name) {
-	return name == "stddev_pop" || name == "var_pop";
-}
-
-static bool IsStddevVariant(const string &name) {
-	return name == "stddev" || name == "stddev_samp" || name == "stddev_pop";
-}
-static const char *SumSqPrefix(const string &func_name) {
-	if (func_name == "stddev_pop") {
-		return openivm::SUM_SQP_COL_PREFIX;
-	}
-	if (func_name == "var_pop") {
-		return openivm::VAR_SQP_COL_PREFIX;
-	}
-	if (func_name == "variance" || func_name == "var_samp") {
-		return openivm::VAR_SQ_COL_PREFIX;
-	}
-	return openivm::SUM_SQ_COL_PREFIX; // stddev, stddev_samp
+	return SqlUtils::SanitizeColumnName(raw, fallback, "_");
 }
 
 static bool CanMaskAggregateFilter(const BoundAggregateExpression &aggregate) {
@@ -124,9 +86,9 @@ static bool CanMaskAggregateFilter(const BoundAggregateExpression &aggregate) {
 	if (aggregate.GetChildren().size() != 1) {
 		return false;
 	}
-	return name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg" ||
-	       IsStddevOrVariance(name) || name == "bool_and" || name == "bool_or" || name == "bit_and" ||
-	       name == "bit_or" || name == "bit_xor" || name == "product" || name == "any_value";
+	return name == "count" || name == "sum" || name == "min" || name == "max" || IsDerivedAggregate(name) ||
+	       name == "bool_and" || name == "bool_or" || name == "bit_and" || name == "bit_or" || name == "bit_xor" ||
+	       name == "product" || name == "any_value";
 }
 
 void RewriteAggregateFilters(ClientContext &context, unique_ptr<LogicalOperator> &plan) {
@@ -189,6 +151,14 @@ static bool IsDecomposedSumAlias(const string &alias) {
 	return StringUtil::StartsWith(alias, openivm::SUM_COL_PREFIX) ||
 	       StringUtil::StartsWith(alias, openivm::VAR_SQ_COL_PREFIX) ||
 	       StringUtil::StartsWith(alias, openivm::VAR_SQP_COL_PREFIX);
+}
+
+// Visit a column once, even when its replacement contains more references to this aggregate.
+template <class REWRITE>
+static void RewriteAggregateReferences(LogicalOperator &op, REWRITE rewrite) {
+	for (auto &expr : op.expressions) {
+		ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(expr, rewrite);
+	}
 }
 
 void RewriteNonFiniteSumInputs(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan) {
@@ -307,27 +277,19 @@ void RewriteNonFiniteSumInputs(ClientContext &context, Binder &binder, unique_pt
 	if (replacements.empty()) {
 		return;
 	}
-	std::function<void(unique_ptr<Expression> &)> rewrite = [&](unique_ptr<Expression> &expression) {
-		if (expression->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-			auto found = replacements.find(expression->Cast<BoundColumnRefExpression>().Binding());
-			if (found != replacements.end()) {
-				auto alias = expression->GetAlias();
-				expression = found->second->Copy();
-				expression->SetAlias(alias);
-				return;
-			}
+	auto rewrite = [&](BoundColumnRefExpression &ref, unique_ptr<Expression> &expr) {
+		auto found = replacements.find(ref.Binding());
+		if (found != replacements.end()) {
+			auto replacement = found->second->Copy();
+			replacement->SetAlias(ref.GetAlias());
+			expr = std::move(replacement);
 		}
-		ExpressionIterator::EnumerateChildren(*expression, [&](unique_ptr<Expression> &child) { rewrite(child); });
 	};
 	for (auto *projection : spine.projections) {
-		for (auto &expression : projection->expressions) {
-			rewrite(expression);
-		}
+		RewriteAggregateReferences(*projection, rewrite);
 	}
 	if (spine.bottom->type == LogicalOperatorType::LOGICAL_FILTER) {
-		for (auto &expression : spine.bottom->expressions) {
-			rewrite(expression);
-		}
+		RewriteAggregateReferences(*spine.bottom, rewrite);
 	}
 	plan->ResolveOperatorTypes();
 	OPENIVM_DEBUG_PRINT("[PlanRewrite] Retained finite sums and non-finite support counts for %zu SUM inputs\n",
@@ -365,28 +327,9 @@ void InjectSumNonNullCounts(ClientContext &context, unique_ptr<LogicalOperator> 
 	column_binding_set_t exposed_sums;
 	auto projection_map = spine.ProjectionMap();
 	for (idx_t projection_index = 0; projection_index < output_projection.expressions.size(); projection_index++) {
-		Expression *resolved = output_projection.expressions[projection_index].get();
 		bool has_cast = false;
-		while (resolved) {
-			while (BoundCastExpression::IsCast(*resolved)) {
-				has_cast = true;
-				resolved = BoundCastExpression::ChildMutable(resolved->Cast<BoundFunctionExpression>()).get();
-			}
-			if (resolved->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
-				break;
-			}
-			auto &ref = resolved->Cast<BoundColumnRefExpression>();
-			if (ref.Binding().table_index == agg.aggregate_index) {
-				break;
-			}
-			auto referenced = projection_map.find(ref.Binding().table_index);
-			if (referenced == projection_map.end() ||
-			    ref.Binding().column_index >= referenced->second->expressions.size()) {
-				resolved = nullptr;
-				break;
-			}
-			resolved = referenced->second->expressions[ref.Binding().column_index].get();
-		}
+		auto resolved = ResolveDerivedOutputPassThrough(*output_projection.expressions[projection_index],
+		                                                projection_map, nullptr, &has_cast);
 		if (!resolved || resolved->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
 			continue;
 		}
@@ -456,84 +399,82 @@ void RewriteDerivedAggregates(ClientContext &context, unique_ptr<LogicalOperator
 		}
 		auto &bound = expr->Cast<BoundAggregateExpression>();
 		auto &name = bound.Function().GetName().GetIdentifierName();
-		return !bound.GetChildren().empty() && !bound.IsDistinct() && (name == "avg" || IsStddevOrVariance(name));
+		return !bound.GetChildren().empty() && !bound.IsDistinct() && IsDerivedAggregate(name);
 	};
 	if (std::none_of(agg.expressions.begin(), agg.expressions.end(), decomposable)) {
 		return;
 	}
 
 	auto &proj = plan->Cast<LogicalProjection>();
-	enum class DecompKind { AVG, STDDEV };
-	struct Decomp {
-		DecompKind kind;
-		string alias;      // internal alias for hidden column suffixes
-		string user_alias; // user-facing alias (from projection expression), set in step 2
-		string func_name;  // original function name
-		idx_t sum_idx;
-		idx_t sum_sq_idx; // only for STDDEV
-		idx_t count_idx;
-		idx_t old_idx; // index in ORIGINAL expressions array
-	};
-	vector<Decomp> decomps;
-	vector<unique_ptr<Expression>> new_exprs;
-	std::map<idx_t, idx_t> nondecomposed_remap;
+	// One entry per original aggregate. Each output occupies either one slot,
+	// [sum, count] or [sum, sum of squares, count] in the rewritten aggregate.
+	struct Output {
+		idx_t first;
+		const VarianceHelper *variance = nullptr;
+		string suffix;
+		bool decomposed = false;
 
-	for (idx_t i = 0; i < agg.expressions.size(); i++) {
-		auto &expr = agg.expressions[i];
+		idx_t CountIndex() const {
+			return first + (variance ? 2 : 1);
+		}
+	};
+	vector<Output> outputs;
+	vector<unique_ptr<Expression>> new_exprs;
+	idx_t decomposed = 0;
+	column_binding_map_t<string> aliases;
+	for (auto &expr : proj.expressions) {
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			aliases.emplace(expr->Cast<BoundColumnRefExpression>().Binding(), expr->GetAlias().GetIdentifierName());
+		}
+	}
+	for (auto &expr : agg.expressions) {
+		outputs.push_back({new_exprs.size(), nullptr, {}});
 		if (!decomposable(expr)) {
-			nondecomposed_remap[i] = new_exprs.size();
 			new_exprs.push_back(std::move(expr));
 			continue;
 		}
+		decomposed++;
+		auto &output = outputs.back();
 		auto &bound = expr->Cast<BoundAggregateExpression>();
-		bool is_avg = bound.Function().GetName().GetIdentifierName() == "avg";
-
-		string alias = bound.GetAlias().GetIdentifierName().empty()
-		                   ? (bound.Function().GetName().GetIdentifierName() + "_" + bound.GetChildren()[0]->GetName())
-		                   : bound.GetAlias().GetIdentifierName();
-		alias = SanitizeAliasSuffix(alias, alias);
-
-		Decomp d;
-		d.kind = is_avg ? DecompKind::AVG : DecompKind::STDDEV;
-		d.alias = alias;
-		d.func_name = bound.Function().GetName().GetIdentifierName();
-		d.old_idx = i;
-		d.sum_idx = new_exprs.size();
-		new_exprs.push_back(
-		    MakeAggregate(context, "sum", bound.GetChildren()[0]->Copy(), string(openivm::SUM_COL_PREFIX) + alias));
-		if (!is_avg) {
-			auto sq_arg = opt.BindScalarFunction("*", bound.GetChildren()[0]->Copy(), bound.GetChildren()[0]->Copy());
-			d.sum_sq_idx = new_exprs.size();
-			new_exprs.push_back(
-			    MakeAggregate(context, "sum", std::move(sq_arg),
-			                  string(SumSqPrefix(bound.Function().GetName().GetIdentifierName())) + alias));
+		auto &arg = *bound.GetChildren()[0];
+		auto &function = bound.Function().GetName().GetIdentifierName();
+		output.decomposed = true;
+		output.variance = FindVarianceHelper(function);
+		auto alias = bound.GetAlias().GetIdentifierName();
+		if (alias.empty()) {
+			alias = function + "_" + arg.GetName();
 		}
-		d.count_idx = new_exprs.size();
-		new_exprs.push_back(
-		    MakeAggregate(context, "count", bound.GetChildren()[0]->Copy(), string(openivm::COUNT_COL_PREFIX) + alias));
-
-		decomps.push_back(std::move(d));
+		alias = SanitizeAliasSuffix(alias, alias);
+		auto user = aliases.find(ColumnBinding(agg.aggregate_index, ProjectionIndex(outputs.size() - 1)));
+		output.suffix =
+		    SanitizeAliasSuffix(user == aliases.end() || user->second.empty() ? alias : user->second, alias);
+		new_exprs.push_back(MakeAggregate(context, "sum", arg.Copy(), string(openivm::SUM_COL_PREFIX) + alias));
+		if (output.variance) {
+			auto square = opt.BindScalarFunction("*", arg.Copy(), arg.Copy());
+			new_exprs.push_back(
+			    MakeAggregate(context, "sum", std::move(square), string(output.variance->prefix) + alias));
+		}
+		new_exprs.push_back(MakeAggregate(context, "count", arg.Copy(), string(openivm::COUNT_COL_PREFIX) + alias));
 	}
 	agg.expressions = std::move(new_exprs);
 	agg.ResolveOperatorTypes();
-	const idx_t original_proj_size = proj.expressions.size();
 	auto ref = [&](idx_t index) {
 		return make_uniq<BoundColumnRefExpression>(agg.expressions[index]->GetReturnType(),
 		                                           ColumnBinding(agg.aggregate_index, ProjectionIndex(index)));
 	};
 	// Returns CASE WHEN count > threshold THEN formula ELSE NULL END: AVG = sum / count (threshold 0), and
 	// STDDEV/VARIANCE from sum, sum of squares and count (threshold 0 for population variants, else 1).
-	auto build_replacement = [&](const Decomp &d) -> unique_ptr<Expression> {
+	auto build_replacement = [&](const Output &d) -> unique_ptr<Expression> {
 		unique_ptr<Expression> formula;
 		int64_t threshold = 0;
-		if (d.kind == DecompKind::AVG) {
-			formula = opt.BindScalarFunction("/", ref(d.sum_idx), ref(d.count_idx));
+		if (!d.variance) {
+			formula = opt.BindScalarFunction("/", ref(d.first), ref(d.CountIndex()));
 		} else {
-			auto sum_sq_over_n = opt.BindScalarFunction(
-			    "/", opt.BindScalarFunction("*", ref(d.sum_idx), ref(d.sum_idx)), ref(d.count_idx));
-			auto numerator = opt.BindScalarFunction("-", ref(d.sum_sq_idx), std::move(sum_sq_over_n));
-			unique_ptr<Expression> denom = ref(d.count_idx);
-			if (!IsPopulationVariant(d.func_name)) {
+			auto sum_sq_over_n = opt.BindScalarFunction("/", opt.BindScalarFunction("*", ref(d.first), ref(d.first)),
+			                                            ref(d.CountIndex()));
+			auto numerator = opt.BindScalarFunction("-", ref(d.first + 1), std::move(sum_sq_over_n));
+			unique_ptr<Expression> denom = ref(d.CountIndex());
+			if (!d.variance->is_population) {
 				denom =
 				    opt.BindScalarFunction("-", std::move(denom), make_uniq<BoundConstantExpression>(Value::BIGINT(1)));
 				threshold = 1;
@@ -541,76 +482,51 @@ void RewriteDerivedAggregates(ClientContext &context, unique_ptr<LogicalOperator
 			auto var_expr = opt.BindScalarFunction("/", std::move(numerator), std::move(denom));
 			formula = opt.BindScalarFunction("greatest", std::move(var_expr),
 			                                 make_uniq<BoundConstantExpression>(Value::DOUBLE(0)));
-			if (IsStddevVariant(d.func_name)) {
+			if (d.variance->needs_sqrt) {
 				formula = opt.BindScalarFunction("sqrt", std::move(formula));
 			}
 		}
-		auto present = BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN, ref(d.count_idx),
+		auto present = BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN, ref(d.CountIndex()),
 		                                                 make_uniq<BoundConstantExpression>(Value::BIGINT(threshold)));
 		auto empty = make_uniq<BoundConstantExpression>(Value(formula->GetReturnType()));
 		return make_uniq<BoundCaseExpression>(std::move(present), std::move(formula), std::move(empty));
 	};
-	column_binding_map_t<const Decomp *> old_binding_to_decomp;
-	for (auto &d : decomps) {
-		ColumnBinding old_binding {agg.aggregate_index, ProjectionIndex(d.old_idx)};
-		d.user_alias = d.alias; // fallback if no direct ref
-		for (idx_t pi = 0; pi < original_proj_size; pi++) {
-			if (proj.expressions[pi]->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
-				continue;
-			}
-			auto &ref = proj.expressions[pi]->Cast<BoundColumnRefExpression>();
-			if (ref.Binding() == old_binding) {
-				d.user_alias =
-				    ref.GetAlias().GetIdentifierName().empty() ? d.alias : ref.GetAlias().GetIdentifierName();
-				break;
-			}
+	auto rewrite = [&](BoundColumnRefExpression &column, unique_ptr<Expression> &expr) {
+		auto binding = column.Binding();
+		if (binding.table_index != agg.aggregate_index || binding.column_index >= outputs.size()) {
+			return;
 		}
-		old_binding_to_decomp[old_binding] = &d;
-	}
-	std::function<void(unique_ptr<Expression> &)> walk = [&](unique_ptr<Expression> &expr) {
-		if (expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
-			auto &bcr = expr->Cast<BoundColumnRefExpression>();
-			if (bcr.Binding().table_index == agg.aggregate_index) {
-				auto dit = old_binding_to_decomp.find(bcr.Binding());
-				if (dit != old_binding_to_decomp.end()) {
-					auto replacement = build_replacement(*dit->second);
-					replacement->SetAlias(Identifier(bcr.GetAlias().GetIdentifierName()));
-					expr = std::move(replacement);
-					return; // do NOT descend into the replacement
-				}
-				auto rit = nondecomposed_remap.find(bcr.Binding().column_index);
-				if (rit != nondecomposed_remap.end() && rit->second != bcr.Binding().column_index) {
-					bcr.BindingMutable().column_index = ProjectionIndex(rit->second);
-				}
-			}
+		auto &output = outputs[binding.column_index];
+		if (!output.decomposed) {
+			column.BindingMutable().column_index = ProjectionIndex(output.first);
+		} else {
+			auto replacement = build_replacement(output);
+			replacement->SetAlias(column.GetAlias());
+			expr = std::move(replacement);
 		}
-		ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) { walk(child); });
 	};
-	for (idx_t pi = 0; pi < original_proj_size; pi++) {
-		walk(proj.expressions[pi]);
+	RewriteAggregateReferences(proj, rewrite);
+	if (plan->children[0]->type == LogicalOperatorType::LOGICAL_FILTER) {
+		RewriteAggregateReferences(*plan->children[0], rewrite);
 	}
-	if (!plan->children.empty() && plan->children[0]->type == LogicalOperatorType::LOGICAL_FILTER) {
-		auto &having = plan->children[0]->Cast<LogicalFilter>();
-		for (auto &expression : having.expressions) {
-			walk(expression);
+	for (auto &d : outputs) {
+		if (!d.decomposed) {
+			continue;
 		}
-	}
-	for (auto &d : decomps) {
-		string col_suffix = SanitizeAliasSuffix(d.user_alias.empty() ? d.alias : d.user_alias, d.alias);
 		auto expose = [&](idx_t index, const string &prefix) {
 			auto passthrough = ref(index);
-			passthrough->SetAlias(Identifier(prefix + col_suffix));
+			passthrough->SetAlias(Identifier(prefix + d.suffix));
 			proj.expressions.push_back(std::move(passthrough));
 		};
-		expose(d.sum_idx, openivm::SUM_COL_PREFIX);
-		if (d.kind == DecompKind::STDDEV) {
-			expose(d.sum_sq_idx, SumSqPrefix(d.func_name));
+		expose(d.first, openivm::SUM_COL_PREFIX);
+		if (d.variance) {
+			expose(d.first + 1, d.variance->prefix);
 		}
-		expose(d.count_idx, openivm::COUNT_COL_PREFIX);
+		expose(d.CountIndex(), openivm::COUNT_COL_PREFIX);
 	}
 	proj.ResolveOperatorTypes();
 
-	OPENIVM_DEBUG_PRINT("[PlanRewrite] Derived aggregates → hidden columns, %zu decompositions\n", decomps.size());
+	OPENIVM_DEBUG_PRINT("[PlanRewrite] Derived aggregates → hidden columns, %zu decompositions\n", decomposed);
 }
 
 } // namespace duckdb
