@@ -2722,6 +2722,7 @@ USE macro_registry_controller;
 SET openivm_cascade_refresh = 'upstream';
 INSERT INTO registry_lake.source_ids VALUES (7);
 DELETE FROM registry_lake.source_ids WHERE id = 4;
+SET openivm_adaptive_refresh = true;
 PRAGMA refresh_pipeline('registry_lake.mv_registry_latest');
 
 query II

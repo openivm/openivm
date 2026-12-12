@@ -321,9 +321,11 @@ namespace {
 
 static string RenderStoredExpressionForDialect(Connection &con, const string &expression_sql,
                                                const string &source_table, const vector<string> &source_columns,
-                                               SqlDialect dialect, const unordered_map<string, string> &replacements) {
+                                               SqlDialect dialect, const unordered_map<string, string> &replacements,
+                                               const Value &creation_search_path) {
 	string rendered;
 	con.context->RunFunctionInTransaction([&]() {
+		ScopedViewSearchPath binding_path(*con.context, creation_search_path);
 		Parser parser(*con.context);
 		// The explicit subquery preserves column order and types for the binding resolver.
 		parser.ParseQuery("SELECT " + expression_sql + " FROM (SELECT " + SqlUtils::JoinQuotedColumns(source_columns) +
@@ -377,9 +379,11 @@ static void AddRepairScanGuard(AstNode &node, const string &guard) {
 static string RenderStoredViewQueryForDialect(Connection &con, const string &view_query_sql,
                                               const vector<string> &output_names, SqlDialect dialect,
                                               const openivm::TimeTravelPins &time_travel_pins,
+                                              const Value &creation_search_path,
                                               bool infer_spark_case_null_type = false, const string &scan_guard = "") {
 	string rendered;
 	con.context->RunFunctionInTransaction([&]() {
+		ScopedViewSearchPath binding_path(*con.context, creation_search_path);
 		auto &context = *con.context;
 		Parser parser(context);
 		parser.ParseQuery(view_query_sql);
@@ -955,8 +959,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					                           " FROM " + publication_prefix +
 					                           DialectQuoteIdent(data_table_bare, target_dialect);
 				} else {
-					publication_source_query = RenderStoredViewQueryForDialect(
-					    con, publication_query, publication_columns, target_dialect, openivm::TimeTravelPins());
+					publication_source_query =
+					    RenderStoredViewQueryForDialect(con, publication_query, publication_columns, target_dialect,
+					                                    openivm::TimeTravelPins(), creation_search_path);
 				}
 			}
 
@@ -1198,7 +1203,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		auto aux_rebuild = rebuild_aux_state(source_sql);
 		if (target_dialect == SqlDialect::SPARK || (!view_time_travel_pins.Empty() && !duckdb_target)) {
 			source_sql = RenderStoredViewQueryForDialect(
-			    con, source_sql, vector<string>(), target_dialect, view_time_travel_pins,
+			    con, source_sql, vector<string>(), target_dialect, view_time_travel_pins, creation_search_path,
 			    /*infer_spark_case_null_type=*/target_dialect == SqlDialect::SPARK);
 		}
 		string ducklake_checkpoints;
@@ -1307,9 +1312,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                             view_schema_name, attached_db_catalog_name, attached_db_schema_name);
 		}
 		con.BeginTransaction();
-		auto cost_estimate =
-		    EstimateViewRefreshCost(planning_context, view_query_sql, view_name,
-		                            refresh_delta_activity ? *refresh_delta_activity : local_delta_activity);
+		auto cost_estimate = EstimateViewRefreshCost(
+		    planning_context, view_query_sql, view_name,
+		    refresh_delta_activity ? *refresh_delta_activity : local_delta_activity, creation_search_path);
 		con.Rollback();
 		if (out_adaptive_estimate) {
 			*out_adaptive_estimate = cost_estimate;
@@ -1555,7 +1560,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		render_derived_output = [&](const string &expression_sql, const unordered_map<string, string> &replacements) {
 			return RenderStoredExpressionForDialect(con, expression_sql, data_table,
 			                                        SqlUtils::WithoutMultiplicity(column_names), target_dialect,
-			                                        replacements);
+			                                        replacements, creation_search_path);
 		};
 	}
 	unordered_map<string, string> derived_output_expressions;
@@ -1626,6 +1631,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	};
 	auto render_spark_group_query = [&](const string &query, const vector<string> &names) {
 		return RenderStoredViewQueryForDialect(con, query, names, target_dialect, view_time_travel_pins,
+		                                       creation_search_path,
 		                                       /*infer_spark_case_null_type=*/true);
 	};
 	auto compile_join_recompute = [&](const vector<string> &keys, GroupRecomputeAffectedMode affected_mode,
@@ -1683,7 +1689,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	if (!duckdb_target) {
 		render_repair_query = [&](const string &query, const string &scan_guard) {
 			return RenderStoredViewQueryForDialect(con, query, SqlUtils::WithoutMultiplicity(column_names),
-			                                       target_dialect, view_time_travel_pins,
+			                                       target_dialect, view_time_travel_pins, creation_search_path,
 			                                       /*infer_spark_case_null_type=*/false, scan_guard);
 		};
 	}
@@ -2106,14 +2112,15 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				input_relation = "(" + aux_meta.selected_input_sql + ")";
 				if (!duckdb_target) {
 					aux_meta.selected_input_sql = RenderStoredViewQueryForDialect(
-					    con, aux_meta.selected_input_sql, aux_meta.selected_input_columns, target_dialect, {});
+					    con, aux_meta.selected_input_sql, aux_meta.selected_input_columns, target_dialect, {},
+					    creation_search_path);
 				}
 			}
 			std::function<string(const string &)> render_input_expression;
 			if (!duckdb_target) {
 				render_input_expression = [&](const string &expression) {
 					return RenderStoredExpressionForDialect(con, expression, input_relation, *input_columns,
-					                                        target_dialect, {});
+					                                        target_dialect, {}, creation_search_path);
 				};
 			}
 			upsert_query = CompileDistinctIncremental(view_name, aux_meta, source_input.delta_sql,
@@ -2334,7 +2341,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		if (target_dialect == SqlDialect::SPARK) {
 			full_recompute_query =
 			    RenderStoredViewQueryForDialect(con, full_recompute_query, SqlUtils::WithoutMultiplicity(column_names),
-			                                    target_dialect, view_time_travel_pins);
+			                                    target_dialect, view_time_travel_pins, creation_search_path);
 		}
 		// Invariant: like the non-cascade recompute path in BuildRecomputeQuery, this path passes the
 		// data table's unique keys so the recompute upserts instead of deleting and re-inserting them.

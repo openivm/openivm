@@ -19,7 +19,7 @@ public:
 	// definition, with time-travel pins peeled off. A missing definition throws a CatalogException with missing_error.
 	static unique_ptr<SQLStatement> LoadStoredViewStatement(ClientContext &context, Connection &con,
 	                                                        const string &view_catalog, const string &view,
-	                                                        const string &missing_error);
+	                                                        const string &missing_error, Value &search_path);
 };
 
 } // namespace duckdb

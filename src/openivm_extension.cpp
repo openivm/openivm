@@ -45,10 +45,15 @@ static duckdb::unique_ptr<FunctionData> ComputeDeltaBind(ClientContext &context,
 	OPENIVM_DEBUG_PRINT("View to be incrementally maintained: %s \n", view_name.c_str());
 
 	Connection con(*context.db);
+	Value creation_search_path;
+	auto stored = IncrementalRewriteRule::LoadStoredViewStatement(
+	    context, con, view_catalog_name, view_name,
+	    "IVM: materialized view '" + view_name + "' not found or its definition is missing", creation_search_path);
 	Planner planner(context);
-	planner.CreatePlan(IncrementalRewriteRule::LoadStoredViewStatement(context, con, view_catalog_name, view_name,
-	                                                                   "IVM: materialized view '" + view_name +
-	                                                                       "' not found or its definition is missing"));
+	{
+		ScopedViewSearchPath binding_path(context, creation_search_path);
+		planner.CreatePlan(std::move(stored));
+	}
 	OPENIVM_DEBUG_PRINT("[ComputeDelta Bind] Plan:\n%s\n", planner.plan->ToString().c_str());
 	for (size_t i = 0; i < planner.names.size(); i++) {
 		return_types.emplace_back(planner.types[i]);

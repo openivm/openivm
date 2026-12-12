@@ -719,7 +719,8 @@ static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOp
 }
 
 RefreshCostEstimate EstimateViewRefreshCost(ClientContext &context, const string &view_query_sql,
-                                            const string &view_name, const DeltaActivityResult &delta_activity) {
+                                            const string &view_name, const DeltaActivityResult &delta_activity,
+                                            const Value &creation_search_path) {
 	Parser parser(SqlUtils::BuiltinParserOptions(context));
 	parser.ParseQuery(view_query_sql);
 	if (parser.statements.empty()) {
@@ -728,8 +729,11 @@ RefreshCostEstimate EstimateViewRefreshCost(ClientContext &context, const string
 	// The stored view query is generated SQL; plan it as refresh does.
 	ScopedDisabledOptimizers refresh_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
 	Planner planner(context);
-	openivm::TimeTravelPins::Peel(context, *parser.statements[0]);
-	planner.CreatePlan(std::move(parser.statements[0]));
+	{
+		ScopedViewSearchPath binding_path(context, creation_search_path);
+		openivm::TimeTravelPins::Peel(context, *parser.statements[0]);
+		planner.CreatePlan(std::move(parser.statements[0]));
+	}
 	Optimizer optimizer(*planner.binder, context);
 	auto plan = optimizer.Optimize(std::move(planner.plan));
 	return EstimateRefreshCost(context, *plan, view_name, delta_activity);
@@ -748,7 +752,8 @@ string RefreshCostQuery(ClientContext &context, const FunctionParameters &parame
 	SqlUtils::CopyDefaultCollation(context, *con.context);
 
 	RefreshMetadata metadata(con);
-	auto view_query = metadata.GetViewQuery(view_name);
+	Value creation_search_path;
+	auto view_query = metadata.GetViewQuery(view_name, creation_search_path);
 	if (view_query.empty()) {
 		throw ParserException("View '" + view_name + "' not found in IVM metadata");
 	}
@@ -756,8 +761,9 @@ string RefreshCostQuery(ClientContext &context, const FunctionParameters &parame
 	    BuildDeltaActivityResult(metadata, con, view_name, metadata.GetDeltaTables(view_name),
 	                             resolved.view_catalog_name, resolved.view_schema_name, string(), string());
 	RefreshCostEstimate estimate;
-	con.context->RunFunctionInTransaction(
-	    [&]() { estimate = EstimateViewRefreshCost(*con.context, view_query, view_name, delta_activity); });
+	con.context->RunFunctionInTransaction([&]() {
+		estimate = EstimateViewRefreshCost(*con.context, view_query, view_name, delta_activity, creation_search_path);
+	});
 
 	// `decision`: which strategy actually runs at refresh time.
 	//   - For fixed-strategy views (group_recompute, window_partition), this is the
