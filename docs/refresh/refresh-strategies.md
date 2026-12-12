@@ -77,6 +77,23 @@ MERGE requires a key to match source and target rows. `AGGREGATE_GROUP` views ha
 - **Simple aggregates** have a single row with no key columns. MERGE would work (match on a dummy condition, always UPDATE), but adds complexity over a plain UPDATE for no benefit.
 - **Projections/filters** allow duplicate rows. MERGE cannot express "delete exactly 3 copies of tuple (a, b) out of 7" — that requires rowid-based targeting.
 
+### Refresh plan reuse
+
+Set `openivm_cache_refresh_plans = true` to reuse plans across native autocommit
+refreshes with repeatable tracked inputs and no downstream consumers. The
+setting defaults to false. It covers the data insert of a full refresh and the
+source-delta query of a single-source incremental projection. For projections,
+OpenIVM binds the cutoff and transaction timestamp on each execution and appends
+the materialized delta in the same transaction.
+
+The caller session retains up to four plans. Changes to the generated
+statement shape, settings, or a catalog dependency require a new plan.
+DuckDB's generic plans skip cost-based optimization when prepared. Other
+statements in the refresh still use normal planning. Profiling records
+`refresh_plan_cache_prepare`, `refresh_plan_cache_hit`, and the reason when
+DuckDB cannot reuse a candidate plan. The compiled SQL archive retains
+self-contained SQL with literal cutoffs for replay.
+
 ## Adaptive cost model (experimental)
 
 > **Note:** This feature is experimental. The cost model heuristics may change in future releases.
