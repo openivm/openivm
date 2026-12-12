@@ -444,11 +444,14 @@ CREATE MATERIALIZED VIEW marker_union_text_repair AS
 SELECT lower(id) AS repair_id, SIGNBIT(x) AS negative
 FROM (SELECT id, x FROM marker_double_left UNION SELECT id, x FROM marker_double_right);
 
+# The UNION key path reads its affected keys from the delta images of both arms alone (never a current base scan);
+# Spark renders that query itself.
 query I
 SELECT COUNT(*) FROM openivm_compile_with_facts('marker_union_text_repair',
     '{"target_dialect":"spark","compile_only":true}')
-WHERE contains(sql, 'openivm_union_delta_keys')
-  AND starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_');
+WHERE starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_')
+  AND contains(sql, 'openivm_delta_marker_double_left') AND contains(sql, 'openivm_delta_marker_double_right')
+  AND NOT regexp_matches(sql, '`marker_double_(left|right)`');
 ----
 1
 
@@ -460,7 +463,9 @@ FROM (SELECT id, x FROM marker_double_left UNION SELECT id, x FROM marker_double
 query I
 SELECT COUNT(*) FROM openivm_compile_with_facts('marker_union_float_repair',
     '{"target_dialect":"spark","compile_only":true}')
-WHERE contains(sql, 'openivm_union_delta_keys');
+WHERE starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_')
+  AND contains(sql, 'openivm_delta_marker_double_left') AND contains(sql, 'openivm_delta_marker_double_right')
+  AND NOT regexp_matches(sql, '`marker_double_(left|right)`');
 ----
 0
 
@@ -472,7 +477,9 @@ FROM (SELECT txt FROM marker_source UNION SELECT txt FROM marker_other);
 
 query I
 SELECT COUNT(*) FROM openivm_compile_with_facts('marker_union_row_local', '{"target_dialect":"spark","compile_only":true}')
-WHERE contains(sql, 'openivm_union_delta_keys');
+WHERE starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_')
+  AND contains(sql, 'openivm_delta_marker_source') AND contains(sql, 'openivm_delta_marker_other')
+  AND NOT regexp_matches(sql, '`marker_(source|other)`');
 ----
 1
 
@@ -484,7 +491,9 @@ FROM (SELECT txt FROM marker_source UNION SELECT txt FROM marker_other);
 
 query I
 SELECT COUNT(*) FROM openivm_compile_with_facts('marker_union_unproven', '{"target_dialect":"spark","compile_only":true}')
-WHERE contains(sql, 'openivm_union_delta_keys');
+WHERE starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_')
+  AND contains(sql, 'openivm_delta_marker_source') AND contains(sql, 'openivm_delta_marker_other')
+  AND NOT regexp_matches(sql, '`marker_(source|other)`');
 ----
 0
 

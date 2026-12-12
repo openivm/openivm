@@ -32,6 +32,7 @@
 #include "duckdb/parser/statement/extension_statement.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/planner.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
@@ -1328,12 +1329,38 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	}
 }
 
+// Bind query on con's context without optimizing it or planning its execution, and throw
+// "refresh_pipeline: cannot bind materialized view" with the binder's error when it fails.
+static void BindQueryOrThrow(Connection &con, const string &query, const string &display_name) {
+	auto &context = *con.context;
+	try {
+		context.RunFunctionInTransaction([&]() {
+			Parser parser(SqlUtils::BuiltinParserOptions(context));
+			parser.ParseQuery(query);
+			if (parser.statements.size() != 1) {
+				throw ParserException("expected one statement, found %llu", parser.statements.size());
+			}
+			PreparedStatement::VerifyParameters(identifier_map_t<BoundParameterData> {},
+			                                    parser.statements[0]->named_param_map, &context);
+			Planner planner(context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			if (!planner.plan || !planner.properties.bound_all_parameters) {
+				throw BinderException("could not bind all query parameters");
+			}
+		});
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		throw CatalogException("refresh_pipeline: cannot bind materialized view '%s': %s", display_name,
+		                       error.Message());
+	}
+}
+
 static void RefreshViewsLocked(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
 	OPENIVM_DEBUG_PRINT("[UPSERT] RefreshViewsLocked START\n");
 	Connection con(*context.db.get());
 	SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
 	SqlUtils::CopyDefaultCollation(context, *con.context);
-	// The pipeline preflight binds each stored query with EXPLAIN on this connection.
+	// The pipeline preflight binds each stored query on this connection.
 	SqlUtils::CopyExpressionDepth(context, *con.context);
 	// Hooks run through this helper connection while the caller owns the
 	// database-wide mutation gate. Give tracked DML in the hook the same logical
@@ -1364,6 +1391,8 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 		auto order = metadata.GetPipelineRefreshOrder(targets, cascade_mode);
 		// Rebind every selected definition before any refresh. A dropped source or an
 		// incompatible schema must not be discovered after earlier nodes have committed.
+		// Binding finds those errors, so the check stops there: optimizing and building a
+		// physical plan, as EXPLAIN does, can cost far more on large generated SQL (#358).
 		for (auto &node : order) {
 			auto location = metadata.GetStoredViewLocation(node, target.view_catalog_name, target.view_schema_name);
 			Value search_path;
@@ -1373,11 +1402,9 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 			auto display_name = DisplayViewName(metadata, location.schema_name, node);
 			{
 				ScopedViewSearchPath binding_path(*con.context, search_path);
-				SqlUtils::QueryOrThrow(con, "EXPLAIN " + query,
-				                       "refresh_pipeline: cannot bind materialized view '%s': %s", display_name);
+				BindQueryOrThrow(con, query, display_name);
 			}
-			SqlUtils::QueryOrThrow(con, "EXPLAIN " + public_query,
-			                       "refresh_pipeline: cannot bind materialized view '%s': %s", display_name);
+			BindQueryOrThrow(con, public_query, display_name);
 		}
 		for (auto &node : order) {
 			auto location = ResolveViewLocation(con, node, target.view_catalog_name, target.view_schema_name);

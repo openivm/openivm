@@ -246,3 +246,521 @@ SELECT count(*) FROM ((SELECT * FROM sz202_${variant}_signs EXCEPT ALL SELECT * 
 0
 
 endloop
+
+# Issue #317: zeros nested in LIST, ARRAY and STRUCT keys. A nested key counts the rows holding any -0.0 leaf and any
+# +0.0 leaf; once one of the counts reaches zero, every zero leaf of the stored key takes the other sign. Every zero
+# row shares one sign before each check, and the signs are compared through ::VARCHAR, where they are visible.
+statement ok
+CREATE TABLE z317(id INT, g INT, k DOUBLE);
+
+statement ok
+INSERT INTO z317 VALUES (1,1,'-0.0'),(2,2,'-0.0'),(3,3,1.5),(4,4,NULL);
+
+statement ok
+CREATE MATERIALIZED VIEW z317_list AS SELECT DISTINCT [k] AS lk FROM z317;
+
+statement ok
+CREATE VIEW z317_list_expected AS SELECT DISTINCT [k] AS lk FROM z317;
+
+statement ok
+CREATE MATERIALIZED VIEW z317_struct AS SELECT DISTINCT {'x': k} AS st FROM z317;
+
+statement ok
+CREATE VIEW z317_struct_expected AS SELECT DISTINCT {'x': k} AS st FROM z317;
+
+statement ok
+CREATE MATERIALIZED VIEW z317_array AS SELECT DISTINCT [k, k, 2.0]::DOUBLE[3] AS ak, g % 2 AS p FROM z317;
+
+statement ok
+CREATE VIEW z317_array_expected AS SELECT DISTINCT [k, k, 2.0]::DOUBLE[3] AS ak, g % 2 AS p FROM z317;
+
+statement ok
+CREATE MATERIALIZED VIEW z317_group AS SELECT {'x': k, 'y': [k::FLOAT, NULL], 'n': 'a'} AS nk, COUNT(*) c, SUM(id) s FROM z317 GROUP BY nk;
+
+statement ok
+CREATE VIEW z317_group_expected AS SELECT {'x': k, 'y': [k::FLOAT, NULL], 'n': 'a'} AS nk, COUNT(*) c, SUM(id) s FROM z317 GROUP BY nk;
+
+# Outputs derived from a nested key read the representative its sign fix-up stores.
+statement ok
+CREATE MATERIALIZED VIEW z317_derived AS SELECT [k] AS lk, signbit(([k])[1]) AS neg, CAST([k] AS VARCHAR) AS txt, COUNT(*) c FROM z317 GROUP BY lk;
+
+statement ok
+CREATE VIEW z317_derived_expected AS SELECT [k] AS lk, signbit(([k])[1]) AS neg, CAST([k] AS VARCHAR) AS txt, COUNT(*) c FROM z317 GROUP BY lk;
+
+# The aux-state DISTINCT path (type 8) feeds the same nested-key sign counts from its tuple transitions.
+statement ok
+SET openivm_distinct_aux_state=true;
+
+statement ok
+CREATE MATERIALIZED VIEW z317_aux AS SELECT lk, SUM(id) s FROM (SELECT DISTINCT [k] AS lk, id FROM z317) d GROUP BY lk;
+
+statement ok
+SET openivm_distinct_aux_state=false;
+
+statement ok
+CREATE VIEW z317_aux_expected AS SELECT lk, SUM(id) s FROM (SELECT DISTINCT [k] AS lk, id FROM z317) d GROUP BY lk;
+
+foreach variant list struct array group derived aux
+
+query I
+SELECT type = CASE WHEN '${variant}' = 'aux' THEN 8 ELSE 0 END FROM openivm_views WHERE view_sql_name='z317_${variant}';
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT * FROM z317_${variant} EXCEPT ALL SELECT * FROM z317_${variant}_expected) UNION ALL (SELECT * FROM z317_${variant}_expected EXCEPT ALL SELECT * FROM z317_${variant}));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317_${variant} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}));
+----
+0
+
+endloop
+
+# Round 1 (the issue's repro plus batched conflicting DML): every -0.0 row is replaced by +0.0, a NULL and a 2.0 become
+# +0.0, and a transient -0.0 row is inserted, updated and deleted in the same batch. (An UPDATE between SQL-equal zeros
+# keeps the stored sign, so signs change through other values or delete and insert.)
+statement ok
+DELETE FROM z317 WHERE id IN (1, 2);
+
+statement ok
+INSERT INTO z317 VALUES (5,1,0.0),(6,2,2.0),(7,5,2.0),(8,3,'-0.0');
+
+statement ok
+UPDATE z317 SET k = 0.0 WHERE id = 6;
+
+statement ok
+UPDATE z317 SET k = 0.0 WHERE id = 4;
+
+statement ok
+UPDATE z317 SET g = 6 WHERE id = 8;
+
+statement ok
+DELETE FROM z317 WHERE id IN (7, 8);
+
+foreach variant list struct array group derived aux
+
+statement ok
+PRAGMA refresh('z317_${variant}');
+
+query I
+SELECT type = CASE WHEN '${variant}' = 'aux' THEN 8 ELSE 0 END FROM openivm_views WHERE view_sql_name='z317_${variant}';
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT * FROM z317_${variant} EXCEPT ALL SELECT * FROM z317_${variant}_expected) UNION ALL (SELECT * FROM z317_${variant}_expected EXCEPT ALL SELECT * FROM z317_${variant}));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317_${variant} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}));
+----
+0
+
+endloop
+
+query I
+SELECT lk::VARCHAR FROM z317_list WHERE lk = [0.0::DOUBLE];
+----
+[0.0]
+
+query I
+SELECT st::VARCHAR FROM z317_struct WHERE st.x = 0;
+----
+{'x': 0.0}
+
+# Round 2: every zero turns back to -0.0, a 3.0 updated into it, alongside a new NULL key and a non-zero key that
+# changes.
+statement ok
+INSERT INTO z317 VALUES (9,1,'-0.0'),(10,6,NULL),(12,2,3.0);
+
+statement ok
+UPDATE z317 SET k = '-0.0' WHERE id = 12;
+
+statement ok
+DELETE FROM z317 WHERE id IN (4, 5, 6);
+
+statement ok
+UPDATE z317 SET k = -1.5 WHERE id = 3;
+
+foreach variant list struct array group derived aux
+
+statement ok
+PRAGMA refresh('z317_${variant}');
+
+query I
+SELECT type = CASE WHEN '${variant}' = 'aux' THEN 8 ELSE 0 END FROM openivm_views WHERE view_sql_name='z317_${variant}';
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT * FROM z317_${variant} EXCEPT ALL SELECT * FROM z317_${variant}_expected) UNION ALL (SELECT * FROM z317_${variant}_expected EXCEPT ALL SELECT * FROM z317_${variant}));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317_${variant} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}));
+----
+0
+
+endloop
+
+query I
+SELECT lk::VARCHAR FROM z317_list WHERE lk = [0.0::DOUBLE];
+----
+[-0.0]
+
+# Round 2b: a +0.0 row joins the -0.0 key, so its rows mix signs and either representative is valid; values still
+# match. Round 2c then deletes every -0.0 row in a batch with churn: the stored key and its derived outputs flip.
+statement ok
+INSERT INTO z317 VALUES (13,1,0.0),(14,7,5.0);
+
+statement ok
+DELETE FROM z317 WHERE id = 14;
+
+# Either representative is valid for the mixed-sign key here, so compare derived's key and count with a fresh GROUP BY
+# and require its sign-derived outputs to agree with its own stored key.
+statement ok
+PRAGMA refresh('z317_derived');
+
+query I
+SELECT count(*) FROM ((SELECT lk, c FROM z317_derived EXCEPT ALL SELECT lk, c FROM z317_derived_expected) UNION ALL (SELECT lk, c FROM z317_derived_expected EXCEPT ALL SELECT lk, c FROM z317_derived));
+----
+0
+
+query I
+SELECT count(*) FROM z317_derived WHERE neg IS DISTINCT FROM signbit(lk[1]) OR txt IS DISTINCT FROM CAST(lk AS VARCHAR);
+----
+0
+
+foreach variant list struct array group aux
+
+statement ok
+PRAGMA refresh('z317_${variant}');
+
+query I
+SELECT type = CASE WHEN '${variant}' = 'aux' THEN 8 ELSE 0 END FROM openivm_views WHERE view_sql_name='z317_${variant}';
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT * FROM z317_${variant} EXCEPT ALL SELECT * FROM z317_${variant}_expected) UNION ALL (SELECT * FROM z317_${variant}_expected EXCEPT ALL SELECT * FROM z317_${variant}));
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM z317 WHERE id IN (9, 12);
+
+statement ok
+INSERT INTO z317 VALUES (15,2,'-0.0'),(16,3,7.0);
+
+statement ok
+DELETE FROM z317 WHERE id = 15;
+
+statement ok
+UPDATE z317 SET k = 7.5 WHERE id = 16;
+
+foreach variant list struct array group derived aux
+
+statement ok
+PRAGMA refresh('z317_${variant}');
+
+query I
+SELECT type = CASE WHEN '${variant}' = 'aux' THEN 8 ELSE 0 END FROM openivm_views WHERE view_sql_name='z317_${variant}';
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT * FROM z317_${variant} EXCEPT ALL SELECT * FROM z317_${variant}_expected) UNION ALL (SELECT * FROM z317_${variant}_expected EXCEPT ALL SELECT * FROM z317_${variant}));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317_${variant} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}));
+----
+0
+
+endloop
+
+query II
+SELECT neg, txt FROM z317_derived WHERE lk = [0.0::DOUBLE];
+----
+false	[0.0]
+
+# Round 3: the issue's exact repro, every row deleted and a single +0.0 row inserted.
+statement ok
+DELETE FROM z317;
+
+statement ok
+INSERT INTO z317 VALUES (11, 1, 0.0);
+
+foreach variant list struct array group derived aux
+
+statement ok
+PRAGMA refresh('z317_${variant}');
+
+query I
+SELECT type = CASE WHEN '${variant}' = 'aux' THEN 8 ELSE 0 END FROM openivm_views WHERE view_sql_name='z317_${variant}';
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT * FROM z317_${variant} EXCEPT ALL SELECT * FROM z317_${variant}_expected) UNION ALL (SELECT * FROM z317_${variant}_expected EXCEPT ALL SELECT * FROM z317_${variant}));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317_${variant} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}));
+----
+0
+
+endloop
+
+query I
+SELECT lk::VARCHAR FROM z317_list;
+----
+[0.0]
+
+query I
+SELECT st::VARCHAR FROM z317_struct;
+----
+{'x': 0.0}
+
+# #317 review: an unnamed STRUCT group key (row(...)) has no SQL type spelling; its sign counts bind regardless.
+statement ok
+CREATE TABLE z317r(id INT, i INT, k DOUBLE);
+
+statement ok
+INSERT INTO z317r VALUES (1,1,'-0.0'),(2,1,'-0.0'),(3,2,0.0),(4,3,1.5);
+
+statement ok
+CREATE MATERIALIZED VIEW z317r_now AS SELECT count(*) c, now() ts FROM z317r GROUP BY row(k, i);
+
+statement ok
+CREATE MATERIALIZED VIEW z317r_row AS SELECT row(k, i) AS r, COUNT(*) c, SUM(id) s FROM z317r GROUP BY row(k, i);
+
+statement ok
+CREATE VIEW z317r_row_expected AS SELECT row(k, i) AS r, COUNT(*) c, SUM(id) s FROM z317r GROUP BY row(k, i);
+
+# A DOUBLE output derived from a signed-zero key: the MERGE's write of it is SQL-equal, so the key repair sets it.
+statement ok
+CREATE MATERIALIZED VIEW z317r_scaled AS SELECT k * 2 AS x, i, COUNT(*) c FROM z317r GROUP BY k, i;
+
+statement ok
+CREATE VIEW z317r_scaled_expected AS SELECT k * 2 AS x, i, COUNT(*) c FROM z317r GROUP BY k, i;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('z317r_row', 'z317r_scaled') ORDER BY 1;
+----
+z317r_row	0
+z317r_scaled	0
+
+statement ok
+INSERT INTO z317r VALUES (5,2,'-0.0'),(6,1,0.0),(7,4,'-0.0');
+
+statement ok
+DELETE FROM z317r WHERE id IN (1, 2, 3, 7);
+
+statement ok
+UPDATE z317r SET k = 2.5 WHERE id = 4;
+
+statement ok
+UPDATE z317r SET i = 9 WHERE id = 6;
+
+statement ok
+PRAGMA refresh('z317r_now');
+
+foreach variant row scaled
+
+statement ok
+PRAGMA refresh('z317r_${variant}');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317r_${variant} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317r_${variant}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317r_${variant}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317r_${variant}));
+----
+0
+
+endloop
+
+query I
+SELECT count(*) FROM ((SELECT c FROM z317r_now EXCEPT ALL SELECT count(*) FROM z317r GROUP BY row(k, i)) UNION ALL (SELECT count(*) FROM z317r GROUP BY row(k, i) EXCEPT ALL SELECT c FROM z317r_now));
+----
+0
+
+query T
+SELECT r::VARCHAR FROM z317r_row ORDER BY s;
+----
+(2.5, 3)
+(-0.0, 2)
+(0.0, 9)
+
+# #317 review: the COUNT(DISTINCT) aux-state path keeps the zero-sign counts and repairs a key whose sign lost support,
+# even when a batch leaves the group's row and distinct counts unchanged.
+statement ok
+SET openivm_stateful_auxstate = true;
+
+statement ok
+CREATE TABLE z317c(id INT, k DOUBLE[], d DOUBLE, v INT);
+
+statement ok
+INSERT INTO z317c VALUES (1,['-0.0'::DOUBLE],'-0.0',1),(2,[2.0],2.0,3),(3,[NULL, '-0.0'::DOUBLE],'-0.0',4);
+
+statement ok
+CREATE MATERIALIZED VIEW z317c_list AS SELECT k, count(DISTINCT v) n FROM z317c GROUP BY k;
+
+statement ok
+CREATE VIEW z317c_list_expected AS SELECT k, count(DISTINCT v) n FROM z317c GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW z317c_scalar AS SELECT d, count(DISTINCT v) n FROM z317c GROUP BY d;
+
+statement ok
+CREATE VIEW z317c_scalar_expected AS SELECT d, count(DISTINCT v) n FROM z317c GROUP BY d;
+
+# Aux state maintains only the distinct count, so other aggregates keep the view on group-recompute.
+statement ok
+CREATE MATERIALIZED VIEW z317c_extra AS SELECT d, count(DISTINCT v) n, count(*) c, SUM(id) s FROM z317c GROUP BY d;
+
+statement ok
+CREATE VIEW z317c_extra_expected AS SELECT d, count(DISTINCT v) n, count(*) c, SUM(id) s FROM z317c GROUP BY d;
+
+statement ok
+RESET openivm_stateful_auxstate;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'z317c_%' ORDER BY 1;
+----
+z317c_extra	6
+z317c_list	11
+z317c_scalar	11
+
+# Round 1: the only [-0.0] row of each key is replaced by a +0.0 row with the same distinct value, with churn.
+statement ok
+INSERT INTO z317c VALUES (4,[0.0],0.0,1),(5,[NULL,0.0],0.0,4),(6,[0.0],0.0,8);
+
+statement ok
+DELETE FROM z317c WHERE id IN (1, 3, 6);
+
+statement ok
+UPDATE z317c SET v = 5 WHERE id = 2;
+
+foreach variant list scalar extra
+
+statement ok
+PRAGMA refresh('z317c_${variant}');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317c_${variant} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317c_${variant}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317c_${variant}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317c_${variant}));
+----
+0
+
+endloop
+
+# Round 2: back to -0.0 in one batch, with an update flipping a row's sign in place.
+statement ok
+INSERT INTO z317c VALUES (7,['-0.0'::DOUBLE],'-0.0',1),(8,[1.0],1.0,2);
+
+statement ok
+DELETE FROM z317c WHERE id IN (4, 8);
+
+statement ok
+UPDATE z317c SET k = [NULL, '-0.0'::DOUBLE], d = '-0.0' WHERE id = 5;
+
+foreach variant list scalar extra
+
+statement ok
+PRAGMA refresh('z317c_${variant}');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317c_${variant} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317c_${variant}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317c_${variant}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317c_${variant}));
+----
+0
+
+endloop
+
+query T
+SELECT k::VARCHAR FROM z317c_list ORDER BY 1;
+----
+[-0.0]
+[2.0]
+[NULL, -0.0]
+
+# #317 review: an output finalized over COUNT(*) must not be evaluated for a group the refresh empties. With
+# multi_action_merge off (a refresh inside the caller's transaction, or a compiled program), the key repair runs before
+# empty groups are deleted, so it shares the MERGE's positive-count guard.
+statement ok
+CREATE TABLE z317n(id INT, k DOUBLE);
+
+statement ok
+INSERT INTO z317n VALUES (1,'-0.0'),(2,1.0),(3,'-0.0'),(4,0.0),(5,2.0);
+
+statement ok
+CREATE MATERIALIZED VIEW z317n_mv AS SELECT k, CAST(1.0 / COUNT(*) AS INT) AS n, COUNT(*) c FROM z317n GROUP BY k;
+
+statement ok
+CREATE VIEW z317n_expected AS SELECT k, CAST(1.0 / COUNT(*) AS INT) AS n, COUNT(*) c FROM z317n GROUP BY k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'z317n_mv';
+----
+0
+
+# Round 1 (transactional): the -0.0/0.0 group loses every row, so its stored -0.0 key loses support while its count
+# reaches zero; the 2.0 group empties too, with churn.
+statement ok
+INSERT INTO z317n VALUES (6,'-0.0'),(7,3.0);
+
+statement ok
+DELETE FROM z317n WHERE id IN (1, 3, 4, 5, 6);
+
+statement ok
+UPDATE z317n SET k = 4.0 WHERE id = 7;
+
+query I
+SELECT count(*) > 0 FROM openivm_compile_with_facts('z317n_mv', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('z317n_mv');
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317n_mv EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317n_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317n_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317n_mv));
+----
+0
+
+# Round 2 (direct refresh, multi_action_merge on): back to -0.0 and the only +0.0 row leaves.
+statement ok
+INSERT INTO z317n VALUES (8,'-0.0'),(9,5.0);
+
+statement ok
+DELETE FROM z317n WHERE id IN (4, 9);
+
+statement ok
+UPDATE z317n SET k = 1.5 WHERE id = 2;
+
+statement ok
+PRAGMA refresh('z317n_mv');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317n_mv EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317n_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317n_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317n_mv));
+----
+0
+
+query T
+SELECT k::VARCHAR FROM z317n_mv ORDER BY k, 1;
+----
+-0.0
+1.5
+4.0

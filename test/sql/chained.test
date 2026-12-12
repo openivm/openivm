@@ -4494,3 +4494,37 @@ SELECT count(*) FROM((SELECT * FROM published_mixed_zero_child EXCEPT ALL SELECT
 0
 
 endloop
+
+# A missing parameter must abort pipeline preflight before an upstream view commits.
+statement ok
+CREATE TABLE pipeline_parameter_source(i INT);
+INSERT INTO pipeline_parameter_source VALUES (1);
+CREATE MATERIALIZED VIEW pipeline_parameter_parent AS SELECT i FROM pipeline_parameter_source;
+SET VARIABLE pipeline_parameter = 7;
+CREATE MATERIALIZED VIEW pipeline_parameter_child AS
+SELECT i, CURRENT_TIMESTAMP AS ts, $pipeline_parameter::INT AS v FROM pipeline_parameter_parent;
+
+query TI
+SELECT view_sql_name, type FROM openivm_views
+WHERE view_sql_name IN ('pipeline_parameter_parent', 'pipeline_parameter_child')
+ORDER BY view_sql_name;
+----
+pipeline_parameter_child	3
+pipeline_parameter_parent	2
+
+statement ok
+INSERT INTO pipeline_parameter_source VALUES (2);
+
+statement error
+PRAGMA refresh_pipeline('pipeline_parameter_parent', 'pipeline_parameter_child');
+----
+refresh_pipeline: cannot bind materialized view 'main.pipeline_parameter_child': Invalid Input Error: Values were not provided for the following parameters: pipeline_parameter
+
+query I
+SELECT count(*) FROM (
+    (FROM pipeline_parameter_parent EXCEPT ALL SELECT 1 AS i)
+    UNION ALL
+    (SELECT 1 AS i EXCEPT ALL FROM pipeline_parameter_parent)
+);
+----
+0

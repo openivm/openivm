@@ -505,6 +505,24 @@ bool ExtractCountDistinctAggregate(const string &sql, const vector<string> &grou
 	if (count_index == DConstants::INVALID_INDEX || count_index >= output_names.size()) {
 		return false;
 	}
+	// The maintenance program updates only the distinct count and its hidden COUNT(*); every other output must be a
+	// group key, or it would never change (e.g. a user COUNT(*) or SUM).
+	for (idx_t i = 0; i < select->select_list.size(); i++) {
+		if (i == count_index) {
+			continue;
+		}
+		auto item = select->select_list[i]->Copy();
+		item->ClearAlias();
+		auto is_group = std::any_of(select->groups.group_expressions.begin(), select->groups.group_expressions.end(),
+		                            [&](const unique_ptr<ParsedExpression> &group) {
+			                            return group->ToString() == item->ToString() ||
+			                                   (!ColumnName(*item).empty() &&
+			                                    StringUtil::CIEquals(ColumnName(*item), ColumnName(*group)));
+		                            });
+		if (!is_group) {
+			return false;
+		}
+	}
 	out.output_col = output_names[count_index];
 	out.filter = ExprSQL(select->where_clause);
 	for (auto &group : select->groups.group_expressions) {

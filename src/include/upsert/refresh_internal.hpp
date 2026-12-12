@@ -19,6 +19,24 @@ namespace duckdb {
 
 // Hidden indexed state companions use a published projection position as their suffix.
 const string &IndexedStateColumn(const vector<string> &columns, const string &state_column, const string &prefix);
+// Maps each output column to its hidden `prefix<index>` state companion, by raw name.
+unordered_map<string, string> IndexedStateColumnMap(const vector<string> &columns, const string &prefix);
+// Maps each quoted output column to its quoted hidden `prefix<index>` state companion.
+unordered_map<string, string> DetectIndexedStateColumns(const vector<string> &columns, const string &prefix,
+                                                        SqlDialect dialect);
+// The value of a quoted output column derived from the group keys, given an expression for each key; "" if it is
+// not derived.
+using DerivedKeyOutput = std::function<string(const string &, const unordered_map<string, string> &)>;
+// UPDATE that repairs the zero sign of the floating group keys whose hidden sign counts lost support; "" if none.
+// The count maps go from a raw key name to its raw count column (IndexedStateColumnMap); quoted when emitted.
+// `aggregates` are the other quoted columns, assigned to themselves so the update rewrites the complete row.
+string BuildGroupSignFixupSQL(const string &data_table, const vector<string> &keys, const vector<string> &aggregates,
+                              const unordered_map<string, string> &group_sign_counts,
+                              const unordered_map<string, string> &negative_zero_counts,
+                              const unordered_map<string, string> &positive_zero_counts,
+                              const std::function<LogicalType(const string &)> &key_type,
+                              const string &group_count_column, const string &delta_rows, SqlDialect dialect,
+                              const DerivedKeyOutput &derive = nullptr);
 
 constexpr const char *DUCKLAKE_SNAPSHOT_PLACEHOLDER = "__OPENIVM_DUCKLAKE_SNAPSHOT_ID__";
 // Precedes the synthetic timestamp of DuckLake signed delta rows, so every row in the range counts.

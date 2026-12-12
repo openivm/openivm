@@ -2806,3 +2806,55 @@ SELECT count(*) FROM ((FROM actual EXCEPT ALL FROM expected) UNION ALL (FROM exp
 
 statement ok
 SET SESSION default_collation = '';
+
+# A native window MV over DuckLake stores the original SQL, decided after the select was planned. Replacing it with
+# the same query under a dependent keeps the publication schema (id, grp, total).
+statement ok
+CREATE TABLE dl.win_replace (id INT, grp INT, v INT);
+
+statement ok
+INSERT INTO dl.win_replace VALUES (1, 1, 10), (2, 1, 20), (3, 2, 5);
+
+statement ok
+CREATE MATERIALIZED VIEW win_replace_mv AS SELECT id, grp, SUM(v) OVER (PARTITION BY grp) AS total FROM dl.win_replace;
+
+statement ok
+CREATE MATERIALIZED VIEW win_replace_child AS SELECT id, total FROM win_replace_mv;
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW win_replace_mv AS SELECT id, grp, SUM(v) OVER (PARTITION BY grp) AS total FROM dl.win_replace;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'win_replace_%' ORDER BY view_sql_name;
+----
+win_replace_child	2
+win_replace_mv	5
+
+query T
+SELECT string_agg(table_name || ': ' || column_name, ' | ' ORDER BY table_name, ordinal_position)
+FROM information_schema.columns WHERE table_name IN ('win_replace_mv', 'win_replace_child');
+----
+win_replace_child: id | win_replace_child: total | win_replace_mv: id | win_replace_mv: grp | win_replace_mv: total
+
+statement ok
+INSERT INTO dl.win_replace VALUES (4, 2, 7), (5, 3, 1), (1, 1, 10);
+
+statement ok
+UPDATE dl.win_replace SET v = v + 1, grp = 3 WHERE id IN (1, 4);
+
+statement ok
+DELETE FROM dl.win_replace WHERE id IN (3, 5);
+
+statement ok
+PRAGMA refresh('win_replace_mv');
+
+statement ok
+PRAGMA refresh('win_replace_child');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM win_replace_mv EXCEPT ALL SELECT id, grp, SUM(v) OVER (PARTITION BY grp) FROM dl.win_replace)),
+       (SELECT count(*) FROM (SELECT id, grp, SUM(v) OVER (PARTITION BY grp) FROM dl.win_replace EXCEPT ALL FROM win_replace_mv)),
+       (SELECT count(*) FROM (FROM win_replace_child EXCEPT ALL SELECT id, SUM(v) OVER (PARTITION BY grp) FROM dl.win_replace)),
+       (SELECT count(*) FROM (SELECT id, SUM(v) OVER (PARTITION BY grp) FROM dl.win_replace EXCEPT ALL FROM win_replace_child));
+----
+0	0	0	0

@@ -1282,7 +1282,7 @@ SELECT signbit(v) AS neg FROM (SELECT v FROM topk_signed_zero ORDER BY v LIMIT 1
 CREATE MATERIALIZED VIEW topk_signed_zero_mv AS SELECT * FROM topk_signed_zero_expected;
 
 query II
-SELECT type, contains(lower(sql_string), 'ascii') FROM openivm_views WHERE view_sql_name = 'topk_signed_zero_mv';
+SELECT type, contains(lower(sql_string), 'openivm_neg_sign(v)') FROM openivm_views WHERE view_sql_name = 'topk_signed_zero_mv';
 ----
 2	true
 

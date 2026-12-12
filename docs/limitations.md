@@ -141,6 +141,14 @@ can append to the target. When both zero signs coexist, the representative can
 differ from DuckDB's input-order-dependent choice; exact agreement with that
 choice is not guaranteed.
 
+Nested GROUP BY keys (lists, arrays, structs, tuples, map keys and values, and
+union members, at any depth) retain two `BIGINT` counts instead: the rows holding
+any `-0.0` leaf and the rows holding any `+0.0` leaf. When one of them reaches
+zero, refresh gives every zero leaf of the stored key the remaining sign. This
+state is maintained by native DuckDB programs only; programs compiled for other
+targets count nothing there and do not repair nested keys. A floating leaf under
+any other nested kind is rejected when the view is created.
+
 DISTINCT aux tuples use the same zero-sign policy for floating columns. A
 sign-only replacement emits a retraction and an insertion even when its total
 multiplicity stays unchanged. A tuple with one scalar floating column uses a

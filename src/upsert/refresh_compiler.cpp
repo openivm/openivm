@@ -1579,14 +1579,21 @@ const string &IndexedStateColumn(const vector<string> &columns, const string &st
 	return columns[index];
 }
 
-static unordered_map<string, string> DetectIndexedStateColumns(const vector<string> &columns, const string &prefix,
-                                                               SqlDialect dialect) {
+unordered_map<string, string> IndexedStateColumnMap(const vector<string> &columns, const string &prefix) {
 	unordered_map<string, string> result;
 	for (auto &column : columns) {
 		if (StringUtil::StartsWith(column, prefix)) {
-			result[SqlUtils::QuoteIdentifier(IndexedStateColumn(columns, column, prefix), dialect)] =
-			    SqlUtils::QuoteIdentifier(column, dialect);
+			result[IndexedStateColumn(columns, column, prefix)] = column;
 		}
+	}
+	return result;
+}
+
+unordered_map<string, string> DetectIndexedStateColumns(const vector<string> &columns, const string &prefix,
+                                                        SqlDialect dialect) {
+	unordered_map<string, string> result;
+	for (auto &entry : IndexedStateColumnMap(columns, prefix)) {
+		result[SqlUtils::QuoteIdentifier(entry.first, dialect)] = SqlUtils::QuoteIdentifier(entry.second, dialect);
 	}
 	return result;
 }
@@ -1681,15 +1688,39 @@ static string CompileNonFiniteAggregateRepair(const string &data_table, const st
 // flip it once its last supporting row disappears. Only groups in the delta can lose support, which
 // also keeps every flipped key inside the publication scope. Assigning the complete row lets the
 // insert rule turn this into delete-and-insert, since an in-place update drops SQL-equal assignments.
-static string BuildGroupSignFixupSQL(const string &data_table, const vector<string> &keys,
-                                     const vector<string> &aggregates,
-                                     const unordered_map<string, string> &group_sign_counts,
-                                     const string &group_count_column, const string &delta_rows, SqlDialect dialect) {
+// A nested key flips all its zeros to +0.0 once no row holds a -0.0 leaf, and to -0.0 once none holds a +0.0 one.
+// Then every row agrees on the sign of every zero leaf; keys whose rows mix signs keep their representative.
+string BuildGroupSignFixupSQL(const string &data_table, const vector<string> &keys, const vector<string> &aggregates,
+                              const unordered_map<string, string> &group_sign_counts,
+                              const unordered_map<string, string> &negative_zero_counts,
+                              const unordered_map<string, string> &positive_zero_counts,
+                              const std::function<LogicalType(const string &)> &key_type,
+                              const string &group_count_column, const string &delta_rows, SqlDialect dialect,
+                              const DerivedKeyOutput &derive) {
 	vector<string> flips;
 	vector<string> assignments;
+	unordered_map<string, string> key_values;
 	for (auto &key : keys) {
 		auto quoted_key = SqlUtils::QuoteIdentifier(key, dialect);
-		auto count = group_sign_counts.find(quoted_key);
+		key_values[key] = quoted_key;
+		auto negative_zeros = negative_zero_counts.find(key);
+		auto positive_zeros = positive_zero_counts.find(key);
+		if (negative_zeros != negative_zero_counts.end() && positive_zeros != positive_zero_counts.end() &&
+		    dialect == SqlDialect::DUCKDB) {
+			auto type = key_type(key);
+			auto negative_count = SqlUtils::QuoteIdentifier(negative_zeros->second, dialect);
+			auto positive_count = SqlUtils::QuoteIdentifier(positive_zeros->second, dialect);
+			auto to_positive =
+			    "(" + negative_count + " = 0 AND " + SqlUtils::NestedSignedZeroSQL(quoted_key, type, true) + ")";
+			auto to_negative =
+			    "(" + positive_count + " = 0 AND " + SqlUtils::NestedSignedZeroSQL(quoted_key, type, false) + ")";
+			key_values[key] = SqlUtils::NestedZeroRepresentativeSQL(quoted_key, type, negative_count, positive_count);
+			assignments.push_back(quoted_key + " = " + key_values[key]);
+			flips.push_back(to_positive);
+			flips.push_back(to_negative);
+			continue;
+		}
+		auto count = group_sign_counts.find(key);
 		if (count == group_sign_counts.end()) {
 			assignments.push_back(quoted_key + " = " + quoted_key);
 			continue;
@@ -1697,20 +1728,23 @@ static string BuildGroupSignFixupSQL(const string &data_table, const vector<stri
 		if (group_count_column.empty()) {
 			throw InternalException("Floating group key %s has no group count to anchor its sign", quoted_key);
 		}
-		auto &negative = count->second;
+		auto negative = SqlUtils::QuoteIdentifier(count->second, dialect);
 		auto is_negative = SqlUtils::NegativeZeroSQL(quoted_key, dialect);
 		auto flip = "(" + quoted_key + " = 0 AND CASE WHEN " + negative + " = 0 THEN " + is_negative + " ELSE " +
 		            negative + " = " + SqlUtils::QuoteIdentifier(group_count_column, dialect) + " AND NOT " +
 		            is_negative + " END)";
-		assignments.push_back(quoted_key + " = CASE WHEN " + flip + " THEN -" + quoted_key + " ELSE " + quoted_key +
-		                      " END");
+		key_values[key] = "CASE WHEN " + flip + " THEN -" + quoted_key + " ELSE " + quoted_key + " END";
+		assignments.push_back(quoted_key + " = " + key_values[key]);
 		flips.push_back(flip);
 	}
 	if (flips.empty()) {
 		return "";
 	}
+	// An output derived from the keys takes its value from the repaired keys: the MERGE's write of it can be
+	// SQL-equal to the stored value, e.g. {'a': -0.0} over {'a': 0.0}, which an in-place update drops.
 	for (auto &column : aggregates) {
-		assignments.push_back(column + " = " + column);
+		auto value = derive ? derive(column, key_values) : string();
+		assignments.push_back(column + " = " + (value.empty() ? column : value));
 	}
 	OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] maintaining zero signs of %zu floating keys\n", flips.size());
 	return "UPDATE " + data_table + " AS openivm_target SET " + StringUtil::Join(assignments, ", ") + " WHERE (" +
@@ -2040,12 +2074,47 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	}
 	auto group_sign_counts =
 	    DetectIndexedStateColumns(column_names, openivm::GROUP_SIGN_COUNT_COL_PREFIX, options.dialect);
+	auto negative_zero_counts =
+	    DetectIndexedStateColumns(column_names, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX, options.dialect);
+	auto positive_zero_counts =
+	    DetectIndexedStateColumns(column_names, openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX, options.dialect);
+	auto key_type = [&](const string &key) {
+		auto column = std::find(column_names.begin(), column_names.end(), key);
+		auto index = NumericCast<idx_t>(column - column_names.begin());
+		if (column == column_names.end() || index >= options.column_types.size()) {
+			throw InternalException("Nested group key %s has no stored type", key);
+		}
+		return options.column_types[index];
+	};
 	// Insertions only add support, so an insert-only refresh never flips a stored zero key.
 	string sign_fixup;
 	if (!insert_only) {
 		auto delta_rows = delta_view + " openivm_touched WHERE " + (delta_ts_filter.empty() ? "TRUE" : delta_ts_filter);
-		sign_fixup = BuildGroupSignFixupSQL(data_table, keys, aggregates, group_sign_counts, group_count_column,
-		                                    delta_rows, options.dialect);
+		auto derive = [&](const string &column, const unordered_map<string, string> &key_values) {
+			auto derived = quoted_derived_output_expressions.find(column);
+			if (derived == quoted_derived_output_expressions.end()) {
+				return string();
+			}
+			unordered_map<string, string> values;
+			for (auto &name : column_names) {
+				auto key_value = key_values.find(name);
+				values[name] = key_value != key_values.end() ? "(" + key_value->second + ")"
+				                                             : SqlUtils::QuoteIdentifier(name, options.dialect);
+			}
+			auto rendered = options.render_derived_output ? options.render_derived_output(derived->second, values)
+			                                              : SubstituteDerivedOutputColumns(derived->second, values);
+			// Like the MERGE's finalization: a group emptied by this refresh is deleted afterwards, so it must not
+			// evaluate its outputs over a zero count.
+			return group_count_column.empty()
+			           ? rendered
+			           : "CASE WHEN " + SqlUtils::QuoteIdentifier(group_count_column, options.dialect) + " > 0 THEN " +
+			                 rendered + " ELSE NULL END";
+		};
+		sign_fixup = BuildGroupSignFixupSQL(
+		    data_table, keys, aggregates, IndexedStateColumnMap(column_names, openivm::GROUP_SIGN_COUNT_COL_PREFIX),
+		    IndexedStateColumnMap(column_names, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX),
+		    IndexedStateColumnMap(column_names, openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX), key_type,
+		    group_count_column, delta_rows, options.dialect, derive);
 	}
 
 	if (needs_group_recompute || (has_minmax && !insert_only)) {
@@ -2233,6 +2302,17 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			updated_column_expressions[key] = SqlUtils::FloatingRepresentativeSQL(
 			    "COALESCE(v." + quoted_key + ", d." + quoted_key + ")",
 			    updated_column_expressions.at(aggregate_raw_names.at(count->second)), group_count);
+			continue;
+		}
+		auto negative_zeros = negative_zero_counts.find(quoted_key);
+		auto positive_zeros = positive_zero_counts.find(quoted_key);
+		if (negative_zeros != negative_zero_counts.end() && positive_zeros != positive_zero_counts.end() &&
+		    options.dialect == SqlDialect::DUCKDB) {
+			// Likewise for a nested key: derived outputs read the representative its sign fix-up stores.
+			updated_column_expressions[key] = SqlUtils::NestedZeroRepresentativeSQL(
+			    "COALESCE(v." + quoted_key + ", d." + quoted_key + ")", key_type(key),
+			    updated_column_expressions.at(aggregate_raw_names.at(negative_zeros->second)),
+			    updated_column_expressions.at(aggregate_raw_names.at(positive_zeros->second)));
 		}
 	}
 
@@ -2262,7 +2342,8 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	// Delta evaluates the selected MERGE action. Reuse its lookup when the key
 	// needs no stored representative or outer-join state.
 	const bool finalize_in_actions = options.spark_merge_actions && insert_only && !has_match_count &&
-	                                 group_sign_counts.empty() && !quoted_derived_output_expressions.empty();
+	                                 group_sign_counts.empty() && negative_zero_counts.empty() &&
+	                                 !quoted_derived_output_expressions.empty();
 	auto render_finalized = [&](const string &expression, const unordered_map<string, string> &values,
 	                            const string &count) {
 		auto rendered = options.render_derived_output ? options.render_derived_output(expression, values)
@@ -2922,8 +3003,11 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
                              const GroupRecomputeOutputOptions &output) {
 	auto dialect = identity.dialect;
 	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
+	// A renderer translates the stored DuckDB query for a non-DuckDB target; the cascade statements around it are
+	// shared by every target.
 	D_ASSERT(!output.render_query || (affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS &&
 	                                  (!emit_cascade_delta || dialect == SqlDialect::SPARK)));
+	vector<GroupRecomputeScanGuard> scan_guards;
 
 	// No GROUP BY columns or no source deltas registered → can't scope; fall back to full.
 	// A cascade delta was still requested, so emit the whole-view signed delta rather than
@@ -2963,6 +3047,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 					return BuildAffectedGroupCascadeSQL(view_name, data_table, recompute_query, affected, affected_keys,
 					                                    group_columns, catalog_prefix, dialect);
 				}
+				render_queries(affected_keys);
 				// Spark lowers the UNION affected-key table to a session-local view.
 				auto match =
 				    SqlUtils::BuildNullSafeKeyPredicate(group_columns, "openivm_aff.", "openivm_tgt.", dialect);
@@ -3072,6 +3157,27 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			// The key-locality proof allows restriction of every source occurrence,
 			// including below aggregates; do not rely on backend semi-join pushdown.
 			const string &source_full = spec.source_sql;
+			if (output.render_guarded_query) {
+				// The target renders the stored query itself; each scan of the source gets the same restriction.
+				auto source = ParseTableRef(source_full);
+				if (!source || source->type != TableReferenceType::BASE_TABLE) {
+					throw InternalException("Group-recompute source %s is not a table", source_full);
+				}
+				GroupRecomputeScanGuard guard;
+				for (auto &part : source->Cast<BaseTableRef>().GetQualifiedName().Path()) {
+					guard.source_path.push_back(part.GetIdentifierName());
+				}
+				guard.predicate = [&, spec, output_key](const string &qualifier) {
+					auto match = spec.source_key.empty()
+					                 ? SqlUtils::BuildNullSafeKeyPredicate(group_columns, "openivm_aff.",
+					                                                       qualifier + ".", dialect)
+					                 : "openivm_aff." + output_key + " IS NOT DISTINCT FROM " + qualifier + "." +
+					                       SqlUtils::QuoteIdentifier(spec.source_key, dialect);
+					return "EXISTS (SELECT 1 FROM " + affected_temp_table + " AS openivm_aff WHERE " + match + ")";
+				};
+				scan_guards.push_back(std::move(guard));
+				continue;
+			}
 			string source_ref = SqlUtils::FindTableReference(view_query_sql, source_full);
 			if (source_ref.empty()) {
 				source_ref = SqlUtils::FindTableReference(view_query_sql, SqlUtils::QuoteIdentifier(base));
@@ -3177,6 +3283,10 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] %zu group cols, %zu source deltas, cascade delta: %s\n",
 	                    group_columns.size(), delta_table_specs.size(), emit_cascade_delta ? "enabled" : "disabled");
 	render_queries(affected_subquery);
+	if (output.render_guarded_query && affected_mode == GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS) {
+		recompute_query = output.render_guarded_query(view_query_sql, output.data_columns, scan_guards);
+		affected_subquery = output.render_guarded_query(affected_subquery, group_columns, {});
+	}
 	if (!emit_cascade_delta) {
 		return BuildAffectedGroupRecomputeSQL(view_name, data_table, recompute_query, affected_subquery,
 		                                      affected_temp_table, group_columns, output, dialect);

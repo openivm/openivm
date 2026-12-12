@@ -1,0 +1,114 @@
+# name: test/sql/group_recompute_renamed_key.test
+# description: #367: a latest-version join keeps direct source keys when its key is renamed in a subquery
+# group: [sql]
+
+require openivm
+
+statement ok
+CREATE TABLE rk_s (uid BIGINT, ver BIGINT, del BOOLEAN, x INT);
+
+statement ok
+INSERT INTO rk_s VALUES (1, 1, false, 5), (1, 2, false, 6), (2, 1, false, 7), (3, 1, true, 8);
+
+statement ok
+CREATE VIEW rk_same_query AS
+SELECT st.uid, st.x FROM rk_s st
+JOIN (SELECT uid, max(ver) k FROM rk_s GROUP BY uid HAVING NOT bool_or(del)) l
+  ON st.uid = l.uid AND st.ver = l.k;
+
+statement ok
+CREATE VIEW rk_renamed_query AS
+SELECT id, x FROM (
+  SELECT st.uid AS id, st.x FROM rk_s st
+  JOIN (SELECT uid, max(ver) k FROM rk_s GROUP BY uid HAVING NOT bool_or(del)) l
+    ON st.uid = l.uid AND st.ver = l.k
+) q;
+
+statement ok
+CREATE MATERIALIZED VIEW rk_same AS SELECT * FROM rk_same_query;
+
+statement ok
+CREATE MATERIALIZED VIEW rk_renamed AS SELECT * FROM rk_renamed_query;
+
+query TT
+SELECT view_sql_name, group_recompute_affected_mode FROM openivm_views WHERE view_sql_name LIKE 'rk_%' ORDER BY 1;
+----
+rk_renamed	direct_source_keys
+rk_same	direct_source_keys
+
+# A newer version, a deleted latest version, and a group that the HAVING hides and then shows again.
+statement ok
+INSERT INTO rk_s VALUES (2, 2, false, 9), (4, 1, false, 10);
+
+statement ok
+DELETE FROM rk_s WHERE uid = 1 AND ver = 2;
+
+statement ok
+UPDATE rk_s SET del = false WHERE uid = 3;
+
+statement ok
+INSERT INTO rk_s VALUES (4, 2, true, 11);
+
+statement ok
+PRAGMA refresh('rk_renamed');
+
+statement ok
+PRAGMA refresh('rk_same');
+
+query II
+SELECT (SELECT count(*) FROM (FROM rk_renamed EXCEPT ALL FROM rk_renamed_query)),
+       (SELECT count(*) FROM (FROM rk_renamed_query EXCEPT ALL FROM rk_renamed));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM rk_same EXCEPT ALL FROM rk_same_query)),
+       (SELECT count(*) FROM (FROM rk_same_query EXCEPT ALL FROM rk_same));
+----
+0	0
+
+query II
+SELECT * FROM rk_renamed ORDER BY 1;
+----
+1	5
+2	9
+3	8
+
+# Spark cannot take the DuckDB query text that DIRECT_SOURCE_KEYS rewrites, so a renamed key
+# compiles to the rendered CURRENT_DIFF plan there: strftime must come out as date_format.
+statement ok
+CREATE TABLE rk_d (uid BIGINT, ver BIGINT, d DATE);
+
+statement ok
+INSERT INTO rk_d VALUES (1, 1, DATE '2024-01-01'), (1, 2, DATE '2025-01-01'), (2, 1, DATE '2026-01-01');
+
+statement ok
+CREATE MATERIALIZED VIEW rk_spark AS
+SELECT st.uid AS id, strftime(st.d, '%Y') AS y FROM rk_d st
+JOIN (SELECT uid, max(ver) AS k FROM rk_d GROUP BY uid) l ON st.uid = l.uid AND st.ver = l.k;
+
+query T
+SELECT group_recompute_affected_mode FROM openivm_views WHERE view_sql_name = 'rk_spark';
+----
+direct_source_keys
+
+statement ok
+INSERT INTO rk_d VALUES (2, 2, DATE '2027-01-01');
+
+query I
+SELECT CASE WHEN string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%date_format(%'
+             AND string_agg(sql, ' ' ORDER BY stmt_order) NOT LIKE '%strftime(%'
+            THEN 1 ELSE 0 END
+FROM openivm_compile_with_facts('rk_spark', '{"target_dialect":"spark","compile_only":true}');
+----
+1
+
+# DuckDB keeps the direct source-key plan and stays exact.
+statement ok
+PRAGMA refresh('rk_spark');
+
+query II
+SELECT * FROM rk_spark ORDER BY 1;
+----
+1	2025
+2	2027

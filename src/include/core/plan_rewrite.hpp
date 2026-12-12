@@ -4,6 +4,7 @@
 #include "core/derived_aggregate_output.hpp"
 #include "duckdb.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+#include "sql_dialect.hpp"
 
 #include <functional>
 
@@ -36,6 +37,18 @@ LogicalAggregate *SpineAggregate(const OutputSpine &spine);
 /// that is not a column pass-through.
 void VisitSpineAggregateInputs(const OutputSpine &spine, TableIndex aggregate_index,
                                const std::function<void(ColumnBinding, bool)> &visit);
+
+/// Nested zero-sign state is DuckDB-only (only the native program repairs nested keys from it): for any other target,
+/// make the hidden nested zero-sign counts count nothing, so its program needs none of their list or struct functions.
+/// They are found by their reserved output names: `root_names` name the plan's outputs (an INSERT root's input,
+/// defaulting to the target table's columns), and planned stored queries carry them as aliases.
+void NeutralizeNestedZeroCounts(LogicalOperator &root, const vector<string> &root_names = {});
+
+/// Replace every bound openivm_neg_sign(x) in `root` by the equivalent expression of a non-DuckDB `dialect`, as bound
+/// expressions: CAST(x AS VARCHAR) LIKE '-%' for Spark (its Atan2 adds 0.0 to both arguments, which maps -0.0 to
+/// +0.0; its double-to-string cast keeps "-0.0"), atan2(x, -1) < 0 elsewhere (-pi for -0.0 under IEEE 754). Run it on
+/// a plan DuckDB no longer optimizes (DuckDB turns the LIKE into its own prefix()), right before LPTS renders it.
+void LowerNegativeSignWitness(ClientContext &context, LogicalOperator &root, SqlDialect dialect);
 
 /// Keep the first usable projection refresh key whose lineage stays on
 /// preserved inputs; search its preserved subtree when that key is unsafe.

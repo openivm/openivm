@@ -315,9 +315,12 @@ SELECT DISTINCT tag AS target_type, MAX(v) AS peak
 FROM (SELECT * FROM peak_a WHERE tag IN ('x','y') UNION ALL SELECT * FROM peak_b WHERE tag='z') u
 GROUP BY item, tag, observed;
 
+# Spark renders the stored query itself and restricts every scan of each source to the affected keys in the rendered
+# plan; the affected keys come from both sources' deltas.
 query TI
-SELECT min(refresh_type_name), (contains(string_agg(sql,' '), 'openivm_source_keys')
-  AND contains(string_agg(sql,' '), 'AS openivm_src WHERE EXISTS'))::INT
+SELECT min(refresh_type_name), (regexp_matches(string_agg(sql,' '), 'openivm_aff WHERE openivm_aff\.target_type\s+<=>\s+`peak_a`\.`tag`')
+  AND regexp_matches(string_agg(sql,' '), 'openivm_aff WHERE openivm_aff\.target_type\s+<=>\s+`peak_b`\.`tag`')
+  AND contains(string_agg(sql,' '), 'openivm_delta_peak_a') AND contains(string_agg(sql,' '), 'openivm_delta_peak_b'))::INT
 FROM openivm_compile_with_facts('scoped_peaks','{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}');
 ----
 GROUP_RECOMPUTE	1
@@ -383,8 +386,7 @@ SELECT group_recompute_affected_mode FROM openivm_views WHERE view_name='__openi
 direct_source_keys
 
 query I
-SELECT CASE WHEN string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%openivm_source_keys%'
- AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%AS openivm_src WHERE EXISTS%'
+SELECT CASE WHEN regexp_matches(string_agg(sql, ' ' ORDER BY stmt_order), 'AS openivm_aff WHERE [^)]*<=>\s+`[^`]+`\.`')
  AND string_agg(sql, ' ' ORDER BY stmt_order) NOT LIKE '%openivm_current___openivm_mv_6d656d6f7279_6d61696e_6367725f6c6174657374_%'
 THEN 1 ELSE 0 END FROM openivm_compile_with_facts('cgr_latest',
 '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}');
@@ -405,7 +407,7 @@ WITH program AS MATERIALIZED (
 ), scans AS (
     SELECT unnest(regexp_extract_all(sql, 'FROM ([^[:space:]]*openivm_affected_[^[:space:]]*)', 1)) AS relation
     FROM program
-    WHERE contains(sql, 'AS openivm_src WHERE EXISTS')
+    WHERE regexp_matches(sql, 'AS openivm_aff WHERE [^)]*<=>\s+`[^`]+`\.`')
 )
 SELECT (SELECT count(*) FROM stage), count(*),
        count(*) FILTER (WHERE scans.relation = stage.relation)
@@ -543,10 +545,11 @@ CREATE VIEW cgr_renamed_query AS SELECT id AS renamed,ts,payload FROM cgr_latest
 statement ok
 CREATE MATERIALIZED VIEW cgr_renamed AS SELECT * FROM cgr_renamed_query;
 
+# A key renamed on its way to the output still restricts the source by its source column (#367).
 query I
 SELECT COUNT(*) FROM openivm_views WHERE view_name='__openivm_mv_6d656d6f7279_6d61696e_6367725f72656e616d6564_' AND group_recompute_affected_mode='direct_source_keys';
 ----
-0
+1
 
 statement ok
 CREATE VIEW cgr_computed_query AS WITH rows AS (SELECT id+1 AS id,ts,payload FROM cgr_history) SELECT r.* FROM rows r JOIN (SELECT id,MAX(ts) ts FROM rows GROUP BY id) m ON r.id=m.id AND r.ts=m.ts;

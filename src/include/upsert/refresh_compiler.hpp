@@ -37,6 +37,17 @@ struct GroupRecomputeDeltaSpec {
 
 using GroupRecomputeQueryRenderer = std::function<string(const string &, const vector<string> &)>;
 
+// Restricts every scan of one source (its parsed path, matched by suffix) to the affected keys: `predicate` receives
+// the qualifier naming the scanned table and returns the scan's extra condition.
+struct GroupRecomputeScanGuard {
+	vector<string> source_path;
+	std::function<string(const string &)> predicate;
+};
+// Renders a stored DuckDB query for the target dialect with its source scans guarded at the AST level, for affected
+// modes whose restriction cannot be bound (the affected-key table exists only while the program runs).
+using GroupRecomputeGuardedRenderer =
+    std::function<string(const string &, const vector<string> &, const vector<GroupRecomputeScanGuard> &)>;
+
 struct GroupRecomputeOutputOptions {
 	// Read value-identity types from the existing storage when the data table is created in this refresh.
 	string identity_source;
@@ -45,6 +56,8 @@ struct GroupRecomputeOutputOptions {
 	bool indexed = false;
 	RefreshPublicationScope *publication_scope = nullptr;
 	GroupRecomputeQueryRenderer render_query;
+	// DIRECT_SOURCE_KEYS only: renders the recompute query with its source scans guarded.
+	GroupRecomputeGuardedRenderer render_guarded_query;
 };
 
 struct WindowPartitionDeltaSpec {
@@ -198,7 +211,8 @@ string CompileCountDistinctIncremental(const string &view_name, const string &au
                                        const vector<string> &group_source_exprs, const string &distinct_col,
                                        const string &distinct_expr, const string &output_col,
                                        const string &count_star_col, const string &filter_sql,
-                                       const string &catalog_prefix = "");
+                                       const vector<string> &column_names, const vector<LogicalType> &column_types,
+                                       SqlDialect dialect, const string &catalog_prefix = "");
 string BuildCountDistinctAuxStateCreateSQL(const string &target_table, const string &source_relation,
                                            const vector<string> &group_cols, const vector<string> &group_source_exprs,
                                            const string &distinct_col, const string &distinct_expr,

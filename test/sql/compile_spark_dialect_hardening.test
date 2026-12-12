@@ -1263,3 +1263,1326 @@ FROM openivm_compile_with_facts('sph_shape_proj',
 WHERE stmt_kind = 'data';
 ----
 true
+
+# Issue #317: nested group keys holding floating zeros count their -0.0 and +0.0 rows. Spark programs, including the
+# aux-state DISTINCT path, render those counts with Spark functions, and the DuckDB-only sign fix-up is not emitted.
+# Struct fields inside the counts render as Spark field access, for every nesting of LISTs, ARRAYs and STRUCTs.
+statement ok
+CREATE TABLE sph_nested_zero(g DOUBLE, v INT, a STRUCT(x DOUBLE, "y z" DOUBLE[])[2]);
+
+statement ok
+INSERT INTO sph_nested_zero VALUES ('-0.0', 1, [{'x': '-0.0'::DOUBLE, 'y z': ['-0.0'::DOUBLE]}, {'x': 1, 'y z': []}]),
+    (1.0, 2, [{'x': 1, 'y z': [1]}, {'x': 2, 'y z': NULL}]);
+
+statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_list AS SELECT [g] AS k, COUNT(*) c FROM sph_nested_zero GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_struct AS SELECT DISTINCT {'x': g, 'y z': [g]} AS st FROM sph_nested_zero;
+
+statement ok
+SET openivm_distinct_aux_state=true;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_aux AS
+    SELECT [g] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_auxls AS
+    SELECT [{'x': g}] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_auxsl AS
+    SELECT {'x': [g]} AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_auxdeep AS
+    SELECT [{'x': [{'y': g}]}] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+statement ok
+SET openivm_distinct_aux_state=false;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_deep AS SELECT DISTINCT {'x': [{'y': [g]}]} AS k FROM sph_nested_zero;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_arr AS SELECT DISTINCT a FROM sph_nested_zero;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'sph_nested_zero_%' ORDER BY view_sql_name;
+----
+sph_nested_zero_arr	0
+sph_nested_zero_aux	8
+sph_nested_zero_auxdeep	8
+sph_nested_zero_auxls	8
+sph_nested_zero_auxsl	8
+sph_nested_zero_deep	0
+sph_nested_zero_list	0
+sph_nested_zero_struct	0
+
+statement ok
+INSERT INTO sph_nested_zero VALUES (0.0, 3, [{'x': 0.0, 'y z': [0.0]}, {'x': 1, 'y z': []}]);
+
+statement ok
+DELETE FROM sph_nested_zero WHERE v = 1;
+
+statement ok
+UPDATE sph_nested_zero SET v = v + 10 WHERE g = 1.0 OR v = 3;
+
+foreach view list struct aux auxls auxsl auxdeep deep arr
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%openivm_group_neg_zero_count_0%'
+   AND NOT regexp_matches(string_agg(sql, ' '),
+       '(list_transform|list_contains|list_bool_or|list_aggr|struct_extract|struct_pack|signbit|ascii|lambda|openivm_zero_)')
+FROM openivm_compile_with_facts('sph_nested_zero_{view}', '{"target_dialect":"spark","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+endloop
+
+# The same views refresh natively and match their defining queries.
+statement ok
+CREATE VIEW sph_nested_zero_list_expected AS SELECT [g] AS k, COUNT(*) c FROM sph_nested_zero GROUP BY k;
+
+statement ok
+CREATE VIEW sph_nested_zero_struct_expected AS SELECT DISTINCT {'x': g, 'y z': [g]} AS st FROM sph_nested_zero;
+
+statement ok
+CREATE VIEW sph_nested_zero_aux_expected AS
+    SELECT [g] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+statement ok
+CREATE VIEW sph_nested_zero_auxls_expected AS
+    SELECT [{'x': g}] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+statement ok
+CREATE VIEW sph_nested_zero_auxsl_expected AS
+    SELECT {'x': [g]} AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+statement ok
+CREATE VIEW sph_nested_zero_auxdeep_expected AS
+    SELECT [{'x': [{'y': g}]}] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+statement ok
+CREATE VIEW sph_nested_zero_deep_expected AS SELECT DISTINCT {'x': [{'y': [g]}]} AS k FROM sph_nested_zero;
+
+statement ok
+CREATE VIEW sph_nested_zero_arr_expected AS SELECT DISTINCT a FROM sph_nested_zero;
+
+foreach view list struct aux auxls auxsl auxdeep deep arr
+
+statement ok
+PRAGMA refresh('sph_nested_zero_{view}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sph_nested_zero_{view} EXCEPT ALL SELECT * FROM sph_nested_zero_{view}_expected) UNION ALL (SELECT * FROM sph_nested_zero_{view}_expected EXCEPT ALL SELECT * FROM sph_nested_zero_{view}));
+----
+0
+
+# Every row of a key agrees on its zero signs here, so the stored keys match the defining query's text exactly.
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_nested_zero_{view} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_nested_zero_{view}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_nested_zero_{view}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_nested_zero_{view}));
+----
+0
+
+endloop
+
+query III
+SELECT (SELECT string_agg(k::VARCHAR, ',') FROM sph_nested_zero_list WHERE k = [0.0::DOUBLE]),
+       (SELECT string_agg(st::VARCHAR, ',') FROM sph_nested_zero_struct WHERE st.x = 0),
+       (SELECT string_agg(k::VARCHAR, ',') FROM sph_nested_zero_aux WHERE k = [0.0::DOUBLE]);
+----
+[0.0]	{'x': 0.0, 'y z': [0.0]}	[0.0]
+
+# A plain DOUBLE[] grouping key exports to every target. Nested zero-sign state is DuckDB-only (only the native
+# program repairs nested keys from it), so every other target's program keeps the hidden counts but counts nothing.
+statement ok
+CREATE TABLE sph_dk(id INT, k DOUBLE[], v INT);
+
+statement ok
+INSERT INTO sph_dk VALUES (1, ['-0.0'::DOUBLE, 1.0], 1), (2, [2.0], 2), (3, [0.0, 1.0], 3);
+
+statement ok
+CREATE MATERIALIZED VIEW sph_dk_mv AS SELECT k, COUNT(*) c, SUM(v) s FROM sph_dk GROUP BY k;
+
+statement ok
+CREATE VIEW sph_dk_mv_expected AS SELECT k, COUNT(*) c, SUM(v) s FROM sph_dk GROUP BY k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_dk_mv';
+----
+0
+
+statement ok
+INSERT INTO sph_dk VALUES (4, [0.0, 1.0], 4), (5, ['-0.0'::DOUBLE], 5), (6, [2.0], 6);
+
+statement ok
+DELETE FROM sph_dk WHERE id IN (1, 5);
+
+statement ok
+UPDATE sph_dk SET v = v + 10, k = [2.0] WHERE id = 3;
+
+foreach dialect spark trino postgres
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%openivm_group_neg_zero_count_0%'
+   AND NOT regexp_matches(string_agg(sql, ' '), '(ascii|list_transform|list_contains|struct_extract|signbit|lambda|openivm_zero_)')
+FROM openivm_compile_with_facts('sph_dk_mv', '{"target_dialect":"${dialect}","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+endloop
+
+statement ok
+PRAGMA refresh('sph_dk_mv');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_dk_mv EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_dk_mv_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_dk_mv_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_dk_mv));
+----
+0
+
+# MIN/MAX recomputes affected groups from the stored query; no target but DuckDB counts the nested zero signs.
+statement ok
+CREATE MATERIALIZED VIEW sph_dk_min AS SELECT k, MIN(v) AS m FROM sph_dk GROUP BY k;
+
+statement ok
+CREATE VIEW sph_dk_min_expected AS SELECT k, MIN(v) AS m FROM sph_dk GROUP BY k;
+
+# COUNT(DISTINCT) aux state counts nested zero signs only for DuckDB, the one target whose program repairs the key.
+statement ok
+SET openivm_stateful_auxstate = true;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_dk_cd AS SELECT k, count(DISTINCT v) n FROM sph_dk GROUP BY k;
+
+statement ok
+RESET openivm_stateful_auxstate;
+
+statement ok
+CREATE VIEW sph_dk_cd_expected AS SELECT k, count(DISTINCT v) n FROM sph_dk GROUP BY k;
+
+# Without aux state, COUNT(DISTINCT) recomputes affected groups from the stored query.
+statement ok
+CREATE MATERIALIZED VIEW sph_dk_cdr AS SELECT k, count(DISTINCT v) n FROM sph_dk GROUP BY k;
+
+statement ok
+CREATE VIEW sph_dk_cdr_expected AS SELECT k, count(DISTINCT v) n FROM sph_dk GROUP BY k;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('sph_dk_min', 'sph_dk_cd', 'sph_dk_cdr') ORDER BY 1;
+----
+sph_dk_cd	11
+sph_dk_cdr	6
+sph_dk_min	0
+
+statement ok
+INSERT INTO sph_dk VALUES (7, ['-0.0'::DOUBLE], 7), (8, [0.0, 1.0], 3), (9, [9.0], 9);
+
+statement ok
+DELETE FROM sph_dk WHERE id IN (4, 9);
+
+statement ok
+UPDATE sph_dk SET v = 1 WHERE id = 2;
+
+foreach view min cd cdr
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%openivm_group_neg_zero_count_0%'
+   AND NOT regexp_matches(string_agg(sql, ' '), '(ascii|list_transform|list_contains|struct_extract|lambda|signbit|openivm_zero_)')
+FROM openivm_compile_with_facts('sph_dk_{view}', '{"target_dialect":"spark","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%openivm_group_neg_zero_count_0%'
+   AND NOT regexp_matches(string_agg(sql, ' '), '(ascii|list_transform|list_contains|struct_extract|lambda|signbit|openivm_zero_)')
+FROM openivm_compile_with_facts('sph_dk_{view}', '{"target_dialect":"trino","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%openivm_group_neg_zero_count_0%'
+   AND NOT regexp_matches(string_agg(sql, ' '), '(ascii|list_transform|list_contains|struct_extract|lambda|signbit|openivm_zero_)')
+FROM openivm_compile_with_facts('sph_dk_{view}', '{"target_dialect":"postgres","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+statement ok
+PRAGMA refresh('sph_dk_{view}');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_dk_{view} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_dk_{view}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_dk_{view}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_dk_{view}));
+----
+0
+
+endloop
+
+# A forced view-delta cascade wraps the rendered recompute query in statements every target shares.
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda |signbit)'))
+FROM openivm_compile_with_facts('sph_dk_min', '{"target_dialect":"trino","compile_only":true,"force_view_delta_cascade":true}');
+----
+true
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(transform|list_|contains|lambda |signbit|->)'))
+FROM openivm_compile_with_facts('sph_dk_min', '{"target_dialect":"postgres","compile_only":true,"force_view_delta_cascade":true}');
+----
+true
+
+# A scalar DOUBLE key on the COUNT(DISTINCT) aux path repairs its stored key with the target's portable sign check.
+statement ok
+CREATE TABLE sph_dd(id INT, d DOUBLE, v INT);
+
+statement ok
+INSERT INTO sph_dd VALUES (1, '-0.0', 1), (2, 2.0, 2);
+
+statement ok
+SET openivm_stateful_auxstate = true;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_dd_cd AS SELECT d, count(DISTINCT v) n FROM sph_dd GROUP BY d;
+
+statement ok
+RESET openivm_stateful_auxstate;
+
+statement ok
+CREATE VIEW sph_dd_cd_expected AS SELECT d, count(DISTINCT v) n FROM sph_dd GROUP BY d;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_dd_cd';
+----
+11
+
+statement ok
+INSERT INTO sph_dd VALUES (3, 0.0, 1), (4, 5.0, 4);
+
+statement ok
+DELETE FROM sph_dd WHERE id IN (1, 4);
+
+statement ok
+UPDATE sph_dd SET v = 3 WHERE id = 2;
+
+foreach dialect spark trino postgres
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(signbit|ascii|list_transform|lambda |prefix\()'))
+FROM openivm_compile_with_facts('sph_dd_cd', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+statement ok
+PRAGMA refresh('sph_dd_cd');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_dd_cd EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_dd_cd_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_dd_cd_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_dd_cd));
+----
+0
+
+# A forced full refresh renders the stored query for every target, so no DuckDB lambdas reach PostgreSQL or Trino.
+statement ok
+SET openivm_refresh_mode = 'full';
+
+foreach dialect postgres trino spark
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda |struct_extract)'))
+FROM openivm_compile_with_facts('sph_dk_mv', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+statement ok
+RESET openivm_refresh_mode;
+
+# The hidden zero-sign counts are found by their reserved output names. A STRUCT(x DOUBLE) key's counts use
+# struct_extract and no lambda, which PostgreSQL never sees; a user COUNT whose text mentions openivm_zero_ is kept.
+statement ok
+CREATE TABLE sph_sk(id INT, st STRUCT(x DOUBLE), g INT, s VARCHAR);
+
+statement ok
+INSERT INTO sph_sk VALUES (1, {'x': '-0.0'}, 1, 'openivm_zero_0'), (2, {'x': 1.0}, 1, 'a'), (3, {'x': '-0.0'}, 2, 'b');
+
+statement ok
+CREATE MATERIALIZED VIEW sph_sk_mv AS SELECT st, COUNT(*) c FROM sph_sk GROUP BY st;
+
+statement ok
+CREATE VIEW sph_sk_mv_expected AS SELECT st, COUNT(*) c FROM sph_sk GROUP BY st;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_sk_nullif AS SELECT g, COUNT(DISTINCT NULLIF(s, 'openivm_zero_0')) AS c FROM sph_sk GROUP BY g;
+
+statement ok
+CREATE VIEW sph_sk_nullif_expected AS SELECT g, COUNT(DISTINCT NULLIF(s, 'openivm_zero_0')) AS c FROM sph_sk GROUP BY g;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'sph_sk_%' ORDER BY 1;
+----
+sph_sk_mv	0
+sph_sk_nullif	6
+
+statement ok
+INSERT INTO sph_sk VALUES (4, {'x': 0.0}, 2, 'openivm_zero_0'), (5, {'x': 7.0}, 3, 'c');
+
+statement ok
+DELETE FROM sph_sk WHERE id IN (1, 5);
+
+statement ok
+UPDATE sph_sk SET s = 'd', st = {'x': 0.0} WHERE id = 3;
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(struct_extract|list_|transform|lambda |signbit)'))
+FROM openivm_compile_with_facts('sph_sk_mv', '{"target_dialect":"postgres","compile_only":true}');
+----
+true
+
+foreach dialect spark trino
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(struct_extract|list_transform|lambda |signbit)'))
+FROM openivm_compile_with_facts('sph_sk_mv', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+foreach dialect postgres trino spark
+
+query I
+SELECT bool_or(regexp_matches(sql, '(?i)count\(DISTINCT\s+(\(\s*)*(nullif\(|CASE WHEN \(?s\)? = )')) AND bool_or(contains(sql, 'openivm_zero_0'))
+FROM openivm_compile_with_facts('sph_sk_nullif', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+foreach view mv nullif
+
+statement ok
+PRAGMA refresh('sph_sk_${view}');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_sk_${view} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sk_${view}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_sk_${view}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sk_${view}));
+----
+0
+
+endloop
+
+# The COUNT(DISTINCT) aux path matches its sign counts by raw key name, so a key that needs quoting (select) still
+# gets its repair in every dialect.
+statement ok
+CREATE TABLE sph_sel(id INT, "select" DOUBLE, v INT);
+
+statement ok
+INSERT INTO sph_sel VALUES (1, '-0.0', 1), (2, 2.0, 2);
+
+statement ok
+SET openivm_stateful_auxstate = true;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_sel_cd AS SELECT "select", count(DISTINCT v) n FROM sph_sel GROUP BY "select";
+
+statement ok
+RESET openivm_stateful_auxstate;
+
+statement ok
+CREATE VIEW sph_sel_cd_expected AS SELECT "select", count(DISTINCT v) n FROM sph_sel GROUP BY "select";
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_sel_cd';
+----
+11
+
+statement ok
+INSERT INTO sph_sel VALUES (3, 0.0, 1), (4, 5.0, 4);
+
+statement ok
+DELETE FROM sph_sel WHERE id IN (1, 4);
+
+statement ok
+UPDATE sph_sel SET v = 3 WHERE id = 2;
+
+foreach dialect duckdb spark trino postgres
+
+query I
+SELECT bool_or(regexp_matches(sql, '(?is)^UPDATE .*openivm_data.* SET .select. = CASE WHEN')) AND NOT bool_or(contains(sql, 'signbit') AND '${dialect}' <> 'duckdb')
+FROM openivm_compile_with_facts('sph_sel_cd', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+statement ok
+PRAGMA refresh('sph_sel_cd');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_sel_cd EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sel_cd_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_sel_cd_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sel_cd));
+----
+0
+
+# Every RefreshType and affected-group mode a nested key reaches (aggregate groups, DISTINCT over an aggregate with
+# direct source keys, MIN/MAX recompute, COUNT(DISTINCT) aux state, window partitions), compiled incrementally, as a
+# full refresh and as a forced view-delta cascade: no target but DuckDB receives the DuckDB-only nested zero-sign
+# state, whichever path emits the stored query. Each view then refreshes natively.
+statement ok
+CREATE TABLE sph_ex(id INT, k DOUBLE[], st STRUCT(x DOUBLE), g INT, v INT, d DOUBLE);
+
+statement ok
+INSERT INTO sph_ex VALUES (1, ['-0.0'::DOUBLE, 1.0], {'x': '-0.0'}, 1, 1, '-0.0'), (2, [2.0], {'x': 2.0}, 2, 2, 2.0), (3, [0.0, 1.0], {'x': 0.0}, 1, 3, 0.0);
+
+statement ok
+SET openivm_stateful_auxstate = true;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_k_agg AS SELECT k, COUNT(*) c, SUM(v) s FROM sph_ex GROUP BY k;
+
+statement ok
+CREATE VIEW sph_ex_k_agg_expected AS SELECT k, COUNT(*) c, SUM(v) s FROM sph_ex GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_k_dist AS SELECT DISTINCT k, COUNT(*) c FROM sph_ex GROUP BY k, g;
+
+statement ok
+CREATE VIEW sph_ex_k_dist_expected AS SELECT DISTINCT k, COUNT(*) c FROM sph_ex GROUP BY k, g;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_k_min AS SELECT k, MIN(v) m, MAX(v) x FROM sph_ex GROUP BY k;
+
+statement ok
+CREATE VIEW sph_ex_k_min_expected AS SELECT k, MIN(v) m, MAX(v) x FROM sph_ex GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_k_cd AS SELECT k, count(DISTINCT v) n FROM sph_ex GROUP BY k;
+
+statement ok
+CREATE VIEW sph_ex_k_cd_expected AS SELECT k, count(DISTINCT v) n FROM sph_ex GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_k_win AS SELECT id, k, SUM(v) OVER (PARTITION BY k) w FROM sph_ex;
+
+statement ok
+CREATE VIEW sph_ex_k_win_expected AS SELECT id, k, SUM(v) OVER (PARTITION BY k) w FROM sph_ex;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_st_agg AS SELECT st, COUNT(*) c, SUM(v) s FROM sph_ex GROUP BY st;
+
+statement ok
+CREATE VIEW sph_ex_st_agg_expected AS SELECT st, COUNT(*) c, SUM(v) s FROM sph_ex GROUP BY st;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_st_dist AS SELECT DISTINCT st, COUNT(*) c FROM sph_ex GROUP BY st, g;
+
+statement ok
+CREATE VIEW sph_ex_st_dist_expected AS SELECT DISTINCT st, COUNT(*) c FROM sph_ex GROUP BY st, g;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_st_min AS SELECT st, MIN(v) m, MAX(v) x FROM sph_ex GROUP BY st;
+
+statement ok
+CREATE VIEW sph_ex_st_min_expected AS SELECT st, MIN(v) m, MAX(v) x FROM sph_ex GROUP BY st;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_st_cd AS SELECT st, count(DISTINCT v) n FROM sph_ex GROUP BY st;
+
+statement ok
+CREATE VIEW sph_ex_st_cd_expected AS SELECT st, count(DISTINCT v) n FROM sph_ex GROUP BY st;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_st_win AS SELECT id, st, SUM(v) OVER (PARTITION BY st) w FROM sph_ex;
+
+statement ok
+CREATE VIEW sph_ex_st_win_expected AS SELECT id, st, SUM(v) OVER (PARTITION BY st) w FROM sph_ex;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_d_agg AS SELECT d, COUNT(*) c, SUM(v) s FROM sph_ex GROUP BY d;
+
+statement ok
+CREATE VIEW sph_ex_d_agg_expected AS SELECT d, COUNT(*) c, SUM(v) s FROM sph_ex GROUP BY d;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_d_dist AS SELECT DISTINCT d, COUNT(*) c FROM sph_ex GROUP BY d, g;
+
+statement ok
+CREATE VIEW sph_ex_d_dist_expected AS SELECT DISTINCT d, COUNT(*) c FROM sph_ex GROUP BY d, g;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_d_min AS SELECT d, MIN(v) m, MAX(v) x FROM sph_ex GROUP BY d;
+
+statement ok
+CREATE VIEW sph_ex_d_min_expected AS SELECT d, MIN(v) m, MAX(v) x FROM sph_ex GROUP BY d;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_d_cd AS SELECT d, count(DISTINCT v) n FROM sph_ex GROUP BY d;
+
+statement ok
+CREATE VIEW sph_ex_d_cd_expected AS SELECT d, count(DISTINCT v) n FROM sph_ex GROUP BY d;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_d_win AS SELECT id, d, SUM(v) OVER (PARTITION BY d) w FROM sph_ex;
+
+statement ok
+CREATE VIEW sph_ex_d_win_expected AS SELECT id, d, SUM(v) OVER (PARTITION BY d) w FROM sph_ex;
+
+statement ok
+RESET openivm_stateful_auxstate;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'sph\_ex\_%' ESCAPE '\' ORDER BY 1;
+----
+sph_ex_d_agg	0
+sph_ex_d_cd	11
+sph_ex_d_dist	6
+sph_ex_d_min	0
+sph_ex_d_win	5
+sph_ex_k_agg	0
+sph_ex_k_cd	11
+sph_ex_k_dist	6
+sph_ex_k_min	0
+sph_ex_k_win	5
+sph_ex_st_agg	0
+sph_ex_st_cd	11
+sph_ex_st_dist	6
+sph_ex_st_min	0
+sph_ex_st_win	5
+
+statement ok
+INSERT INTO sph_ex VALUES (4, [0.0, 1.0], {'x': 0.0}, 2, 4, 0.0), (5, ['-0.0'::DOUBLE], {'x': '-0.0'}, 1, 5, '-0.0'), (6, [2.0], {'x': 2.0}, 1, 6, 2.0);
+
+statement ok
+DELETE FROM sph_ex WHERE id IN (1, 6);
+
+statement ok
+UPDATE sph_ex SET v = v + 10, k = ['-0.0'::DOUBLE, 1.0], st = {'x': '-0.0'}, d = '-0.0' WHERE id IN (3, 4);
+
+foreach view k_agg k_dist k_min k_cd k_win st_agg st_dist st_min st_cd st_win d_agg d_dist d_min d_cd d_win
+
+foreach dialect postgres trino spark
+
+foreach cascade false true
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_|prefix\()'))
+FROM openivm_compile_with_facts('sph_ex_${view}', '{"target_dialect":"${dialect}","compile_only":true,"force_view_delta_cascade":${cascade}}');
+----
+true
+
+endloop
+
+endloop
+
+endloop
+
+# The stored zero-sign witness is the reserved openivm_neg_sign (the sign bit), which only DuckDB evaluates. Every other
+# target gets its own form in the plan before rendering: Spark's Atan2 adds 0.0 to its arguments (-0.0 becomes +0.0),
+# so Spark tests a zero's sign by its text (Java renders -0.0 as "-0.0"); PostgreSQL (C libm) and Trino (Math.atan2)
+# test atan2(v, -1) < 0 (-pi for -0.0).
+query I
+SELECT bool_and(contains(sql_string, 'openivm_neg_sign(')) FROM openivm_views
+WHERE view_sql_name IN ('sph_ex_d_agg', 'sph_ex_d_dist', 'sph_ex_d_min');
+----
+true
+
+# GROUP_RECOMPUTE over direct source keys (sph_ex_d_dist) renders its stored query for Spark too, restricting each
+# source scan to the affected keys in the rendered plan: the lowered witness is Spark's LIKE, never DuckDB's ~~ or
+# count_star(), incrementally and as a forced cascade. (finalize_refresh_sql rejects ~~ in any Spark program.)
+foreach cascade false true
+
+query I
+SELECT NOT bool_or(contains(sql, '~~')) AND NOT bool_or(contains(lower(sql), 'count_star('))
+   AND bool_or(regexp_matches(sql, 'LIKE CAST\(''-%'' AS STRING\)'))
+   AND bool_or(regexp_matches(sql, 'EXISTS \(SELECT 1 FROM \S+openivm_affected_\S+ AS openivm_aff WHERE openivm_aff\.d\s+<=>\s+`sph_ex`\.`d`\)'))
+FROM openivm_compile_with_facts('sph_ex_d_dist', '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":${cascade}}');
+----
+true
+
+endloop
+
+foreach view d_agg d_dist d_min d_cd d_win
+
+query I
+SELECT NOT bool_or(contains(lower(sql), 'atan2')) AND NOT bool_or(contains(lower(sql), 'openivm_neg_sign'))
+   AND bool_or(regexp_matches(sql, '\) LIKE (CAST\()?''-%'''))
+FROM openivm_compile_with_facts('sph_ex_${view}', '{"target_dialect":"spark","compile_only":true}');
+----
+true
+
+endloop
+
+foreach view d_agg d_min
+
+foreach dialect postgres trino
+
+query I
+SELECT bool_or(regexp_matches(lower(sql), 'atan2\([^,()]+, -1\.0\)\) < \(0\.0\)'))
+   AND NOT bool_or(contains(lower(sql), 'openivm_neg_sign'))
+FROM openivm_compile_with_facts('sph_ex_${view}', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+endloop
+
+statement ok
+SET openivm_refresh_mode = 'full';
+
+foreach view k_agg k_dist k_min k_cd k_win st_agg st_dist st_min st_cd st_win d_agg d_dist d_min d_cd d_win
+
+foreach dialect postgres trino spark
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_|prefix\()'))
+FROM openivm_compile_with_facts('sph_ex_${view}', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+endloop
+
+statement ok
+RESET openivm_refresh_mode;
+
+foreach view k_agg k_dist k_min k_cd k_win st_agg st_dist st_min st_cd st_win d_agg d_dist d_min d_cd d_win
+
+statement ok
+PRAGMA refresh('sph_ex_${view}');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_ex_${view} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_ex_${view}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_ex_${view}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_ex_${view}));
+----
+0
+
+endloop
+
+# A maintained DISTINCT selection's stored query (a separate copy of the view query) goes through the same choke
+# point: a forced full refresh rebuilds from it for every target.
+statement ok
+CREATE TABLE sph_sel_dist(g INT, v INT);
+
+statement ok
+INSERT INTO sph_sel_dist VALUES (0, 1), (0, 1), (1, 2), (2, 3);
+
+statement ok
+SET openivm_distinct_aux_state = true;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_sel_dist_mv AS
+    SELECT [g::DOUBLE] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_sel_dist ORDER BY g, v LIMIT 10) d GROUP BY [g::DOUBLE];
+
+statement ok
+RESET openivm_distinct_aux_state;
+
+statement ok
+CREATE VIEW sph_sel_dist_mv_expected AS
+    SELECT [g::DOUBLE] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_sel_dist ORDER BY g, v LIMIT 10) d GROUP BY [g::DOUBLE];
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_sel_dist_mv';
+----
+8
+
+statement ok
+INSERT INTO sph_sel_dist VALUES (3, 4), (0, 5), (1, 2);
+
+statement ok
+DELETE FROM sph_sel_dist WHERE g = 2;
+
+statement ok
+UPDATE sph_sel_dist SET v = v + 10 WHERE g = 0;
+
+statement ok
+SET openivm_refresh_mode = 'full';
+
+foreach dialect postgres trino spark
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_|prefix\()'))
+FROM openivm_compile_with_facts('sph_sel_dist_mv', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+statement ok
+PRAGMA refresh('sph_sel_dist_mv');
+
+statement ok
+RESET openivm_refresh_mode;
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv));
+----
+0
+
+statement ok
+INSERT INTO sph_sel_dist VALUES (4, 6), (3, 4);
+
+statement ok
+DELETE FROM sph_sel_dist WHERE g = 1;
+
+statement ok
+PRAGMA refresh('sph_sel_dist_mv');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv));
+----
+0
+
+# The emission check reads lexer tokens: string literals that merely spell a nested zero-sign lambda compile for
+# every target.
+statement ok
+CREATE TABLE sph_lit(id INT, v INT);
+
+statement ok
+INSERT INTO sph_lit VALUES (1, 1), (2, 2);
+
+statement ok
+CREATE MATERIALIZED VIEW sph_lit_mv AS
+    SELECT id, 'openivm_zero_0: x' AS label, 'openivm_zero_1 -> y' AS arrow, v FROM sph_lit;
+
+statement ok
+CREATE VIEW sph_lit_mv_expected AS
+    SELECT id, 'openivm_zero_0: x' AS label, 'openivm_zero_1 -> y' AS arrow, v FROM sph_lit;
+
+statement ok
+INSERT INTO sph_lit VALUES (3, 3), (4, 4);
+
+statement ok
+DELETE FROM sph_lit WHERE id = 1;
+
+statement ok
+UPDATE sph_lit SET v = 10 WHERE id IN (2, 3);
+
+foreach mode incremental full
+
+statement ok
+SET openivm_refresh_mode = '${mode}';
+
+foreach dialect postgres trino spark
+
+query I
+SELECT count(*) > 0 AND bool_or(contains(sql, 'openivm_zero_0: x'))
+FROM openivm_compile_with_facts('sph_lit_mv', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+endloop
+
+statement ok
+RESET openivm_refresh_mode;
+
+statement ok
+PRAGMA refresh('sph_lit_mv');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_lit_mv EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_lit_mv_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_lit_mv_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_lit_mv));
+----
+0
+
+# DuckDB's optimizer keeps equal aggregates once: a user COUNT with exactly the hidden negative-zero predicate
+# (openivm_neg_sign is callable) shares its definition, which then keeps counting for every target, so the user's
+# count is never neutralized; only the unshared positive-zero count becomes count(NULL).
+statement ok
+CREATE TABLE sph_shared(id INT, k STRUCT(x DOUBLE));
+
+statement ok
+INSERT INTO sph_shared VALUES (1, {'x': '-0.0'}), (2, {'x': 1.0}), (3, {'x': '-0.0'});
+
+statement ok
+CREATE MATERIALIZED VIEW sph_shared_mv AS
+    SELECT k, COUNT(CASE WHEN COALESCE(CASE WHEN struct_extract(k, 'x') = 0 THEN openivm_neg_sign(CAST(struct_extract(k, 'x') AS DOUBLE)) ELSE false END, false) THEN 1 ELSE NULL END) AS n
+    FROM sph_shared GROUP BY k;
+
+statement ok
+CREATE VIEW sph_shared_mv_expected AS
+    SELECT k, COUNT(CASE WHEN COALESCE(CASE WHEN struct_extract(k, 'x') = 0 THEN openivm_neg_sign(CAST(struct_extract(k, 'x') AS DOUBLE)) ELSE false END, false) THEN 1 ELSE NULL END) AS n
+    FROM sph_shared GROUP BY k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_shared_mv';
+----
+0
+
+statement ok
+INSERT INTO sph_shared VALUES (4, {'x': 0.0}), (5, {'x': '-0.0'}), (6, {'x': 2.0});
+
+statement ok
+DELETE FROM sph_shared WHERE id IN (1, 6);
+
+statement ok
+UPDATE sph_shared SET k = {'x': '-0.0'} WHERE id IN (2, 4);
+
+foreach mode incremental full
+
+statement ok
+SET openivm_refresh_mode = '${mode}';
+
+foreach dialect postgres trino spark
+
+# The user's n keeps counting its predicate (never count(NULL)), wherever its program computes it.
+query I
+SELECT count(*) > 0 AND bool_or(regexp_matches(sql, '(?i)count\(\s*\(?\s*CASE WHEN'))
+   AND NOT bool_or(contains(lower(sql), 'openivm_neg_sign'))
+FROM openivm_compile_with_facts('sph_shared_mv', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+endloop
+
+statement ok
+RESET openivm_refresh_mode;
+
+# The incremental delta shares the user's COUNT with the hidden negative-zero count: one count(CASE ...) over the
+# delta, and one count(NULL) for the positive-zero count alone (two if the negative-zero count were not shared).
+query II
+SELECT sum(len(regexp_extract_all(sql, '(?i)count\(CASE WHEN COALESCE'))),
+       sum(len(regexp_extract_all(sql, '(?i)count\(CAST\(NULL AS INTEGER\)\)')))
+FROM openivm_compile_with_facts('sph_shared_mv', '{"target_dialect":"spark","compile_only":true}')
+----
+1	1
+
+statement ok
+PRAGMA refresh('sph_shared_mv');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_shared_mv EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_shared_mv_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_shared_mv_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_shared_mv));
+----
+0
+
+# Only the generated witness (openivm_neg_sign in the plan) becomes Spark's text sign test; user atan2 calls, as values,
+# in comparisons or under other functions, with any constant, keep their exact text in every program (also on the
+# COUNT(DISTINCT) aux path, which pastes the user's filter), while the scalar DOUBLE key still gets the text test.
+statement ok
+CREATE TABLE sph_atan(id INT, v DOUBLE, d DOUBLE);
+
+statement ok
+INSERT INTO sph_atan VALUES (1, 1.0, '-0.0'), (2, -2.0, 0.0), (3, 0.5, 1.0);
+
+statement ok
+CREATE MATERIALIZED VIEW sph_atan_mv AS
+    SELECT d, COUNT(*) c, SUM(atan2(v, -1.0)) angle, COUNT(*) FILTER (WHERE atan2(v, -1) < 0) neg,
+           COUNT(*) FILTER (WHERE atan2(v, -0.0625) < 0) neg_w, SUM(sin(atan2(v, -0.0625))) sine
+    FROM sph_atan GROUP BY d;
+
+statement ok
+CREATE VIEW sph_atan_mv_expected AS
+    SELECT d, COUNT(*) c, SUM(atan2(v, -1.0)) angle, COUNT(*) FILTER (WHERE atan2(v, -1) < 0) neg,
+           COUNT(*) FILTER (WHERE atan2(v, -0.0625) < 0) neg_w, SUM(sin(atan2(v, -0.0625))) sine
+    FROM sph_atan GROUP BY d;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_atan_proj AS SELECT id, atan2(v, -1.0) AS angle, atan2(v, -1) < 0 AS below, atan2(v, -0.0625) < 0 AS below_w FROM sph_atan;
+
+statement ok
+CREATE VIEW sph_atan_proj_expected AS SELECT id, atan2(v, -1.0) AS angle, atan2(v, -1) < 0 AS below, atan2(v, -0.0625) < 0 AS below_w FROM sph_atan;
+
+statement ok
+SET openivm_stateful_auxstate = true;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_atan_cd AS
+    SELECT id % 2 AS p, COUNT(DISTINCT v) AS n FROM sph_atan WHERE sin(atan2(v, -0.0625)) < 0 GROUP BY id % 2;
+
+statement ok
+RESET openivm_stateful_auxstate;
+
+statement ok
+CREATE VIEW sph_atan_cd_expected AS
+    SELECT id % 2 AS p, COUNT(DISTINCT v) AS n FROM sph_atan WHERE sin(atan2(v, -0.0625)) < 0 GROUP BY id % 2;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('sph_atan_mv', 'sph_atan_proj', 'sph_atan_cd')
+ORDER BY 1;
+----
+sph_atan_cd	11
+sph_atan_mv	0
+sph_atan_proj	2
+
+statement ok
+INSERT INTO sph_atan VALUES (4, -0.5, '-0.0'), (5, 3.0, 2.0), (6, 1.0, 0.0);
+
+statement ok
+DELETE FROM sph_atan WHERE id IN (3, 5);
+
+statement ok
+UPDATE sph_atan SET v = v - 4.0, d = '-0.0' WHERE id IN (2, 6);
+
+foreach mode incremental full
+
+statement ok
+SET openivm_refresh_mode = '${mode}';
+
+# The user's atan2 calls stay as written for Spark, including atan2(v, -0.0625) < 0 alone and under sin(); only the
+# key's generated witness becomes the text test, and nothing rewrites a user expression into one.
+query I
+SELECT bool_or(contains(lower(sql), 'atan2(v, -1'))
+   AND bool_or(regexp_matches(lower(sql), 'atan2\(v, -0\.0625\)\) < '))
+   AND bool_or(regexp_matches(lower(sql), 'sin\((atan2\(v, -0\.0625\)|t\d+_scalar_\d+)\)'))
+   AND bool_or(regexp_matches(sql, '\) LIKE (CAST\()?''-%'''))
+   AND NOT bool_or(contains(lower(sql), 'cast((v) as string)'))
+   AND NOT bool_or(contains(lower(sql), 'openivm_neg_sign'))
+FROM openivm_compile_with_facts('sph_atan_mv', '{"target_dialect":"spark","compile_only":true}');
+----
+true
+
+query I
+SELECT bool_or(contains(lower(sql), 'atan2(v, -1.0)'))
+   AND bool_or(regexp_matches(lower(sql), 'atan2\(v, -0\.0625\)\) < '))
+   AND NOT bool_or(contains(lower(sql), 'cast((v) as string)'))
+FROM openivm_compile_with_facts('sph_atan_proj', '{"target_dialect":"spark","compile_only":true}');
+----
+true
+
+foreach dialect spark postgres trino
+
+query I
+SELECT bool_or(contains(lower(sql), 'sin(atan2(v, -0.0625))'))
+   AND NOT bool_or(contains(lower(sql), 'cast((v) as string)'))
+   AND NOT bool_or(contains(lower(sql), 'openivm_neg_sign'))
+FROM openivm_compile_with_facts('sph_atan_cd', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+endloop
+
+statement ok
+RESET openivm_refresh_mode;
+
+foreach view mv proj cd
+
+statement ok
+PRAGMA refresh('sph_atan_${view}');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_atan_${view} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_atan_${view}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_atan_${view}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_atan_${view}));
+----
+0
+
+endloop
+
+# Neutralizing the counts keeps every other use of their inputs: here the key COALESCE(a, b) is shared with the
+# count argument, and PostgreSQL must still group by it.
+statement ok
+CREATE TABLE sph_co(id INT, a DOUBLE[], b DOUBLE[]);
+
+statement ok
+INSERT INTO sph_co VALUES (1, NULL, ['-0.0'::DOUBLE]), (2, ['-0.0'::DOUBLE], [2.0]), (3, [3.0], NULL);
+
+statement ok
+CREATE MATERIALIZED VIEW sph_co_mv AS SELECT COALESCE(a, b) AS k, COUNT(*) c FROM sph_co GROUP BY COALESCE(a, b);
+
+statement ok
+CREATE VIEW sph_co_mv_expected AS SELECT COALESCE(a, b) AS k, COUNT(*) c FROM sph_co GROUP BY COALESCE(a, b);
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_co_mv';
+----
+0
+
+statement ok
+INSERT INTO sph_co VALUES (4, [0.0], [5.0]), (5, NULL, [3.0]), (6, [7.0], NULL);
+
+statement ok
+DELETE FROM sph_co WHERE id IN (1, 6);
+
+statement ok
+UPDATE sph_co SET a = NULL, b = ['-0.0'::DOUBLE] WHERE id IN (2, 4);
+
+query I
+SELECT bool_or(regexp_matches(sql, '(?i)group by\s+coalesce\(')) AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_|prefix\()'))
+FROM openivm_compile_with_facts('sph_co_mv', '{"target_dialect":"postgres","compile_only":true}');
+----
+true
+
+statement ok
+PRAGMA refresh('sph_co_mv');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_co_mv EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_co_mv_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_co_mv_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_co_mv));
+----
+0
+
+# A struct field whose name matches a generated column name (field t0_g, column g) keeps its own name in Spark SQL:
+# the CTE column renaming leaves member names after a dereference alone.
+statement ok
+CREATE TABLE sph_member(g INTEGER, s STRUCT(t0_g INTEGER, g INTEGER));
+
+statement ok
+INSERT INTO sph_member VALUES (1, {'t0_g': 10, 'g': 100}), (2, {'t0_g': 20, 'g': 200});
+
+statement ok
+CREATE MATERIALIZED VIEW sph_member_mv AS SELECT g, s.t0_g AS v, COUNT(*) c FROM sph_member GROUP BY ALL;
+
+statement ok
+CREATE VIEW sph_member_mv_expected AS SELECT g, s.t0_g AS v, COUNT(*) c FROM sph_member GROUP BY ALL;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_member_mv';
+----
+0
+
+statement ok
+INSERT INTO sph_member VALUES (3, {'t0_g': 30, 'g': 300}), (1, {'t0_g': 10, 'g': 400});
+
+statement ok
+DELETE FROM sph_member WHERE g = 2;
+
+statement ok
+UPDATE sph_member SET s = {'t0_g': 31, 'g': 301} WHERE g = 3;
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%.`t0_g`%'
+   AND NOT regexp_matches(string_agg(sql, ' '), '(struct_extract|\)\.`g`)')
+FROM openivm_compile_with_facts('sph_member_mv', '{"target_dialect":"spark","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+statement ok
+PRAGMA refresh('sph_member_mv');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sph_member_mv EXCEPT ALL SELECT * FROM sph_member_mv_expected) UNION ALL (SELECT * FROM sph_member_mv_expected EXCEPT ALL SELECT * FROM sph_member_mv));
+----
+0
+
+# A backtick-quoted member that reads like an alias (`x AS x`) stays intact in Spark SQL.
+statement ok
+CREATE TABLE sph_member_alias(id INTEGER, s STRUCT("x AS x" INTEGER, x INTEGER));
+
+statement ok
+INSERT INTO sph_member_alias VALUES (1, {'x AS x': 1, 'x': 10}), (2, {'x AS x': 2, 'x': 20});
+
+statement ok
+CREATE MATERIALIZED VIEW sph_member_alias_mv AS SELECT s."x AS x" AS v, COUNT(*) c FROM sph_member_alias GROUP BY ALL;
+
+statement ok
+CREATE VIEW sph_member_alias_mv_expected AS SELECT s."x AS x" AS v, COUNT(*) c FROM sph_member_alias GROUP BY ALL;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_member_alias_mv';
+----
+0
+
+statement ok
+INSERT INTO sph_member_alias VALUES (3, {'x AS x': 1, 'x': 30}), (4, {'x AS x': 4, 'x': 1});
+
+statement ok
+DELETE FROM sph_member_alias WHERE id = 2;
+
+statement ok
+UPDATE sph_member_alias SET s = {'x AS x': 5, 'x': 1} WHERE id = 4;
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%.`x AS x`%' AND string_agg(sql, ' ') NOT LIKE '%struct_extract%'
+FROM openivm_compile_with_facts('sph_member_alias_mv', '{"target_dialect":"spark","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+statement ok
+PRAGMA refresh('sph_member_alias_mv');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sph_member_alias_mv EXCEPT ALL SELECT * FROM sph_member_alias_mv_expected) UNION ALL (SELECT * FROM sph_member_alias_mv_expected EXCEPT ALL SELECT * FROM sph_member_alias_mv));
+----
+0
+
+# A string literal holding a quote and now() stays a literal in Spark SQL: the refresh rewrite that maps now() to
+# current_timestamp() tokenizes Spark's backslash-escaped literals, so it leaves 'a\'now()' alone.
+statement ok
+CREATE TABLE sph_now(id INT, note VARCHAR);
+
+statement ok
+INSERT INTO sph_now VALUES (1, 'a''now()'), (2, 'b'), (3, 'x''now()');
+
+statement ok
+CREATE MATERIALIZED VIEW sph_now_mv AS
+    SELECT note, COUNT(*) c, MAX(concat(note, '-a''now()')) t FROM sph_now WHERE note <> 'x''now()' GROUP BY note;
+
+statement ok
+CREATE VIEW sph_now_mv_expected AS
+    SELECT note, COUNT(*) c, MAX(concat(note, '-a''now()')) t FROM sph_now WHERE note <> 'x''now()' GROUP BY note;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_now_mv';
+----
+0
+
+statement ok
+INSERT INTO sph_now VALUES (4, 'a''now()'), (5, 'c'), (6, 'x''now()');
+
+statement ok
+DELETE FROM sph_now WHERE id = 2;
+
+statement ok
+UPDATE sph_now SET note = 'b' WHERE id = 5;
+
+query II
+SELECT bool_or(contains(sql, '''x\''now()''')) AND bool_or(contains(sql, '''-a\''now()''')),
+       bool_or(contains(sql, '\''current_timestamp()'))
+FROM openivm_compile_with_facts('sph_now_mv', '{"target_dialect":"spark","compile_only":true}');
+----
+true	false
+
+statement ok
+PRAGMA refresh('sph_now_mv');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sph_now_mv EXCEPT ALL SELECT * FROM sph_now_mv_expected) UNION ALL (SELECT * FROM sph_now_mv_expected EXCEPT ALL SELECT * FROM sph_now_mv));
+----
+0
+
+# Every nested kind that can hold a floating leaf keeps its zero sign: tuples (DuckDB binds row(...) as TUPLE), tuples
+# in lists and structs, lists in tuples, map keys and values (also tuples in map values), and unions (also in lists).
+# Each key's only source row is replaced by its other-signed zero in one batch, a zero-net change for the group.
+statement ok
+CREATE TABLE nk(id INT, k DOUBLE, i INT);
+
+statement ok
+INSERT INTO nk VALUES (1, '-0.0', 1), (2, 0.0, 2), (3, 1.5, 3), (4, '-0.0', 4);
+
+statement ok
+CREATE MATERIALIZED VIEW nk_tuple AS SELECT row(k, i) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_tuple_expected AS SELECT row(k, i) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_ltuple AS SELECT [row(k, i)] r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_ltuple_expected AS SELECT [row(k, i)] r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_stuple AS SELECT {'a': row(k, i)} r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_stuple_expected AS SELECT {'a': row(k, i)} r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_tlist AS SELECT row([k], i) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_tlist_expected AS SELECT row([k], i) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_mapv AS SELECT map([i], [k]) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_mapv_expected AS SELECT map([i], [k]) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_mapk AS SELECT map([k], [i]) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_mapk_expected AS SELECT map([k], [i]) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_mapt AS SELECT map([i], [row(k, i)]) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_mapt_expected AS SELECT map([i], [row(k, i)]) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_union AS
+    SELECT CASE WHEN i = 3 THEN union_value(b := i)::UNION(a DOUBLE, b INT) ELSE union_value(a := k)::UNION(a DOUBLE, b INT) END r,
+           i, COUNT(*) c FROM nk GROUP BY r, i;
+
+statement ok
+CREATE VIEW nk_union_expected AS
+    SELECT CASE WHEN i = 3 THEN union_value(b := i)::UNION(a DOUBLE, b INT) ELSE union_value(a := k)::UNION(a DOUBLE, b INT) END r,
+           i, COUNT(*) c FROM nk GROUP BY r, i;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_lunion AS SELECT [union_value(a := k)::UNION(a DOUBLE, b INT), union_value(b := i)::UNION(a DOUBLE, b INT)] r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_lunion_expected AS SELECT [union_value(a := k)::UNION(a DOUBLE, b INT), union_value(b := i)::UNION(a DOUBLE, b INT)] r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'nk\_%' ESCAPE '\' ORDER BY 1;
+----
+nk_ltuple	0
+nk_lunion	0
+nk_mapk	0
+nk_mapt	0
+nk_mapv	0
+nk_stuple	0
+nk_tlist	0
+nk_tuple	0
+nk_union	0
+
+# Zero-net sign replacements, a fresh key and a key that comes and goes, all in one batch.
+statement ok
+DELETE FROM nk WHERE id = 1;
+INSERT INTO nk VALUES (5, 0.0, 1), (6, '-0.0', 2), (7, '-0.0', 9);
+DELETE FROM nk WHERE id IN (2, 7);
+UPDATE nk SET k = '-0.0' WHERE id = 3;
+DELETE FROM nk WHERE id = 4;
+INSERT INTO nk VALUES (8, 0.0, 4);
+
+foreach kind tuple ltuple stuple tlist mapv mapk mapt union lunion
+
+statement ok
+PRAGMA refresh('nk_${kind}');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM nk_${kind} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM nk_${kind}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM nk_${kind}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM nk_${kind}));
+----
+0
+
+endloop
+
+# And back, again in one batch.
+statement ok
+DELETE FROM nk WHERE id IN (5, 6);
+INSERT INTO nk VALUES (9, '-0.0', 1), (10, 0.0, 2), (11, 0.0, 4);
+DELETE FROM nk WHERE id = 8;
+UPDATE nk SET k = 1.5 WHERE id = 3;
+
+foreach kind tuple ltuple stuple tlist mapv mapk mapt union lunion
+
+statement ok
+PRAGMA refresh('nk_${kind}');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM nk_${kind} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM nk_${kind}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM nk_${kind}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM nk_${kind}));
+----
+0
+
+endloop
+
+# The tuple key compiles for every other target under the leak guard: its nested zero-sign state stays DuckDB-only.
+statement ok
+INSERT INTO nk VALUES (12, '-0.0', 12);
+
+foreach dialect spark trino postgres
+
+foreach cascade false true
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(openivm_neg_sign|openivm_zero_|list_transform|struct_extract|~~)'))
+FROM openivm_compile_with_facts('nk_tuple', '{"target_dialect":"${dialect}","compile_only":true,"force_view_delta_cascade":${cascade}}');
+----
+true
+
+endloop
+
+endloop

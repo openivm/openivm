@@ -30,6 +30,8 @@ void PlanWithSourceColumns(Planner &planner, unique_ptr<SQLStatement> statement)
 void RejectRowIdReferences(LogicalOperator &op);
 TableFunction SourceColumnsFunction();
 ScalarFunction CandidateValueKeyFunction();
+// openivm_neg_sign(DOUBLE) -> BOOLEAN, the sign bit (see openivm::NEGATIVE_SIGN_FUNCTION).
+ScalarFunction NegativeSignFunction();
 
 BoundColumnRefExpression *GetColumnRefThroughCasts(Expression *expr, string *cast_type = nullptr);
 bool ScanHasPrimaryKey(LogicalGet &get, const column_binding_set_t &keys);
@@ -204,9 +206,9 @@ void InjectHiddenWindowPartitionKeys(LogicalOperator &root);
 vector<string> TopKWindowPartitionColumns(LogicalOperator &root, const vector<string> &output_names);
 bool BuildProjectionKeyLineage(const CreateMVPlanFacts &facts, const vector<string> &output_names,
                                RefreshMetadata::ProjectionKeyLineage &out);
-/// A same-named source/output key for a single-source, key-local plan; empty if
-/// unproven.
-string DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names);
+/// The output key and, when it is renamed, the source column it reads, for a single-source,
+/// key-local plan; empty if unproven. The source column is empty when both names match.
+pair<string, string> DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names);
 pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts, const vector<string> &output_names);
 bool BuildLeftJoinKeySource(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinKeySource &out);
 bool BuildLeftJoinNullableSources(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinNullableSources &out);
@@ -220,6 +222,11 @@ void ValidateMaterializedViewOutputNames(const vector<string> &original_names, c
 vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<string> &planner_names);
 vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<string> &planner_names,
                                   bool preserve_spark_names);
+/// The user-facing view's column names: the query's own names, except that an expression written without an
+/// alias keeps its derived output name (`SUM(v)` -> `sum_v`). Internal tables keep the derived names throughout.
+vector<string> PreparePublicOutputNames(ClientContext &context, const QueryNode &query,
+                                        const vector<string> &planner_names, idx_t visible_count,
+                                        bool preserve_spark_names);
 bool IsPacLoaded(ClientContext &context);
 void ForwardPacSettingsIfLoaded(ClientContext &context, Connection &con);
 

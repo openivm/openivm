@@ -60,6 +60,170 @@ string SqlUtils::FloatingRepresentativeSQL(const string &value, const string &ne
 	       " END";
 }
 
+static bool HasFloatingLeaf(const LogicalType &type) {
+	return TypeVisitor::Contains(type, [](const LogicalType &child) { return child.IsFloating(); });
+}
+
+// A map is walked as its entries: a list of (key, value) structs.
+static LogicalType MapEntriesType(const LogicalType &type) {
+	return LogicalType::LIST(
+	    LogicalType::STRUCT({{"key", MapType::KeyType(type)}, {"value", MapType::ValueType(type)}}));
+}
+
+// Whether the nested SQL below can reach every floating leaf of `type`: lists, arrays, structs, tuples, maps and
+// unions at any depth. A floating leaf under any other kind cannot be walked in SQL, so it fails loudly instead of
+// leaving a zero's sign unmaintained. (VARIANT has no typed leaves; DuckDB groups it by a sort key, which OpenIVM
+// maintains by full refresh.)
+static bool ReachesFloatingLeaves(const LogicalType &type) {
+	if (!HasFloatingLeaf(type)) {
+		return false;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+		return true;
+	case LogicalTypeId::LIST:
+		return ReachesFloatingLeaves(ListType::GetChildType(type));
+	case LogicalTypeId::ARRAY:
+		return ReachesFloatingLeaves(ArrayType::GetChildType(type));
+	case LogicalTypeId::MAP:
+		return ReachesFloatingLeaves(MapEntriesType(type));
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE:
+		return std::all_of(StructType::GetChildTypes(type).begin(), StructType::GetChildTypes(type).end(),
+		                   [](const child_list_t<LogicalType>::value_type &field) {
+			                   return !HasFloatingLeaf(field.second) || ReachesFloatingLeaves(field.second);
+		                   });
+	case LogicalTypeId::UNION:
+		for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
+			auto &member = UnionType::GetMemberType(type, i);
+			if (HasFloatingLeaf(member) && !ReachesFloatingLeaves(member)) {
+				return false;
+			}
+		}
+		return true;
+	default:
+		throw NotImplementedException("OpenIVM cannot maintain the sign of floating zeros inside %s", type.ToString());
+	}
+}
+
+// Only DuckDB programs evaluate this (nested zero-sign state is DuckDB-only), but its lambda element names
+// (openivm_zero_<depth>) let the refresh compiler refuse to emit it for any other target. A zero's sign
+// is its sign bit, the same openivm_neg_sign witness as the scalar zero-sign counts.
+static string NestedSignedZero(const string &value, const LogicalType &type, bool negative, idx_t depth) {
+	if (type.IsFloating()) {
+		return "CASE WHEN " + value + " = 0 THEN " + (negative ? "" : "NOT ") + openivm::NEGATIVE_SIGN_FUNCTION +
+		       "(CAST(" + value + " AS DOUBLE)) ELSE false END";
+	}
+	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
+		auto &child = type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+		auto element = "openivm_zero_" + to_string(depth);
+		return "COALESCE(list_contains(list_transform(" + value + ", lambda " + element + ": COALESCE(" +
+		       NestedSignedZero(element, child, negative, depth + 1) + ", false)), true), false)";
+	}
+	if (type.id() == LogicalTypeId::MAP) {
+		return NestedSignedZero("map_entries(" + value + ")", MapEntriesType(type), negative, depth);
+	}
+	vector<string> fields;
+	if (type.id() == LogicalTypeId::UNION) {
+		// union_extract is NULL unless the member is the value's tag.
+		for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
+			auto &member = UnionType::GetMemberType(type, i);
+			if (HasFloatingLeaf(member)) {
+				auto name = Value(UnionType::GetMemberName(type, i).GetIdentifierName()).ToSQLString();
+				fields.push_back(
+				    "COALESCE(" +
+				    NestedSignedZero("union_extract(" + value + ", " + name + ")", member, negative, depth) +
+				    ", false)");
+			}
+		}
+		return "(" + StringUtil::Join(fields, " OR ") + ")";
+	}
+	auto &children = StructType::GetChildTypes(type);
+	const bool unnamed = StructType::IsUnnamed(type);
+	for (idx_t i = 0; i < children.size(); i++) {
+		if (HasFloatingLeaf(children[i].second)) {
+			auto field = unnamed ? "struct_extract_at(" + value + ", " + to_string(i + 1) + ")"
+			                     : "struct_extract(" + value + ", " + Value(children[i].first).ToSQLString() + ")";
+			fields.push_back("COALESCE(" + NestedSignedZero(field, children[i].second, negative, depth) + ", false)");
+		}
+	}
+	return "(" + StringUtil::Join(fields, " OR ") + ")";
+}
+
+static string NestedZeroSign(const string &value, const LogicalType &type, bool negative, idx_t depth) {
+	if (!HasFloatingLeaf(type)) {
+		return value;
+	}
+	if (type.IsFloating()) {
+		return "CASE WHEN " + value + " = 0 THEN " + (negative ? "-" : "") + "abs(" + value + ") ELSE " + value +
+		       " END";
+	}
+	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
+		auto &child = type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+		auto element = "openivm_zero_" + to_string(depth);
+		auto list = "list_transform(" + value + ", lambda " + element + ": " +
+		            NestedZeroSign(element, child, negative, depth + 1) + ")";
+		return type.id() == LogicalTypeId::LIST ? list : "CAST(" + list + " AS " + type.ToString() + ")";
+	}
+	if (type.id() == LogicalTypeId::MAP) {
+		return "CASE WHEN " + value + " IS NULL THEN NULL ELSE map_from_entries(" +
+		       NestedZeroSign("map_entries(" + value + ")", MapEntriesType(type), negative, depth) + ") END";
+	}
+	if (type.id() == LogicalTypeId::UNION) {
+		// Rebuild the active member; a union of that one member casts back to the full union type.
+		string cases;
+		for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
+			auto &member = UnionType::GetMemberType(type, i);
+			if (!HasFloatingLeaf(member)) {
+				continue;
+			}
+			auto &name = UnionType::GetMemberName(type, i).GetIdentifierName();
+			auto literal = Value(name).ToSQLString();
+			cases += " WHEN union_tag(" + value + ") = " + literal + " THEN CAST(union_value(" +
+			         SqlUtils::QuoteIdentifier(name) +
+			         " := " + NestedZeroSign("union_extract(" + value + ", " + literal + ")", member, negative, depth) +
+			         ") AS " + type.ToString() + ")";
+		}
+		return "CASE WHEN " + value + " IS NULL THEN NULL" + cases + " ELSE " + value + " END";
+	}
+	vector<string> fields;
+	auto &children = StructType::GetChildTypes(type);
+	const bool unnamed = StructType::IsUnnamed(type);
+	for (idx_t i = 0; i < children.size(); i++) {
+		auto field = NestedZeroSign("struct_extract_at(" + value + ", " + to_string(i + 1) + ")", children[i].second,
+		                            negative, depth);
+		fields.push_back(unnamed ? field : SqlUtils::QuoteIdentifier(children[i].first) + " := " + field);
+	}
+	return "CASE WHEN " + value + " IS NULL THEN NULL ELSE " + (unnamed ? "row(" : "struct_pack(") +
+	       StringUtil::Join(fields, ", ") + ") END";
+}
+
+string SqlUtils::NestedSignedZeroSQL(const string &value, const LogicalType &type, bool negative) {
+	if (!type.IsNested() || !ReachesFloatingLeaves(type)) {
+		return "";
+	}
+	return NestedSignedZero(value, type, negative, 0);
+}
+
+string SqlUtils::NestedZeroSignSQL(const string &value, const LogicalType &type, bool negative) {
+	if (!type.IsNested() || !ReachesFloatingLeaves(type)) {
+		return value;
+	}
+	return NestedZeroSign(value, type, negative, 0);
+}
+
+string SqlUtils::NestedZeroRepresentativeSQL(const string &value, const LogicalType &type, const string &negative_count,
+                                             const string &positive_count) {
+	if (!type.IsNested() || !ReachesFloatingLeaves(type)) {
+		return value;
+	}
+	return "CASE WHEN " + negative_count + " = 0 AND " + NestedSignedZeroSQL(value, type, true) + " THEN " +
+	       NestedZeroSignSQL(value, type, false) + " WHEN " + positive_count + " = 0 AND " +
+	       NestedSignedZeroSQL(value, type, false) + " THEN " + NestedZeroSignSQL(value, type, true) + " ELSE " +
+	       value + " END";
+}
+
 static string SparkFloatingValue(const string &value, const LogicalType &type, bool decode, idx_t depth) {
 	if (type.IsFloating()) {
 		auto target_type = decode ? (type.id() == LogicalTypeId::FLOAT ? "FLOAT" : "DOUBLE") : "STRING";

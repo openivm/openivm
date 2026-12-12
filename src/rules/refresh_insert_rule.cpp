@@ -224,7 +224,9 @@ static void PreserveGroupRepresentatives(LogicalUpdate &update) {
 	// Sign-count aliases encode the stored grouping column's position.
 	for (auto column : update.columns) {
 		auto sign_count = string(openivm::GROUP_SIGN_COUNT_COL_PREFIX) + to_string(column.index);
-		if (!update.table.ColumnExists(Identifier(sign_count))) {
+		auto nested_sign_count = string(openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX) + to_string(column.index);
+		if (!update.table.ColumnExists(Identifier(sign_count)) &&
+		    !update.table.ColumnExists(Identifier(nested_sign_count))) {
 			continue;
 		}
 		update.update_is_del_and_insert = true;

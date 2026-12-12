@@ -8,6 +8,11 @@ OVERRIDE_GIT_DESCRIBE?=v2.0.1
 # Include the Makefile from extension-ci-tools
 include extension-ci-tools/makefiles/duckdb_extension.Makefile
 
+# The deep-expression regression exceeds the default macOS process stack.
+ifeq ($(shell uname -s),Darwin)
+test_release: TEST_RUNNER := sh -c 'ulimit -s 32768 && exec "$$@"' sh $(TEST_RUNNER)
+endif
+
 .PHONY: test_regular_nterm_compiled
 
 test_release_internal: test_regular_nterm_compiled

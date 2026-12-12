@@ -175,14 +175,12 @@ void RewriteAggregateFilters(ClientContext &context, unique_ptr<LogicalOperator>
 
 unique_ptr<Expression> MakeNegativeZeroExpression(ClientContext &context, Optimizer &optimizer,
                                                   unique_ptr<Expression> argument) {
-	// Only zero needs a representation witness. Ordinary values avoid formatting;
-	// ASCII is portable in exported SQL, unlike a DuckDB-only SIGNBIT call.
+	// Only zero needs a sign witness. The reserved openivm_neg_sign keeps it opaque to DuckDB's optimizer (a text test
+	// becomes the DuckDB-only prefix()); non-DuckDB targets get their own form (LowerNegativeSignWitness).
 	auto zero = make_uniq<BoundConstantExpression>(Value::DOUBLE(0).DefaultCastAs(argument->GetReturnType()));
 	auto is_zero = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, argument->Copy(), std::move(zero));
-	auto text = BoundCastExpression::AddCastToType(context, std::move(argument), LogicalType::VARCHAR);
-	auto negative = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
-	                                                  optimizer.BindScalarFunction("ascii", std::move(text)),
-	                                                  make_uniq<BoundConstantExpression>(Value::INTEGER(45)));
+	auto value = BoundCastExpression::AddCastToType(context, std::move(argument), LogicalType::DOUBLE);
+	auto negative = optimizer.BindScalarFunction(Identifier(openivm::NEGATIVE_SIGN_FUNCTION), std::move(value));
 	return make_uniq<BoundCaseExpression>(std::move(is_zero), std::move(negative),
 	                                      make_uniq<BoundConstantExpression>(Value::BOOLEAN(false)));
 }

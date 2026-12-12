@@ -192,3 +192,2209 @@ query I
 SELECT count(*) FROM duckdb_views() WHERE view_name='str_alter_mv';
 ----
 0
+
+# Issue #313: the user-facing view keeps the query's own output names, for explicit aliases and
+# pass-through source columns (including names that sanitize alike, differ only by case, or contain
+# a double quote). The maintenance tables keep their sanitized names. Each MV is paired with a plain
+# view over the same query, which defines the expected names and rows.
+statement ok
+CREATE TABLE on_src(id INTEGER, "a,b" INTEGER, "My Col" INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO on_src VALUES (1, 1, 10, 5), (2, 1, 20, 7), (3, 2, 10, 9), (4, NULL, 30, 11);
+
+statement ok
+CREATE TABLE on_dim("a,b" INTEGER, "Dim Val" VARCHAR);
+
+statement ok
+INSERT INTO on_dim VALUES (1, 'one'), (3, 'three');
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_agg AS SELECT "a,b", "My Col", SUM(v) AS "Tot-al", COUNT(*) AS "n ""q""" FROM on_src GROUP BY ALL;
+
+statement ok
+CREATE VIEW on_pv_agg AS SELECT "a,b", "My Col", SUM(v) AS "Tot-al", COUNT(*) AS "n ""q""" FROM on_src GROUP BY ALL;
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_simple AS SELECT SUM(v) AS "Tot-al", COUNT(*) AS "Row Count" FROM on_src;
+
+statement ok
+CREATE VIEW on_pv_simple AS SELECT SUM(v) AS "Tot-al", COUNT(*) AS "Row Count" FROM on_src;
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_proj AS SELECT id, "a,b", "My Col" AS "x.y", v AS "q""x" FROM on_src WHERE v > 0;
+
+statement ok
+CREATE VIEW on_pv_proj AS SELECT id, "a,b", "My Col" AS "x.y", v AS "q""x" FROM on_src WHERE v > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_dist AS SELECT DISTINCT "a,b", "My Col" FROM on_src;
+
+statement ok
+CREATE VIEW on_pv_dist AS SELECT DISTINCT "a,b", "My Col" FROM on_src;
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_win AS SELECT id, "a,b", SUM(v) OVER (PARTITION BY "a,b") AS "Run Sum" FROM on_src;
+
+statement ok
+CREATE VIEW on_pv_win AS SELECT id, "a,b", SUM(v) OVER (PARTITION BY "a,b") AS "Run Sum" FROM on_src;
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_ljoin AS SELECT s.id, s."a,b", d."Dim Val" FROM on_src s LEFT JOIN on_dim d ON s."a,b" = d."a,b";
+
+statement ok
+CREATE VIEW on_pv_ljoin AS SELECT s.id, s."a,b", d."Dim Val" FROM on_src s LEFT JOIN on_dim d ON s."a,b" = d."a,b";
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_caseq AS SELECT "a,b" AS "Key", "My Col" AS "key", SUM(v) AS "KEY" FROM on_src GROUP BY ALL;
+
+statement ok
+CREATE VIEW on_pv_caseq AS SELECT "a,b" AS "Key", "My Col" AS "key", SUM(v) AS "KEY" FROM on_src GROUP BY ALL;
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_collide AS SELECT "a,b", "My Col" AS a_b, v AS "a b", id FROM on_src;
+
+statement ok
+CREATE VIEW on_pv_collide AS SELECT "a,b", "My Col" AS a_b, v AS "a b", id FROM on_src;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_mv_%' ORDER BY view_sql_name;
+----
+on_mv_agg	0
+on_mv_caseq	0
+on_mv_collide	2
+on_mv_dist	0
+on_mv_ljoin	2
+on_mv_proj	2
+on_mv_simple	1
+on_mv_win	5
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_agg';
+----
+a,b | My Col | Tot-al | n "q"
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_collide';
+----
+a,b | a_b | a b | id
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_caseq';
+----
+Key | key_1 | KEY_2
+
+# Every MV exposes exactly the plain view's column names, in order.
+query I
+SELECT count(*) FROM (
+    SELECT replace(table_name, 'on_mv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_mv_%' GROUP BY ALL
+) mv FULL JOIN (
+    SELECT replace(table_name, 'on_pv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_pv_%' GROUP BY ALL
+) pv USING (k) WHERE mv.cols IS DISTINCT FROM pv.cols;
+----
+0
+
+# The quoted names bind on the MV.
+query III
+SELECT "a,b", "My Col", "Tot-al" FROM on_mv_agg WHERE "a,b" = 2;
+----
+2	10	9
+
+# A downstream MV reads the upstream MV's public names.
+statement ok
+CREATE MATERIALIZED VIEW on_mv_cascade AS SELECT "a,b", SUM("Tot-al") AS "Grand Total" FROM on_mv_agg GROUP BY "a,b";
+
+statement ok
+CREATE VIEW on_pv_cascade AS SELECT "a,b", SUM("Tot-al") AS "Grand Total" FROM on_pv_agg GROUP BY "a,b";
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_cascade';
+----
+a,b | Grand Total
+
+# Conflicting changes on the same rows, consolidated by one refresh.
+statement ok
+INSERT INTO on_src VALUES (5, 2, 20, 13), (6, 3, 10, 2), (7, NULL, 30, 4);
+
+statement ok
+UPDATE on_src SET v = v + 100, "My Col" = 20 WHERE id IN (1, 5);
+
+statement ok
+UPDATE on_src SET "a,b" = 3 WHERE id IN (2, 7);
+
+statement ok
+DELETE FROM on_src WHERE id IN (3, 6);
+
+statement ok
+INSERT INTO on_src VALUES (3, 2, 10, -9);
+
+statement ok
+UPDATE on_dim SET "Dim Val" = 'uno' WHERE "a,b" = 1;
+
+statement ok
+INSERT INTO on_dim VALUES (2, 'two');
+
+statement ok
+DELETE FROM on_dim WHERE "a,b" = 3;
+
+statement ok
+PRAGMA refresh('on_mv_agg');
+
+statement ok
+PRAGMA refresh('on_mv_simple');
+
+statement ok
+PRAGMA refresh('on_mv_proj');
+
+statement ok
+PRAGMA refresh('on_mv_dist');
+
+statement ok
+PRAGMA refresh('on_mv_win');
+
+statement ok
+PRAGMA refresh('on_mv_ljoin');
+
+statement ok
+PRAGMA refresh('on_mv_caseq');
+
+statement ok
+PRAGMA refresh('on_mv_collide');
+
+statement ok
+PRAGMA refresh('on_mv_cascade');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_agg EXCEPT ALL SELECT * FROM on_pv_agg)
+    UNION ALL
+    (SELECT * FROM on_pv_agg EXCEPT ALL SELECT * FROM on_mv_agg)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_simple EXCEPT ALL SELECT * FROM on_pv_simple)
+    UNION ALL
+    (SELECT * FROM on_pv_simple EXCEPT ALL SELECT * FROM on_mv_simple)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_proj EXCEPT ALL SELECT * FROM on_pv_proj)
+    UNION ALL
+    (SELECT * FROM on_pv_proj EXCEPT ALL SELECT * FROM on_mv_proj)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_dist EXCEPT ALL SELECT * FROM on_pv_dist)
+    UNION ALL
+    (SELECT * FROM on_pv_dist EXCEPT ALL SELECT * FROM on_mv_dist)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_win EXCEPT ALL SELECT * FROM on_pv_win)
+    UNION ALL
+    (SELECT * FROM on_pv_win EXCEPT ALL SELECT * FROM on_mv_win)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_ljoin EXCEPT ALL SELECT * FROM on_pv_ljoin)
+    UNION ALL
+    (SELECT * FROM on_pv_ljoin EXCEPT ALL SELECT * FROM on_mv_ljoin)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_caseq EXCEPT ALL SELECT * FROM on_pv_caseq)
+    UNION ALL
+    (SELECT * FROM on_pv_caseq EXCEPT ALL SELECT * FROM on_mv_caseq)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_collide EXCEPT ALL SELECT * FROM on_pv_collide)
+    UNION ALL
+    (SELECT * FROM on_pv_collide EXCEPT ALL SELECT * FROM on_mv_collide)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_cascade EXCEPT ALL SELECT * FROM on_pv_cascade)
+    UNION ALL
+    (SELECT * FROM on_pv_cascade EXCEPT ALL SELECT * FROM on_mv_cascade)
+);
+----
+0
+
+# CREATE OR REPLACE keeps the public names; with a dependent MV the visible schema is unchanged.
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW on_mv_agg AS SELECT "a,b", "My Col", SUM(v) AS "Tot-al", COUNT(*) AS "n ""q""" FROM on_src GROUP BY ALL HAVING COUNT(*) > 0;
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW on_mv_proj AS SELECT id, "a,b", "My Col" AS "x.y", v AS "q""x" FROM on_src WHERE v > 1;
+
+statement ok
+CREATE OR REPLACE VIEW on_pv_proj AS SELECT id, "a,b", "My Col" AS "x.y", v AS "q""x" FROM on_src WHERE v > 1;
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_agg';
+----
+a,b | My Col | Tot-al | n "q"
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_proj';
+----
+id | a,b | x.y | q"x
+
+statement ok
+INSERT INTO on_src VALUES (8, 1, 40, 1), (9, 4, 40, 6);
+
+statement ok
+UPDATE on_src SET v = 3 WHERE id IN (8, 2);
+
+statement ok
+DELETE FROM on_src WHERE id IN (9, 4);
+
+statement ok
+PRAGMA refresh('on_mv_agg');
+
+statement ok
+PRAGMA refresh('on_mv_cascade');
+
+statement ok
+PRAGMA refresh('on_mv_proj');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_agg EXCEPT ALL SELECT * FROM on_pv_agg)
+    UNION ALL
+    (SELECT * FROM on_pv_agg EXCEPT ALL SELECT * FROM on_mv_agg)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_cascade EXCEPT ALL SELECT * FROM on_pv_cascade)
+    UNION ALL
+    (SELECT * FROM on_pv_cascade EXCEPT ALL SELECT * FROM on_mv_cascade)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_proj EXCEPT ALL SELECT * FROM on_pv_proj)
+    UNION ALL
+    (SELECT * FROM on_pv_proj EXCEPT ALL SELECT * FROM on_mv_proj)
+);
+----
+0
+
+# An expression without an alias keeps its documented derived name (sum_v); explicit aliases next to it,
+# and outputs behind ORDER BY/LIMIT, keep the query's names.
+statement ok
+CREATE MATERIALIZED VIEW on_mv_derived AS SELECT "a,b", SUM(v), SUM(v) AS "S s" FROM on_src GROUP BY ALL;
+
+statement ok
+CREATE VIEW on_pv_derived AS SELECT "a,b", SUM(v) AS sum_v, SUM(v) AS "S s" FROM on_src GROUP BY ALL;
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_topk AS SELECT "a,b" AS "X y", SUM(v) AS "T t" FROM on_src GROUP BY ALL ORDER BY "T t" DESC LIMIT 2;
+
+statement ok
+CREATE VIEW on_pv_topk AS SELECT "a,b" AS "X y", SUM(v) AS "T t" FROM on_src GROUP BY ALL ORDER BY "T t" DESC LIMIT 2;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('on_mv_derived', 'on_mv_topk') ORDER BY view_sql_name;
+----
+on_mv_derived	0
+on_mv_topk	0
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_derived';
+----
+a,b | sum_v | S s
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_topk';
+----
+X y | T t
+
+statement ok
+INSERT INTO on_src VALUES (10, 5, 50, 100), (11, 5, 50, 1);
+
+statement ok
+UPDATE on_src SET v = v * 2, "a,b" = 5 WHERE id IN (10, 1);
+
+statement ok
+DELETE FROM on_src WHERE id IN (11, 8);
+
+statement ok
+PRAGMA refresh('on_mv_derived');
+
+statement ok
+PRAGMA refresh('on_mv_topk');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_derived EXCEPT ALL SELECT * FROM on_pv_derived)
+    UNION ALL
+    (SELECT * FROM on_pv_derived EXCEPT ALL SELECT * FROM on_mv_derived)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_topk EXCEPT ALL SELECT * FROM on_pv_topk)
+    UNION ALL
+    (SELECT * FROM on_pv_topk EXCEPT ALL SELECT * FROM on_mv_topk)
+);
+----
+0
+
+# Reclassifying a full-refresh view with a dependent keeps its quoted public names.
+statement ok
+CREATE TABLE on_rc (id INT, "k,k" INT, v INT);
+INSERT INTO on_rc VALUES (1, 10, 4), (2, 10, NULL), (3, 20, 6);
+CREATE VIEW on_rc_expected AS SELECT "k,k", SUM(v) AS "To tal" FROM on_rc GROUP BY "k,k";
+CREATE MATERIALIZED VIEW on_rc_parent AS SELECT "k,k", SUM(v) AS "To tal" FROM on_rc WHERE random() < 1 GROUP BY "k,k";
+CREATE MATERIALIZED VIEW on_rc_child AS SELECT "k,k", "To tal" FROM on_rc_parent;
+
+statement ok
+UPDATE openivm_views
+SET reclassification_query = 'SELECT "k,k", SUM(v) AS "To tal" FROM ' || current_database() || '.main.on_rc GROUP BY "k,k"',
+    classification_version = 'previous'
+WHERE view_sql_name = 'on_rc_parent';
+
+statement ok
+INSERT INTO on_rc VALUES (7, NULL, 2), (8, 20, 15);
+UPDATE on_rc SET v = 1, "k,k" = 20 WHERE id IN (1, 8);
+DELETE FROM on_rc WHERE id IN (3, 7);
+INSERT INTO on_rc VALUES (3, 30, 5);
+PRAGMA refresh('on_rc_parent');
+PRAGMA refresh('on_rc_child');
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_rc_%' ORDER BY view_sql_name;
+----
+on_rc_child	2
+on_rc_parent	0
+
+query T
+SELECT string_agg(table_name || ': ' || column_name, ' | ' ORDER BY table_name, ordinal_position)
+FROM information_schema.columns WHERE table_name IN ('on_rc_parent', 'on_rc_child');
+----
+on_rc_child: k,k | on_rc_child: To tal | on_rc_parent: k,k | on_rc_parent: To tal
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM on_rc_parent EXCEPT ALL FROM on_rc_expected)),
+       (SELECT count(*) FROM (FROM on_rc_expected EXCEPT ALL FROM on_rc_parent)),
+       (SELECT count(*) FROM (FROM on_rc_child EXCEPT ALL FROM on_rc_expected)),
+       (SELECT count(*) FROM (FROM on_rc_expected EXCEPT ALL FROM on_rc_child));
+----
+0	0	0	0
+
+# Name provenance is tracked per output position (#313 review): an explicit alias equal to an expression's
+# default name keeps that spelling next to an unaliased copy, UNION BY NAME takes names from every branch in
+# binder order (an alias in any branch wins), positional set operations take them from the first branch, and
+# a star expands in place. Each plain view aliases the unaliased outputs to their documented derived names.
+statement ok
+CREATE TABLE on_set(id INT, k INT, v INT);
+
+statement ok
+INSERT INTO on_set VALUES (1, 1, 1), (2, 1, 2), (3, 2, 5), (4, NULL, 7);
+
+statement ok
+CREATE MATERIALIZED VIEW on_set_mv_dup AS SELECT SUM(v), SUM(v) AS "sum(v)" FROM on_set;
+
+statement ok
+CREATE VIEW on_set_pv_dup AS SELECT SUM(v) AS sum_v, SUM(v) AS "sum(v)" FROM on_set;
+
+statement ok
+CREATE MATERIALIZED VIEW on_set_mv_dup2 AS SELECT SUM(v) AS "sum(v)", SUM(v), COUNT(*) AS "count_star()" FROM on_set;
+
+statement ok
+CREATE VIEW on_set_pv_dup2 AS SELECT SUM(v) AS "sum(v)", SUM(v) AS sum_v, COUNT(*) AS "count_star()" FROM on_set;
+
+statement ok
+CREATE MATERIALIZED VIEW on_set_mv_dupg AS SELECT k, SUM(v), SUM(v) AS "sum(v)" FROM on_set GROUP BY k;
+
+statement ok
+CREATE VIEW on_set_pv_dupg AS SELECT k, SUM(v) AS sum_v, SUM(v) AS "sum(v)" FROM on_set GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW on_set_mv_cte AS WITH c AS (SELECT k, v FROM on_set) SELECT k AS "K,k", SUM(v), SUM(v) AS "sum(v)" FROM c GROUP BY k;
+
+statement ok
+CREATE VIEW on_set_pv_cte AS WITH c AS (SELECT k, v FROM on_set) SELECT k AS "K,k", SUM(v) AS sum_v, SUM(v) AS "sum(v)" FROM c GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW on_set_mv_star AS SELECT *, v + 1, v + 1 AS "(v + 1)" FROM on_set;
+
+statement ok
+CREATE VIEW on_set_pv_star AS SELECT *, v + 1 AS v_1, v + 1 AS "(v + 1)" FROM on_set;
+
+statement ok
+CREATE MATERIALIZED VIEW on_set_mv_byname AS SELECT v FROM on_set UNION ALL BY NAME SELECT v + 1 FROM on_set;
+
+statement ok
+CREATE VIEW on_set_pv_byname AS SELECT v FROM on_set UNION ALL BY NAME SELECT v + 1 AS v_1 FROM on_set;
+
+statement ok
+CREATE MATERIALIZED VIEW on_set_mv_bynamemix AS SELECT k, v + 1 AS "(v + 1)" FROM on_set UNION ALL BY NAME SELECT v + 1, k FROM on_set;
+
+statement ok
+CREATE VIEW on_set_pv_bynamemix AS SELECT k, v + 1 AS "(v + 1)" FROM on_set UNION ALL BY NAME SELECT v + 1 AS "(v + 1)", k FROM on_set;
+
+statement ok
+CREATE MATERIALIZED VIEW on_set_mv_positional AS SELECT v + 1, v AS "q q" FROM on_set UNION ALL SELECT v AS "x y", v + 1 FROM on_set;
+
+statement ok
+CREATE VIEW on_set_pv_positional AS SELECT v + 1 AS v_1, v AS "q q" FROM on_set UNION ALL SELECT v AS "x y", v + 1 FROM on_set;
+
+statement ok
+CREATE MATERIALIZED VIEW on_set_mv_nested AS (SELECT v + 1, k AS "K k" FROM on_set UNION ALL BY NAME SELECT k AS "K k", v + 1 FROM on_set) UNION ALL SELECT v, k FROM on_set;
+
+statement ok
+CREATE VIEW on_set_pv_nested AS (SELECT v + 1 AS v_1, k AS "K k" FROM on_set UNION ALL BY NAME SELECT k AS "K k", v + 1 AS v_1 FROM on_set) UNION ALL SELECT v, k FROM on_set;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_set_mv_%' ORDER BY view_sql_name;
+----
+on_set_mv_byname	2
+on_set_mv_bynamemix	2
+on_set_mv_cte	0
+on_set_mv_dup	1
+on_set_mv_dup2	1
+on_set_mv_dupg	0
+on_set_mv_nested	2
+on_set_mv_positional	2
+on_set_mv_star	2
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_set_mv_dup';
+----
+sum_v | sum(v)
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_set_mv_dup2';
+----
+sum(v) | sum_v | count_star()
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_set_mv_dupg';
+----
+k | sum_v | sum(v)
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_set_mv_cte';
+----
+K,k | sum_v | sum(v)
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_set_mv_star';
+----
+id | k | v | v_1 | (v + 1)
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_set_mv_byname';
+----
+v | v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_set_mv_bynamemix';
+----
+k | (v + 1)
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_set_mv_positional';
+----
+v_1 | q q
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_set_mv_nested';
+----
+v_1 | K k
+
+query I
+SELECT count(*) FROM (
+    SELECT replace(table_name, 'on_set_mv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_set_mv_%' GROUP BY ALL
+) mv FULL JOIN (
+    SELECT replace(table_name, 'on_set_pv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_set_pv_%' GROUP BY ALL
+) pv USING (k) WHERE mv.cols IS DISTINCT FROM pv.cols;
+----
+0
+
+query II
+SELECT "sum(v)", sum_v FROM on_set_mv_dup;
+----
+15	15
+
+statement ok
+INSERT INTO on_set VALUES (5, 2, 4), (6, 3, 9), (7, NULL, 1);
+
+statement ok
+UPDATE on_set SET v = v + 10, k = 3 WHERE id IN (1, 5);
+
+statement ok
+UPDATE on_set SET k = NULL WHERE id IN (2, 6);
+
+statement ok
+DELETE FROM on_set WHERE id IN (3, 7);
+
+statement ok
+INSERT INTO on_set VALUES (3, 2, -5);
+
+statement ok
+PRAGMA refresh('on_set_mv_dup');
+
+statement ok
+PRAGMA refresh('on_set_mv_dup2');
+
+statement ok
+PRAGMA refresh('on_set_mv_dupg');
+
+statement ok
+PRAGMA refresh('on_set_mv_cte');
+
+statement ok
+PRAGMA refresh('on_set_mv_star');
+
+statement ok
+PRAGMA refresh('on_set_mv_byname');
+
+statement ok
+PRAGMA refresh('on_set_mv_bynamemix');
+
+statement ok
+PRAGMA refresh('on_set_mv_positional');
+
+statement ok
+PRAGMA refresh('on_set_mv_nested');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_set_mv_dup EXCEPT ALL SELECT * FROM on_set_pv_dup)
+    UNION ALL
+    (SELECT * FROM on_set_pv_dup EXCEPT ALL SELECT * FROM on_set_mv_dup)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_set_mv_dup2 EXCEPT ALL SELECT * FROM on_set_pv_dup2)
+    UNION ALL
+    (SELECT * FROM on_set_pv_dup2 EXCEPT ALL SELECT * FROM on_set_mv_dup2)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_set_mv_dupg EXCEPT ALL SELECT * FROM on_set_pv_dupg)
+    UNION ALL
+    (SELECT * FROM on_set_pv_dupg EXCEPT ALL SELECT * FROM on_set_mv_dupg)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_set_mv_cte EXCEPT ALL SELECT * FROM on_set_pv_cte)
+    UNION ALL
+    (SELECT * FROM on_set_pv_cte EXCEPT ALL SELECT * FROM on_set_mv_cte)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_set_mv_star EXCEPT ALL SELECT * FROM on_set_pv_star)
+    UNION ALL
+    (SELECT * FROM on_set_pv_star EXCEPT ALL SELECT * FROM on_set_mv_star)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_set_mv_byname EXCEPT ALL SELECT * FROM on_set_pv_byname)
+    UNION ALL
+    (SELECT * FROM on_set_pv_byname EXCEPT ALL SELECT * FROM on_set_mv_byname)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_set_mv_bynamemix EXCEPT ALL SELECT * FROM on_set_pv_bynamemix)
+    UNION ALL
+    (SELECT * FROM on_set_pv_bynamemix EXCEPT ALL SELECT * FROM on_set_mv_bynamemix)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_set_mv_positional EXCEPT ALL SELECT * FROM on_set_pv_positional)
+    UNION ALL
+    (SELECT * FROM on_set_pv_positional EXCEPT ALL SELECT * FROM on_set_mv_positional)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_set_mv_nested EXCEPT ALL SELECT * FROM on_set_pv_nested)
+    UNION ALL
+    (SELECT * FROM on_set_pv_nested EXCEPT ALL SELECT * FROM on_set_mv_nested)
+);
+----
+0
+
+# Star-expanding entries (several stars, * EXCLUDE/REPLACE, qualified t.*, COLUMNS(...)) are bound for their
+# exact outputs, so provenance stays positional next to them, including in UNION BY NAME branches.
+statement ok
+CREATE TABLE on_star(id INT, k INT, v INT);
+
+statement ok
+INSERT INTO on_star VALUES (1, 1, 1), (2, 1, 2), (3, 2, 5), (4, NULL, 7);
+
+statement ok
+CREATE TABLE on_star_dim(dk INT, w INT);
+
+statement ok
+INSERT INTO on_star_dim VALUES (1, 10), (2, 20);
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_stars AS SELECT *, SUM(v) OVER () AS "sum(v)", * FROM on_star;
+
+statement ok
+CREATE VIEW on_star_pv_stars AS SELECT *, SUM(v) OVER () AS "sum(v)", * FROM on_star;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_starsagg AS SELECT k, SUM(v), SUM(v) AS "sum(v)", COLUMNS(* EXCLUDE (id, v)) FROM on_star GROUP BY ALL;
+
+statement ok
+CREATE VIEW on_star_pv_starsagg AS SELECT k, SUM(v) AS sum_v, SUM(v) AS "sum(v)", COLUMNS(* EXCLUDE (id, v)) FROM on_star GROUP BY ALL;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_twostars AS SELECT * EXCLUDE (v), SUM(v), * REPLACE (v + 1 AS v), SUM(v) AS "sum(v)" FROM on_star GROUP BY ALL;
+
+statement ok
+CREATE VIEW on_star_pv_twostars AS SELECT * EXCLUDE (v), SUM(v) AS sum_v, * REPLACE (v + 1 AS v), SUM(v) AS "sum(v)" FROM on_star GROUP BY ALL;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_qualified AS SELECT s.*, d.*, s.v + d.w, s.v + d.w AS "(s.v + d.w)" FROM on_star s JOIN on_star_dim d ON s.k = d.dk;
+
+statement ok
+CREATE VIEW on_star_pv_qualified AS SELECT s.*, d.*, s.v + d.w AS s_v_d_w, s.v + d.w AS "(s.v + d.w)" FROM on_star s JOIN on_star_dim d ON s.k = d.dk;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_columnsexpr AS SELECT id, COLUMNS('^[kv]$') + 1, id + 1, id + 1 AS "(id + 1)" FROM on_star;
+
+statement ok
+CREATE VIEW on_star_pv_columnsexpr AS SELECT id, COLUMNS('^[kv]$') + 1, id + 1 AS id_1, id + 1 AS "(id + 1)" FROM on_star;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_bynamestar AS SELECT *, v + 1 AS "(v + 1)" FROM on_star UNION ALL BY NAME SELECT v + 1, k, id, v FROM on_star;
+
+statement ok
+CREATE VIEW on_star_pv_bynamestar AS SELECT *, v + 1 AS "(v + 1)" FROM on_star UNION ALL BY NAME SELECT v + 1, k, id, v FROM on_star;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_bynamestar2 AS SELECT * FROM on_star UNION ALL BY NAME SELECT v + 1, k, id, v FROM on_star;
+
+statement ok
+CREATE VIEW on_star_pv_bynamestar2 AS SELECT * FROM on_star UNION ALL BY NAME SELECT v + 1 AS v_1, k, id, v FROM on_star;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_bynamestar3 AS SELECT * EXCLUDE (k), k + 1 FROM on_star UNION ALL BY NAME SELECT *, k + 1 AS "(k + 1)" FROM on_star;
+
+statement ok
+CREATE VIEW on_star_pv_bynamestar3 AS SELECT * EXCLUDE (k), k + 1 FROM on_star UNION ALL BY NAME SELECT *, k + 1 AS "(k + 1)" FROM on_star;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_bynamestar4 AS SELECT * EXCLUDE (k), k + 1 FROM on_star UNION ALL BY NAME SELECT * REPLACE (v * 2 AS v), k + 1 FROM on_star;
+
+statement ok
+CREATE VIEW on_star_pv_bynamestar4 AS SELECT * EXCLUDE (k), k + 1 AS k_1 FROM on_star UNION ALL BY NAME SELECT * REPLACE (v * 2 AS v), k + 1 AS k_1 FROM on_star;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_star_mv_%' ORDER BY view_sql_name;
+----
+on_star_mv_bynamestar	2
+on_star_mv_bynamestar2	2
+on_star_mv_bynamestar3	2
+on_star_mv_bynamestar4	2
+on_star_mv_columnsexpr	2
+on_star_mv_qualified	2
+on_star_mv_stars	5
+on_star_mv_starsagg	0
+on_star_mv_twostars	0
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_stars';
+----
+id | k | v | sum(v) | id_1 | k_1 | v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_starsagg';
+----
+k | sum_v | sum(v) | k_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_twostars';
+----
+id | k | sum_v | id_1 | k_1 | v | sum(v)
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_qualified';
+----
+id | k | v | dk | w | s_v_d_w | (s.v + d.w)
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_columnsexpr';
+----
+id | k | v | id_1 | (id + 1)
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_bynamestar';
+----
+id | k | v | (v + 1)
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_bynamestar2';
+----
+id | k | v | v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_bynamestar3';
+----
+id | v | (k + 1) | k
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_bynamestar4';
+----
+id | v | k_1 | k
+
+query I
+SELECT count(*) FROM (
+    SELECT replace(table_name, 'on_star_mv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_star_mv_%' GROUP BY ALL
+) mv FULL JOIN (
+    SELECT replace(table_name, 'on_star_pv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_star_pv_%' GROUP BY ALL
+) pv USING (k) WHERE mv.cols IS DISTINCT FROM pv.cols;
+----
+0
+
+statement ok
+INSERT INTO on_star VALUES (5, 2, 4), (6, 3, 9), (7, NULL, 1);
+
+statement ok
+UPDATE on_star SET v = v + 10, k = 2 WHERE id IN (1, 6);
+
+statement ok
+UPDATE on_star SET k = NULL WHERE id IN (2, 5);
+
+statement ok
+DELETE FROM on_star WHERE id IN (3, 7);
+
+statement ok
+INSERT INTO on_star VALUES (3, 1, -5);
+
+statement ok
+UPDATE on_star_dim SET w = 11 WHERE dk = 1;
+
+statement ok
+INSERT INTO on_star_dim VALUES (3, 30);
+
+statement ok
+PRAGMA refresh('on_star_mv_stars');
+
+statement ok
+PRAGMA refresh('on_star_mv_starsagg');
+
+statement ok
+PRAGMA refresh('on_star_mv_twostars');
+
+statement ok
+PRAGMA refresh('on_star_mv_qualified');
+
+statement ok
+PRAGMA refresh('on_star_mv_columnsexpr');
+
+statement ok
+PRAGMA refresh('on_star_mv_bynamestar');
+
+statement ok
+PRAGMA refresh('on_star_mv_bynamestar2');
+
+statement ok
+PRAGMA refresh('on_star_mv_bynamestar3');
+
+statement ok
+PRAGMA refresh('on_star_mv_bynamestar4');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_stars EXCEPT ALL SELECT * FROM on_star_pv_stars)
+    UNION ALL
+    (SELECT * FROM on_star_pv_stars EXCEPT ALL SELECT * FROM on_star_mv_stars)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_starsagg EXCEPT ALL SELECT * FROM on_star_pv_starsagg)
+    UNION ALL
+    (SELECT * FROM on_star_pv_starsagg EXCEPT ALL SELECT * FROM on_star_mv_starsagg)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_twostars EXCEPT ALL SELECT * FROM on_star_pv_twostars)
+    UNION ALL
+    (SELECT * FROM on_star_pv_twostars EXCEPT ALL SELECT * FROM on_star_mv_twostars)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_qualified EXCEPT ALL SELECT * FROM on_star_pv_qualified)
+    UNION ALL
+    (SELECT * FROM on_star_pv_qualified EXCEPT ALL SELECT * FROM on_star_mv_qualified)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_columnsexpr EXCEPT ALL SELECT * FROM on_star_pv_columnsexpr)
+    UNION ALL
+    (SELECT * FROM on_star_pv_columnsexpr EXCEPT ALL SELECT * FROM on_star_mv_columnsexpr)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_bynamestar EXCEPT ALL SELECT * FROM on_star_pv_bynamestar)
+    UNION ALL
+    (SELECT * FROM on_star_pv_bynamestar EXCEPT ALL SELECT * FROM on_star_mv_bynamestar)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_bynamestar2 EXCEPT ALL SELECT * FROM on_star_pv_bynamestar2)
+    UNION ALL
+    (SELECT * FROM on_star_pv_bynamestar2 EXCEPT ALL SELECT * FROM on_star_mv_bynamestar2)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_bynamestar3 EXCEPT ALL SELECT * FROM on_star_pv_bynamestar3)
+    UNION ALL
+    (SELECT * FROM on_star_pv_bynamestar3 EXCEPT ALL SELECT * FROM on_star_mv_bynamestar3)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_bynamestar4 EXCEPT ALL SELECT * FROM on_star_pv_bynamestar4)
+    UNION ALL
+    (SELECT * FROM on_star_pv_bynamestar4 EXCEPT ALL SELECT * FROM on_star_mv_bynamestar4)
+);
+----
+0
+
+# UNION BY NAME matches names case-insensitively, so an alias spelled with other case in a starred branch
+# still marks the output as explicit.
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_bynamecase AS SELECT *, v + 1 FROM on_star UNION ALL BY NAME SELECT v + 1 AS "(V + 1)", * FROM on_star;
+
+statement ok
+CREATE VIEW on_star_pv_bynamecase AS SELECT *, v + 1 FROM on_star UNION ALL BY NAME SELECT v + 1 AS "(V + 1)", * FROM on_star;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'on_star_mv_bynamecase';
+----
+2
+
+query I
+SELECT (SELECT list(column_name ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_bynamecase')
+    = (SELECT list(column_name ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_pv_bynamecase');
+----
+true
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_bynamecase';
+----
+id | k | v | (v + 1)
+
+statement ok
+INSERT INTO on_star VALUES (8, 4, 3), (9, 4, 6);
+
+statement ok
+UPDATE on_star SET v = -v WHERE id IN (8, 1);
+
+statement ok
+DELETE FROM on_star WHERE id IN (9, 4);
+
+statement ok
+PRAGMA refresh('on_star_mv_bynamecase');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_bynamecase EXCEPT ALL SELECT * FROM on_star_pv_bynamecase)
+    UNION ALL
+    (SELECT * FROM on_star_pv_bynamecase EXCEPT ALL SELECT * FROM on_star_mv_bynamecase)
+);
+----
+0
+
+# Filtered stars pass columns through under their own names like bare stars, a grouped REPLACE aggregate keeps the
+# view valid, and an inner CTE shadows its outer namesake.
+statement ok
+CREATE TABLE on_w(id INT, "a,b" INT, ab INT, c INT);
+
+statement ok
+INSERT INTO on_w VALUES (1, 1, 2, 3), (2, 4, 5, 6), (3, NULL, 7, 8);
+
+statement ok
+CREATE TABLE on_g(k INT, v INT);
+
+statement ok
+INSERT INTO on_g VALUES (1, 1), (1, 2), (2, 5), (NULL, 7);
+
+statement ok
+CREATE MATERIALIZED VIEW on_flt_mv_like AS SELECT * LIKE 'a%' FROM on_w;
+
+statement ok
+CREATE VIEW on_flt_pv_like AS SELECT * LIKE 'a%' FROM on_w;
+
+statement ok
+CREATE MATERIALIZED VIEW on_flt_mv_glob AS SELECT * GLOB 'a*', c + 1 FROM on_w;
+
+statement ok
+CREATE VIEW on_flt_pv_glob AS SELECT * GLOB 'a*', c + 1 AS c_1 FROM on_w;
+
+statement ok
+CREATE MATERIALIZED VIEW on_flt_mv_similar AS SELECT * SIMILAR TO 'a.*', c FROM on_w;
+
+statement ok
+CREATE VIEW on_flt_pv_similar AS SELECT * SIMILAR TO 'a.*', c FROM on_w;
+
+statement ok
+CREATE MATERIALIZED VIEW on_flt_mv_notlike AS SELECT * NOT LIKE 'a%', c + 1 FROM on_w;
+
+statement ok
+CREATE VIEW on_flt_pv_notlike AS SELECT * NOT LIKE 'a%', c + 1 AS c_1 FROM on_w;
+
+statement ok
+CREATE MATERIALIZED VIEW on_flt_mv_replaceagg AS SELECT * REPLACE (SUM(v) AS v), SUM(v) FROM on_g GROUP BY k;
+
+statement ok
+CREATE VIEW on_flt_pv_replaceagg AS SELECT * REPLACE (SUM(v) AS v), SUM(v) AS sum_v FROM on_g GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW on_flt_mv_shadow AS WITH c AS (SELECT v FROM on_g) (WITH c AS (SELECT k FROM on_g) SELECT *, k + 1 FROM c) UNION ALL SELECT k, k + 1 FROM on_g;
+
+statement ok
+CREATE VIEW on_flt_pv_shadow AS WITH c AS (SELECT v FROM on_g) (WITH c AS (SELECT k FROM on_g) SELECT *, k + 1 AS k_1 FROM c) UNION ALL SELECT k, k + 1 FROM on_g;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_flt_mv_%' ORDER BY view_sql_name;
+----
+on_flt_mv_glob	2
+on_flt_mv_like	2
+on_flt_mv_notlike	2
+on_flt_mv_replaceagg	0
+on_flt_mv_shadow	2
+on_flt_mv_similar	2
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_flt_mv_like';
+----
+a,b | ab
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_flt_mv_glob';
+----
+a,b | ab | c_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_flt_mv_similar';
+----
+a,b | ab | c
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_flt_mv_notlike';
+----
+id | c | c_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_flt_mv_replaceagg';
+----
+k | v | sum_v
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_flt_mv_shadow';
+----
+k | k_1
+
+query I
+SELECT count(*) FROM (
+    SELECT replace(table_name, 'on_flt_mv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_flt_mv_%' GROUP BY ALL
+) mv FULL JOIN (
+    SELECT replace(table_name, 'on_flt_pv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_flt_pv_%' GROUP BY ALL
+) pv USING (k) WHERE mv.cols IS DISTINCT FROM pv.cols;
+----
+0
+
+query I
+SELECT count(*) FROM on_flt_mv_like WHERE "a,b" IS NOT NULL;
+----
+2
+
+statement ok
+INSERT INTO on_w VALUES (4, 9, 9, 9), (5, 1, 1, 1);
+
+statement ok
+UPDATE on_w SET "a,b" = "a,b" + 10, c = 0 WHERE id IN (1, 4);
+
+statement ok
+DELETE FROM on_w WHERE id IN (2, 5);
+
+statement ok
+INSERT INTO on_g VALUES (3, 4), (2, 6), (1, 9);
+
+statement ok
+UPDATE on_g SET v = v * 10, k = 3 WHERE v IN (1, 6);
+
+statement ok
+DELETE FROM on_g WHERE v IN (5, 9);
+
+statement ok
+PRAGMA refresh('on_flt_mv_like');
+
+statement ok
+PRAGMA refresh('on_flt_mv_glob');
+
+statement ok
+PRAGMA refresh('on_flt_mv_similar');
+
+statement ok
+PRAGMA refresh('on_flt_mv_notlike');
+
+statement ok
+PRAGMA refresh('on_flt_mv_replaceagg');
+
+statement ok
+PRAGMA refresh('on_flt_mv_shadow');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_flt_mv_like EXCEPT ALL SELECT * FROM on_flt_pv_like)
+    UNION ALL
+    (SELECT * FROM on_flt_pv_like EXCEPT ALL SELECT * FROM on_flt_mv_like)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_flt_mv_glob EXCEPT ALL SELECT * FROM on_flt_pv_glob)
+    UNION ALL
+    (SELECT * FROM on_flt_pv_glob EXCEPT ALL SELECT * FROM on_flt_mv_glob)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_flt_mv_similar EXCEPT ALL SELECT * FROM on_flt_pv_similar)
+    UNION ALL
+    (SELECT * FROM on_flt_pv_similar EXCEPT ALL SELECT * FROM on_flt_mv_similar)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_flt_mv_notlike EXCEPT ALL SELECT * FROM on_flt_pv_notlike)
+    UNION ALL
+    (SELECT * FROM on_flt_pv_notlike EXCEPT ALL SELECT * FROM on_flt_mv_notlike)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_flt_mv_replaceagg EXCEPT ALL SELECT * FROM on_flt_pv_replaceagg)
+    UNION ALL
+    (SELECT * FROM on_flt_pv_replaceagg EXCEPT ALL SELECT * FROM on_flt_mv_replaceagg)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_flt_mv_shadow EXCEPT ALL SELECT * FROM on_flt_pv_shadow)
+    UNION ALL
+    (SELECT * FROM on_flt_pv_shadow EXCEPT ALL SELECT * FROM on_flt_mv_shadow)
+);
+----
+0
+
+# Replacing an incremental view by one stored from its original SQL (and back), with a dependent MV, publishes
+# and remaps the stored query's real columns.
+statement ok
+CREATE TABLE on_rp(k INT, v INT);
+
+statement ok
+INSERT INTO on_rp VALUES (1, 1), (1, 2), (2, 5);
+
+statement ok
+CREATE VIEW on_rp_expected AS SELECT k AS "K k", SUM(v) AS "S s" FROM on_rp GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW on_rp_mv AS SELECT k AS "K k", SUM(v) AS "S s" FROM on_rp GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW on_rp_child AS SELECT "K k", "S s" FROM on_rp_mv;
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW on_rp_mv AS SELECT k AS "K k", SUM(v) AS "S s" FROM on_rp WHERE random() < 1 GROUP BY k;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_rp_%' ORDER BY view_sql_name;
+----
+on_rp_child	2
+on_rp_mv	3
+
+query T
+SELECT string_agg(table_name || ': ' || column_name, ' | ' ORDER BY table_name, ordinal_position)
+FROM information_schema.columns WHERE table_name IN ('on_rp_mv', 'on_rp_child');
+----
+on_rp_child: K k | on_rp_child: S s | on_rp_mv: K k | on_rp_mv: S s
+
+statement ok
+INSERT INTO on_rp VALUES (3, 4), (2, 6);
+
+statement ok
+UPDATE on_rp SET v = v + 10, k = 3 WHERE v IN (1, 6);
+
+statement ok
+DELETE FROM on_rp WHERE v = 5;
+
+statement ok
+PRAGMA refresh('on_rp_mv');
+
+statement ok
+PRAGMA refresh('on_rp_child');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM on_rp_mv EXCEPT ALL FROM on_rp_expected)),
+       (SELECT count(*) FROM (FROM on_rp_expected EXCEPT ALL FROM on_rp_mv)),
+       (SELECT count(*) FROM (FROM on_rp_child EXCEPT ALL FROM on_rp_expected)),
+       (SELECT count(*) FROM (FROM on_rp_expected EXCEPT ALL FROM on_rp_child));
+----
+0	0	0	0
+
+# Repeating the fallback replacement keeps the retained publication's names (`K_k`, `S_s`) bound for the dependent.
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW on_rp_mv AS SELECT k AS "K k", SUM(v) AS "S s" FROM on_rp WHERE random() < 1 GROUP BY k;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_rp_%' ORDER BY view_sql_name;
+----
+on_rp_child	2
+on_rp_mv	3
+
+query T
+SELECT string_agg(table_name || ': ' || column_name, ' | ' ORDER BY table_name, ordinal_position)
+FROM information_schema.columns WHERE table_name IN ('on_rp_mv', 'on_rp_child');
+----
+on_rp_child: K k | on_rp_child: S s | on_rp_mv: K k | on_rp_mv: S s
+
+statement ok
+INSERT INTO on_rp VALUES (5, 7), (3, 8);
+
+statement ok
+UPDATE on_rp SET v = v * 2, k = 5 WHERE v IN (4, 8);
+
+statement ok
+DELETE FROM on_rp WHERE v = 7;
+
+statement ok
+PRAGMA refresh('on_rp_mv');
+
+statement ok
+PRAGMA refresh('on_rp_child');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM on_rp_mv EXCEPT ALL FROM on_rp_expected)),
+       (SELECT count(*) FROM (FROM on_rp_expected EXCEPT ALL FROM on_rp_mv)),
+       (SELECT count(*) FROM (FROM on_rp_child EXCEPT ALL FROM on_rp_expected)),
+       (SELECT count(*) FROM (FROM on_rp_expected EXCEPT ALL FROM on_rp_child));
+----
+0	0	0	0
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW on_rp_mv AS SELECT k AS "K k", SUM(v) AS "S s" FROM on_rp GROUP BY k;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_rp_%' ORDER BY view_sql_name;
+----
+on_rp_child	2
+on_rp_mv	0
+
+query T
+SELECT string_agg(table_name || ': ' || column_name, ' | ' ORDER BY table_name, ordinal_position)
+FROM information_schema.columns WHERE table_name IN ('on_rp_mv', 'on_rp_child');
+----
+on_rp_child: K k | on_rp_child: S s | on_rp_mv: K k | on_rp_mv: S s
+
+statement ok
+INSERT INTO on_rp VALUES (4, 1), (3, 2);
+
+statement ok
+UPDATE on_rp SET v = -v, k = 4 WHERE k = 1;
+
+statement ok
+DELETE FROM on_rp WHERE v = 2;
+
+statement ok
+PRAGMA refresh('on_rp_mv');
+
+statement ok
+PRAGMA refresh('on_rp_child');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM on_rp_mv EXCEPT ALL FROM on_rp_expected)),
+       (SELECT count(*) FROM (FROM on_rp_expected EXCEPT ALL FROM on_rp_mv)),
+       (SELECT count(*) FROM (FROM on_rp_child EXCEPT ALL FROM on_rp_expected)),
+       (SELECT count(*) FROM (FROM on_rp_expected EXCEPT ALL FROM on_rp_child));
+----
+0	0	0	0
+
+# An aliased COLUMNS(...) star keeps its alias reachable for later select entries, and a shadowed CTE keeps the
+# repeated names apart (k, k_1, k_2).
+statement ok
+CREATE TABLE on_prb (k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO on_prb VALUES (1, 10), (2, 20), (2, 25), (3, 30);
+
+statement ok
+CREATE MATERIALIZED VIEW on_prb_mv_colalias AS SELECT COLUMNS('v') AS x, x + 1 FROM on_prb;
+
+statement ok
+CREATE VIEW on_prb_pv_colalias AS SELECT COLUMNS('v') AS x, x + 1 AS x_1 FROM on_prb;
+
+statement ok
+CREATE MATERIALIZED VIEW on_prb_mv_shadow AS WITH c AS (SELECT k FROM on_prb) (WITH c AS (SELECT k FROM on_prb) SELECT *, k, k + 2 FROM c) UNION ALL SELECT k, k, k + 2 FROM on_prb;
+
+statement ok
+CREATE VIEW on_prb_pv_shadow AS WITH c AS (SELECT k FROM on_prb) (WITH c AS (SELECT k FROM on_prb) SELECT *, k AS k_1, k + 2 AS k_2 FROM c) UNION ALL SELECT k, k, k + 2 FROM on_prb;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_prb_mv_%' ORDER BY view_sql_name;
+----
+on_prb_mv_colalias	2
+on_prb_mv_shadow	2
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_prb_mv_colalias';
+----
+x | x_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_prb_mv_shadow';
+----
+k | k_1 | k_2
+
+query I
+SELECT count(*) FROM (
+    SELECT replace(table_name, 'on_prb_mv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_prb_mv_%' GROUP BY ALL
+) mv FULL JOIN (
+    SELECT replace(table_name, 'on_prb_pv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_prb_pv_%' GROUP BY ALL
+) pv USING (k) WHERE mv.cols IS DISTINCT FROM pv.cols;
+----
+0
+
+statement ok
+INSERT INTO on_prb VALUES (4, 40), (2, 21), (5, 50);
+
+statement ok
+UPDATE on_prb SET v = v + 100, k = 4 WHERE v IN (20, 40, 50);
+
+statement ok
+DELETE FROM on_prb WHERE v IN (10, 121, 21);
+
+statement ok
+INSERT INTO on_prb VALUES (1, 11), (1, 11);
+
+statement ok
+PRAGMA refresh('on_prb_mv_colalias');
+
+statement ok
+PRAGMA refresh('on_prb_mv_shadow');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_prb_mv_colalias EXCEPT ALL SELECT * FROM on_prb_pv_colalias)
+    UNION ALL
+    (SELECT * FROM on_prb_pv_colalias EXCEPT ALL SELECT * FROM on_prb_mv_colalias)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_prb_mv_shadow EXCEPT ALL SELECT * FROM on_prb_pv_shadow)
+    UNION ALL
+    (SELECT * FROM on_prb_pv_shadow EXCEPT ALL SELECT * FROM on_prb_mv_shadow)
+);
+----
+0
+
+# Expansions the binder performs on its own: an aliased COLUMNS star in a UNION BY NAME branch, REPLACE on a join
+# (one k), a COLUMNS expression over a preceding alias, an unpacked *COLUMNS(*) (one output), unnest of a struct
+# (two outputs), and a BY NAME key that one branch aliases (not derived).
+statement ok
+CREATE TABLE on_sl (v INTEGER, w INTEGER);
+
+statement ok
+INSERT INTO on_sl VALUES (1, 2), (3, 4), (3, 4);
+
+statement ok
+CREATE TABLE on_sl_l (k INTEGER, v INTEGER);
+
+statement ok
+CREATE TABLE on_sl_r (k INTEGER);
+
+statement ok
+INSERT INTO on_sl_l VALUES (1, 1), (2, 2), (2, 3);
+
+statement ok
+INSERT INTO on_sl_r VALUES (1), (2);
+
+statement ok
+CREATE TABLE on_sl_s (s STRUCT(a INTEGER, b INTEGER), v INTEGER);
+
+statement ok
+INSERT INTO on_sl_s VALUES ({'a': 1, 'b': 2}, 5), ({'a': 3, 'b': 4}, 6);
+
+statement ok
+CREATE MATERIALIZED VIEW on_sl_mv_bynamealias AS SELECT COLUMNS('v') AS x, v + 1 FROM on_sl UNION ALL BY NAME SELECT v FROM on_sl;
+
+statement ok
+CREATE VIEW on_sl_pv_bynamealias AS SELECT COLUMNS('v') AS x, v + 1 AS v_1 FROM on_sl UNION ALL BY NAME SELECT v FROM on_sl;
+
+statement ok
+CREATE MATERIALIZED VIEW on_sl_mv_replacejoin AS SELECT * REPLACE (on_sl_l.k AS k), v + 1 FROM on_sl_l JOIN on_sl_r ON on_sl_l.k = on_sl_r.k;
+
+statement ok
+CREATE VIEW on_sl_pv_replacejoin AS SELECT * REPLACE (on_sl_l.k AS k), v + 1 AS v_1 FROM on_sl_l JOIN on_sl_r ON on_sl_l.k = on_sl_r.k;
+
+statement ok
+CREATE MATERIALIZED VIEW on_sl_mv_colsalias AS SELECT v AS x, COLUMNS('^v$') + x, v + 1 FROM on_sl UNION ALL BY NAME SELECT v FROM on_sl;
+
+statement ok
+CREATE VIEW on_sl_pv_colsalias AS SELECT v AS x, COLUMNS('^v$') + x, v + 1 AS v_1 FROM on_sl UNION ALL BY NAME SELECT v FROM on_sl;
+
+statement ok
+CREATE MATERIALIZED VIEW on_sl_mv_unpacked AS SELECT v AS x, greatest(*COLUMNS(*), x), v + 1 FROM on_sl;
+
+statement ok
+CREATE VIEW on_sl_pv_unpacked AS SELECT v AS x, greatest(*COLUMNS(*), x) AS greatest_create_mv_quoted_name_test_main_on_sl_v_create_mv_quoted_name_test_main_on_sl_w_x, v + 1 AS v_1 FROM on_sl;
+
+statement ok
+CREATE MATERIALIZED VIEW on_sl_mv_unnest AS SELECT unnest(s), v + 1 FROM on_sl_s;
+
+statement ok
+CREATE VIEW on_sl_pv_unnest AS SELECT unnest(s), v + 1 AS v_1 FROM on_sl_s;
+
+statement ok
+CREATE MATERIALIZED VIEW on_sl_mv_bynamesplit AS SELECT v + 1 FROM on_sl UNION ALL BY NAME SELECT w AS "(v + 1)" FROM on_sl;
+
+statement ok
+CREATE VIEW on_sl_pv_bynamesplit AS SELECT v + 1 FROM on_sl UNION ALL BY NAME SELECT w AS "(v + 1)" FROM on_sl;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_sl_mv_%' ORDER BY view_sql_name;
+----
+on_sl_mv_bynamealias	2
+on_sl_mv_bynamesplit	2
+on_sl_mv_colsalias	2
+on_sl_mv_replacejoin	2
+on_sl_mv_unnest	2
+on_sl_mv_unpacked	2
+
+query T
+SELECT string_agg(table_name || ': ' || column_name, ' | ' ORDER BY table_name, ordinal_position)
+FROM information_schema.columns WHERE table_name LIKE 'on_sl_mv_%';
+----
+on_sl_mv_bynamealias: x | on_sl_mv_bynamealias: v_1 | on_sl_mv_bynamealias: v | on_sl_mv_bynamesplit: (v + 1) | on_sl_mv_colsalias: x | on_sl_mv_colsalias: v | on_sl_mv_colsalias: v_1 | on_sl_mv_replacejoin: k | on_sl_mv_replacejoin: v | on_sl_mv_replacejoin: v_1 | on_sl_mv_unnest: a | on_sl_mv_unnest: b | on_sl_mv_unnest: v_1 | on_sl_mv_unpacked: x | on_sl_mv_unpacked: greatest_create_mv_quoted_name_test_main_on_sl_v_create_mv_quoted_name_test_main_on_sl_w_x | on_sl_mv_unpacked: v_1
+
+query I
+SELECT count(*) FROM (
+    SELECT replace(table_name, 'on_sl_mv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_sl_mv_%' GROUP BY ALL
+) mv FULL JOIN (
+    SELECT replace(table_name, 'on_sl_pv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_sl_pv_%' GROUP BY ALL
+) pv USING (k) WHERE mv.cols IS DISTINCT FROM pv.cols;
+----
+0
+
+statement ok
+INSERT INTO on_sl VALUES (5, 6), (7, 8), (3, 4);
+
+statement ok
+UPDATE on_sl SET v = v + 10, w = w - 1 WHERE v IN (3, 7);
+
+statement ok
+DELETE FROM on_sl WHERE v IN (1, 17) OR w = 6;
+
+statement ok
+INSERT INTO on_sl_l VALUES (1, 9), (3, 3);
+
+statement ok
+UPDATE on_sl_l SET v = v * 2, k = 1 WHERE v IN (2, 3);
+
+statement ok
+DELETE FROM on_sl_l WHERE v = 9;
+
+statement ok
+INSERT INTO on_sl_r VALUES (3), (1);
+
+statement ok
+DELETE FROM on_sl_r WHERE k = 2;
+
+statement ok
+INSERT INTO on_sl_s VALUES ({'a': 5, 'b': 6}, 7), ({'a': 7, 'b': 8}, 9);
+
+statement ok
+UPDATE on_sl_s SET v = v + 1, s = {'a': 0, 'b': 0} WHERE v IN (5, 9);
+
+statement ok
+DELETE FROM on_sl_s WHERE v = 6;
+
+statement ok
+PRAGMA refresh('on_sl_mv_bynamealias');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_sl_mv_bynamealias EXCEPT ALL SELECT * FROM on_sl_pv_bynamealias)
+    UNION ALL
+    (SELECT * FROM on_sl_pv_bynamealias EXCEPT ALL SELECT * FROM on_sl_mv_bynamealias)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_sl_mv_bynamesplit');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_sl_mv_bynamesplit EXCEPT ALL SELECT * FROM on_sl_pv_bynamesplit)
+    UNION ALL
+    (SELECT * FROM on_sl_pv_bynamesplit EXCEPT ALL SELECT * FROM on_sl_mv_bynamesplit)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_sl_mv_colsalias');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_sl_mv_colsalias EXCEPT ALL SELECT * FROM on_sl_pv_colsalias)
+    UNION ALL
+    (SELECT * FROM on_sl_pv_colsalias EXCEPT ALL SELECT * FROM on_sl_mv_colsalias)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_sl_mv_replacejoin');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_sl_mv_replacejoin EXCEPT ALL SELECT * FROM on_sl_pv_replacejoin)
+    UNION ALL
+    (SELECT * FROM on_sl_pv_replacejoin EXCEPT ALL SELECT * FROM on_sl_mv_replacejoin)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_sl_mv_unnest');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_sl_mv_unnest EXCEPT ALL SELECT * FROM on_sl_pv_unnest)
+    UNION ALL
+    (SELECT * FROM on_sl_pv_unnest EXCEPT ALL SELECT * FROM on_sl_mv_unnest)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_sl_mv_unpacked');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_sl_mv_unpacked EXCEPT ALL SELECT * FROM on_sl_pv_unpacked)
+    UNION ALL
+    (SELECT * FROM on_sl_pv_unpacked EXCEPT ALL SELECT * FROM on_sl_mv_unpacked)
+);
+----
+0
+
+# A fallback replacement under a dependent compares DuckDB's deduplicated labels (`X x`, `X x_1`), not the raw ones.
+statement ok
+CREATE TABLE on_fd(k INT, v INT);
+
+statement ok
+INSERT INTO on_fd VALUES (1, 1), (1, 2), (2, 5);
+
+statement ok
+CREATE VIEW on_fd_expected AS SELECT k AS "X x", SUM(v) AS "X x_1" FROM on_fd GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW on_fd_mv AS SELECT k AS "X x", SUM(v) AS "X x" FROM on_fd GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW on_fd_child AS SELECT "X x", "X x_1" FROM on_fd_mv;
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW on_fd_mv AS SELECT k AS "X x", SUM(v) AS "X x" FROM on_fd WHERE random() < 1 GROUP BY k;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_fd_%' ORDER BY view_sql_name;
+----
+on_fd_child	2
+on_fd_mv	3
+
+query T
+SELECT string_agg(table_name || ': ' || column_name, ' | ' ORDER BY table_name, ordinal_position)
+FROM information_schema.columns WHERE table_name IN ('on_fd_mv', 'on_fd_child');
+----
+on_fd_child: X x | on_fd_child: X x_1 | on_fd_mv: X x | on_fd_mv: X x_1
+
+statement ok
+INSERT INTO on_fd VALUES (3, 4), (2, 6);
+
+statement ok
+UPDATE on_fd SET v = v + 10, k = 3 WHERE v IN (1, 6);
+
+statement ok
+DELETE FROM on_fd WHERE v = 5;
+
+statement ok
+PRAGMA refresh('on_fd_mv');
+
+statement ok
+PRAGMA refresh('on_fd_child');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM on_fd_mv EXCEPT ALL FROM on_fd_expected)),
+       (SELECT count(*) FROM (FROM on_fd_expected EXCEPT ALL FROM on_fd_mv)),
+       (SELECT count(*) FROM (FROM on_fd_child EXCEPT ALL FROM on_fd_expected)),
+       (SELECT count(*) FROM (FROM on_fd_expected EXCEPT ALL FROM on_fd_child));
+----
+0	0	0	0
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW on_fd_mv AS SELECT k AS "X x", SUM(v) AS "X x" FROM on_fd GROUP BY k;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_fd_%' ORDER BY view_sql_name;
+----
+on_fd_child	2
+on_fd_mv	0
+
+query T
+SELECT string_agg(table_name || ': ' || column_name, ' | ' ORDER BY table_name, ordinal_position)
+FROM information_schema.columns WHERE table_name IN ('on_fd_mv', 'on_fd_child');
+----
+on_fd_child: X x | on_fd_child: X x_1 | on_fd_mv: X x | on_fd_mv: X x_1
+
+statement ok
+INSERT INTO on_fd VALUES (4, 1), (3, 2);
+
+statement ok
+UPDATE on_fd SET v = -v, k = 4 WHERE k = 1;
+
+statement ok
+DELETE FROM on_fd WHERE v = 2;
+
+statement ok
+PRAGMA refresh('on_fd_mv');
+
+statement ok
+PRAGMA refresh('on_fd_child');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM on_fd_mv EXCEPT ALL FROM on_fd_expected)),
+       (SELECT count(*) FROM (FROM on_fd_expected EXCEPT ALL FROM on_fd_mv)),
+       (SELECT count(*) FROM (FROM on_fd_child EXCEPT ALL FROM on_fd_expected)),
+       (SELECT count(*) FROM (FROM on_fd_expected EXCEPT ALL FROM on_fd_child));
+----
+0	0	0	0
+
+# Outputs the marker bind must still see: DISTINCT (whose hidden count is not a query output), COUNT(t.*) and a
+# COLUMNS star in an aggregate FILTER (neither expands the select list), a set-operation ORDER BY naming a derived
+# output, and a BY NAME key split under a positional union (only that key is not derived).
+statement ok
+CREATE TABLE on_ws (v INTEGER, w INTEGER);
+
+statement ok
+INSERT INTO on_ws VALUES (1, 2), (3, 4), (3, 4), (5, -1);
+
+statement ok
+CREATE MATERIALIZED VIEW on_ws_mv_distinct AS SELECT DISTINCT v + 1 FROM on_ws;
+
+statement ok
+CREATE VIEW on_ws_pv_distinct AS SELECT DISTINCT v + 1 AS v_1 FROM on_ws;
+
+statement ok
+CREATE MATERIALIZED VIEW on_ws_mv_countstar AS SELECT COUNT(on_ws.*), v + 1 FROM on_ws GROUP BY v;
+
+statement ok
+CREATE VIEW on_ws_pv_countstar AS SELECT COUNT(on_ws.*) AS count_on_ws, v + 1 AS v_1 FROM on_ws GROUP BY v;
+
+statement ok
+CREATE MATERIALIZED VIEW on_ws_mv_filterstar AS SELECT SUM(v) FILTER (WHERE COLUMNS(*) > 0), v + 1 FROM on_ws GROUP BY v;
+
+statement ok
+CREATE VIEW on_ws_pv_filterstar AS SELECT SUM(v) FILTER (WHERE COLUMNS(*) > 0) AS sum_v_FILTER_WHERE_create_mv_quoted_name_test_main_on_ws_v_0_AND_create_mv_quoted_name_test_main_on_ws_w_0, v + 1 AS v_1 FROM on_ws GROUP BY v;
+
+statement ok
+CREATE MATERIALIZED VIEW on_ws_mv_orderby AS SELECT v + 1 FROM on_ws UNION ALL SELECT v + 1 FROM on_ws ORDER BY "(v + 1)";
+
+statement ok
+CREATE VIEW on_ws_pv_orderby AS SELECT v + 1 AS v_1 FROM on_ws UNION ALL SELECT v + 1 FROM on_ws;
+
+statement ok
+CREATE MATERIALIZED VIEW on_ws_mv_nestedbyname AS (SELECT v + 1, v + 2 FROM on_ws UNION ALL BY NAME SELECT v AS "(v + 1)", v + 2 FROM on_ws) UNION ALL SELECT v + 1, v + 2 FROM on_ws;
+
+statement ok
+CREATE VIEW on_ws_pv_nestedbyname AS (SELECT v + 1, v + 2 AS v_2 FROM on_ws UNION ALL BY NAME SELECT v AS "(v + 1)", v + 2 AS v_2 FROM on_ws) UNION ALL SELECT v + 1, v + 2 FROM on_ws;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_ws_mv_%' ORDER BY view_sql_name;
+----
+on_ws_mv_countstar	0
+on_ws_mv_distinct	0
+on_ws_mv_filterstar	0
+on_ws_mv_nestedbyname	2
+on_ws_mv_orderby	2
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_ws_mv_distinct';
+----
+v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_ws_mv_countstar';
+----
+count_on_ws | v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_ws_mv_filterstar';
+----
+sum_v_FILTER_WHERE_create_mv_quoted_name_test_main_on_ws_v_0_AND_create_mv_quoted_name_test_main_on_ws_w_0 | v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_ws_mv_orderby';
+----
+v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_ws_mv_nestedbyname';
+----
+(v + 1) | v_2
+
+query I
+SELECT count(*) FROM (
+    SELECT replace(table_name, 'on_ws_mv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_ws_mv_%' GROUP BY ALL
+) mv FULL JOIN (
+    SELECT replace(table_name, 'on_ws_pv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_ws_pv_%' GROUP BY ALL
+) pv USING (k) WHERE mv.cols IS DISTINCT FROM pv.cols;
+----
+0
+
+statement ok
+INSERT INTO on_ws VALUES (7, 8), (3, 4), (9, 0);
+
+statement ok
+UPDATE on_ws SET v = v + 10, w = w - 3 WHERE v IN (3, 7);
+
+statement ok
+DELETE FROM on_ws WHERE v IN (1, 17) OR w = 0;
+
+statement ok
+PRAGMA refresh('on_ws_mv_distinct');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_ws_mv_distinct EXCEPT ALL SELECT * FROM on_ws_pv_distinct)
+    UNION ALL
+    (SELECT * FROM on_ws_pv_distinct EXCEPT ALL SELECT * FROM on_ws_mv_distinct)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_ws_mv_countstar');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_ws_mv_countstar EXCEPT ALL SELECT * FROM on_ws_pv_countstar)
+    UNION ALL
+    (SELECT * FROM on_ws_pv_countstar EXCEPT ALL SELECT * FROM on_ws_mv_countstar)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_ws_mv_filterstar');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_ws_mv_filterstar EXCEPT ALL SELECT * FROM on_ws_pv_filterstar)
+    UNION ALL
+    (SELECT * FROM on_ws_pv_filterstar EXCEPT ALL SELECT * FROM on_ws_mv_filterstar)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_ws_mv_orderby');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_ws_mv_orderby EXCEPT ALL SELECT * FROM on_ws_pv_orderby)
+    UNION ALL
+    (SELECT * FROM on_ws_pv_orderby EXCEPT ALL SELECT * FROM on_ws_mv_orderby)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_ws_mv_nestedbyname');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_ws_mv_nestedbyname EXCEPT ALL SELECT * FROM on_ws_pv_nestedbyname)
+    UNION ALL
+    (SELECT * FROM on_ws_pv_nestedbyname EXCEPT ALL SELECT * FROM on_ws_mv_nestedbyname)
+);
+----
+0
+
+# COUNT(t.*) as a window, a local CTE that refers to an outer one inside a split BY NAME union, and unpacked stars
+# whose expanded names differ per BY NAME branch (each output keeps its own provenance).
+statement ok
+CREATE TABLE on_sc (v INTEGER, w INTEGER);
+
+statement ok
+INSERT INTO on_sc VALUES (1, 2), (3, 4), (3, 4), (5, -1);
+
+statement ok
+CREATE MATERIALIZED VIEW on_sc_mv_windowcount AS SELECT COUNT(on_sc.*) OVER (), v + 1 FROM on_sc;
+
+statement ok
+CREATE VIEW on_sc_pv_windowcount AS SELECT COUNT(on_sc.*) OVER () AS count_on_sc_OVER, v + 1 AS v_1 FROM on_sc;
+
+statement ok
+CREATE MATERIALIZED VIEW on_sc_mv_ctechain AS WITH src AS (SELECT v FROM on_sc) (WITH c AS (SELECT v FROM src) SELECT v + 1, v + 2 FROM c UNION ALL BY NAME SELECT v AS "(v + 1)", v + 2 FROM c) UNION ALL SELECT v + 1, v + 2 FROM on_sc;
+
+statement ok
+CREATE VIEW on_sc_pv_ctechain AS WITH src AS (SELECT v FROM on_sc) (WITH c AS (SELECT v FROM src) SELECT v + 1, v + 2 AS v_2 FROM c UNION ALL BY NAME SELECT v AS "(v + 1)", v + 2 AS v_2 FROM c) UNION ALL SELECT v + 1, v + 2 FROM on_sc;
+
+statement ok
+CREATE MATERIALIZED VIEW on_sc_mv_unpackedkeys AS SELECT greatest(*COLUMNS(*)), v + 1 FROM on_sc a UNION ALL BY NAME SELECT greatest(*COLUMNS(*)), v AS "greatest(a.v, a.w)" FROM on_sc b;
+
+statement ok
+CREATE VIEW on_sc_pv_unpackedkeys AS SELECT greatest(*COLUMNS(*)), v + 1 AS v_1 FROM on_sc a UNION ALL BY NAME SELECT greatest(*COLUMNS(*)) AS greatest_b_v_b_w, v AS "greatest(a.v, a.w)" FROM on_sc b;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_sc_mv_%' ORDER BY view_sql_name;
+----
+on_sc_mv_ctechain	2
+on_sc_mv_unpackedkeys	2
+on_sc_mv_windowcount	5
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_sc_mv_windowcount';
+----
+count_on_sc_OVER | v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_sc_mv_ctechain';
+----
+(v + 1) | v_2
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_sc_mv_unpackedkeys';
+----
+greatest(a.v, a.w) | v_1 | greatest_b_v_b_w
+
+query I
+SELECT count(*) FROM (
+    SELECT replace(table_name, 'on_sc_mv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_sc_mv_%' GROUP BY ALL
+) mv FULL JOIN (
+    SELECT replace(table_name, 'on_sc_pv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_sc_pv_%' GROUP BY ALL
+) pv USING (k) WHERE mv.cols IS DISTINCT FROM pv.cols;
+----
+0
+
+statement ok
+INSERT INTO on_sc VALUES (7, 8), (3, 4), (9, 0);
+
+statement ok
+UPDATE on_sc SET v = v + 10, w = w - 3 WHERE v IN (3, 7);
+
+statement ok
+DELETE FROM on_sc WHERE v IN (1, 17) OR w = 0;
+
+statement ok
+PRAGMA refresh('on_sc_mv_windowcount');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_sc_mv_windowcount EXCEPT ALL SELECT * FROM on_sc_pv_windowcount)
+    UNION ALL
+    (SELECT * FROM on_sc_pv_windowcount EXCEPT ALL SELECT * FROM on_sc_mv_windowcount)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_sc_mv_ctechain');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_sc_mv_ctechain EXCEPT ALL SELECT * FROM on_sc_pv_ctechain)
+    UNION ALL
+    (SELECT * FROM on_sc_pv_ctechain EXCEPT ALL SELECT * FROM on_sc_mv_ctechain)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_sc_mv_unpackedkeys');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_sc_mv_unpackedkeys EXCEPT ALL SELECT * FROM on_sc_pv_unpackedkeys)
+    UNION ALL
+    (SELECT * FROM on_sc_pv_unpackedkeys EXCEPT ALL SELECT * FROM on_sc_mv_unpackedkeys)
+);
+----
+0
+
+# A positional reference passes its column through, and a set operation with modifiers takes the labels DuckDB
+# deduplicates when it wraps the operation ((v + 1), (v + 1)_1).
+statement ok
+CREATE TABLE on_pr ("a,b" INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO on_pr VALUES (1, 2), (3, 4), (3, 4), (5, -1);
+
+statement ok
+CREATE MATERIALIZED VIEW on_pr_mv_positional AS SELECT #1, v + 1 FROM on_pr;
+
+statement ok
+CREATE VIEW on_pr_pv_positional AS SELECT #1, v + 1 AS v_1 FROM on_pr;
+
+statement ok
+CREATE MATERIALIZED VIEW on_pr_mv_setopmodifier AS SELECT v + 1, v + 1 FROM on_pr UNION ALL SELECT v, v FROM on_pr ORDER BY "(v + 1)" IS NULL;
+
+statement ok
+CREATE VIEW on_pr_pv_setopmodifier AS SELECT v + 1 AS v_1, v + 1 AS v_1_1 FROM on_pr UNION ALL SELECT v, v FROM on_pr;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_pr_mv_%' ORDER BY view_sql_name;
+----
+on_pr_mv_positional	2
+on_pr_mv_setopmodifier	2
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_pr_mv_positional';
+----
+a,b | v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_pr_mv_setopmodifier';
+----
+v_1 | v_1_1
+
+query I
+SELECT count(*) FROM (
+    SELECT replace(table_name, 'on_pr_mv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_pr_mv_%' GROUP BY ALL
+) mv FULL JOIN (
+    SELECT replace(table_name, 'on_pr_pv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_pr_pv_%' GROUP BY ALL
+) pv USING (k) WHERE mv.cols IS DISTINCT FROM pv.cols;
+----
+0
+
+statement ok
+INSERT INTO on_pr VALUES (7, 8), (3, 4), (9, 0);
+
+statement ok
+UPDATE on_pr SET v = v + 10, "a,b" = "a,b" - 3 WHERE v IN (4, 8);
+
+statement ok
+DELETE FROM on_pr WHERE "a,b" IN (1, 0) OR v = 0;
+
+statement ok
+PRAGMA refresh('on_pr_mv_positional');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_pr_mv_positional EXCEPT ALL SELECT * FROM on_pr_pv_positional)
+    UNION ALL
+    (SELECT * FROM on_pr_pv_positional EXCEPT ALL SELECT * FROM on_pr_mv_positional)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_pr_mv_setopmodifier');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_pr_mv_setopmodifier EXCEPT ALL SELECT * FROM on_pr_pv_setopmodifier)
+    UNION ALL
+    (SELECT * FROM on_pr_pv_setopmodifier EXCEPT ALL SELECT * FROM on_pr_mv_setopmodifier)
+);
+----
+0
+
+# A CTE keeps its own lexical scope: the outer c depends on the outer src while an inner scope redefines src.
+statement ok
+CREATE MATERIALIZED VIEW on_sc_mv_ctedep AS WITH src AS (SELECT v FROM on_sc), c AS (SELECT v FROM src) (WITH src AS (SELECT w FROM on_sc) SELECT v + 1 FROM c) UNION ALL SELECT v + 1 FROM on_sc;
+
+statement ok
+CREATE VIEW on_sc_pv_ctedep AS WITH src AS (SELECT v FROM on_sc), c AS (SELECT v FROM src) (WITH src AS (SELECT w FROM on_sc) SELECT v + 1 AS v_1 FROM c) UNION ALL SELECT v + 1 FROM on_sc;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name = 'on_sc_mv_ctedep';
+----
+on_sc_mv_ctedep	2
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_sc_mv_ctedep';
+----
+v_1
+
+statement ok
+INSERT INTO on_sc VALUES (11, 12), (13, 14), (13, 14);
+
+statement ok
+UPDATE on_sc SET v = v + 100, w = w + 1 WHERE v IN (11, 5);
+
+statement ok
+DELETE FROM on_sc WHERE v = 111 OR w = 2;
+
+statement ok
+PRAGMA refresh('on_sc_mv_ctedep');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_sc_mv_ctedep EXCEPT ALL SELECT * FROM on_sc_pv_ctedep)
+    UNION ALL
+    (SELECT * FROM on_sc_pv_ctedep EXCEPT ALL SELECT * FROM on_sc_mv_ctedep)
+);
+----
+0
+
+# A NOT IN view stores semi/anti auxiliary state under its sanitized names even when the SQL falls back, so its
+# user-facing view still restores the query's own names.
+statement ok
+CREATE TABLE on_sa (v INTEGER);
+
+statement ok
+CREATE TABLE on_sa_r (v INTEGER);
+
+statement ok
+INSERT INTO on_sa VALUES (1), (2), (3), (3);
+
+statement ok
+INSERT INTO on_sa_r VALUES (2);
+
+statement ok
+CREATE MATERIALIZED VIEW on_sa_mv AS SELECT * FROM (SELECT v AS "a,b" FROM on_sa) s WHERE s."a,b" NOT IN (SELECT v FROM on_sa_r);
+
+statement ok
+CREATE VIEW on_sa_pv AS SELECT * FROM (SELECT v AS "a,b" FROM on_sa) s WHERE s."a,b" NOT IN (SELECT v FROM on_sa_r);
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name = 'on_sa_mv';
+----
+on_sa_mv	9
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_sa_mv';
+----
+a,b
+
+statement ok
+INSERT INTO on_sa VALUES (4), (2), (5);
+
+statement ok
+UPDATE on_sa SET v = v + 10 WHERE v IN (1, 4);
+
+statement ok
+DELETE FROM on_sa WHERE v = 3;
+
+statement ok
+INSERT INTO on_sa_r VALUES (5), (14);
+
+statement ok
+DELETE FROM on_sa_r WHERE v = 2;
+
+statement ok
+PRAGMA refresh('on_sa_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_sa_mv EXCEPT ALL SELECT * FROM on_sa_pv)
+    UNION ALL
+    (SELECT * FROM on_sa_pv EXCEPT ALL SELECT * FROM on_sa_mv)
+);
+----
+0
+
+# Provenance comes from the query as written, before the EXISTS lookup rewrites alias the outputs they replace.
+statement ok
+CREATE TABLE on_ex (v INTEGER);
+
+statement ok
+CREATE TABLE on_ex_r (v INTEGER);
+
+statement ok
+INSERT INTO on_ex VALUES (1), (2), (3), (3);
+
+statement ok
+INSERT INTO on_ex_r VALUES (2);
+
+statement ok
+CREATE MATERIALIZED VIEW on_ex_mv_projexists AS SELECT CASE WHEN EXISTS (SELECT 1 FROM on_ex_r WHERE on_ex_r.v = on_ex.v) THEN 1 ELSE 0 END FROM on_ex;
+
+statement ok
+CREATE VIEW on_ex_pv_projexists AS SELECT CASE WHEN EXISTS (SELECT 1 FROM on_ex_r WHERE on_ex_r.v = on_ex.v) THEN 1 ELSE 0 END AS CASE_WHEN_EXISTS_SELECT_1_FROM_on_ex_r_WHERE_on_ex_r_v_on_ex_v_THEN_1_ELSE_0_END FROM on_ex;
+
+statement ok
+CREATE MATERIALIZED VIEW on_ex_mv_unionanti AS SELECT v + 1 FROM on_ex WHERE NOT EXISTS (SELECT 1 FROM on_ex_r WHERE on_ex_r.v = on_ex.v) UNION ALL SELECT v + 1 FROM on_ex;
+
+statement ok
+CREATE VIEW on_ex_pv_unionanti AS SELECT v + 1 AS v_1 FROM on_ex WHERE NOT EXISTS (SELECT 1 FROM on_ex_r WHERE on_ex_r.v = on_ex.v) UNION ALL SELECT v + 1 FROM on_ex;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_ex_mv_%' ORDER BY view_sql_name;
+----
+on_ex_mv_projexists	2
+on_ex_mv_unionanti	2
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_ex_mv_projexists';
+----
+CASE_WHEN_EXISTS_SELECT_1_FROM_on_ex_r_WHERE_on_ex_r_v_on_ex_v_THEN_1_ELSE_0_END
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_ex_mv_unionanti';
+----
+v_1
+
+statement ok
+INSERT INTO on_ex VALUES (4), (2), (5);
+
+statement ok
+UPDATE on_ex SET v = v + 10 WHERE v IN (1, 4);
+
+statement ok
+DELETE FROM on_ex WHERE v = 3;
+
+statement ok
+INSERT INTO on_ex_r VALUES (5), (14);
+
+statement ok
+DELETE FROM on_ex_r WHERE v = 2;
+
+statement ok
+PRAGMA refresh('on_ex_mv_projexists');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_ex_mv_projexists EXCEPT ALL SELECT * FROM on_ex_pv_projexists)
+    UNION ALL
+    (SELECT * FROM on_ex_pv_projexists EXCEPT ALL SELECT * FROM on_ex_mv_projexists)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_ex_mv_unionanti');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_ex_mv_unionanti EXCEPT ALL SELECT * FROM on_ex_pv_unionanti)
+    UNION ALL
+    (SELECT * FROM on_ex_pv_unionanti EXCEPT ALL SELECT * FROM on_ex_mv_unionanti)
+);
+----
+0
