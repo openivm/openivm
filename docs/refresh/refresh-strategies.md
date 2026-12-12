@@ -80,13 +80,14 @@ MERGE requires a key to match source and target rows. `AGGREGATE_GROUP` views ha
 ### Refresh plan reuse
 
 Set `openivm_cache_refresh_plans = true` to reuse plans across native autocommit
-refreshes with repeatable tracked inputs and no downstream consumers. The
-setting defaults to false. It covers the data insert of a full refresh and the
-source-delta query of a single-source incremental projection. For projections,
-OpenIVM binds the cutoff and transaction timestamp on each execution and appends
-the materialized delta in the same transaction.
+refreshes with repeatable tracked inputs. The setting defaults to false. It
+covers the data insert of a full refresh without downstream consumers and the
+source-delta query of eligible incremental projections, joins, and aggregates.
+OpenIVM binds each source cutoff and the transaction timestamp on every
+execution, then appends the materialized delta in the same transaction.
 
-The caller session retains up to four plans. Changes to the generated
+The caller session retains up to four plans and prioritizes larger statements
+when the cache is full. Changes to the generated
 statement shape, settings, or a catalog dependency require a new plan.
 DuckDB's generic plans skip cost-based optimization when prepared. Other
 statements in the refresh still use normal planning. Profiling records

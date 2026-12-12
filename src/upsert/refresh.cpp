@@ -290,13 +290,28 @@ public:
 	                                const string &catalog, const string &view_name, RefreshMetadata &metadata,
 	                                MVProfiler &profiler, optional_ptr<TableDescription> append_target = nullptr) {
 		auto start = std::chrono::steady_clock::now();
+		auto entry =
+		    std::find_if(entries.begin(), entries.end(), [&](const Entry &cached) { return cached.sql == sql; });
+		// In a large pipeline, short statements repeatedly pass through before the expensive
+		// definitions. Keep those large plans resident instead of evicting purely by recency.
+		if (entry == entries.end() && entries.size() == MAX_CACHED_PLANS) {
+			for (auto it = entries.begin(); it != entries.end();) {
+				if (StringUtil::CIEquals(it->catalog, catalog) &&
+				    !CurrentCatalogs(it->prepared->GetStatementProperties(), catalog, it->read_only)) {
+					it = entries.erase(it);
+				} else {
+					++it;
+				}
+			}
+			if (entries.size() == MAX_CACHED_PLANS && sql.size() <= SmallestPlan()->sql.size()) {
+				return connection.Query(statement);
+			}
+		}
 		auto settings = connection.Query("SELECT list([name, value] ORDER BY name) FROM duckdb_settings()");
 		if (settings->HasError()) {
 			return std::move(settings);
 		}
 		auto environment = settings->Collection().GetValue(0, 0);
-		auto entry =
-		    std::find_if(entries.begin(), entries.end(), [&](const Entry &cached) { return cached.sql == sql; });
 		if (entry != entries.end()) {
 			if (Value::NotDistinctFrom(environment, entry->environment) &&
 			    CurrentCatalogs(entry->prepared->GetStatementProperties(), catalog, bool(append_target))) {
@@ -348,21 +363,29 @@ public:
 			return connection.Query(statement);
 		}
 		// Bound both the number of retained physical plans and the size of SQL keys.
-		if (entries.size() == 4) {
-			entries.pop_back();
+		if (entries.size() == MAX_CACHED_PLANS) {
+			entries.erase(SmallestPlan());
 		}
-		entries.push_front({sql, std::move(environment), std::move(prepared)});
+		entries.push_front({catalog, sql, std::move(environment), std::move(prepared), bool(append_target)});
 		profiler.AddStep("refresh_plan_cache_prepare", start);
 		return Run(parameters, append_target);
 	}
 
 private:
+	static constexpr idx_t MAX_CACHED_PLANS = 4;
 	struct Entry {
+		string catalog;
 		string sql;
 		Value environment;
 		unique_ptr<PreparedStatement> prepared;
+		bool read_only;
 	};
 	std::list<Entry> entries;
+
+	std::list<Entry>::iterator SmallestPlan() {
+		return std::min_element(entries.begin(), entries.end(),
+		                        [](const Entry &a, const Entry &b) { return a.sql.size() < b.sql.size(); });
+	}
 
 	static void RestoreOptimizer(LocalUserSettings &settings, const Value &saved) {
 		if (saved.IsNull()) {
@@ -416,13 +439,14 @@ static bool CacheableFullRefreshInsert(const string &statement, const string &vi
 	                           StringUtil::CIEquals(target.back(), PublishedViewName(view_name)));
 }
 
-static unique_ptr<ParameterExpression> RefreshPlanParameter(const char *number) {
+static unique_ptr<ParameterExpression> RefreshPlanParameter(idx_t number) {
 	auto parameter = make_uniq<ParameterExpression>();
-	parameter->IdentifierMutable() = Identifier(number);
+	parameter->IdentifierMutable() = Identifier(to_string(number));
 	return parameter;
 }
 
-static bool ReplaceRefreshWatermark(ParsedExpression &expression, const Value &watermark) {
+static bool ReplaceRefreshWatermark(ParsedExpression &expression, const vector<Value> &watermarks,
+                                    vector<Value> &parameters) {
 	if (expression.GetExpressionClass() != ExpressionClass::COMPARISON) {
 		return false;
 	}
@@ -441,21 +465,25 @@ static bool ReplaceRefreshWatermark(ParsedExpression &expression, const Value &w
 	}
 	auto cutoff =
 	    cast.Child().Cast<ConstantExpression>().GetLiteral().ToValue().DefaultTryCastAs(LogicalType::TIMESTAMP);
-	if (!cutoff || !Value::NotDistinctFrom(*cutoff, watermark)) {
+	if (!cutoff || std::none_of(watermarks.begin(), watermarks.end(),
+	                            [&](const Value &watermark) { return Value::NotDistinctFrom(*cutoff, watermark); })) {
 		return false;
 	}
-	cast.ChildMutable() = RefreshPlanParameter("1");
+	// Number scan predicates independently, even when two inputs share a watermark.
+	parameters.push_back(std::move(*cutoff));
+	cast.ChildMutable() = RefreshPlanParameter(parameters.size());
 	return true;
 }
 
 // The original SQL is retained for fallback and archival. Only the delta-producing INSERT
 // can use a template. Its input watermark and output timestamp are bound for each execution.
 static string ParameterizeRefreshDelta(Connection &con, const string &statement, const string &view_name,
-                                       const Value &watermark, vector<Value> &parameters,
+                                       const vector<Value> &watermarks, vector<Value> &parameters,
                                        unique_ptr<TableDescription> &append_target) {
 	auto &context = *con.context;
 	if (statement.size() > 4 * 1024 * 1024 || statement.find("INSERT INTO ") == string::npos ||
-	    statement.find(watermark.ToString()) == string::npos) {
+	    std::none_of(watermarks.begin(), watermarks.end(),
+	                 [&](const Value &watermark) { return statement.find(watermark.ToString()) != string::npos; })) {
 		return {};
 	}
 	Parser parser(SqlUtils::BuiltinParserOptions(context));
@@ -476,16 +504,14 @@ static string ParameterizeRefreshDelta(Connection &con, const string &statement,
 	        insert.columns.end()) {
 		return {};
 	}
-	bool replaced = false;
+	vector<Value> bound_watermarks;
 	std::function<void(unique_ptr<ParsedExpression> &)> visit = [&](unique_ptr<ParsedExpression> &expression) {
-		if (ReplaceRefreshWatermark(*expression, watermark)) {
-			replaced = true;
-		} else {
+		if (!ReplaceRefreshWatermark(*expression, watermarks, bound_watermarks)) {
 			ParsedExpressionIterator::EnumerateChildren(*expression, visit);
 		}
 	};
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(insert, visit);
-	if (!replaced) {
+	if (bound_watermarks.empty()) {
 		return {};
 	}
 	// DuckDB binds INSERT defaults even when all columns are supplied. Prepare the input
@@ -508,8 +534,10 @@ static string ParameterizeRefreshDelta(Connection &con, const string &statement,
 		return {};
 	}
 	select.cte_map = std::move(insert.cte_map);
-	select.select_list.push_back(make_uniq<CastExpression>(LogicalType::TIMESTAMP, RefreshPlanParameter("2")));
-	parameters = {watermark, Value::TIMESTAMP(MetaTransaction::Get(context).GetCurrentTransactionStartTimestamp())};
+	bound_watermarks.push_back(Value::TIMESTAMP(MetaTransaction::Get(context).GetCurrentTransactionStartTimestamp()));
+	select.select_list.push_back(
+	    make_uniq<CastExpression>(LogicalType::TIMESTAMP, RefreshPlanParameter(bound_watermarks.size())));
+	parameters = std::move(bound_watermarks);
 	append_target = std::move(description);
 	return insert.select_statement->ToString();
 }
@@ -637,17 +665,24 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	// failure modes (e.g. rebinding errors thrown by Query itself, not reported as
 	// HasError()). Rollback-then-throw keeps the WAL clean and leaves the DB valid.
 	shared_ptr<RefreshPlanCache> plan_cache;
-	Value projection_watermark;
+	vector<Value> plan_watermarks;
 	if (!cross_system && allow_reclassification && view_record &&
 	    SqlUtils::GetBoolSetting(context, "openivm_cache_refresh_plans", false)) {
-		if (probe_meta.GetViewType(vn) == RefreshType::SIMPLE_PROJECTION && precomputed_delta_activity &&
-		    precomputed_delta_activity->sources.size() == 1) {
-			auto &source = precomputed_delta_activity->sources.front();
-			if (!source.ducklake && source.ok && !source.requires_full_refresh) {
-				projection_watermark = source.last_update;
+		auto type = probe_meta.GetViewType(vn);
+		if (precomputed_delta_activity &&
+		    (type == RefreshType::SIMPLE_PROJECTION || type == RefreshType::SIMPLE_AGGREGATE ||
+		     type == RefreshType::AGGREGATE_GROUP || type == RefreshType::AGGREGATE_HAVING) &&
+		    std::all_of(precomputed_delta_activity->sources.begin(), precomputed_delta_activity->sources.end(),
+		                [&](const DeltaActivityResult::Source &source) {
+			                return !source.ducklake && source.ok && !source.requires_full_refresh &&
+			                       !source.last_update.IsNull() &&
+			                       StringUtil::CIEquals(source.catalog_name, view_catalog_name);
+		                })) {
+			for (auto &source : precomputed_delta_activity->sources) {
+				plan_watermarks.push_back(source.last_update);
 			}
 		}
-		if ((!previous_plan.IsNull() || !projection_watermark.IsNull()) && !probe_meta.HasDownstreamViews(vn)) {
+		if (!plan_watermarks.empty() || (!previous_plan.IsNull() && !probe_meta.HasDownstreamViews(vn))) {
 			plan_cache = context.registered_state->GetOrCreate<RefreshPlanCache>("openivm_refresh_plan_cache", context);
 		}
 	}
@@ -943,9 +978,9 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 				string delta_template;
 				vector<Value> parameters;
 				unique_ptr<TableDescription> append_target;
-				if (plan_cache && !projection_watermark.IsNull()) {
-					delta_template = ParameterizeRefreshDelta(exec_con, statement, vn, projection_watermark, parameters,
-					                                          append_target);
+				if (plan_cache && !plan_watermarks.empty()) {
+					delta_template =
+					    ParameterizeRefreshDelta(exec_con, statement, vn, plan_watermarks, parameters, append_target);
 				}
 				if (plan_cache && (!delta_template.empty() ||
 				                   (!previous_plan.IsNull() && CacheableFullRefreshInsert(statement, vn)))) {
