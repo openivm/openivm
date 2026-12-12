@@ -216,10 +216,6 @@ the archive follows the selected catalog and schema; qualify the tables below, f
 example as `control.openivm.openivm_compiled_programs` and
 `control.openivm.openivm_compiled_statements`.
 
-The archive stores SQL for inspection and replay. Refresh plan reuse is a separate
-session setting for eligible native refreshes. See
-[Refresh plan reuse](../refresh/refresh-strategies.md#refresh-plan-reuse).
-
 ```sql
 SELECT view_catalog, view_schema, view_sql_name, operation, version,
        statement_count, last_outcome, committed_count
@@ -301,6 +297,10 @@ ORDER BY s.stmt_order;
 
 Archived SQL is for inspection and auditing. Later refreshes always compile against
 current state; do not run an archived program to refresh a view.
+
+The archive stores SQL for inspection and replay. Refresh plan reuse is a separate
+session setting for eligible native refreshes. See
+[Refresh plan reuse](../refresh/refresh-strategies.md#refresh-plan-reuse).
 
 ### Inspect or save compiled SQL without files
 

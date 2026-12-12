@@ -131,10 +131,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "optimize the finished incremental plan using current delta statistics", LogicalType::BOOLEAN, on},
 	    // Per-optimization flags
 	    {"openivm_skip_empty_deltas", "skip refresh or join terms when deltas are empty", LogicalType::BOOLEAN, on},
-	    {"openivm_cache_refresh_plans", "reuse data-independent plans for eligible native refresh statements",
-	     LogicalType::BOOLEAN, off},
 	    {"openivm_compact_deltas", "compact raw delta rows into net logical Z-set deltas before refresh",
 	     LogicalType::BOOLEAN, on},
+	    {"openivm_cache_refresh_plans", "reuse data-independent plans for eligible native refresh statements",
+	     LogicalType::BOOLEAN, off},
 	    {"openivm_ducklake_nterm", "use N-term telescoping for DuckLake joins (vs 2^N-1 inclusion-exclusion)",
 	     LogicalType::BOOLEAN, on},
 	    {"openivm_regular_nterm", "use N-term telescoping for compile-only regular inner joins", LogicalType::BOOLEAN,
