@@ -1,0 +1,73 @@
+# name: test/sql/group_recompute_aggregate_payload.test
+# description: A scalar wrapper around a left-joined aggregate preserves affected-key discovery
+
+require openivm
+
+statement ok
+CREATE TABLE versions(id BIGINT, v INTEGER);
+INSERT INTO versions VALUES (1, 5), (1, 6), (2, 7), (3, 8);
+CREATE TABLE entities(id BIGINT, offset_value INTEGER);
+INSERT INTO entities VALUES (1, 100), (2, 200), (3, 300), (4, 400);
+
+statement ok
+CREATE MATERIALIZED VIEW coalesced AS
+SELECT entities.id, COALESCE(grouped.m, NULL::INTEGER) AS m
+FROM entities LEFT JOIN (SELECT id, max(v) AS m FROM versions GROUP BY id) grouped USING (id);
+
+statement ok
+CREATE MATERIALIZED VIEW conditional AS
+SELECT entities.id, CASE WHEN grouped.m > 0 THEN grouped.m + 5 ELSE -1 END AS m
+FROM entities LEFT JOIN (SELECT id, max(v) AS m FROM versions GROUP BY id) grouped USING (id);
+
+statement ok
+CREATE MATERIALIZED VIEW mixed_inputs AS
+SELECT entities.id, COALESCE(grouped.m, entities.offset_value) AS m
+FROM entities LEFT JOIN (SELECT id, max(v) AS m FROM versions GROUP BY id) grouped USING (id);
+
+query TIT
+SELECT view_sql_name, type, group_recompute_affected_mode FROM openivm_views
+WHERE view_sql_name IN ('coalesced', 'conditional', 'mixed_inputs') ORDER BY view_sql_name;
+----
+coalesced	6	source_delta
+conditional	6	source_delta
+mixed_inputs	6	current_diff
+
+statement ok
+DELETE FROM versions WHERE id = 2;
+INSERT INTO versions VALUES (4, 10);
+UPDATE versions SET v = v + 3 WHERE id = 1;
+INSERT INTO entities VALUES (5, 500);
+DELETE FROM entities WHERE id = 3;
+PRAGMA refresh('coalesced');
+PRAGMA refresh('conditional');
+PRAGMA refresh('mixed_inputs');
+
+query II
+WITH expected AS (
+    SELECT entities.id, COALESCE(grouped.m, NULL::INTEGER) AS m
+    FROM entities LEFT JOIN (SELECT id, max(v) AS m FROM versions GROUP BY id) grouped USING (id)
+)
+SELECT (SELECT count(*) FROM (FROM coalesced EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM coalesced));
+----
+0	0
+
+query II
+WITH expected AS (
+    SELECT entities.id, CASE WHEN grouped.m > 0 THEN grouped.m + 5 ELSE -1 END AS m
+    FROM entities LEFT JOIN (SELECT id, max(v) AS m FROM versions GROUP BY id) grouped USING (id)
+)
+SELECT (SELECT count(*) FROM (FROM conditional EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM conditional));
+----
+0	0
+
+query II
+WITH expected AS (
+    SELECT entities.id, COALESCE(grouped.m, entities.offset_value) AS m
+    FROM entities LEFT JOIN (SELECT id, max(v) AS m FROM versions GROUP BY id) grouped USING (id)
+)
+SELECT (SELECT count(*) FROM (FROM mixed_inputs EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM mixed_inputs));
+----
+0	0

@@ -772,6 +772,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// Plan (and run repair or probe queries) under the view's collation; a caller's planning context is restored.
 	auto creation_collation = metadata.GetRefreshCollation(view_name, context);
 	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
+	ScopedViewSearchPath planning_search_path(planning_context, metadata.GetCreationSearchPath(view_name));
 	ScopedDefaultCollation metadata_collation(*con.context, owned_connection ? Value() : creation_collation);
 	RowIdentity row_identity {Settings::Get<DefaultCollationSetting>(planning_context), target_dialect};
 	auto delta_metadata_tables =

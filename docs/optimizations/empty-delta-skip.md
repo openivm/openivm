@@ -16,6 +16,12 @@ The check runs **after** upstream cascade refreshes, so upstream views have a ch
 populate delta tables before the check. Skipping a view does not stop the cascade:
 downstream views are still visited and each skips itself when its own deltas are empty.
 
+An autocommit `refresh_pipeline` can skip eligible native single-source
+projections by checking whether their delta table has zero stored rows. It reads
+the candidates together and checks each table after its upstream views run.
+A retained delta falls through to the normal watermark check. With profiling
+enabled, this shortcut records a `pipeline_empty_delta` step.
+
 ## Detection
 
 **Standard DuckDB tables:** Count the delta rows newer than the view's watermark

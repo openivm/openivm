@@ -1,0 +1,52 @@
+# name: test/sql/pipeline_empty_delta.test
+# description: A pipeline skips empty native projections without dropping retained deltas or bypassing forced refreshes
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_cascade_refresh = 'off';
+CREATE TABLE input_rows(id INTEGER, keep BOOLEAN, v INTEGER);
+INSERT INTO input_rows VALUES (1, true, 10), (2, false, 20);
+CREATE MATERIALIZED VIEW parent AS SELECT id, v FROM input_rows WHERE keep;
+CREATE MATERIALIZED VIEW child AS SELECT id, v FROM parent;
+CREATE MATERIALIZED VIEW grandchild AS SELECT id, v FROM child;
+
+# Leave the child's delta pending, then feed the parent a change that its filter drops.
+statement ok
+UPDATE input_rows SET v = 11 WHERE id = 1;
+PRAGMA refresh('parent');
+UPDATE input_rows SET v = 21 WHERE id = 2;
+SET openivm_cascade_refresh = 'downstream';
+PRAGMA refresh_pipeline('parent');
+
+query II
+WITH expected AS (SELECT id, v FROM input_rows WHERE keep)
+SELECT (SELECT count(*) FROM (FROM grandchild EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM grandchild));
+----
+0	0
+
+# This time nobody has pending input. The physically empty downstream deltas take the fast path.
+statement ok
+SET openivm_profile_refresh = true;
+UPDATE input_rows SET v = 22 WHERE id = 2;
+PRAGMA refresh_pipeline('parent');
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+JOIN openivm_views USING (view_name)
+WHERE step_name = 'pipeline_empty_delta' AND view_sql_name IN ('child', 'grandchild');
+----
+2
+
+# Explicit full refresh must still visit each node.
+statement ok
+DELETE FROM openivm_refresh_profile;
+SET openivm_refresh_mode = 'full';
+PRAGMA refresh_pipeline('parent');
+
+query I
+SELECT count(DISTINCT view_name) FROM openivm_refresh_profile WHERE step_name = 'generate_refresh_sql';
+----
+3

@@ -4528,3 +4528,18 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# Callers can opt out of the autocommit preflight and accept partial progress on a later error.
+statement ok
+SET openivm_pipeline_preflight = false;
+
+statement error
+PRAGMA refresh_pipeline('pipeline_parameter_parent', 'pipeline_parameter_child');
+----
+pipeline_parameter
+
+query II
+SELECT (SELECT count(*) FROM (FROM pipeline_parameter_parent EXCEPT ALL FROM pipeline_parameter_source)),
+       (SELECT count(*) FROM (FROM pipeline_parameter_source EXCEPT ALL FROM pipeline_parameter_parent));
+----
+0	0

@@ -141,6 +141,12 @@ OpenIVM discovers the graph from current source metadata on each call. No pipeli
 
 Every selected MV is visited once, with selected parents before their children, regardless of argument order or repeated names. Independent ready nodes are ordered by their internal view key (`openivm_views.view_name`). Shared dependencies are deduplicated across targets. Refreshes whose inputs have no pending changes may be skipped as usual. `downstream` assumes parents outside the selection are already current; `both` includes those co-parents. Ordinary views are expanded when source dependencies are captured.
 
+In autocommit, the default preflight binds all selected definitions and public
+views before the first refresh. Set `openivm_pipeline_preflight = false` to skip
+that pass when binding large definitions is expensive. A later refresh can then
+fail after earlier views have committed. Explicit transactions already plan the
+refreshes in the caller's transaction.
+
 The run uses sequential refreshes under the existing OpenIVM mutation gate. The caller must finish ingestion before invoking it and keep ingestion paused until it returns; external DuckLake writers are not blocked by this gate. This is not an atomic publication boundary for readers.
 
 Unknown targets, dependency cycles, and definitions that no longer bind are rejected before an autocommit run refreshes any node. The graph is rediscovered after DDL changes; compatible source schema evolution uses the existing schema-update machinery. A dropped target is an error, not silently omitted. Recreate invalidated MVs before retrying.

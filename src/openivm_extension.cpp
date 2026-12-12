@@ -130,6 +130,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "optimize the finished incremental plan using current delta statistics", LogicalType::BOOLEAN, on},
 	    // Per-optimization flags
 	    {"openivm_skip_empty_deltas", "skip refresh or join terms when deltas are empty", LogicalType::BOOLEAN, on},
+	    {"openivm_pipeline_preflight", "bind selected refresh_pipeline views before starting the refresh",
+	     LogicalType::BOOLEAN, on},
 	    {"openivm_compact_deltas", "compact raw delta rows into net logical Z-set deltas before refresh",
 	     LogicalType::BOOLEAN, on},
 	    {"openivm_ducklake_nterm", "use N-term telescoping for DuckLake joins (vs 2^N-1 inclusion-exclusion)",

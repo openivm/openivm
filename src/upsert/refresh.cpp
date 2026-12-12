@@ -353,14 +353,17 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	}
 	// An interrupted view must recompute even without pending deltas, or its marker stays set.
 	if (skip_empty_refresh && !was_interrupted) {
+		auto delta_check_start = std::chrono::steady_clock::now();
 		// The shortcut advances DuckLake watermarks, which only the lease holder may do.
 		lease.Require(display_name);
 		if (TrySkipEmptyRefresh(context, probe_meta, probe_con, view_catalog_name, view_schema_name, vn,
 		                        attached_db_catalog_name, attached_db_schema_name, &delta_activity, skippable_plan)) {
+			profiler.AddStep("check_empty_delta", delta_check_start, "no pending source changes");
 			profiler.AddTotal();
 			profiler.Flush();
 			return;
 		}
+		profiler.AddStep("check_empty_delta", delta_check_start);
 		if (!delta_activity.active_delta_table_names.empty() || delta_activity.requires_full_refresh) {
 			precomputed_delta_activity = &delta_activity;
 		}
@@ -1355,6 +1358,69 @@ static void BindQueryOrThrow(Connection &con, const string &query, const string 
 	}
 }
 
+struct PipelineDelta {
+	string schema;
+	string table;
+};
+
+// Native projections with one physically empty delta need no per-view metadata read.
+// A retained delta may hold work from an earlier refresh, even if its parent emits nothing now.
+static unordered_map<string, PipelineDelta> ReadPipelineSkipCandidates(ClientContext &context, Connection &con,
+                                                                       const MetadataLocation &location,
+                                                                       const RefreshTarget &target) {
+	unordered_map<string, PipelineDelta> candidates;
+	if (target.cross_system || !location.IsNative() || location.read_only || location.explicit_placement ||
+	    !context.transaction.IsAutoCommit() || !SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) ||
+	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
+		return candidates;
+	}
+	auto catalog = Value(location.catalog).ToSQLString();
+	auto snapshot = con.Query(
+	    "SELECT v.view_name, first(COALESCE(d.delta_schema, d.source_schema)), first(d.delta_table_name) FROM " +
+	    location.Table(openivm::VIEWS_TABLE) + " v JOIN " + location.Table(openivm::DELTA_TABLES_TABLE) +
+	    " d USING (view_name) WHERE " + SqlUtils::IdentifierEqualsSQL("v.view_catalog", catalog) +
+	    " AND v.type = " + to_string(static_cast<uint8_t>(RefreshType::SIMPLE_PROJECTION)) +
+	    " AND v.has_join IS FALSE AND v.refresh_in_progress IS FALSE AND v.pending_after_hook IS NOT TRUE"
+	    " AND v.distinct_aux_meta_json IS NULL AND v.count_distinct_aux_meta_json IS NULL"
+	    " AND v.aggregate_decomposition_json IS NULL"
+	    " AND v.semi_anti_aux_meta_json IS NULL"
+	    // Hooks can run arbitrary SQL and alter another node's refresh metadata mid-pipeline.
+	    " AND NOT EXISTS (SELECT 1 FROM " +
+	    location.Table(openivm::REFRESH_HOOKS_TABLE) +
+	    ")"
+	    " GROUP BY v.view_name HAVING count(*) = 1 AND bool_and("
+	    "d.catalog_type = 'duckdb' AND " +
+	    SqlUtils::IdentifierEqualsSQL("d.source_catalog", catalog) +
+	    " AND d.last_update IS NOT NULL AND COALESCE(d.delta_schema, d.source_schema) <> ''"
+	    " AND d.delta_table_name <> '')");
+	if (snapshot->HasError()) {
+		return candidates;
+	}
+	for (auto &row : snapshot->Collection().Rows()) {
+		candidates.emplace(row.GetValue(0).ToString(),
+		                   PipelineDelta {row.GetValue(1).ToString(), row.GetValue(2).ToString()});
+	}
+	return candidates;
+}
+
+static bool PipelineDeltaIsEmpty(Connection &con, const string &catalog, const PipelineDelta &source) {
+	bool empty = false;
+	con.context->RunFunctionInTransaction([&] {
+		auto table = SqlUtils::TryGetTable(*con.context, catalog, source.schema, source.table);
+		if (!table || !table->ColumnExists(Identifier(openivm::TIMESTAMP_COL)) ||
+		    !table->ColumnExists(Identifier(openivm::MULTIPLICITY_COL))) {
+			return;
+		}
+		if (table->GetColumn(Identifier(openivm::TIMESTAMP_COL)).Type().id() != LogicalTypeId::TIMESTAMP ||
+		    table->GetColumn(Identifier(openivm::MULTIPLICITY_COL)).Type().id() != LogicalTypeId::INTEGER) {
+			return;
+		}
+		auto rows = SqlUtils::StorageRowCount(*table);
+		empty = rows.IsValid() && rows.GetIndex() == 0;
+	});
+	return empty;
+}
+
 static void RefreshViewsLocked(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
 	OPENIVM_DEBUG_PRINT("[UPSERT] RefreshViewsLocked START\n");
 	Connection con(*context.db.get());
@@ -1370,7 +1436,7 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 
 	// A newly configured openivm_metadata_schema takes effect for this refresh.
 	RefreshMetadata::PrepareMetadataSchema(context, target.view_catalog_name, false);
-	RefreshMetadata::UseCatalog(context, con, target.view_catalog_name);
+	auto pipeline_metadata_location = RefreshMetadata::UseCatalog(context, con, target.view_catalog_name);
 	// Only external data catalogs need a separate native metadata transaction.
 	auto metadata_catalog = SqlUtils::RequireCurrentDatabase(con, "OpenIVM could not resolve metadata catalog: %s");
 	target.cross_system = !target.view_catalog_name.empty() && metadata_catalog != target.view_catalog_name;
@@ -1389,24 +1455,39 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 			name = ResolveViewCatalogFromContext(context, con, name).view_name;
 		}
 		auto order = metadata.GetPipelineRefreshOrder(targets, cascade_mode);
-		// Rebind every selected definition before any refresh. A dropped source or an
-		// incompatible schema must not be discovered after earlier nodes have committed.
-		// Binding finds those errors, so the check stops there: optimizing and building a
-		// physical plan, as EXPLAIN does, can cost far more on large generated SQL (#358).
-		for (auto &node : order) {
-			auto location = metadata.GetStoredViewLocation(node, target.view_catalog_name, target.view_schema_name);
-			Value search_path;
-			auto query = metadata.GetViewQuery(node, search_path);
-			auto public_query = "SELECT * FROM " + SqlUtils::FullName(location.catalog_name, location.schema_name,
-			                                                          metadata.GetViewSQLName(node));
-			auto display_name = DisplayViewName(metadata, location.schema_name, node);
-			{
-				ScopedViewSearchPath binding_path(*con.context, search_path);
-				BindQueryOrThrow(con, query, display_name);
+		if (SqlUtils::GetBoolSetting(context, "openivm_pipeline_preflight", true)) {
+			// Rebind every selected definition before any refresh. A dropped source or an
+			// incompatible schema must not be discovered after earlier nodes have committed.
+			// Binding finds those errors, so the check stops there: optimizing and building a
+			// physical plan, as EXPLAIN does, can cost far more on large generated SQL (#358).
+			for (auto &node : order) {
+				auto location = metadata.GetStoredViewLocation(node, target.view_catalog_name, target.view_schema_name);
+				Value search_path;
+				auto query = metadata.GetViewQuery(node, search_path);
+				auto public_query = "SELECT * FROM " + SqlUtils::FullName(location.catalog_name, location.schema_name,
+				                                                          metadata.GetViewSQLName(node));
+				auto display_name = DisplayViewName(metadata, location.schema_name, node);
+				{
+					ScopedViewSearchPath binding_path(*con.context, search_path);
+					BindQueryOrThrow(con, query, display_name);
+				}
+				BindQueryOrThrow(con, public_query, display_name);
 			}
-			BindQueryOrThrow(con, public_query, display_name);
 		}
+		auto candidates = ReadPipelineSkipCandidates(context, con, pipeline_metadata_location, target);
 		for (auto &node : order) {
+			auto probe_start = std::chrono::steady_clock::now();
+			auto candidate = candidates.find(node);
+			if (candidate != candidates.end() &&
+			    PipelineDeltaIsEmpty(con, pipeline_metadata_location.catalog, candidate->second)) {
+				if (SqlUtils::GetBoolSetting(context, "openivm_profile_refresh", false)) {
+					MVProfiler profiler(context, "total_refresh", node, pipeline_metadata_location.catalog);
+					profiler.AddStep("pipeline_empty_delta", probe_start, "native delta storage is empty");
+					profiler.AddStep("total_refresh", probe_start);
+					profiler.Flush();
+				}
+				continue;
+			}
 			auto location = ResolveViewLocation(con, node, target.view_catalog_name, target.view_schema_name);
 			OPENIVM_DEBUG_PRINT("[PIPELINE] Refreshing '%s'\n", node.c_str());
 			RefreshNodeWithHooks(context, con, location.catalog_name, location.schema_name, node, location.cross_system,

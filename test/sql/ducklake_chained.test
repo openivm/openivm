@@ -2656,3 +2656,44 @@ SELECT count(*), current_setting('search_path') = getvariable('before_macro_path
 
 statement ok
 COMMIT;
+
+# A retained macro call also needs its creation search path for incremental group recompute (#365).
+statement ok
+SET search_path = 'macro_lake.main,macro_controller.main';
+CREATE MACRO macro_controller.main.native_latest(r) AS TABLE
+  SELECT a.id, a.g FROM facts a
+  JOIN (SELECT id, max(g) k FROM facts WHERE id IN (FROM query_table(r)) GROUP BY id) l
+    ON a.id = l.id AND a.g = l.k;
+CREATE MACRO macro_lake.lake_latest(r) AS TABLE
+  SELECT a.id, a.g FROM facts a
+  JOIN (SELECT id, max(g) k FROM facts WHERE id IN (FROM query_table(r)) GROUP BY id) l
+    ON a.id = l.id AND a.g = l.k;
+CREATE MATERIALIZED VIEW macro_lake.mv_native_latest AS SELECT id, g FROM native_latest('reached');
+CREATE MATERIALIZED VIEW macro_lake.mv_lake_latest AS SELECT id, g FROM lake_latest('reached');
+
+statement ok
+USE macro_controller;
+SET openivm_cascade_refresh = 'upstream';
+
+query TI
+SELECT view_sql_name, type FROM openivm_views
+WHERE view_sql_name IN ('mv_native_latest', 'mv_lake_latest') ORDER BY view_sql_name;
+----
+mv_lake_latest	6
+mv_native_latest	6
+
+statement ok
+INSERT INTO macro_lake.source_ids VALUES (7);
+DELETE FROM macro_lake.source_ids WHERE id = 4;
+UPDATE macro_lake.facts SET g = 7 WHERE id = 6;
+PRAGMA refresh('macro_lake.mv_native_latest');
+PRAGMA refresh_pipeline('macro_lake.mv_lake_latest');
+
+query IIII
+WITH expected AS (SELECT id, g FROM macro_lake.facts WHERE id IN (FROM macro_lake.source_ids))
+SELECT (SELECT count(*) FROM (FROM macro_lake.mv_native_latest EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM macro_lake.mv_native_latest)),
+       (SELECT count(*) FROM (FROM macro_lake.mv_lake_latest EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM macro_lake.mv_lake_latest));
+----
+0	0	0	0
