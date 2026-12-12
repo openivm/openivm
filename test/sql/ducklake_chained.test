@@ -2731,3 +2731,9 @@ SELECT (SELECT count(*) FROM (FROM registry_lake.mv_registry_latest EXCEPT ALL F
        (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM registry_lake.mv_registry_latest));
 ----
 0	0
+
+query I
+SELECT count(*) FROM registry.openivm_refresh_history JOIN registry.openivm_views USING (view_name)
+WHERE view_sql_name = 'mv_registry_latest';
+----
+1
