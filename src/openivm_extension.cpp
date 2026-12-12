@@ -114,7 +114,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     LogicalType::BOOLEAN, on},
 	    {openivm::TEST_FAIL_POINT_SETTING,
 	     "testing only: simulate a crash at a refresh protocol step (after_intent, after_view_delta, "
-	     "before_data_commit, after_data_commit), a failing data statement (data_statement_error), a lease takeover "
+	     "before_data_commit, after_data_commit), plan preparation failure (refresh_cache_prepare_error), a failing "
+	     "data statement (data_statement_error), a lease takeover "
 	     "(lease_lost_before_data, lease_lost_mid_data, lease_lost_before_watermark) or a concurrent commit "
 	     "(concurrent_commit_before_data, concurrent_commit_after_data, concurrent_commit_then_data_error after the "
 	     "interruption marker, followed by a failing data statement, or concurrent_commit_before_create between "
@@ -132,6 +133,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    {"openivm_skip_empty_deltas", "skip refresh or join terms when deltas are empty", LogicalType::BOOLEAN, on},
 	    {"openivm_compact_deltas", "compact raw delta rows into net logical Z-set deltas before refresh",
 	     LogicalType::BOOLEAN, on},
+	    {"openivm_cache_refresh_plans", "reuse data-independent plans for eligible native refresh statements",
+	     LogicalType::BOOLEAN, off},
 	    {"openivm_ducklake_nterm", "use N-term telescoping for DuckLake joins (vs 2^N-1 inclusion-exclusion)",
 	     LogicalType::BOOLEAN, on},
 	    {"openivm_regular_nterm", "use N-term telescoping for compile-only regular inner joins", LogicalType::BOOLEAN,

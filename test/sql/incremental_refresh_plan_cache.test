@@ -1,0 +1,112 @@
+# name: test/sql/incremental_refresh_plan_cache.test
+# description: A native projection reuses its delta insert plan with updated cutoff values
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_profile_refresh = true;
+SET openivm_archive_compiled_sql = true;
+SET openivm_cache_refresh_plans = true;
+CREATE TABLE plan_source(i INT, v INT);
+INSERT INTO plan_source VALUES (1, 10), (1, 10), (2, 20), (3, -1);
+CREATE MATERIALIZED VIEW plan_projection AS SELECT i, v * 2 AS v FROM plan_source WHERE v > 0;
+
+statement ok
+UPDATE plan_source SET v = v + 1 WHERE i = 1;
+PRAGMA refresh('plan_projection');
+UPDATE plan_source SET v = v + 1 WHERE i = 2;
+PRAGMA refresh('plan_projection');
+
+query II
+SELECT count(*) FILTER (WHERE step_name = 'refresh_plan_cache_prepare'),
+       count(*) FILTER (WHERE step_name = 'refresh_plan_cache_hit')
+FROM openivm_refresh_profile JOIN openivm_views USING (view_name) WHERE view_sql_name = 'plan_projection';
+----
+1	1
+
+query II
+WITH expected AS (SELECT i, v * 2 AS v FROM plan_source WHERE v > 0)
+SELECT (SELECT count(*) FROM (FROM plan_projection EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM plan_projection));
+----
+0	0
+
+# The delta insert shape stays stable when the rest of the program switches to insert-only maintenance.
+statement ok
+INSERT INTO plan_source VALUES (3, 5), (3, 5);
+PRAGMA refresh('plan_projection');
+INSERT INTO plan_source VALUES (3, 6);
+PRAGMA refresh('plan_projection');
+
+query II
+SELECT count(*) FILTER (WHERE step_name = 'refresh_plan_cache_prepare'),
+       count(*) FILTER (WHERE step_name = 'refresh_plan_cache_hit')
+FROM openivm_refresh_profile JOIN openivm_views USING (view_name) WHERE view_sql_name = 'plan_projection';
+----
+1	3
+
+query II
+WITH expected AS (SELECT i, v * 2 AS v FROM plan_source WHERE v > 0)
+SELECT (SELECT count(*) FROM (FROM plan_projection EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM plan_projection));
+----
+0	0
+
+query II
+SELECT count(DISTINCT version), count(*) FILTER (WHERE contains(sql, '$1'))
+FROM openivm_compiled_statements JOIN openivm_views USING (view_name)
+WHERE operation = 'refresh' AND view_sql_name = 'plan_projection';
+----
+4	0
+
+# Both join inputs change, and the same base table also feeds a grouped aggregate.
+statement ok
+CREATE TABLE plan_labels(i INT, label VARCHAR);
+INSERT INTO plan_labels VALUES (1, 'one'), (2, 'two'), (3, 'three');
+CREATE MATERIALIZED VIEW plan_join AS
+SELECT s.i, s.v, l.label FROM plan_source s JOIN plan_labels l USING (i);
+CREATE MATERIALIZED VIEW plan_group AS SELECT i, sum(v) total FROM plan_source GROUP BY i;
+CREATE MATERIALIZED VIEW plan_join_child AS SELECT i, v FROM plan_join WHERE v > 0;
+UPDATE plan_source SET v = v + 1 WHERE i = 1;
+UPDATE plan_labels SET label = upper(label) WHERE i = 1;
+PRAGMA refresh('plan_join');
+PRAGMA refresh('plan_group');
+UPDATE plan_source SET v = v + 1 WHERE i = 2;
+UPDATE plan_labels SET label = upper(label) WHERE i = 2;
+PRAGMA refresh('plan_join');
+PRAGMA refresh('plan_group');
+UPDATE plan_source SET v = v + 1 WHERE i = 3;
+UPDATE plan_labels SET label = upper(label) WHERE i = 3;
+PRAGMA refresh('plan_join');
+PRAGMA refresh('plan_group');
+
+query TI
+SELECT view_sql_name, count(*) > 0 FROM openivm_refresh_profile JOIN openivm_views USING (view_name)
+WHERE step_name = 'refresh_plan_cache_hit' AND view_sql_name IN ('plan_join', 'plan_group')
+GROUP BY view_sql_name ORDER BY view_sql_name;
+----
+plan_group	true
+plan_join	true
+
+query II
+WITH expected AS (SELECT s.i, s.v, l.label FROM plan_source s JOIN plan_labels l USING (i))
+SELECT (SELECT count(*) FROM (FROM plan_join EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM plan_join));
+----
+0	0
+
+query II
+WITH expected AS (SELECT i, sum(v) total FROM plan_source GROUP BY i)
+SELECT (SELECT count(*) FROM (FROM plan_group EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM plan_group));
+----
+0	0
+
+query II
+WITH expected AS (SELECT s.i, s.v FROM plan_source s JOIN plan_labels l USING (i) WHERE s.v > 0)
+SELECT (SELECT count(*) FROM (FROM plan_join_child EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM plan_join_child));
+----
+0	0

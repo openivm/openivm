@@ -298,6 +298,9 @@ ORDER BY s.stmt_order;
 Archived SQL is for inspection and auditing. Later refreshes always compile against
 current state; do not run an archived program to refresh a view.
 
+For eligible native refreshes, the session can reuse execution plans independently
+of SQL archival. See [Refresh plan reuse](../refresh/refresh-strategies.md#refresh-plan-reuse).
+
 ### Inspect or save compiled SQL without files
 
 The compiler also returns SQL as rows. This works without `openivm_files_path`:

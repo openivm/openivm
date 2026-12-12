@@ -1,0 +1,155 @@
+# name: test/sql/full_refresh_plan_cache.test
+# description: A cached native full-refresh plan reads fresh data and is invalidated on DDL and settings changes
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_profile_refresh = true;
+SET openivm_archive_compiled_sql = true;
+SET openivm_cache_refresh_plans = true;
+SET threads = 2;
+CREATE TABLE plan_left(i INTEGER, v INTEGER);
+CREATE TABLE plan_right(i INTEGER, v INTEGER);
+INSERT INTO plan_left VALUES (1, 10), (1, 10), (2, 20);
+INSERT INTO plan_right VALUES (1, 10), (1, 10), (2, 20), (3, 30);
+CREATE MATERIALIZED VIEW plan_mv AS
+SELECT i, v FROM plan_left INTERSECT ALL SELECT i, v FROM plan_right;
+
+statement ok
+INSERT INTO plan_left VALUES (3, 30), (3, 30);
+PRAGMA refresh('plan_mv');
+DELETE FROM plan_right WHERE i = 1;
+INSERT INTO plan_right VALUES (3, 30);
+PRAGMA refresh('plan_mv');
+
+query II
+WITH expected AS (SELECT i, v FROM plan_left INTERSECT ALL SELECT i, v FROM plan_right)
+SELECT (SELECT count(*) FROM (FROM plan_mv EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM plan_mv));
+----
+0	0
+
+query II
+SELECT count(*) FILTER (WHERE step_name = 'refresh_plan_cache_prepare'),
+       count(*) FILTER (WHERE step_name = 'refresh_plan_cache_hit')
+FROM openivm_refresh_profile JOIN openivm_views USING (view_name) WHERE view_sql_name = 'plan_mv';
+----
+1	1
+
+# Archived programs still contain complete, portable SQL.
+query I
+SELECT count(*) > 0 FROM openivm_compiled_statements
+WHERE operation = 'refresh' AND sql LIKE 'INSERT INTO %' AND sql ILIKE '%INTERSECT ALL%';
+----
+true
+
+statement ok
+ALTER TABLE plan_left ADD COLUMN extra INTEGER;
+DELETE FROM plan_left WHERE i = 3;
+PRAGMA refresh('plan_mv');
+SET threads = 1;
+DELETE FROM plan_left WHERE i = 2;
+PRAGMA refresh('plan_mv');
+
+query II
+SELECT count(*) FILTER (WHERE step_name = 'refresh_plan_cache_prepare'),
+       count(*) FILTER (WHERE step_name = 'refresh_plan_cache_hit')
+FROM openivm_refresh_profile JOIN openivm_views USING (view_name) WHERE view_sql_name = 'plan_mv';
+----
+3	1
+
+query II
+WITH expected AS (SELECT i, v FROM plan_left INTERSECT ALL SELECT i, v FROM plan_right)
+SELECT (SELECT count(*) FROM (FROM plan_mv EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM plan_mv));
+----
+0	0
+
+# Volatile definitions still run normally without a cached plan.
+statement ok
+CREATE MATERIALIZED VIEW plan_volatile AS SELECT i, random() AS r FROM plan_right;
+PRAGMA refresh('plan_volatile');
+
+query I
+SELECT count(*) FROM openivm_refresh_profile JOIN openivm_views USING (view_name)
+WHERE view_sql_name = 'plan_volatile' AND step_name IN ('refresh_plan_cache_prepare', 'refresh_plan_cache_hit');
+----
+0
+
+# Small plans running between two rebuilds must not evict the large plan.
+statement ok
+CREATE MACRO plan_transform(v) AS
+    v * v + v % 2 + v % 3 + v % 5 + v % 7 + v % 11 + v % 13 + v % 17;
+CREATE MATERIALIZED VIEW plan_large_rebuild AS
+SELECT i, plan_transform(v) AS v FROM plan_left
+INTERSECT ALL SELECT i, plan_transform(v) AS v FROM plan_right;
+
+loop index 1 7
+
+statement ok
+CREATE MATERIALIZED VIEW plan_small_{index} AS
+SELECT i, v FROM plan_left INTERSECT ALL SELECT i, v FROM plan_right;
+
+endloop
+
+statement ok
+INSERT INTO plan_left VALUES (9, 9, NULL);
+INSERT INTO plan_right VALUES (9, 9);
+PRAGMA refresh('plan_large_rebuild');
+
+loop index 1 7
+
+statement ok
+PRAGMA refresh('plan_small_{index}');
+
+endloop
+
+statement ok
+DELETE FROM plan_right WHERE i = 9;
+PRAGMA refresh('plan_large_rebuild');
+
+query II
+SELECT count(*) FILTER (WHERE step_name = 'refresh_plan_cache_prepare'),
+       count(*) FILTER (WHERE step_name = 'refresh_plan_cache_hit')
+FROM openivm_refresh_profile JOIN openivm_views USING (view_name) WHERE view_sql_name = 'plan_large_rebuild';
+----
+1	1
+
+query II
+WITH expected AS (
+    SELECT i, plan_transform(v) AS v FROM plan_left
+    INTERSECT ALL SELECT i, plan_transform(v) AS v FROM plan_right
+)
+SELECT (SELECT count(*) FROM (FROM plan_large_rebuild EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM plan_large_rebuild));
+----
+0	0
+
+# A bind error while preparing aborts DuckDB's data transaction. The uncached
+# retry must start a fresh transaction and commit a single refresh.
+statement ok
+SET threads = 2;
+SET openivm_test_fail_point = 'refresh_cache_prepare_error';
+INSERT INTO plan_left VALUES (10, 10, NULL);
+INSERT INTO plan_right VALUES (10, 10);
+PRAGMA refresh('plan_large_rebuild');
+RESET openivm_test_fail_point;
+
+query II
+WITH expected AS (
+    SELECT i, plan_transform(v) AS v FROM plan_left
+    INTERSECT ALL SELECT i, plan_transform(v) AS v FROM plan_right
+)
+SELECT (SELECT count(*) FROM (FROM plan_large_rebuild EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM plan_large_rebuild));
+----
+0	0
+
+query II
+SELECT count(*) FILTER (WHERE last_outcome = 'attempted'), sum(committed_count)
+FROM openivm_compiled_programs
+WHERE view_sql_name = 'plan_large_rebuild' AND operation = 'refresh';
+----
+0	3

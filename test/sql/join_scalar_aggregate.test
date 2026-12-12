@@ -61,6 +61,11 @@ CREATE MATERIALIZED VIEW u_std AS SELECT STDDEV_POP(a.v::DOUBLE) AS sd, COUNT(*)
 statement ok
 CREATE MATERIALIZED VIEW u_left AS SELECT SUM(a.v) AS s, COUNT(b.w) AS c FROM a LEFT JOIN b ON a.k = b.k;
 
+query TI
+SELECT group_recompute_affected_mode, type FROM openivm_views WHERE view_sql_name = 'u_left';
+----
+current_diff	6
+
 # Inner-join scalar aggregates use the scalar path (type 1) with no group keys, like a single-table one.
 query III
 SELECT view_sql_name, type, group_columns IS NULL FROM openivm_views WHERE view_sql_name <> 'u_left' ORDER BY 1;
