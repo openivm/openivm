@@ -89,8 +89,10 @@ execution, then appends the materialized delta in the same transaction.
 The caller session retains up to four plans and prioritizes larger statements
 when the cache is full. Changes to the generated
 statement shape, settings, or a catalog dependency require a new plan.
-DuckDB's generic plans skip cost-based optimization when prepared. Other
-statements in the refresh still use normal planning. Profiling records
+DuckDB's generic plans skip cost-based optimization when prepared. A view with
+selective joins can take longer to refresh if it depends on an optimized join
+order. Compare warm refresh times on your workload before enabling the setting.
+Other statements in the refresh still use normal planning. Profiling records
 `refresh_plan_cache_prepare`, `refresh_plan_cache_hit`, and the reason when
 DuckDB cannot reuse a candidate plan. The compiled SQL archive preserves each
 refresh's historical SQL and literal cutoffs for inspection. Refresh a live view
