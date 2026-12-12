@@ -479,11 +479,39 @@ COMMIT;
 	CheckBag(con, "other.zz_done", "SELECT id FROM src");
 }
 
+// A scheduled refresh binds the view's SQL on a daemon thread, which needs the stack DuckDB binds with on a
+// client thread: 1,001 nested negations overflowed the daemon's 512 KB macOS thread stack. Windows gives
+// every thread 1 MB, the client thread included, so DuckDB cannot bind this SQL there at all (#341).
+static void TestDeepScheduledView(const string &directory) {
+#ifndef _WIN32
+	std::cerr << "CASE the daemon refreshes a view with deeply nested SQL" << std::endl;
+	DuckDB db(nullptr);
+	Connection con(db);
+	Configure(con, directory);
+	Execute(con, "SET GLOBAL max_expression_depth = 10000;");
+	string value = "v";
+	for (int depth = 0; depth < 1001; depth++) {
+		value = "-(" + value + ")";
+	}
+	auto query = "SELECT id, " + value + " AS v FROM src";
+	CreateScheduledView(con, query);
+	Execute(con, "SELECT CASE WHEN (SELECT type FROM openivm_views WHERE view_sql_name='mv')=2 "
+	             "THEN true ELSE error('Expected projection incremental refresh') END;");
+	ChangeSource(con, 1);
+	if (BagEqual(con, "mv", query)) {
+		throw InvalidInputException("The changes did not affect the deep view");
+	}
+	MakeDue(con);
+	WaitForScheduledRefresh({{&con, query.c_str()}}, "the deep view");
+#endif
+}
+
 int main(int argc, char **argv) {
 	if (argc != 2) {
 		return 2;
 	}
 	try {
+		TestDeepScheduledView(argv[1]);
 		TestCascadeAcrossSchemas(argv[1], false);
 		TestCascadeAcrossSchemas(argv[1], true);
 		TestEmptyRefreshWaitsForInterval(argv[1]);
