@@ -1,5 +1,5 @@
 # name: test/sql/issue_29_drop_refresh_history.test
-# description: DROP and CREATE OR REPLACE remove refresh history and profiles (#29)
+# description: DROP and CREATE OR REPLACE remove refresh history, profiles, and owned auxiliary state (#29)
 # group: [sql]
 
 # A same-name re-create, or a replaced view, must not inherit the old view's learned cost history or refresh profiles.
@@ -159,3 +159,60 @@ SELECT count(*) FROM ((SELECT * FROM h_mv EXCEPT ALL SELECT a, SUM(b), COUNT(*) 
     UNION ALL (SELECT a, SUM(b), COUNT(*) FROM h_src GROUP BY a EXCEPT ALL SELECT * FROM h_mv));
 ----
 0
+
+# A plain DROP VIEW must also discard state used by a same-name re-create.
+statement ok
+SET openivm_adaptive_refresh = false;
+SET openivm_stateful_auxstate = true;
+CREATE TABLE aux_left(id INT, x INT);
+CREATE TABLE aux_right(y INT);
+CREATE TABLE aux_groups(g INT, x INT);
+INSERT INTO aux_left VALUES (1, 10), (2, 20);
+INSERT INTO aux_right VALUES (9);
+INSERT INTO aux_groups VALUES (1, 10), (1, 20);
+CREATE MATERIALIZED VIEW aux_semi AS
+SELECT l.* FROM aux_left l SEMI JOIN aux_right r ON abs(l.x - r.y) <= 2;
+CREATE MATERIALIZED VIEW aux_counts AS SELECT g, count(DISTINCT x) AS n FROM aux_groups GROUP BY g;
+
+query I
+SELECT count(*) FROM duckdb_tables()
+WHERE regexp_matches(table_name, '^openivm_(semi_anti_state|aux)_');
+----
+2
+
+statement ok
+DROP VIEW aux_semi;
+DROP VIEW aux_counts;
+
+query I
+SELECT count(*) FROM duckdb_tables()
+WHERE regexp_matches(table_name, '^openivm_(semi_anti_state|aux)_');
+----
+0
+
+statement ok
+DELETE FROM aux_right;
+INSERT INTO aux_right VALUES (21);
+DELETE FROM aux_groups;
+INSERT INTO aux_groups VALUES (1, 50);
+CREATE MATERIALIZED VIEW aux_semi AS
+SELECT l.* FROM aux_left l SEMI JOIN aux_right r ON abs(l.x - r.y) <= 2;
+CREATE MATERIALIZED VIEW aux_counts AS SELECT g, count(DISTINCT x) AS n FROM aux_groups GROUP BY g;
+DELETE FROM aux_right;
+INSERT INTO aux_groups VALUES (1, 50), (1, 60);
+PRAGMA refresh('aux_semi');
+PRAGMA refresh('aux_counts');
+
+query II
+WITH expected AS (SELECT l.* FROM aux_left l SEMI JOIN aux_right r ON abs(l.x - r.y) <= 2)
+SELECT (SELECT count(*) FROM (FROM aux_semi EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM aux_semi));
+----
+0	0
+
+query II
+WITH expected AS (SELECT g, count(DISTINCT x) AS n FROM aux_groups GROUP BY g)
+SELECT (SELECT count(*) FROM (FROM aux_counts EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM aux_counts));
+----
+0	0

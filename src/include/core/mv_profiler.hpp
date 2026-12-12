@@ -28,8 +28,13 @@ public:
 	void AddMeasuredStep(const string &name, int64_t duration_ms, const string &detail = "");
 	void AddTotal();
 	void Flush();
+	static void FlushBatch(vector<MVProfiler> &profiles, const string &profile_table);
 
 private:
+	void AppendValues(string &values) const;
+	static void WriteProfiles(Connection &con, const string &profile_table, int64_t retention_days,
+	                          const string &values);
+
 	ClientContext &context;
 	const bool enabled;
 	int64_t retention_days = 31;

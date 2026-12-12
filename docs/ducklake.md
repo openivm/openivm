@@ -210,8 +210,9 @@ is backed by a DuckLake catalog, its entry in `openivm_delta_tables` is stored w
 `catalog_type = 'ducklake'`. No user configuration is needed — DuckLake-specific
 optimizations activate automatically.
 
-When a full-refresh view calls a table macro, OpenIVM uses the view's creation
-search path to resolve names inside the macro during refresh.
+When a stored view definition retains a table macro call, OpenIVM uses the
+view's creation search path to resolve names inside the macro during refresh. Recreate older incremental
+views whose retained macros fail to resolve so OpenIVM can record that path.
 
 ### Source delta detection (snapshot-based)
 

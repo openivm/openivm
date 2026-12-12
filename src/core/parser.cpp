@@ -1796,9 +1796,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		               view_model.full_refresh_reason + "). Full refresh will be used.");
 	}
 	// An unexpanded table macro or query_table can resolve names inside its body.
-	auto creation_search_path = original_has_table_function && refresh_type == RefreshType::FULL_REFRESH
-	                                ? SearchPathSetting::GetSetting(context)
-	                                : Value();
+	auto creation_search_path =
+	    original_has_table_function && (refresh_type == RefreshType::FULL_REFRESH || lpts_fallback)
+	        ? SearchPathSetting::GetSetting(context)
+	        : Value();
 	string full_refresh_plan;
 	if (refresh_type == RefreshType::FULL_REFRESH && view_query == original_view_query && !target_is_ducklake &&
 	    metadata_location.IsNative() && StringUtil::CIEquals(metadata_location.catalog, view_target_catalog)) {

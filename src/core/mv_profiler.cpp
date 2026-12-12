@@ -67,16 +67,27 @@ void MVProfiler::Flush() {
 		RefreshMetadata::UseCatalog(context, profile_con, view_catalog);
 		profile_table = RefreshMetadata::MetadataTable(profile_con, openivm::PROFILE_TABLE);
 	}
-	// The CREATE planner resolved the metadata owner before staged execution.
-	// The caller's active catalog may instead be an unrelated attached database.
-	OPENIVM_DEBUG_PRINT("[PROFILE] Recording MV profile in %s\n", profile_table.c_str());
-	// Retention and the new profile share one durable metadata commit.
-	profile_con.BeginTransaction();
-	profile_con.Query("DELETE FROM " + profile_table +
-	                  " WHERE profile_timestamp < current_timestamp::TIMESTAMP - INTERVAL '" +
-	                  to_string(retention_days) + " days'");
-	// Statement profiles should not add a metadata commit for every DDL operation.
 	string values;
+	AppendValues(values);
+	WriteProfiles(profile_con, profile_table, retention_days, values);
+}
+
+void MVProfiler::FlushBatch(vector<MVProfiler> &profiles, const string &profile_table) {
+	if (profiles.empty()) {
+		return;
+	}
+	auto &first = profiles.front();
+	Connection con(*first.context.db);
+	TransactionalMVLockState::ShareMutationOwner(first.context, *con.context);
+	string values;
+	for (auto &profile : profiles) {
+		profile.AppendValues(values);
+	}
+	WriteProfiles(con, profile_table, first.retention_days, values);
+	profiles.clear();
+}
+
+void MVProfiler::AppendValues(string &values) const {
 	for (idx_t i = 0; i < steps.size(); i++) {
 		auto &step = steps[i];
 		if (!values.empty()) {
@@ -87,6 +98,16 @@ void MVProfiler::Flush() {
 		          SqlUtils::EscapeValue(step.step_name) + "', " + to_string(step.duration_ms) + ", '" +
 		          SqlUtils::EscapeValue(step.detail) + "')";
 	}
+}
+
+void MVProfiler::WriteProfiles(Connection &profile_con, const string &profile_table, int64_t retention_days,
+                               const string &values) {
+	OPENIVM_DEBUG_PRINT("[PROFILE] Recording MV profile in %s\n", profile_table.c_str());
+	// Retention and the new profiles share one durable metadata commit.
+	profile_con.BeginTransaction();
+	profile_con.Query("DELETE FROM " + profile_table +
+	                  " WHERE profile_timestamp < current_timestamp::TIMESTAMP - INTERVAL '" +
+	                  to_string(retention_days) + " days'");
 	// refresh_id is unique per statement; remote catalogs support neither INSERT OR
 	// REPLACE nor DuckDB column defaults.
 	auto result = profile_con.Query(

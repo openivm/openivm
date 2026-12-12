@@ -1,0 +1,115 @@
+# name: test/sql/pipeline_empty_delta.test
+# description: A pipeline skips empty native projections without dropping retained deltas or bypassing forced refreshes
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_cascade_refresh = 'off';
+CREATE TABLE input_rows(id INTEGER, keep BOOLEAN, v INTEGER);
+INSERT INTO input_rows VALUES (1, true, 10), (2, false, 20);
+CREATE MATERIALIZED VIEW parent AS SELECT id, v FROM input_rows WHERE keep;
+CREATE MATERIALIZED VIEW child AS SELECT id, v FROM parent;
+CREATE MATERIALIZED VIEW grandchild AS SELECT id, v FROM child;
+
+# Leave the child's delta pending, then feed the parent a change that its filter drops.
+statement ok
+UPDATE input_rows SET v = 11 WHERE id = 1;
+PRAGMA refresh('parent');
+UPDATE input_rows SET v = 21 WHERE id = 2;
+SET openivm_cascade_refresh = 'downstream';
+PRAGMA refresh_pipeline('parent');
+
+query II
+WITH expected AS (SELECT id, v FROM input_rows WHERE keep)
+SELECT (SELECT count(*) FROM (FROM grandchild EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM grandchild));
+----
+0	0
+
+# This time nobody has pending input. The physically empty downstream deltas take the fast path.
+statement ok
+SET openivm_profile_refresh = true;
+UPDATE input_rows SET v = 22 WHERE id = 2;
+CALL enable_logging('QueryLog', storage='memory');
+CALL truncate_duckdb_logs();
+PRAGMA refresh_pipeline('parent');
+CALL disable_logging();
+
+query I
+SELECT count(*) FROM duckdb_logs l JOIN openivm_views v ON contains(l.message, v.view_name)
+WHERE l.type = 'QueryLog' AND v.view_sql_name IN ('child', 'grandchild')
+AND contains(l.message, 'FROM openivm_views WHERE view_name COLLATE "binary" = ');
+----
+0
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+JOIN openivm_views USING (view_name)
+WHERE step_name = 'pipeline_empty_delta' AND view_sql_name IN ('child', 'grandchild');
+----
+2
+
+# Explicit full refresh must still visit each node.
+statement ok
+DELETE FROM openivm_refresh_profile;
+SET openivm_refresh_mode = 'full';
+PRAGMA refresh_pipeline('parent');
+
+query I
+SELECT count(DISTINCT view_name) FROM openivm_refresh_profile WHERE step_name = 'generate_refresh_sql';
+----
+3
+
+# A join has two inputs. A lagging sibling keeps rows in the parent's delta table
+# even after the join consumes them. Those retained rows are older than its watermark.
+statement ok
+SET openivm_refresh_mode = 'auto';
+SET openivm_cascade_refresh = 'off';
+CREATE TABLE labels(id INTEGER, label VARCHAR);
+INSERT INTO labels VALUES (1, 'one');
+CREATE MATERIALIZED VIEW joined AS SELECT p.id, p.v, l.label FROM parent p JOIN labels l USING (id);
+CREATE MATERIALIZED VIEW lagging AS SELECT id, v FROM parent;
+UPDATE input_rows SET v = 50 WHERE id = 1;
+PRAGMA refresh('parent');
+PRAGMA refresh('joined');
+
+statement ok
+SET VARIABLE lagging_delta = (
+    SELECT delta_table_name FROM openivm_delta_tables JOIN openivm_views USING (view_name)
+    WHERE view_sql_name = 'lagging'
+);
+
+query I
+SELECT count(*) > 0 FROM query_table(getvariable('lagging_delta'));
+----
+true
+
+statement ok
+DELETE FROM openivm_refresh_profile;
+PRAGMA refresh_pipeline('joined');
+
+query I
+SELECT count(*) FROM openivm_refresh_profile JOIN openivm_views USING (view_name)
+WHERE step_name = 'pipeline_empty_delta' AND view_sql_name = 'joined';
+----
+1
+
+statement ok
+UPDATE labels SET label = 'renamed' WHERE id = 1;
+PRAGMA refresh_pipeline('joined');
+PRAGMA refresh_pipeline('lagging');
+
+query II
+WITH expected AS (SELECT p.id, p.v, l.label FROM parent p JOIN labels l USING (id))
+SELECT (SELECT count(*) FROM (FROM joined EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM joined));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM lagging EXCEPT ALL FROM parent)),
+       (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM lagging));
+----
+0	0

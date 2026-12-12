@@ -2367,8 +2367,10 @@ void RefreshMetadata::RecordRefreshHistory(const string &view_name, const string
                                            double incremental_compute_est, double incremental_upsert_est,
                                            double recompute_compute_est, double recompute_replace_est,
                                            int64_t actual_duration_ms, idx_t max_history) {
+	// The execution connection can still be using the definition's creation search path.
+	auto history_table = CurrentLocation(con).Table(openivm::HISTORY_TABLE);
 	// Remote metadata catalogs do not apply DuckDB column defaults; supply the key explicitly.
-	auto result = con.Query("INSERT INTO " + string(openivm::HISTORY_TABLE) +
+	auto result = con.Query("INSERT INTO " + history_table +
 	                        " (view_name, refresh_timestamp, method, incremental_compute_est, incremental_upsert_est,"
 	                        " recompute_compute_est, recompute_replace_est, actual_duration_ms)"
 	                        " VALUES ('" +
@@ -2382,10 +2384,10 @@ void RefreshMetadata::RecordRefreshHistory(const string &view_name, const string
 	}
 
 	// Prune old entries beyond the window
-	con.Query("DELETE FROM " + string(openivm::HISTORY_TABLE) + " WHERE view_name = '" +
-	          SqlUtils::EscapeValue(view_name) + "' AND refresh_timestamp NOT IN (SELECT refresh_timestamp FROM " +
-	          string(openivm::HISTORY_TABLE) + " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) +
-	          "' ORDER BY refresh_timestamp DESC LIMIT " + to_string(max_history) + ")");
+	con.Query("DELETE FROM " + history_table + " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) +
+	          "' AND refresh_timestamp NOT IN (SELECT refresh_timestamp FROM " + history_table +
+	          " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' ORDER BY refresh_timestamp DESC LIMIT " +
+	          to_string(max_history) + ")");
 }
 
 vector<RefreshMetadata::RefreshHistoryEntry> RefreshMetadata::GetRefreshHistory(const string &view_name,
@@ -2400,8 +2402,9 @@ vector<RefreshMetadata::RefreshHistoryEntry> RefreshMetadata::GetRefreshHistory(
 	string col1 = is_full ? "recompute_compute_est" : "incremental_compute_est";
 	string col2 = is_full ? "recompute_replace_est" : "incremental_upsert_est";
 
+	auto history_table = CurrentLocation(con).Table(openivm::HISTORY_TABLE);
 	auto result =
-	    con.Query("SELECT " + col1 + ", " + col2 + ", actual_duration_ms FROM " + string(openivm::HISTORY_TABLE) +
+	    con.Query("SELECT " + col1 + ", " + col2 + ", actual_duration_ms FROM " + history_table +
 	              " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' AND method = '" +
 	              SqlUtils::EscapeValue(method) + "' ORDER BY refresh_timestamp ASC LIMIT " + to_string(limit));
 

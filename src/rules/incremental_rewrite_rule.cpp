@@ -98,14 +98,15 @@ static unique_ptr<LogicalOperator> BuildWindowPartitionKeyPlan(Binder &binder, u
 
 unique_ptr<SQLStatement> IncrementalRewriteRule::LoadStoredViewStatement(ClientContext &context, Connection &con,
                                                                          const string &view_catalog, const string &view,
-                                                                         const string &missing_error) {
+                                                                         const string &missing_error,
+                                                                         Value &search_path) {
 	RefreshMetadata::UseCatalog(context, con, view_catalog);
 	if (RefreshMetadata::TransactionMayHoldMetadata(context)) {
 		RefreshMetadata(con).SnapshotTransaction(context);
 	}
 	RefreshMetadata metadata(con);
 	metadata.UseView(RefreshMetadata::PlanningView(context, view));
-	auto view_query = metadata.GetViewQuery(view);
+	auto view_query = metadata.GetViewQuery(view, search_path);
 	if (view_query.empty()) {
 		throw Exception(ExceptionType::CATALOG, missing_error);
 	}
@@ -115,7 +116,10 @@ unique_ptr<SQLStatement> IncrementalRewriteRule::LoadStoredViewStatement(ClientC
 	if (parser.statements.empty()) {
 		throw Exception(ExceptionType::PARSER, "IVM: empty view definition for '" + view + "'");
 	}
-	openivm::TimeTravelPins::Peel(context, *parser.statements[0]);
+	{
+		ScopedViewSearchPath binding_path(context, search_path);
+		openivm::TimeTravelPins::Peel(context, *parser.statements[0]);
+	}
 	return std::move(parser.statements[0]);
 }
 
@@ -147,10 +151,15 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	Connection con(*input.context.db);
 	Planner planner(input.context);
 	OPENIVM_DEBUG_PRINT("[REWRITE] About to CreatePlan for view query\n");
-	PlanWithSourceColumns(planner, LoadStoredViewStatement(input.context, con, view_catalog, view,
-	                                                       "IVM: missing view definition for '" + view + "'"));
+	Value creation_search_path;
+	auto stored = LoadStoredViewStatement(input.context, con, view_catalog, view,
+	                                      "IVM: missing view definition for '" + view + "'", creation_search_path);
 	RefreshMetadata metadata(con);
 	metadata.UseView(RefreshMetadata::PlanningView(input.context, view));
+	{
+		ScopedViewSearchPath binding_path(input.context, creation_search_path);
+		PlanWithSourceColumns(planner, std::move(stored));
+	}
 	// The normalized stored SQL may contain counting aggregates absent in the original definition.
 	auto storage_type = metadata.GetViewType(view);
 	if (!window_partition_keys &&
@@ -158,7 +167,10 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	    !HasObservableTopKOrder(input.context, *planner.binder, *planner.plan)) {
 		if (storage_type == RefreshType::SIMPLE_PROJECTION || storage_type == RefreshType::SIMPLE_AGGREGATE) {
 			auto data_table = SqlUtils::FullName(view_catalog, view_schema, IncrementalTableNames::DataTableName(view));
-			plan = DiffStoredResult(input.context, input.optimizer.binder, metadata.GetViewQuery(view), data_table);
+			{
+				ScopedViewSearchPath binding_path(input.context, creation_search_path);
+				plan = DiffStoredResult(input.context, input.optimizer.binder, metadata.GetViewQuery(view), data_table);
+			}
 			AddInsertNode(input.context, input.optimizer.binder, plan, view, view_catalog, view_schema);
 			openivm::CompileFactsContextSlot::MarkStoredResultDelta(input.context);
 			OPENIVM_DEBUG_PRINT("[IVM Rewrite] Top-k input without a proven order uses a signed result diff\n");

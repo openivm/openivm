@@ -216,6 +216,13 @@ the archive follows the selected catalog and schema; qualify the tables below, f
 example as `control.openivm.openivm_compiled_programs` and
 `control.openivm.openivm_compiled_statements`.
 
+The archive records SQL text for inspection and replay. OpenIVM generates the
+refresh program on each run and DuckDB plans the statements when it executes
+them. Incremental SQL can change between runs because it embeds delta watermarks.
+`openivm_views.full_refresh_plan` is a fingerprint used to verify that some
+native full-refresh views can safely skip a refresh when their inputs are
+unchanged.
+
 ```sql
 SELECT view_catalog, view_schema, view_sql_name, operation, version,
        statement_count, last_outcome, committed_count

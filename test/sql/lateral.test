@@ -773,3 +773,29 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+# A retained macro definition resolves its input names under the creation path
+# during the initial ComputeDelta bind and the incremental rewrite.
+statement ok
+CREATE SCHEMA lateral_inputs;
+CREATE TABLE lateral_inputs.span(n INTEGER);
+INSERT INTO lateral_inputs.span VALUES (2), (3);
+SET search_path = 'lateral_inputs,main';
+CREATE MACRO main.expand_span() AS TABLE SELECT r.x FROM span CROSS JOIN range(span.n) r(x);
+CREATE MATERIALIZED VIEW main.lateral_macro AS SELECT x FROM expand_span();
+SET search_path = 'main';
+
+# Exercise the stored original SQL form, even when LPTS can render this fixture.
+statement ok
+UPDATE openivm_views
+SET sql_string = 'SELECT x FROM expand_span()', creation_search_path = 'lateral_inputs,main'
+WHERE view_sql_name = 'lateral_macro';
+INSERT INTO lateral_inputs.span VALUES (4);
+PRAGMA refresh('lateral_macro');
+
+query II
+WITH expected AS (SELECT r.x FROM lateral_inputs.span s CROSS JOIN range(s.n) r(x))
+SELECT (SELECT count(*) FROM (FROM lateral_macro EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM lateral_macro));
+----
+0	0
