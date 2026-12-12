@@ -1,9 +1,11 @@
 #include "core/refresh_daemon.hpp"
 
+#include "core/client_stack.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/sql_utils.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/printer.hpp"
 #include "duckdb/main/connection.hpp"
 
@@ -13,6 +15,12 @@
 #include <unordered_set>
 
 namespace duckdb {
+
+// The daemon whose cycle this thread runs. A cycle runs on a thread of its own, not the daemon thread.
+static const void *&CycleState() {
+	static thread_local const void *state = nullptr;
+	return state;
+}
 
 shared_ptr<RefreshDaemon> RefreshDaemon::Get(DatabaseInstance &db) {
 	return db.GetObjectCache().Get<RefreshDaemon>(ObjectType());
@@ -57,9 +65,9 @@ void RefreshDaemon::StopThread() {
 	}
 	state_->Signal(true);
 	if (thread_.joinable()) {
-		if (thread_.get_id() == std::this_thread::get_id()) {
+		if (thread_.get_id() == std::this_thread::get_id() || CycleState() == state_.get()) {
 			// We are on the daemon thread: either it dropped the last reference to its database, which
-			// is now being destroyed (with this handle), or a refresh hook it runs restarted the daemon.
+			// is now being destroyed (with this handle), or a refresh hook its cycle runs restarted the daemon.
 			// A thread cannot join itself, so detach it. It finishes its current cycle, sees the shutdown
 			// flag and exits, touching only the State it co-owns, never this handle or a closed database.
 			thread_.detach();
@@ -159,7 +167,16 @@ void RefreshDaemon::Run(shared_ptr<State> state) {
 			OPENIVM_DEBUG_PRINT("[REFRESH DAEMON] Database closed; stopping\n");
 			break;
 		}
-		RunCycle(*state, *db);
+		// Refreshes bind each view's SQL, as deep as the view's. RunCycle reports its own failures;
+		// a cycle that cannot get a thread is skipped and retried on the next wake.
+		try {
+			RunWithClientStack([&]() {
+				CycleState() = state.get();
+				RunCycle(*state, *db);
+			});
+		} catch (std::exception &e) {
+			Printer::Print("Warning: OpenIVM skipped a scheduled refresh cycle: " + ErrorData(e).Message());
+		}
 	}
 	OPENIVM_DEBUG_PRINT("[REFRESH DAEMON] Stopped\n");
 }

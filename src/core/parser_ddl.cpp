@@ -1,5 +1,6 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "core/parser_ddl.hpp"
+#include "core/client_stack.hpp"
 #include "core/mv_profiler.hpp"
 
 #include "core/compiled_sql_archive.hpp"
@@ -1134,9 +1135,18 @@ static string DuplicateCreateMessage(const string &error) {
 }
 
 struct LifecycleStepState {
-	unique_ptr<PhysicalPlan> plan;
 	PipelineBuildState build_state;
 	shared_ptr<MetaPipeline> pipeline;
+};
+
+// The executor keeps references to a step's recursive CTEs until statement end tears it down, after the
+// pipeline that owns the source state is gone. Like a prepared statement's plan, step plans outlive it.
+struct LifecycleStepPlans : public ClientContextState {
+	vector<unique_ptr<PhysicalPlan>> plans;
+
+	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
+		plans.clear();
+	}
 };
 
 // Recursive CTE iteration pipelines are detached from the ordinary children.
@@ -1152,7 +1162,6 @@ static void ReadyLifecycleRecursivePipelines(const PhysicalOperator &op) {
 
 struct LifecycleSourceState : public GlobalSourceState {
 	bool finished = false;
-	// Executor events retain references to the step plans until query cleanup.
 	vector<unique_ptr<LifecycleStepState>> steps;
 	unique_ptr<LifecycleMetricsScope> metrics;
 };
@@ -1178,16 +1187,22 @@ public:
 		if (state.finished) {
 			return SourceResultType::FINISHED;
 		}
-		auto &client = context.client;
+		// Any worker thread can run this source, and the program binds generated SQL as deep as the view's.
+		RunWithClientStack([&]() { RunProgram(context.client, state); });
+		chunk.data[0].SetValue(0, Value::BOOLEAN(true));
+		chunk.SetCardinalityUnsafe(1);
+		state.finished = true;
+		return SourceResultType::FINISHED;
+	}
+
+	void RunProgram(ClientContext &client, LifecycleSourceState &state) const {
 		if (staged) {
 			MutationLockGuard guard(client);
 			ExecuteStagedDDL(client, {Value(program)});
-			chunk.data[0].SetValue(0, Value::BOOLEAN(true));
-			chunk.SetCardinalityUnsafe(1);
-			state.finished = true;
-			return SourceResultType::FINISHED;
+			return;
 		}
 		auto &executor = Executor::Get(client);
+		auto &step_plans = *client.registered_state->GetOrCreate<LifecycleStepPlans>("openivm_lifecycle_step_plans");
 		state.metrics = make_uniq<LifecycleMetricsScope>(client);
 		try {
 			// The program plans and runs generated SQL, including the population query.
@@ -1235,12 +1250,13 @@ public:
 				state.steps.push_back(make_uniq<LifecycleStepState>());
 				auto &step = *state.steps.back();
 				PhysicalPlanGenerator physical_planner(client);
-				step.plan = physical_planner.Plan(std::move(logical));
-				auto &sink = step.plan->Make<PhysicalLifecycleSink>();
+				step_plans.plans.push_back(physical_planner.Plan(std::move(logical)));
+				auto &plan = *step_plans.plans.back();
+				auto &sink = plan.Make<PhysicalLifecycleSink>();
 				step.pipeline = make_shared_ptr<MetaPipeline>(executor, step.build_state, &sink);
-				step.pipeline->Build(step.plan->Root());
+				step.pipeline->Build(plan.Root());
 				step.pipeline->Ready();
-				ReadyLifecycleRecursivePipelines(step.plan->Root());
+				ReadyLifecycleRecursivePipelines(plan.Root());
 				vector<shared_ptr<MetaPipeline>> pipelines;
 				step.pipeline->GetMetaPipelines(pipelines, true, false);
 				vector<shared_ptr<Event>> events;
@@ -1276,10 +1292,6 @@ public:
 			throw;
 		}
 		state.metrics.reset();
-		chunk.data[0].SetValue(0, Value::BOOLEAN(true));
-		chunk.SetCardinalityUnsafe(1);
-		state.finished = true;
-		return SourceResultType::FINISHED;
 	}
 
 	vector<const_reference<PhysicalOperator>> GetSources() const override {

@@ -1,0 +1,210 @@
+# name: test/sql/recursive_cte_lifecycle.test
+# description: Recursive-CTE views keep their lifecycle step plans until the statement ends (#347)
+# group: [sql]
+
+require openivm
+
+# The executor references each recursive CTE until statement end. Freeing a lifecycle step's
+# plan before then crashed on Windows and read freed memory elsewhere, on the first CREATE.
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+CREATE TABLE edges (src INTEGER, dst INTEGER);
+
+statement ok
+INSERT INTO edges VALUES (1, 2), (2, 3), (3, 4), (NULL, 1), (5, NULL);
+
+statement ok
+CREATE MATERIALIZED VIEW reach AS
+WITH RECURSIVE closure(src, dst) AS (
+    SELECT src, dst FROM edges
+    UNION
+    SELECT closure.src, edges.dst FROM closure JOIN edges ON edges.src = closure.dst
+)
+SELECT * FROM closure;
+
+statement ok
+CREATE VIEW expected_reach AS
+WITH RECURSIVE closure(src, dst) AS (
+    SELECT src, dst FROM edges
+    UNION
+    SELECT closure.src, edges.dst FROM closure JOIN edges ON edges.src = closure.dst
+)
+SELECT * FROM closure;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'reach';
+----
+3
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM reach EXCEPT ALL FROM expected_reach)),
+    (SELECT COUNT(*) FROM (FROM expected_reach EXCEPT ALL FROM reach));
+----
+0	0
+
+# One batch inserts, deletes and re-inserts the same edges, closes a cycle and drops NULL ends.
+statement ok
+INSERT INTO edges VALUES (4, 1), (6, 7), (NULL, NULL);
+
+statement ok
+DELETE FROM edges WHERE src = 2 OR dst IS NULL;
+
+statement ok
+UPDATE edges SET dst = 6 WHERE src = 4 AND dst = 1;
+
+statement ok
+INSERT INTO edges VALUES (2, 3), (4, 1);
+
+statement ok
+PRAGMA refresh('reach');
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM reach EXCEPT ALL FROM expected_reach)),
+    (SELECT COUNT(*) FROM (FROM expected_reach EXCEPT ALL FROM reach));
+----
+0	0
+
+# A recursive CREATE that fails in a later iteration is cancelled while its recursive tasks drain.
+# Nothing of it remains, and the connection goes on creating recursive views below.
+statement error
+CREATE MATERIALIZED VIEW reach_fails AS
+WITH RECURSIVE walk(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT CASE WHEN n < 5 THEN n + 1 ELSE error('recursive step failed') END FROM walk WHERE n < 10
+)
+SELECT n FROM walk;
+----
+recursive step failed
+
+query I
+SELECT COUNT(*) FROM openivm_views WHERE view_sql_name = 'reach_fails';
+----
+0
+
+statement error
+SELECT * FROM reach_fails;
+----
+does not exist
+
+# Two recursive CREATEs in one transaction: each statement holds only its own step plans.
+statement ok
+BEGIN;
+
+statement ok
+CREATE MATERIALIZED VIEW reach_from_one AS
+WITH RECURSIVE walk(node, hops) AS (
+    SELECT 1, 0
+    UNION ALL
+    SELECT edges.dst, walk.hops + 1 FROM walk JOIN edges ON edges.src = walk.node WHERE walk.hops < 6
+)
+SELECT node, MIN(hops) AS hops FROM walk GROUP BY node;
+
+statement ok
+CREATE MATERIALIZED VIEW edge_series AS
+WITH RECURSIVE series(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM series WHERE x < 50)
+SELECT edges.src, COUNT(*) AS n, SUM(series.x) AS s FROM edges, series GROUP BY edges.src;
+
+statement ok
+COMMIT;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('reach_from_one', 'edge_series') ORDER BY 1;
+----
+edge_series	3
+reach_from_one	3
+
+statement ok
+CREATE VIEW expected_reach_from_one AS
+WITH RECURSIVE walk(node, hops) AS (
+    SELECT 1, 0
+    UNION ALL
+    SELECT edges.dst, walk.hops + 1 FROM walk JOIN edges ON edges.src = walk.node WHERE walk.hops < 6
+)
+SELECT node, MIN(hops) AS hops FROM walk GROUP BY node;
+
+statement ok
+CREATE VIEW expected_edge_series AS
+WITH RECURSIVE series(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM series WHERE x < 50)
+SELECT edges.src, COUNT(*) AS n, SUM(series.x) AS s FROM edges, series GROUP BY edges.src;
+
+query IIII
+SELECT
+    (SELECT COUNT(*) FROM (FROM reach_from_one EXCEPT ALL FROM expected_reach_from_one)),
+    (SELECT COUNT(*) FROM (FROM expected_reach_from_one EXCEPT ALL FROM reach_from_one)),
+    (SELECT COUNT(*) FROM (FROM edge_series EXCEPT ALL FROM expected_edge_series)),
+    (SELECT COUNT(*) FROM (FROM expected_edge_series EXCEPT ALL FROM edge_series));
+----
+0	0	0	0
+
+# Replacing a recursive view runs another lifecycle program with a recursive CTE.
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW reach AS
+WITH RECURSIVE closure(src, dst) AS (
+    SELECT src, dst FROM edges WHERE src IS NOT NULL
+    UNION
+    SELECT closure.src, edges.dst FROM closure JOIN edges ON edges.src = closure.dst
+)
+SELECT * FROM closure;
+
+statement ok
+CREATE OR REPLACE VIEW expected_reach AS
+WITH RECURSIVE closure(src, dst) AS (
+    SELECT src, dst FROM edges WHERE src IS NOT NULL
+    UNION
+    SELECT closure.src, edges.dst FROM closure JOIN edges ON edges.src = closure.dst
+)
+SELECT * FROM closure;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'reach';
+----
+3
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM reach EXCEPT ALL FROM expected_reach)),
+    (SELECT COUNT(*) FROM (FROM expected_reach EXCEPT ALL FROM reach));
+----
+0	0
+
+statement ok
+DELETE FROM edges;
+
+statement ok
+PRAGMA refresh('reach');
+
+statement ok
+PRAGMA refresh('edge_series');
+
+query II
+SELECT (SELECT COUNT(*) FROM reach), (SELECT COUNT(*) FROM edge_series);
+----
+0	0
+
+statement ok
+INSERT INTO edges VALUES (1, 2), (2, 1);
+
+statement ok
+PRAGMA refresh('reach');
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM reach EXCEPT ALL FROM expected_reach)),
+    (SELECT COUNT(*) FROM (FROM expected_reach EXCEPT ALL FROM reach));
+----
+0	0
+
+statement ok
+DROP MATERIALIZED VIEW reach;
+
+statement ok
+DROP MATERIALIZED VIEW reach_from_one;
+
+statement ok
+DROP MATERIALIZED VIEW edge_series;
