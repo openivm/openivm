@@ -328,33 +328,6 @@ static void RewriteSourceColumns(Binder &binder, SQLStatement &statement) {
 
 } // namespace
 
-// Moves each column reference to the binding `remap` assigns it, in one step per reference.
-class BindingRemapper : public LogicalOperatorVisitor {
-public:
-	explicit BindingRemapper(const column_binding_map_t<ColumnBinding> &remap) : remap(remap) {
-	}
-	unique_ptr<Expression> VisitReplace(BoundColumnRefExpression &expr, unique_ptr<Expression> *expr_ptr) override {
-		auto entry = remap.find(expr.Binding());
-		if (entry != remap.end()) {
-			expr.BindingMutable() = entry->second;
-		}
-		return nullptr;
-	}
-
-private:
-	const column_binding_map_t<ColumnBinding> &remap;
-};
-
-// Collects every column binding the plan's expressions reference.
-class ReferencedBindingCollector : public LogicalOperatorVisitor {
-public:
-	unique_ptr<Expression> VisitReplace(BoundColumnRefExpression &expr, unique_ptr<Expression> *expr_ptr) override {
-		bindings.insert(expr.Binding());
-		return nullptr;
-	}
-	column_binding_set_t bindings;
-};
-
 // DuckDB groups a BIT value by its byte-comparable sort key and selects the value itself through a hidden
 // FIRST(x) aggregate aliased __collated_group, routing every reference to the group through that FIRST. The sort
 // key is injective, so grouping by x is equivalent and leaves an ordinary group key that incremental maintenance
@@ -419,14 +392,25 @@ static void CollectInjectiveGroupCollations(LogicalOperator &op, const column_bi
 }
 
 static void StripInjectiveGroupCollations(LogicalOperator &plan) {
-	ReferencedBindingCollector collector;
-	collector.VisitOperator(plan);
+	// Collects every column binding the plan's expressions reference.
+	column_binding_set_t referenced;
+	VisitPlanColumnRefs(plan, [&](BoundColumnRefExpression &ref) {
+		referenced.insert(ref.Binding());
+		return nullptr;
+	});
 	column_binding_map_t<ColumnBinding> remap;
-	CollectInjectiveGroupCollations(plan, collector.bindings, remap);
+	CollectInjectiveGroupCollations(plan, referenced, remap);
 	if (remap.empty()) {
 		return;
 	}
-	BindingRemapper(remap).VisitOperator(plan);
+	// Moves each column reference to the binding `remap` assigns it, in one step per reference.
+	VisitPlanColumnRefs(plan, [&](BoundColumnRefExpression &ref) {
+		auto entry = remap.find(ref.Binding());
+		if (entry != remap.end()) {
+			ref.BindingMutable() = entry->second;
+		}
+		return nullptr;
+	});
 	plan.ResolveOperatorTypes();
 	OPENIVM_DEBUG_PRINT("[PlanRewrite] Grouped BIT keys by value instead of their sort key (%zu remapped)\n",
 	                    remap.size());
@@ -5705,20 +5689,14 @@ static string BuildLeftJoinPreviousPreservedSQL(const string &sql, const CreateM
 		idx_t occurrences = 0;
 	};
 	unordered_map<string, PreviousSource> sources;
-	vector<LogicalOperator *> pending {&plan};
-	while (!pending.empty()) {
-		auto &node = *pending.back();
-		pending.pop_back();
-		for (auto &child : node.children) {
-			pending.push_back(child.get());
-		}
+	ForEachPlanOperator(plan, [&](LogicalOperator &node) {
 		if (node.type != LogicalOperatorType::LOGICAL_GET) {
-			continue;
+			return;
 		}
 		auto &get = node.Cast<LogicalGet>();
 		auto identity = ResolveSourceBase(facts, get);
 		if (identity.empty()) {
-			continue;
+			return;
 		}
 		auto &source = sources[identity];
 		source.occurrences++;
@@ -5728,7 +5706,7 @@ static string BuildLeftJoinPreviousPreservedSQL(const string &sql, const CreateM
 				source.columns.insert(get.names[index].GetIdentifierName());
 			}
 		}
-	}
+	});
 
 	return SqlUtils::RewriteTableReferences(sql, [&](const vector<string> &parts) -> string {
 		if (parts.size() != 3) {

@@ -1314,20 +1314,14 @@ static uint64_t ComputeFactsInsertOnlyMask(const openivm::CompileFacts &facts, c
 // such as VALUES) contributes no delta term.
 static idx_t CountChangingScans(const openivm::CompileFacts &facts, LogicalOperator &root) {
 	idx_t changing = 0;
-	vector<LogicalOperator *> pending = {&root};
-	while (!pending.empty()) {
-		auto *node = pending.back();
-		pending.pop_back();
-		if (node->type == LogicalOperatorType::LOGICAL_GET) {
-			auto &get = node->Cast<LogicalGet>();
+	ForEachPlanOperator(root, [&](LogicalOperator &node) {
+		if (node.type == LogicalOperatorType::LOGICAL_GET) {
+			auto &get = node.Cast<LogicalGet>();
 			if (get.GetTable() && !StringUtil::CIEquals(FactDeltaShape(facts, *get.GetTable()), "UNCHANGED")) {
 				changing++;
 			}
 		}
-		for (auto &child : node->children) {
-			pending.push_back(child.get());
-		}
-	}
+	});
 	return changing;
 }
 

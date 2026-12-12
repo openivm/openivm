@@ -10,6 +10,11 @@
 namespace duckdb {
 
 class LogicalProjection;
+class BoundColumnRefExpression;
+using ColumnRefRewrite = std::function<unique_ptr<Expression>(BoundColumnRefExpression &)>;
+void ForEachPlanOperator(LogicalOperator &root, const std::function<void(LogicalOperator &)> &visit);
+void VisitPlanColumnRefs(LogicalOperator &root, const ColumnRefRewrite &rewrite);
+
 using DerivedOutputProjectionMap = unordered_map<TableIndex, const LogicalProjection *>;
 // Follow projected column references. Only cross casts when the caller tracks them for raw SUM state.
 const Expression *ResolveDerivedOutputPassThrough(const Expression &expr, const DerivedOutputProjectionMap &projections,

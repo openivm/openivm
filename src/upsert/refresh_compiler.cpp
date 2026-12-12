@@ -41,7 +41,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
-#include <limits>
+#include <charconv>
 
 namespace duckdb {
 
@@ -759,17 +759,9 @@ private:
 	bool IsRowLocal(SelectNode &select) {
 		auto &grouping_sets = select.groups.grouping_sets;
 		bool row_local_groups = grouping_sets.empty() || (grouping_sets.size() == 1 && !grouping_sets.front().empty());
-		if (select.having || select.qualify || select.sample || !row_local_groups || HasSubquery(select)) {
+		if (select.having || select.qualify || select.sample || !row_local_groups ||
+		    SqlUtils::HasRowSelectionModifier(select) || HasSubquery(select)) {
 			return false;
-		}
-		for (auto &modifier : select.modifiers) {
-			if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
-				if (!modifier->Cast<DistinctModifier>().distinct_on_targets.empty()) {
-					return false;
-				}
-			} else if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
-				return false;
-			}
 		}
 		bool window = false;
 		vector<reference<const FunctionExpression>> functions;
@@ -1460,18 +1452,10 @@ static unordered_map<string, DerivedAggregate> DetectDerivedAggColumns(const vec
 
 const string &IndexedStateColumn(const vector<string> &columns, const string &state_column, const string &prefix) {
 	D_ASSERT(StringUtil::StartsWith(state_column, prefix));
-	idx_t index = 0;
-	if (state_column.size() == prefix.size()) {
-		throw InternalException("Invalid indexed aggregate state column '%s'", state_column);
-	}
-	for (idx_t i = prefix.size(); i < state_column.size(); i++) {
-		if (!std::isdigit(static_cast<unsigned char>(state_column[i])) ||
-		    index > (std::numeric_limits<idx_t>::max() - (state_column[i] - '0')) / 10) {
-			throw InternalException("Invalid indexed aggregate state column '%s'", state_column);
-		}
-		index = index * 10 + state_column[i] - '0';
-	}
-	if (index >= columns.size()) {
+	idx_t index;
+	auto end = state_column.data() + state_column.size();
+	auto parsed = std::from_chars(state_column.data() + prefix.size(), end, index);
+	if (parsed.ec != std::errc() || parsed.ptr != end || index >= columns.size()) {
 		throw InternalException("Invalid indexed aggregate state column '%s'", state_column);
 	}
 	return columns[index];
@@ -1581,6 +1565,15 @@ static string CompileNonFiniteAggregateRepair(const string &data_table, const st
 	       StringUtil::Join(assignments, ", ") + ";\n";
 }
 
+const LogicalType &GroupSignCounts::KeyType(const string &key) const {
+	auto column = std::find(columns.begin(), columns.end(), key);
+	auto index = NumericCast<idx_t>(column - columns.begin());
+	if (column == columns.end() || index >= types.size()) {
+		throw InternalException("Floating group key %s has no stored type", key);
+	}
+	return types[index];
+}
+
 // SQL equality merges -0.0 and +0.0 into one group, and neither the incremental MERGE nor the
 // keyed upsert rewrites a matched key. Keep a stored zero key's sign while that sign has support and
 // flip it once its last supporting row disappears. Only groups in the delta can lose support, which
@@ -1589,23 +1582,19 @@ static string CompileNonFiniteAggregateRepair(const string &data_table, const st
 // A nested key flips all its zeros to +0.0 once no row holds a -0.0 leaf, and to -0.0 once none holds a +0.0 one.
 // Then every row agrees on the sign of every zero leaf; keys whose rows mix signs keep their representative.
 string BuildGroupSignFixupSQL(const string &data_table, const vector<string> &keys, const vector<string> &aggregates,
-                              const unordered_map<string, string> &group_sign_counts,
-                              const unordered_map<string, string> &negative_zero_counts,
-                              const unordered_map<string, string> &positive_zero_counts,
-                              const std::function<LogicalType(const string &)> &key_type,
-                              const string &group_count_column, const string &delta_rows, SqlDialect dialect,
-                              const DerivedKeyOutput &derive) {
+                              const GroupSignCounts &counts, const string &group_count_column, const string &delta_rows,
+                              SqlDialect dialect, const DerivedKeyOutput &derive) {
 	vector<string> flips;
 	vector<string> assignments;
 	unordered_map<string, string> key_values;
 	for (auto &key : keys) {
 		auto quoted_key = SqlUtils::QuoteIdentifier(key, dialect);
 		key_values[key] = quoted_key;
-		auto negative_zeros = negative_zero_counts.find(key);
-		auto positive_zeros = positive_zero_counts.find(key);
-		if (negative_zeros != negative_zero_counts.end() && positive_zeros != positive_zero_counts.end() &&
+		auto negative_zeros = counts.negative.find(key);
+		auto positive_zeros = counts.positive.find(key);
+		if (negative_zeros != counts.negative.end() && positive_zeros != counts.positive.end() &&
 		    dialect == SqlDialect::DUCKDB) {
-			auto type = key_type(key);
+			auto type = counts.KeyType(key);
 			auto negative_count = SqlUtils::QuoteIdentifier(negative_zeros->second, dialect);
 			auto positive_count = SqlUtils::QuoteIdentifier(positive_zeros->second, dialect);
 			auto to_positive =
@@ -1618,8 +1607,8 @@ string BuildGroupSignFixupSQL(const string &data_table, const vector<string> &ke
 			flips.push_back(to_negative);
 			continue;
 		}
-		auto count = group_sign_counts.find(key);
-		if (count == group_sign_counts.end()) {
+		auto count = counts.scalar.find(key);
+		if (count == counts.scalar.end()) {
 			assignments.push_back(quoted_key + " = " + quoted_key);
 			continue;
 		}
@@ -1898,20 +1887,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			group_count_column = count_column;
 		}
 	}
-	auto group_sign_counts =
-	    DetectIndexedStateColumns(column_names, openivm::GROUP_SIGN_COUNT_COL_PREFIX, options.dialect);
-	auto negative_zero_counts =
-	    DetectIndexedStateColumns(column_names, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX, options.dialect);
-	auto positive_zero_counts =
-	    DetectIndexedStateColumns(column_names, openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX, options.dialect);
-	auto key_type = [&](const string &key) {
-		auto column = std::find(column_names.begin(), column_names.end(), key);
-		auto index = NumericCast<idx_t>(column - column_names.begin());
-		if (column == column_names.end() || index >= options.column_types.size()) {
-			throw InternalException("Nested group key %s has no stored type", key);
-		}
-		return options.column_types[index];
-	};
+	GroupSignCounts counts {column_names, options.column_types};
 	// Insertions only add support, so an insert-only refresh never flips a stored zero key.
 	string sign_fixup;
 	if (!insert_only) {
@@ -1936,11 +1912,8 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			           : "CASE WHEN " + SqlUtils::QuoteIdentifier(group_count_column, options.dialect) + " > 0 THEN " +
 			                 rendered + " ELSE NULL END";
 		};
-		sign_fixup = BuildGroupSignFixupSQL(
-		    data_table, keys, aggregates, IndexedStateColumnMap(column_names, openivm::GROUP_SIGN_COUNT_COL_PREFIX),
-		    IndexedStateColumnMap(column_names, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX),
-		    IndexedStateColumnMap(column_names, openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX), key_type,
-		    group_count_column, delta_rows, options.dialect, derive);
+		sign_fixup = BuildGroupSignFixupSQL(data_table, keys, aggregates, counts, group_count_column, delta_rows,
+		                                    options.dialect, derive);
 	}
 
 	if (needs_group_recompute || (has_minmax && !insert_only)) {
@@ -2115,30 +2088,30 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	string group_count = group_count_column.empty() ? "" : updated_column_expressions.at(group_count_column);
 	for (auto &key : keys) {
 		auto quoted_key = SqlUtils::QuoteIdentifier(key, options.dialect);
-		auto count = group_sign_counts.find(quoted_key);
-		if (count != group_sign_counts.end()) {
+		auto count = counts.scalar.find(key);
+		if (count != counts.scalar.end()) {
 			// Derived outputs observe the representative the sign fix-up stores.
-			updated_column_expressions[key] = SqlUtils::FloatingRepresentativeSQL(
-			    "COALESCE(v." + quoted_key + ", d." + quoted_key + ")",
-			    updated_column_expressions.at(aggregate_raw_names.at(count->second)), group_count);
+			updated_column_expressions[key] =
+			    SqlUtils::FloatingRepresentativeSQL("COALESCE(v." + quoted_key + ", d." + quoted_key + ")",
+			                                        updated_column_expressions.at(count->second), group_count);
 			continue;
 		}
-		auto negative_zeros = negative_zero_counts.find(quoted_key);
-		auto positive_zeros = positive_zero_counts.find(quoted_key);
-		if (negative_zeros != negative_zero_counts.end() && positive_zeros != positive_zero_counts.end() &&
+		auto negative_zeros = counts.negative.find(key);
+		auto positive_zeros = counts.positive.find(key);
+		if (negative_zeros != counts.negative.end() && positive_zeros != counts.positive.end() &&
 		    options.dialect == SqlDialect::DUCKDB) {
 			// Likewise for a nested key: derived outputs read the representative its sign fix-up stores.
 			updated_column_expressions[key] = SqlUtils::NestedZeroRepresentativeSQL(
-			    "COALESCE(v." + quoted_key + ", d." + quoted_key + ")", key_type(key),
-			    updated_column_expressions.at(aggregate_raw_names.at(negative_zeros->second)),
-			    updated_column_expressions.at(aggregate_raw_names.at(positive_zeros->second)));
+			    "COALESCE(v." + quoted_key + ", d." + quoted_key + ")", counts.KeyType(key),
+			    updated_column_expressions.at(negative_zeros->second),
+			    updated_column_expressions.at(positive_zeros->second));
 		}
 	}
 
 	// Delta can finalize in the selected MERGE action when the key
 	// needs no stored representative or outer-join state.
 	const bool finalize_in_actions = options.spark_merge_actions && insert_only && !has_match_count &&
-	                                 group_sign_counts.empty() && negative_zero_counts.empty() &&
+	                                 counts.scalar.empty() && counts.negative.empty() &&
 	                                 !quoted_derived_output_expressions.empty();
 	vector<string> floating_states;
 	for (idx_t i = 0; i < column_names.size() && i < options.column_types.size(); i++) {

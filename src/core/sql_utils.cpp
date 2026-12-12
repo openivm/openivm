@@ -782,18 +782,22 @@ bool SqlUtils::HasHaving(QueryNode &root) {
 	return found;
 }
 
+bool SqlUtils::HasRowSelectionModifier(QueryNode &node, bool include_distinct_on) {
+	return std::any_of(node.modifiers.begin(), node.modifiers.end(), [&](const unique_ptr<ResultModifier> &modifier) {
+		return modifier->type == ResultModifierType::LIMIT_MODIFIER ||
+		       modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER ||
+		       (include_distinct_on && modifier->type == ResultModifierType::DISTINCT_MODIFIER &&
+		        !modifier->Cast<DistinctModifier>().distinct_on_targets.empty());
+	});
+}
+
 static bool HasRowSelection(SQLStatement &statement, bool include_windows, bool *has_set_operation = nullptr) {
 	bool found = false;
 	const std::function<void(QueryNode &)> find_selection = [&](QueryNode &node) {
 		if (has_set_operation && node.type == QueryNodeType::SET_OPERATION_NODE) {
 			*has_set_operation = true;
 		}
-		for (auto &modifier : node.modifiers) {
-			found = found || modifier->type == ResultModifierType::LIMIT_MODIFIER ||
-			        modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER ||
-			        (include_windows && modifier->type == ResultModifierType::DISTINCT_MODIFIER &&
-			         !modifier->Cast<DistinctModifier>().distinct_on_targets.empty());
-		}
+		found = found || SqlUtils::HasRowSelectionModifier(node, include_windows);
 		if (include_windows && !found) {
 			// The stored SQL can represent DISTINCT ON as a row_number filter.
 			SqlUtils::ForEachNodeExpression(

@@ -24,6 +24,18 @@ unordered_map<string, string> IndexedStateColumnMap(const vector<string> &column
 // Maps each quoted output column to its quoted hidden `prefix<index>` state companion.
 unordered_map<string, string> DetectIndexedStateColumns(const vector<string> &columns, const string &prefix,
                                                         SqlDialect dialect);
+struct GroupSignCounts {
+	const vector<string> &columns;
+	const vector<LogicalType> &types;
+	unordered_map<string, string> scalar = IndexedStateColumnMap(columns, openivm::GROUP_SIGN_COUNT_COL_PREFIX);
+	unordered_map<string, string> negative =
+	    IndexedStateColumnMap(columns, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX);
+	unordered_map<string, string> positive =
+	    IndexedStateColumnMap(columns, openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX);
+
+	const LogicalType &KeyType(const string &key) const;
+};
+
 // The value of a quoted output column derived from the group keys, given an expression for each key; "" if it is
 // not derived.
 using DerivedKeyOutput = std::function<string(const string &, const unordered_map<string, string> &)>;
@@ -31,12 +43,8 @@ using DerivedKeyOutput = std::function<string(const string &, const unordered_ma
 // The count maps go from a raw key name to its raw count column (IndexedStateColumnMap); quoted when emitted.
 // `aggregates` are the other quoted columns, assigned to themselves so the update rewrites the complete row.
 string BuildGroupSignFixupSQL(const string &data_table, const vector<string> &keys, const vector<string> &aggregates,
-                              const unordered_map<string, string> &group_sign_counts,
-                              const unordered_map<string, string> &negative_zero_counts,
-                              const unordered_map<string, string> &positive_zero_counts,
-                              const std::function<LogicalType(const string &)> &key_type,
-                              const string &group_count_column, const string &delta_rows, SqlDialect dialect,
-                              const DerivedKeyOutput &derive = nullptr);
+                              const GroupSignCounts &counts, const string &group_count_column, const string &delta_rows,
+                              SqlDialect dialect, const DerivedKeyOutput &derive = nullptr);
 
 constexpr const char *DUCKLAKE_SNAPSHOT_PLACEHOLDER = "__OPENIVM_DUCKLAKE_SNAPSHOT_ID__";
 // Precedes the synthetic timestamp of DuckLake signed delta rows, so every row in the range counts.

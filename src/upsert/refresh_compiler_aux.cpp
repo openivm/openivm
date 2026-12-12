@@ -1203,17 +1203,7 @@ string CompileCountDistinctIncremental(const string &view_name, const RefreshMet
 
 	// Hidden zero-sign counts of floating group keys change with the rows a group holds, even when the group's row
 	// and distinct counts do not, e.g. when its only [-0.0] row is replaced by a [0.0] one.
-	auto group_sign_counts = IndexedStateColumnMap(column_names, openivm::GROUP_SIGN_COUNT_COL_PREFIX);
-	auto negative_zero_counts = IndexedStateColumnMap(column_names, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX);
-	auto positive_zero_counts = IndexedStateColumnMap(column_names, openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX);
-	auto key_type = [&](const string &key) {
-		auto column = std::find(column_names.begin(), column_names.end(), key);
-		auto index = NumericCast<idx_t>(column - column_names.begin());
-		if (column == column_names.end() || index >= column_types.size()) {
-			throw InternalException("Floating group key %s has no stored type", key);
-		}
-		return column_types[index];
-	};
+	GroupSignCounts counts {column_names, column_types};
 	vector<string> sign_cols;
 	string sign_deltas;
 	string sign_selects;
@@ -1223,9 +1213,9 @@ string CompileCountDistinctIncremental(const string &view_name, const RefreshMet
 	for (idx_t g = 0; g < meta.group_cols.size(); g++) {
 		auto &key = meta.group_cols[g];
 		auto value = "(" + meta.group_source_exprs[g] + ")";
-		auto add = [&](const unordered_map<string, string> &counts, const string &predicate) {
-			auto entry = counts.find(key);
-			if (entry == counts.end()) {
+		auto add = [&](const unordered_map<string, string> &counters, const string &predicate) {
+			auto entry = counters.find(key);
+			if (entry == counters.end()) {
 				return;
 			}
 			auto count = SqlUtils::QuoteIdentifier(entry->second);
@@ -1237,20 +1227,17 @@ string CompileCountDistinctIncremental(const string &view_name, const RefreshMet
 			sign_sums += ", SUM(" + count + ")::BIGINT AS " + count;
 			sign_changed += " OR SUM(" + count + ") <> 0";
 		};
-		add(group_sign_counts, SqlUtils::NegativeZeroSQL(value));
-		if (negative_zero_counts.count(key)) {
+		add(counts.scalar, SqlUtils::NegativeZeroSQL(value));
+		if (counts.negative.count(key)) {
 			// Nested zero-sign state is DuckDB-only (the native repair reads it); other targets count nothing.
 			for (bool negative : {true, false}) {
-				add(negative ? negative_zero_counts : positive_zero_counts,
-				    dialect == SqlDialect::DUCKDB ? SqlUtils::NestedSignedZeroSQL(value, key_type(key), negative)
+				add(negative ? counts.negative : counts.positive,
+				    dialect == SqlDialect::DUCKDB ? SqlUtils::NestedSignedZeroSQL(value, counts.KeyType(key), negative)
 				                                  : "false");
 			}
 		}
 	}
-	string sign_cols_dg;
-	for (auto &column : sign_cols) {
-		sign_cols_dg += ", " + column;
-	}
+	auto sign_cols_dg = sign_cols.empty() ? "" : ", " + StringUtil::Join(sign_cols, ", ");
 
 	string sql;
 	sql += "CREATE OR REPLACE TEMP TABLE " + dinput_table + " AS\n  SELECT " + groups.select + ", " +
@@ -1278,37 +1265,32 @@ string CompileCountDistinctIncremental(const string &view_name, const RefreshMet
 	       sign_sums + "\nFROM dcount GROUP BY " + group_csv +
 	       " HAVING SUM(d_count_distinct) <> 0 OR SUM(d_count_star) <> 0" + sign_changed + ";\n\n";
 
-	string output_q = SqlUtils::QuoteIdentifier(meta.output_col);
-	string mv_match = SqlUtils::BuildNullSafeMatch(meta.group_cols, "v", "d");
-	string insert_cols = group_csv + ", " + output_q;
-	string insert_vals = SqlUtils::JoinQualifiedQuotedColumns(meta.group_cols, "d") + ", d.d_count_distinct";
-	string update_set = output_q + " = COALESCE(v." + output_q + ", 0) + d.d_count_distinct";
-	vector<string> aggregates {output_q};
+	auto mv_match = SqlUtils::BuildNullSafeMatch(meta.group_cols, "v", "d");
+	vector<string> aggregates, updates;
+	string insert_cols = group_csv;
+	string insert_vals = SqlUtils::JoinQualifiedQuotedColumns(meta.group_cols, "d");
+	auto add_count = [&](const string &column, const string &delta) {
+		aggregates.push_back(column);
+		insert_cols += ", " + column;
+		insert_vals += ", d." + delta;
+		updates.push_back(column + " = COALESCE(v." + column + ", 0) + d." + delta);
+	};
+	add_count(SqlUtils::QuoteIdentifier(meta.output_col), "d_count_distinct");
 	if (!count_star_col.empty()) {
-		string count_q = SqlUtils::QuoteIdentifier(count_star_col);
-		insert_cols += ", " + count_q;
-		insert_vals += ", d.d_count_star";
-		update_set += ", " + count_q + " = COALESCE(v." + count_q + ", 0) + d.d_count_star";
-		aggregates.push_back(count_q);
+		add_count(SqlUtils::QuoteIdentifier(count_star_col), "d_count_star");
 	}
 	for (auto &column : sign_cols) {
-		insert_cols += ", " + column;
-		insert_vals += ", d." + column;
-		update_set += ", " + column + " = COALESCE(v." + column + ", 0) + d." + column;
-		aggregates.push_back(column);
+		add_count(column, column);
 	}
 	sql += "MERGE INTO " + data_table + " v USING " + dagg_table + " d ON " + mv_match +
-	       "\nWHEN MATCHED THEN UPDATE SET " + update_set + "\nWHEN NOT MATCHED THEN INSERT (" + insert_cols +
-	       ") VALUES (" + insert_vals + ");\n\n";
-	auto emptied_group_col = count_star_col.empty() ? output_q : SqlUtils::QuoteIdentifier(count_star_col);
+	       "\nWHEN MATCHED THEN UPDATE SET " + StringUtil::Join(updates, ", ") + "\nWHEN NOT MATCHED THEN INSERT (" +
+	       insert_cols + ") VALUES (" + insert_vals + ");\n\n";
+	auto emptied_group_col = SqlUtils::QuoteIdentifier(count_star_col.empty() ? meta.output_col : count_star_col);
 	sql += "DELETE FROM " + data_table + " WHERE " + emptied_group_col + " <= 0;\n\n";
 	// A surviving zero key whose sign lost all support takes the sign its remaining rows hold.
 	// The nested key repair is DuckDB SQL; other targets keep their stored representative, as on the DISTINCT path.
-	const unordered_map<string, string> no_counts;
-	sql += BuildGroupSignFixupSQL(data_table, meta.group_cols, aggregates, group_sign_counts,
-	                              dialect == SqlDialect::DUCKDB ? negative_zero_counts : no_counts,
-	                              dialect == SqlDialect::DUCKDB ? positive_zero_counts : no_counts, key_type,
-	                              count_star_col, dagg_table + " openivm_touched WHERE TRUE", dialect);
+	sql += BuildGroupSignFixupSQL(data_table, meta.group_cols, aggregates, counts, count_star_col,
+	                              dagg_table + " openivm_touched WHERE TRUE", dialect);
 	sql += "MERGE INTO " + aux_q + " _aux USING " + dinput_table + " i ON " + aux_match +
 	       "\nWHEN MATCHED THEN UPDATE SET _count = _aux._count + i.dmult\nWHEN NOT MATCHED AND i.dmult > 0 "
 	       "THEN INSERT (" +
@@ -1748,8 +1730,8 @@ struct SemiAntiScopeAnalysis {
 	map<Column, vector<Column>> links;
 	bool local = true;
 
-	vector<string> ScopeColumns(const Column &key, idx_t leaf_count) {
-		vector<string> columns(leaf_count);
+	vector<string> ScopeColumns(const Column &key) {
+		vector<string> columns(leaf_of.size());
 		vector<Column> pending {key};
 		std::set<Column> seen {key};
 		for (idx_t i = 0; i < pending.size(); i++) {
@@ -1845,57 +1827,39 @@ struct SemiAntiScopeAnalysis {
 		if (!Resolve(select, *comparison.LeftMutable(), left) || !Resolve(select, *comparison.RightMutable(), right)) {
 			return;
 		}
-		if (!preserved) {
-			links[left].push_back(right);
-			links[right].push_back(left);
-			return;
-		}
 		auto is_preserved = [&](const Column &column) {
-			return std::find(preserved->begin(), preserved->end(), column.first) != preserved->end();
+			return preserved && std::find(preserved->begin(), preserved->end(), column.first) != preserved->end();
 		};
-		if (is_preserved(left) && !is_preserved(right)) {
+		if (!preserved || (is_preserved(left) && !is_preserved(right))) {
 			links[left].push_back(right);
-		} else if (is_preserved(right) && !is_preserved(left)) {
+		}
+		if (!preserved || (is_preserved(right) && !is_preserved(left))) {
 			links[right].push_back(left);
 		}
 	}
 
-	void CollectLeaves(TableRef &ref, vector<idx_t> &out) {
-		if (ref.type == TableReferenceType::JOIN) {
-			CollectLeaves(*ref.Cast<JoinRef>().left, out);
-			CollectLeaves(*ref.Cast<JoinRef>().right, out);
-		} else if (leaf_of.count(&ref)) {
-			out.push_back(leaf_of[&ref]);
-		} else if (ref.type == TableReferenceType::SUBQUERY) {
-			auto &node = *ref.Cast<SubqueryRef>().subquery->node;
-			if (node.type == QueryNodeType::SELECT_NODE) {
-				CollectLeaves(*node.Cast<SelectNode>().from_table, out);
-			}
+	vector<idx_t> Walk(SelectNode &select, TableRef &ref) {
+		if (ref.type == TableReferenceType::SUBQUERY) {
+			return Walk(*ref.Cast<SubqueryRef>().subquery->node);
 		}
-	}
-
-	void Walk(SelectNode &select, TableRef &ref) {
-		if (ref.type == TableReferenceType::JOIN) {
-			auto &join = ref.Cast<JoinRef>();
-			if (join.type != JoinType::INNER && join.type != JoinType::LEFT) {
-				local = false;
-			}
-			vector<idx_t> preserved;
-			if (join.type == JoinType::LEFT) {
-				vector<idx_t> null_side;
-				CollectLeaves(*join.right, null_side);
-				nullable.insert(null_side.begin(), null_side.end());
-				CollectLeaves(*join.left, preserved);
-			}
-			Walk(select, *join.left);
-			Walk(select, *join.right);
-			if (join.condition) {
-				Check(*join.condition);
-				Equate(select, *join.condition, join.type == JoinType::LEFT ? &preserved : nullptr);
-			}
-		} else if (ref.type == TableReferenceType::SUBQUERY) {
-			Walk(*ref.Cast<SubqueryRef>().subquery->node);
+		if (ref.type != TableReferenceType::JOIN) {
+			auto leaf = leaf_of.find(&ref);
+			return leaf == leaf_of.end() ? vector<idx_t> {} : vector<idx_t> {leaf->second};
 		}
+		auto &join = ref.Cast<JoinRef>();
+		auto left = Walk(select, *join.left);
+		auto right = Walk(select, *join.right);
+		if (join.type == JoinType::LEFT) {
+			nullable.insert(right.begin(), right.end());
+		} else if (join.type != JoinType::INNER) {
+			local = false;
+		}
+		if (join.condition) {
+			Check(*join.condition);
+			Equate(select, *join.condition, join.type == JoinType::LEFT ? &left : nullptr);
+		}
+		left.insert(left.end(), right.begin(), right.end());
+		return left;
 	}
 
 	void Check(ParsedExpression &expression) {
@@ -1904,31 +1868,25 @@ struct SemiAntiScopeAnalysis {
 		}
 	}
 
-	void Walk(QueryNode &node) {
+	vector<idx_t> Walk(QueryNode &node) {
 		if (node.type != QueryNodeType::SELECT_NODE) {
 			local = false;
-			return;
+			return {};
 		}
 		auto &select = node.Cast<SelectNode>();
-		for (auto &modifier : select.modifiers) {
-			if (modifier->type == ResultModifierType::LIMIT_MODIFIER ||
-			    modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER ||
-			    (modifier->type == ResultModifierType::DISTINCT_MODIFIER &&
-			     !modifier->Cast<DistinctModifier>().distinct_on_targets.empty())) {
-				local = false;
-			}
-		}
-		if (!select.groups.group_expressions.empty() || select.having || select.qualify || select.sample) {
+		if (SqlUtils::HasRowSelectionModifier(select) || !select.groups.group_expressions.empty() || select.having ||
+		    select.qualify || select.sample) {
 			local = false;
 		}
 		for (auto &item : select.select_list) {
 			Check(*item);
 		}
-		Walk(select, *select.from_table);
+		auto leaves = Walk(select, *select.from_table);
 		if (select.where_clause) {
 			Check(*select.where_clause);
 			Equate(select, *select.where_clause);
 		}
+		return leaves;
 	}
 };
 
@@ -1951,7 +1909,7 @@ vector<string> SemiAntiInputScopeColumns(const string &input, const string &key_
 	if (!analysis.local || !key_expr || !analysis.Resolve(root, *key_expr, key) || analysis.nullable.count(key.first)) {
 		return {};
 	}
-	return analysis.ScopeColumns(key, leaves.size());
+	return analysis.ScopeColumns(key);
 }
 
 vector<string> SemiAntiInputSourceNames(const string &input) {

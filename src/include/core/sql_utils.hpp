@@ -97,6 +97,7 @@ public:
 	static void ForEachSelectExpression(SelectNode &node,
 	                                    const std::function<void(unique_ptr<ParsedExpression> &)> &visit);
 	static void VisitSubqueries(ParsedExpression &expr, const std::function<void(QueryNode &)> &visit);
+	static bool HasRowSelectionModifier(QueryNode &node, bool include_distinct_on = true);
 	static bool HasHaving(QueryNode &root);
 	static vector<TableRef *> JoinInputs(TableRef &ref);
 	static string RelationAlias(TableRef &ref);
