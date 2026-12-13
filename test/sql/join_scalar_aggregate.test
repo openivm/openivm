@@ -1,0 +1,851 @@
+# name: test/sql/join_scalar_aggregate.test
+# description: Ungrouped aggregates over inner joins are SIMPLE_AGGREGATE and stay correct under batched conflicting DML (#320)
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon=true;
+
+statement ok
+CREATE TABLE a(k INT, v INT);
+
+statement ok
+CREATE TABLE b(k INT, w INT);
+
+statement ok
+CREATE TABLE c3(k INT, z INT);
+
+statement ok
+INSERT INTO a SELECT i % 10, i FROM range(50) t(i);
+
+statement ok
+INSERT INTO b SELECT i % 7, i FROM range(30) t(i);
+
+statement ok
+INSERT INTO c3 SELECT i % 5, i FROM range(12) t(i);
+
+statement ok
+CREATE MATERIALIZED VIEW u_sum AS SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k;
+
+statement ok
+CREATE MATERIALIZED VIEW u_cnt AS SELECT COUNT(b.w) AS cw, SUM(a.v * b.w) AS p FROM a JOIN b ON a.k = b.k;
+
+statement ok
+CREATE MATERIALIZED VIEW u_avg AS SELECT AVG(a.v::DOUBLE) AS av, SUM(b.w) AS sw FROM a JOIN b ON a.k = b.k;
+
+statement ok
+CREATE MATERIALIZED VIEW u_minmax AS SELECT MIN(a.v) AS mn, MAX(b.w) AS mx, COUNT(*) AS c FROM a JOIN b ON a.k = b.k;
+
+statement ok
+CREATE MATERIALIZED VIEW u_3way AS SELECT SUM(a.v + c3.z) AS s, COUNT(*) AS n FROM a JOIN b ON a.k = b.k JOIN c3 ON c3.k = b.k;
+
+statement ok
+CREATE MATERIALIZED VIEW u_self AS SELECT SUM(x.v - y.v) AS d, COUNT(*) AS n FROM a x JOIN a y ON x.k = y.k;
+
+statement ok
+CREATE MATERIALIZED VIEW u_cross AS SELECT COUNT(*) AS n, SUM(a.v) AS s FROM a, c3;
+
+statement ok
+CREATE MATERIALIZED VIEW u_filter AS SELECT SUM(a.v) FILTER (WHERE b.w > 2) AS sf, COUNT(*) AS c FROM a JOIN b ON a.k = b.k WHERE a.v < 100;
+
+statement ok
+CREATE MATERIALIZED VIEW u_theta AS SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k AND a.v < b.w;
+
+statement ok
+CREATE MATERIALIZED VIEW u_expr AS SELECT SUM(a.v) + 1 AS s1, COUNT(*) * 2 AS c2 FROM a JOIN b ON a.k = b.k;
+
+statement ok
+CREATE MATERIALIZED VIEW u_std AS SELECT STDDEV_POP(a.v::DOUBLE) AS sd, COUNT(*) AS c FROM a JOIN b ON a.k = b.k;
+
+statement ok
+CREATE MATERIALIZED VIEW u_left AS SELECT SUM(a.v) AS s, COUNT(b.w) AS c FROM a LEFT JOIN b ON a.k = b.k;
+
+# Inner-join scalar aggregates use the scalar path (type 1) with no group keys, like a single-table one.
+query III
+SELECT view_sql_name, type, group_columns IS NULL FROM openivm_views WHERE view_sql_name <> 'u_left' ORDER BY 1;
+----
+u_3way	1	true
+u_avg	1	true
+u_cnt	1	true
+u_cross	1	true
+u_expr	1	true
+u_filter	1	true
+u_minmax	1	true
+u_self	1	true
+u_std	1	true
+u_sum	1	true
+u_theta	1	true
+
+# Round 0: conflicting inserts, updates and deletes on every input before one refresh.
+statement ok
+INSERT INTO a SELECT i % 13, i + 0 FROM range(20) t(i);
+UPDATE a SET v = v + 3 WHERE k IN (1, 2);
+DELETE FROM a WHERE v % 7 = 0;
+INSERT INTO b VALUES (0, 5), (3, 0), (11, 9);
+UPDATE b SET k = (k + 1) % 9 WHERE w % 4 = 0;
+DELETE FROM b WHERE w = 10 + 0;
+INSERT INTO c3 VALUES (0, 1);
+DELETE FROM c3 WHERE z = 0 + 2;
+UPDATE c3 SET z = z * 2 WHERE k = 1;
+
+statement ok
+PRAGMA refresh('u_sum');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_sum EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_sum);
+----
+0
+
+statement ok
+PRAGMA refresh('u_cnt');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_cnt EXCEPT ALL SELECT * FROM (SELECT COUNT(b.w) AS cw, SUM(a.v * b.w) AS p FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT COUNT(b.w) AS cw, SUM(a.v * b.w) AS p FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_cnt);
+----
+0
+
+statement ok
+PRAGMA refresh('u_avg');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_avg EXCEPT ALL SELECT * FROM (SELECT AVG(a.v::DOUBLE) AS av, SUM(b.w) AS sw FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT AVG(a.v::DOUBLE) AS av, SUM(b.w) AS sw FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_avg);
+----
+0
+
+statement ok
+PRAGMA refresh('u_minmax');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_minmax EXCEPT ALL SELECT * FROM (SELECT MIN(a.v) AS mn, MAX(b.w) AS mx, COUNT(*) AS c FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT MIN(a.v) AS mn, MAX(b.w) AS mx, COUNT(*) AS c FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_minmax);
+----
+0
+
+statement ok
+PRAGMA refresh('u_3way');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_3way EXCEPT ALL SELECT * FROM (SELECT SUM(a.v + c3.z) AS s, COUNT(*) AS n FROM a JOIN b ON a.k = b.k JOIN c3 ON c3.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v + c3.z) AS s, COUNT(*) AS n FROM a JOIN b ON a.k = b.k JOIN c3 ON c3.k = b.k) EXCEPT ALL SELECT * FROM u_3way);
+----
+0
+
+statement ok
+PRAGMA refresh('u_self');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_self EXCEPT ALL SELECT * FROM (SELECT SUM(x.v - y.v) AS d, COUNT(*) AS n FROM a x JOIN a y ON x.k = y.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(x.v - y.v) AS d, COUNT(*) AS n FROM a x JOIN a y ON x.k = y.k) EXCEPT ALL SELECT * FROM u_self);
+----
+0
+
+statement ok
+PRAGMA refresh('u_cross');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_cross EXCEPT ALL SELECT * FROM (SELECT COUNT(*) AS n, SUM(a.v) AS s FROM a, c3));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT COUNT(*) AS n, SUM(a.v) AS s FROM a, c3) EXCEPT ALL SELECT * FROM u_cross);
+----
+0
+
+statement ok
+PRAGMA refresh('u_filter');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_filter EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) FILTER (WHERE b.w > 2) AS sf, COUNT(*) AS c FROM a JOIN b ON a.k = b.k WHERE a.v < 100));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) FILTER (WHERE b.w > 2) AS sf, COUNT(*) AS c FROM a JOIN b ON a.k = b.k WHERE a.v < 100) EXCEPT ALL SELECT * FROM u_filter);
+----
+0
+
+statement ok
+PRAGMA refresh('u_theta');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_theta EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k AND a.v < b.w));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k AND a.v < b.w) EXCEPT ALL SELECT * FROM u_theta);
+----
+0
+
+statement ok
+PRAGMA refresh('u_expr');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_expr EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) + 1 AS s1, COUNT(*) * 2 AS c2 FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) + 1 AS s1, COUNT(*) * 2 AS c2 FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_expr);
+----
+0
+
+statement ok
+PRAGMA refresh('u_std');
+
+query I
+SELECT count(*) FROM (SELECT round(sd, 9), c FROM u_std EXCEPT ALL SELECT round(sd, 9), c FROM (SELECT STDDEV_POP(a.v::DOUBLE) AS sd, COUNT(*) AS c FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT round(sd, 9), c FROM (SELECT STDDEV_POP(a.v::DOUBLE) AS sd, COUNT(*) AS c FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT round(sd, 9), c FROM u_std);
+----
+0
+
+statement ok
+PRAGMA refresh('u_left');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_left EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(b.w) AS c FROM a LEFT JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(b.w) AS c FROM a LEFT JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_left);
+----
+0
+
+# Round 1: conflicting inserts, updates and deletes on every input before one refresh.
+statement ok
+INSERT INTO a SELECT i % 13, i + 1 FROM range(20) t(i);
+UPDATE a SET v = v + 3 WHERE k IN (1, 2);
+DELETE FROM a WHERE v % 7 = 1;
+INSERT INTO b VALUES (1, 5), (3, 1), (11, 9);
+UPDATE b SET k = (k + 1) % 9 WHERE w % 4 = 1;
+DELETE FROM b WHERE w = 10 + 1;
+INSERT INTO c3 VALUES (1, 1);
+DELETE FROM c3 WHERE z = 1 + 2;
+UPDATE c3 SET z = z * 2 WHERE k = 1;
+
+statement ok
+PRAGMA refresh('u_sum');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_sum EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_sum);
+----
+0
+
+statement ok
+PRAGMA refresh('u_cnt');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_cnt EXCEPT ALL SELECT * FROM (SELECT COUNT(b.w) AS cw, SUM(a.v * b.w) AS p FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT COUNT(b.w) AS cw, SUM(a.v * b.w) AS p FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_cnt);
+----
+0
+
+statement ok
+PRAGMA refresh('u_avg');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_avg EXCEPT ALL SELECT * FROM (SELECT AVG(a.v::DOUBLE) AS av, SUM(b.w) AS sw FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT AVG(a.v::DOUBLE) AS av, SUM(b.w) AS sw FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_avg);
+----
+0
+
+statement ok
+PRAGMA refresh('u_minmax');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_minmax EXCEPT ALL SELECT * FROM (SELECT MIN(a.v) AS mn, MAX(b.w) AS mx, COUNT(*) AS c FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT MIN(a.v) AS mn, MAX(b.w) AS mx, COUNT(*) AS c FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_minmax);
+----
+0
+
+statement ok
+PRAGMA refresh('u_3way');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_3way EXCEPT ALL SELECT * FROM (SELECT SUM(a.v + c3.z) AS s, COUNT(*) AS n FROM a JOIN b ON a.k = b.k JOIN c3 ON c3.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v + c3.z) AS s, COUNT(*) AS n FROM a JOIN b ON a.k = b.k JOIN c3 ON c3.k = b.k) EXCEPT ALL SELECT * FROM u_3way);
+----
+0
+
+statement ok
+PRAGMA refresh('u_self');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_self EXCEPT ALL SELECT * FROM (SELECT SUM(x.v - y.v) AS d, COUNT(*) AS n FROM a x JOIN a y ON x.k = y.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(x.v - y.v) AS d, COUNT(*) AS n FROM a x JOIN a y ON x.k = y.k) EXCEPT ALL SELECT * FROM u_self);
+----
+0
+
+statement ok
+PRAGMA refresh('u_cross');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_cross EXCEPT ALL SELECT * FROM (SELECT COUNT(*) AS n, SUM(a.v) AS s FROM a, c3));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT COUNT(*) AS n, SUM(a.v) AS s FROM a, c3) EXCEPT ALL SELECT * FROM u_cross);
+----
+0
+
+statement ok
+PRAGMA refresh('u_filter');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_filter EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) FILTER (WHERE b.w > 2) AS sf, COUNT(*) AS c FROM a JOIN b ON a.k = b.k WHERE a.v < 100));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) FILTER (WHERE b.w > 2) AS sf, COUNT(*) AS c FROM a JOIN b ON a.k = b.k WHERE a.v < 100) EXCEPT ALL SELECT * FROM u_filter);
+----
+0
+
+statement ok
+PRAGMA refresh('u_theta');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_theta EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k AND a.v < b.w));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k AND a.v < b.w) EXCEPT ALL SELECT * FROM u_theta);
+----
+0
+
+statement ok
+PRAGMA refresh('u_expr');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_expr EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) + 1 AS s1, COUNT(*) * 2 AS c2 FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) + 1 AS s1, COUNT(*) * 2 AS c2 FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_expr);
+----
+0
+
+statement ok
+PRAGMA refresh('u_std');
+
+query I
+SELECT count(*) FROM (SELECT round(sd, 9), c FROM u_std EXCEPT ALL SELECT round(sd, 9), c FROM (SELECT STDDEV_POP(a.v::DOUBLE) AS sd, COUNT(*) AS c FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT round(sd, 9), c FROM (SELECT STDDEV_POP(a.v::DOUBLE) AS sd, COUNT(*) AS c FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT round(sd, 9), c FROM u_std);
+----
+0
+
+statement ok
+PRAGMA refresh('u_left');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_left EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(b.w) AS c FROM a LEFT JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(b.w) AS c FROM a LEFT JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_left);
+----
+0
+
+# Round 2: conflicting inserts, updates and deletes on every input before one refresh.
+statement ok
+INSERT INTO a SELECT i % 13, i + 2 FROM range(20) t(i);
+UPDATE a SET v = v + 3 WHERE k IN (1, 2);
+DELETE FROM a WHERE v % 7 = 2;
+INSERT INTO b VALUES (2, 5), (3, 2), (11, 9);
+UPDATE b SET k = (k + 1) % 9 WHERE w % 4 = 2;
+DELETE FROM b WHERE w = 10 + 2;
+INSERT INTO c3 VALUES (2, 1);
+DELETE FROM c3 WHERE z = 2 + 2;
+UPDATE c3 SET z = z * 2 WHERE k = 1;
+
+statement ok
+PRAGMA refresh('u_sum');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_sum EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_sum);
+----
+0
+
+statement ok
+PRAGMA refresh('u_cnt');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_cnt EXCEPT ALL SELECT * FROM (SELECT COUNT(b.w) AS cw, SUM(a.v * b.w) AS p FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT COUNT(b.w) AS cw, SUM(a.v * b.w) AS p FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_cnt);
+----
+0
+
+statement ok
+PRAGMA refresh('u_avg');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_avg EXCEPT ALL SELECT * FROM (SELECT AVG(a.v::DOUBLE) AS av, SUM(b.w) AS sw FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT AVG(a.v::DOUBLE) AS av, SUM(b.w) AS sw FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_avg);
+----
+0
+
+statement ok
+PRAGMA refresh('u_minmax');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_minmax EXCEPT ALL SELECT * FROM (SELECT MIN(a.v) AS mn, MAX(b.w) AS mx, COUNT(*) AS c FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT MIN(a.v) AS mn, MAX(b.w) AS mx, COUNT(*) AS c FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_minmax);
+----
+0
+
+statement ok
+PRAGMA refresh('u_3way');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_3way EXCEPT ALL SELECT * FROM (SELECT SUM(a.v + c3.z) AS s, COUNT(*) AS n FROM a JOIN b ON a.k = b.k JOIN c3 ON c3.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v + c3.z) AS s, COUNT(*) AS n FROM a JOIN b ON a.k = b.k JOIN c3 ON c3.k = b.k) EXCEPT ALL SELECT * FROM u_3way);
+----
+0
+
+statement ok
+PRAGMA refresh('u_self');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_self EXCEPT ALL SELECT * FROM (SELECT SUM(x.v - y.v) AS d, COUNT(*) AS n FROM a x JOIN a y ON x.k = y.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(x.v - y.v) AS d, COUNT(*) AS n FROM a x JOIN a y ON x.k = y.k) EXCEPT ALL SELECT * FROM u_self);
+----
+0
+
+statement ok
+PRAGMA refresh('u_cross');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_cross EXCEPT ALL SELECT * FROM (SELECT COUNT(*) AS n, SUM(a.v) AS s FROM a, c3));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT COUNT(*) AS n, SUM(a.v) AS s FROM a, c3) EXCEPT ALL SELECT * FROM u_cross);
+----
+0
+
+statement ok
+PRAGMA refresh('u_filter');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_filter EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) FILTER (WHERE b.w > 2) AS sf, COUNT(*) AS c FROM a JOIN b ON a.k = b.k WHERE a.v < 100));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) FILTER (WHERE b.w > 2) AS sf, COUNT(*) AS c FROM a JOIN b ON a.k = b.k WHERE a.v < 100) EXCEPT ALL SELECT * FROM u_filter);
+----
+0
+
+statement ok
+PRAGMA refresh('u_theta');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_theta EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k AND a.v < b.w));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k AND a.v < b.w) EXCEPT ALL SELECT * FROM u_theta);
+----
+0
+
+statement ok
+PRAGMA refresh('u_expr');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_expr EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) + 1 AS s1, COUNT(*) * 2 AS c2 FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) + 1 AS s1, COUNT(*) * 2 AS c2 FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_expr);
+----
+0
+
+statement ok
+PRAGMA refresh('u_std');
+
+query I
+SELECT count(*) FROM (SELECT round(sd, 9), c FROM u_std EXCEPT ALL SELECT round(sd, 9), c FROM (SELECT STDDEV_POP(a.v::DOUBLE) AS sd, COUNT(*) AS c FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT round(sd, 9), c FROM (SELECT STDDEV_POP(a.v::DOUBLE) AS sd, COUNT(*) AS c FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT round(sd, 9), c FROM u_std);
+----
+0
+
+statement ok
+PRAGMA refresh('u_left');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_left EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(b.w) AS c FROM a LEFT JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(b.w) AS c FROM a LEFT JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_left);
+----
+0
+
+statement ok
+DELETE FROM b;
+
+statement ok
+PRAGMA refresh('u_sum');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_sum EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_sum);
+----
+0
+
+statement ok
+PRAGMA refresh('u_cnt');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_cnt EXCEPT ALL SELECT * FROM (SELECT COUNT(b.w) AS cw, SUM(a.v * b.w) AS p FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT COUNT(b.w) AS cw, SUM(a.v * b.w) AS p FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_cnt);
+----
+0
+
+statement ok
+PRAGMA refresh('u_avg');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_avg EXCEPT ALL SELECT * FROM (SELECT AVG(a.v::DOUBLE) AS av, SUM(b.w) AS sw FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT AVG(a.v::DOUBLE) AS av, SUM(b.w) AS sw FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_avg);
+----
+0
+
+statement ok
+PRAGMA refresh('u_minmax');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_minmax EXCEPT ALL SELECT * FROM (SELECT MIN(a.v) AS mn, MAX(b.w) AS mx, COUNT(*) AS c FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT MIN(a.v) AS mn, MAX(b.w) AS mx, COUNT(*) AS c FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_minmax);
+----
+0
+
+statement ok
+PRAGMA refresh('u_3way');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_3way EXCEPT ALL SELECT * FROM (SELECT SUM(a.v + c3.z) AS s, COUNT(*) AS n FROM a JOIN b ON a.k = b.k JOIN c3 ON c3.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v + c3.z) AS s, COUNT(*) AS n FROM a JOIN b ON a.k = b.k JOIN c3 ON c3.k = b.k) EXCEPT ALL SELECT * FROM u_3way);
+----
+0
+
+statement ok
+PRAGMA refresh('u_self');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_self EXCEPT ALL SELECT * FROM (SELECT SUM(x.v - y.v) AS d, COUNT(*) AS n FROM a x JOIN a y ON x.k = y.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(x.v - y.v) AS d, COUNT(*) AS n FROM a x JOIN a y ON x.k = y.k) EXCEPT ALL SELECT * FROM u_self);
+----
+0
+
+statement ok
+PRAGMA refresh('u_cross');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_cross EXCEPT ALL SELECT * FROM (SELECT COUNT(*) AS n, SUM(a.v) AS s FROM a, c3));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT COUNT(*) AS n, SUM(a.v) AS s FROM a, c3) EXCEPT ALL SELECT * FROM u_cross);
+----
+0
+
+statement ok
+PRAGMA refresh('u_filter');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_filter EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) FILTER (WHERE b.w > 2) AS sf, COUNT(*) AS c FROM a JOIN b ON a.k = b.k WHERE a.v < 100));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) FILTER (WHERE b.w > 2) AS sf, COUNT(*) AS c FROM a JOIN b ON a.k = b.k WHERE a.v < 100) EXCEPT ALL SELECT * FROM u_filter);
+----
+0
+
+statement ok
+PRAGMA refresh('u_theta');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_theta EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k AND a.v < b.w));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k AND a.v < b.w) EXCEPT ALL SELECT * FROM u_theta);
+----
+0
+
+statement ok
+PRAGMA refresh('u_expr');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_expr EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) + 1 AS s1, COUNT(*) * 2 AS c2 FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) + 1 AS s1, COUNT(*) * 2 AS c2 FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_expr);
+----
+0
+
+statement ok
+PRAGMA refresh('u_std');
+
+query I
+SELECT count(*) FROM (SELECT round(sd, 9), c FROM u_std EXCEPT ALL SELECT round(sd, 9), c FROM (SELECT STDDEV_POP(a.v::DOUBLE) AS sd, COUNT(*) AS c FROM a JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT round(sd, 9), c FROM (SELECT STDDEV_POP(a.v::DOUBLE) AS sd, COUNT(*) AS c FROM a JOIN b ON a.k = b.k) EXCEPT ALL SELECT round(sd, 9), c FROM u_std);
+----
+0
+
+statement ok
+PRAGMA refresh('u_left');
+
+query I
+SELECT count(*) FROM (SELECT * FROM u_left EXCEPT ALL SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(b.w) AS c FROM a LEFT JOIN b ON a.k = b.k));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(b.w) AS c FROM a LEFT JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_left);
+----
+0
+
+# ==========================================
+# A filter on the scalar aggregate's result can drop its only row, and the scalar UPDATE path never inserts a
+# missing row. The view must not take that path: the row has to appear once the count passes the filter.
+# ==========================================
+
+statement ok
+CREATE TABLE fa(id INT, v INT);
+
+statement ok
+CREATE TABLE fb(id INT);
+
+statement ok
+INSERT INTO fa VALUES (1, 10);
+
+statement ok
+INSERT INTO fb VALUES (1);
+
+statement ok
+CREATE MATERIALIZED VIEW fq AS SELECT n FROM (SELECT COUNT(*) AS n FROM fa JOIN fb USING (id)) q WHERE n > 1;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'fq';
+----
+6
+
+query I
+SELECT count(*) FROM fq;
+----
+0
+
+# The join count goes from 1 to 2: the row must appear.
+statement ok
+INSERT INTO fa VALUES (1, 20);
+
+statement ok
+PRAGMA refresh('fq');
+
+query I
+SELECT * FROM fq;
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT * FROM fq EXCEPT ALL SELECT * FROM (SELECT n FROM (SELECT COUNT(*) AS n FROM fa JOIN fb USING (id)) q WHERE n > 1));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT n FROM (SELECT COUNT(*) AS n FROM fa JOIN fb USING (id)) q WHERE n > 1) EXCEPT ALL SELECT * FROM fq);
+----
+0
+
+# Batched conflicting changes on both sides: the count rises, falls below the filter and rises again.
+statement ok
+INSERT INTO fb VALUES (1), (2);
+
+statement ok
+INSERT INTO fa VALUES (2, 30), (2, 40);
+
+statement ok
+UPDATE fa SET id = 2 WHERE v = 10;
+
+statement ok
+DELETE FROM fb WHERE id = 1;
+
+statement ok
+UPDATE fa SET v = v + 1 WHERE id = 2;
+
+statement ok
+DELETE FROM fa WHERE v = 41;
+
+statement ok
+PRAGMA refresh('fq');
+
+query I
+SELECT count(*) FROM (SELECT * FROM fq EXCEPT ALL SELECT * FROM (SELECT n FROM (SELECT COUNT(*) AS n FROM fa JOIN fb USING (id)) q WHERE n > 1));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT n FROM (SELECT COUNT(*) AS n FROM fa JOIN fb USING (id)) q WHERE n > 1) EXCEPT ALL SELECT * FROM fq);
+----
+0
+
+# Every joined row goes away: the row must disappear again.
+statement ok
+DELETE FROM fb;
+
+statement ok
+INSERT INTO fb VALUES (3);
+
+statement ok
+PRAGMA refresh('fq');
+
+query I
+SELECT count(*) FROM fq;
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM fq EXCEPT ALL SELECT * FROM (SELECT n FROM (SELECT COUNT(*) AS n FROM fa JOIN fb USING (id)) q WHERE n > 1));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT n FROM (SELECT COUNT(*) AS n FROM fa JOIN fb USING (id)) q WHERE n > 1) EXCEPT ALL SELECT * FROM fq);
+----
+0
+

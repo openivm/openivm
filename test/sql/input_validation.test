@@ -1,0 +1,762 @@
+# name: test/sql/input_validation.test
+# description: OpenIVM rejects invalid settings, REFRESH EVERY intervals and pragma arguments with clear errors
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon=true;
+
+# Before the first materialized view exists, an unknown name gets the plain message (#314).
+statement error
+PRAGMA refresh('nope');
+----
+Catalog Error: Materialized view 'nope' does not exist
+
+statement error
+PRAGMA refresh_status('nope');
+----
+Catalog Error: Materialized view 'nope' does not exist
+
+statement error
+PRAGMA refresh_cost('nope');
+----
+Catalog Error: Materialized view 'nope' does not exist
+
+statement ok
+CREATE TABLE t(k INT);
+
+# ==========================================
+# Enum and range settings (#315)
+# ==========================================
+
+statement error
+SET openivm_cascade_refresh = 'dowsntream';
+----
+Invalid openivm_cascade_refresh 'dowsntream': expected one of off, upstream, downstream, both
+
+statement ok
+SET openivm_cascade_refresh = 'BOTH';
+
+query I
+SELECT current_setting('openivm_cascade_refresh');
+----
+both
+
+statement ok
+RESET openivm_cascade_refresh;
+
+statement error
+SET openivm_cost_decay = 5;
+----
+openivm_cost_decay must be between 0.0 and 1.0
+
+statement error
+SET openivm_cost_decay = -1;
+----
+openivm_cost_decay must be between 0.0 and 1.0
+
+statement ok
+SET openivm_cost_decay = 0.5;
+
+statement error
+SET openivm_predicate_oracle = 'bogus';
+----
+expected one of syntactic, interval, sat
+
+statement ok
+SET openivm_predicate_oracle = 'syntactic';
+
+statement error
+SET openivm_match_strategies = 'bogus';
+----
+Invalid openivm_match_strategies entry 'bogus'
+
+statement error
+SET openivm_match_strategies = '';
+----
+openivm_match_strategies must list at least one strategy
+
+statement ok
+SET openivm_match_strategies = 'Tier1, partial';
+
+query I
+SELECT current_setting('openivm_match_strategies');
+----
+tier1,partial
+
+statement error
+SET openivm_metadata_lease_seconds = -1;
+----
+openivm_metadata_lease_seconds must be at least 1
+
+statement error
+SET openivm_metadata_lease_seconds = 0;
+----
+openivm_metadata_lease_seconds must be at least 1
+
+statement ok
+SET openivm_metadata_lease_seconds = 30;
+
+# A rejected cascade typo leaves the default downstream cascade in force.
+statement ok
+CREATE TABLE s(k INT, v INT);
+
+statement ok
+INSERT INTO s VALUES (1, 10);
+
+statement ok
+CREATE MATERIALIZED VIEW p AS SELECT k, SUM(v) AS t FROM s GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW c AS SELECT k, t FROM p WHERE t > 0;
+
+statement error
+SET openivm_cascade_refresh = 'dowsntream';
+----
+Invalid openivm_cascade_refresh
+
+statement ok
+INSERT INTO s VALUES (1, 5), (2, 7);
+
+statement ok
+DELETE FROM s WHERE k = 1 AND v = 10;
+
+statement ok
+PRAGMA refresh('p');
+
+query I
+SELECT count(*) FROM (SELECT * FROM c EXCEPT ALL SELECT k, t FROM (SELECT k, SUM(v) AS t FROM s GROUP BY k) WHERE t > 0);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT k, t FROM (SELECT k, SUM(v) AS t FROM s GROUP BY k) WHERE t > 0 EXCEPT ALL SELECT * FROM c);
+----
+0
+
+# ==========================================
+# REFRESH EVERY bounds (#311)
+# ==========================================
+
+statement error
+CREATE MATERIALIZED VIEW r_huge_minutes REFRESH EVERY '99999999999999999999 minutes' AS SELECT k FROM t;
+----
+REFRESH EVERY interval is too large
+
+statement error
+CREATE MATERIALIZED VIEW r_overflow_days REFRESH EVERY '999999999999999 days' AS SELECT k FROM t;
+----
+REFRESH EVERY interval is too large
+
+statement error
+CREATE MATERIALIZED VIEW r_over_max REFRESH EVERY '36501 days' AS SELECT k FROM t;
+----
+REFRESH EVERY interval is too large: '36501 days' (maximum 36500 days)
+
+statement error
+CREATE MATERIALIZED VIEW r_zero REFRESH EVERY '000 minutes' AS SELECT k FROM t;
+----
+must be a positive number
+
+statement ok
+CREATE MATERIALIZED VIEW r_max REFRESH EVERY '36500 days' AS SELECT k FROM t;
+
+statement ok
+CREATE MATERIALIZED VIEW r_padded REFRESH EVERY '0005 minutes' AS SELECT k FROM t;
+
+statement ok
+CREATE MATERIALIZED VIEW r_manual AS SELECT k FROM t;
+
+# ALTER with an out-of-range interval keeps the existing schedule.
+statement error
+ALTER MATERIALIZED VIEW r_padded SET REFRESH EVERY '999999999999999 days';
+----
+REFRESH EVERY interval is too large
+
+query II
+SELECT view_sql_name, refresh_interval FROM openivm_views WHERE view_sql_name LIKE 'r\_%' ESCAPE '\' ORDER BY 1;
+----
+r_manual	NULL
+r_max	3153600000
+r_padded	300
+
+# The longest accepted interval still yields a next_refresh (last_refresh + interval).
+statement ok
+PRAGMA refresh_status('r_max');
+
+statement ok
+PRAGMA refresh_status('r_manual');
+
+# ==========================================
+# NULL pragma arguments (#314)
+# ==========================================
+
+statement error
+PRAGMA refresh(NULL);
+----
+PRAGMA refresh does not accept NULL arguments
+
+statement error
+PRAGMA refresh_status(NULL);
+----
+PRAGMA refresh_status does not accept NULL arguments
+
+statement error
+PRAGMA refresh_cost(NULL);
+----
+PRAGMA refresh_cost does not accept NULL arguments
+
+statement error
+PRAGMA refresh_history(NULL);
+----
+PRAGMA refresh_history does not accept NULL arguments
+
+statement error
+PRAGMA openivm_files(NULL);
+----
+PRAGMA openivm_files does not accept NULL arguments
+
+statement error
+PRAGMA refresh_options('memory', NULL, 'p');
+----
+PRAGMA refresh does not accept NULL arguments
+
+# ==========================================
+# ALTER MATERIALIZED VIEW follows search_path (#312)
+# ==========================================
+
+statement ok
+CREATE SCHEMA sp;
+
+statement ok
+CREATE TABLE sp.src(k INT, v INT);
+
+statement ok
+INSERT INTO sp.src VALUES (1, 1);
+
+# Created in main; the schema below comes first on the search path.
+statement ok
+CREATE MATERIALIZED VIEW x AS SELECT k FROM sp.src;
+
+statement ok
+SET search_path='sp,main';
+
+statement ok
+ALTER MATERIALIZED VIEW x SET REFRESH EVERY '7 minutes';
+
+query III
+SELECT view_sql_name, view_schema, refresh_interval FROM openivm_views WHERE view_sql_name = 'x';
+----
+x	main	420
+
+statement ok
+ALTER MATERIALIZED VIEW x SET REFRESH MANUAL;
+
+query I
+SELECT refresh_interval FROM openivm_views WHERE view_sql_name = 'x';
+----
+NULL
+
+statement ok
+INSERT INTO sp.src VALUES (2, 2);
+
+statement ok
+PRAGMA refresh('x');
+
+query I
+SELECT count(*) FROM (SELECT * FROM x EXCEPT ALL SELECT k FROM sp.src);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT k FROM sp.src EXCEPT ALL SELECT * FROM x);
+----
+0
+
+# A same-named MV earlier on the search path wins, as it does for SELECT.
+statement ok
+CREATE MATERIALIZED VIEW sp.x AS SELECT v AS k FROM sp.src;
+
+statement ok
+ALTER MATERIALIZED VIEW x SET REFRESH EVERY '9 minutes';
+
+query II
+SELECT view_schema, refresh_interval FROM openivm_views WHERE view_sql_name = 'x' ORDER BY 1;
+----
+main	NULL
+sp	540
+
+statement ok
+RESET search_path;
+
+# An unknown name still fails clearly.
+statement error
+ALTER MATERIALIZED VIEW does_not_exist SET REFRESH EVERY '7 minutes';
+----
+does not exist
+
+# ==========================================
+# Reserved change-tracking column names on sources (#307)
+# ==========================================
+
+statement ok
+CREATE TABLE reserved_mul(k INT, openivm_multiplicity INT);
+
+statement error
+CREATE MATERIALIZED VIEW mv_reserved_mul AS SELECT k, SUM(openivm_multiplicity) AS s FROM reserved_mul GROUP BY k;
+----
+Cannot create a materialized view over 'reserved_mul': its column 'openivm_multiplicity' uses a name reserved for OpenIVM change tracking
+
+statement ok
+CREATE TABLE reserved_ts(k INT, "OpenIVM_Timestamp" INT);
+
+statement error
+CREATE MATERIALIZED VIEW mv_reserved_ts AS SELECT k FROM reserved_ts;
+----
+its column 'OpenIVM_Timestamp' uses a name reserved for OpenIVM change tracking
+
+# The rejected CREATEs leave the sources untracked and writable.
+statement ok
+INSERT INTO reserved_mul VALUES (1, 100);
+
+statement ok
+INSERT INTO reserved_ts VALUES (1, 100);
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name IN ('openivm_delta_reserved_mul', 'openivm_delta_reserved_ts');
+----
+0
+
+statement ok
+CREATE TABLE tracked(k INT, v INT);
+
+statement ok
+INSERT INTO tracked VALUES (1, 1);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_tracked AS SELECT k, SUM(v) AS s FROM tracked GROUP BY k;
+
+statement error
+ALTER TABLE tracked ADD COLUMN openivm_multiplicity INT;
+----
+Cannot name a column 'openivm_multiplicity' on IVM-tracked source 'memory.main.tracked': the name is reserved for OpenIVM change tracking
+
+statement error
+ALTER TABLE tracked RENAME COLUMN v TO openivm_timestamp;
+----
+Cannot name a column 'openivm_timestamp' on IVM-tracked source 'memory.main.tracked'
+
+# The source keeps working after the rejected ALTERs.
+statement ok
+INSERT INTO tracked VALUES (1, 5), (2, 7);
+
+statement ok
+UPDATE tracked SET v = v + 1 WHERE k = 1;
+
+statement ok
+DELETE FROM tracked WHERE k = 2;
+
+statement ok
+PRAGMA refresh('mv_tracked');
+
+query I
+SELECT count(*) FROM (SELECT * FROM mv_tracked EXCEPT ALL SELECT k, SUM(v) FROM tracked GROUP BY k);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT k, SUM(v) FROM tracked GROUP BY k EXCEPT ALL SELECT * FROM mv_tracked);
+----
+0
+
+# ==========================================
+# Joins beyond MAX_JOIN_TABLES are rejected at CREATE (#321)
+# ==========================================
+
+statement ok
+CREATE TABLE j0(k INT, v INT);
+
+statement ok
+INSERT INTO j0 VALUES (1, 0), (2, 0), (3, 0);
+
+statement ok
+CREATE TABLE j1(k INT, v INT);
+
+statement ok
+INSERT INTO j1 VALUES (1, 1), (2, 1), (3, 1);
+
+statement ok
+CREATE TABLE j2(k INT, v INT);
+
+statement ok
+INSERT INTO j2 VALUES (1, 2), (2, 2), (3, 2);
+
+statement ok
+CREATE TABLE j3(k INT, v INT);
+
+statement ok
+INSERT INTO j3 VALUES (1, 3), (2, 3), (3, 3);
+
+statement ok
+CREATE TABLE j4(k INT, v INT);
+
+statement ok
+INSERT INTO j4 VALUES (1, 4), (2, 4), (3, 4);
+
+statement ok
+CREATE TABLE j5(k INT, v INT);
+
+statement ok
+INSERT INTO j5 VALUES (1, 5), (2, 5), (3, 5);
+
+statement ok
+CREATE TABLE j6(k INT, v INT);
+
+statement ok
+INSERT INTO j6 VALUES (1, 6), (2, 6), (3, 6);
+
+statement ok
+CREATE TABLE j7(k INT, v INT);
+
+statement ok
+INSERT INTO j7 VALUES (1, 7), (2, 7), (3, 7);
+
+statement ok
+CREATE TABLE j8(k INT, v INT);
+
+statement ok
+INSERT INTO j8 VALUES (1, 8), (2, 8), (3, 8);
+
+statement ok
+CREATE TABLE j9(k INT, v INT);
+
+statement ok
+INSERT INTO j9 VALUES (1, 9), (2, 9), (3, 9);
+
+statement ok
+CREATE TABLE j10(k INT, v INT);
+
+statement ok
+INSERT INTO j10 VALUES (1, 10), (2, 10), (3, 10);
+
+statement ok
+CREATE TABLE j11(k INT, v INT);
+
+statement ok
+INSERT INTO j11 VALUES (1, 11), (2, 11), (3, 11);
+
+statement ok
+CREATE TABLE j12(k INT, v INT);
+
+statement ok
+INSERT INTO j12 VALUES (1, 12), (2, 12), (3, 12);
+
+statement ok
+CREATE TABLE j13(k INT, v INT);
+
+statement ok
+INSERT INTO j13 VALUES (1, 13), (2, 13), (3, 13);
+
+statement ok
+CREATE TABLE j14(k INT, v INT);
+
+statement ok
+INSERT INTO j14 VALUES (1, 14), (2, 14), (3, 14);
+
+statement ok
+CREATE TABLE j15(k INT, v INT);
+
+statement ok
+INSERT INTO j15 VALUES (1, 15), (2, 15), (3, 15);
+
+statement ok
+CREATE TABLE j16(k INT, v INT);
+
+statement ok
+INSERT INTO j16 VALUES (1, 16), (2, 16), (3, 16);
+
+statement error
+CREATE MATERIALIZED VIEW w17 AS SELECT j0.k, j16.v FROM j0 JOIN j1 ON j1.k = j0.k JOIN j2 ON j2.k = j0.k JOIN j3 ON j3.k = j0.k JOIN j4 ON j4.k = j0.k JOIN j5 ON j5.k = j0.k JOIN j6 ON j6.k = j0.k JOIN j7 ON j7.k = j0.k JOIN j8 ON j8.k = j0.k JOIN j9 ON j9.k = j0.k JOIN j10 ON j10.k = j0.k JOIN j11 ON j11.k = j0.k JOIN j12 ON j12.k = j0.k JOIN j13 ON j13.k = j0.k JOIN j14 ON j14.k = j0.k JOIN j15 ON j15.k = j0.k JOIN j16 ON j16.k = j0.k;
+----
+Cannot create materialized view 'w17': it joins 17 tables, and incremental maintenance supports at most 16 tables per join
+
+statement error
+CREATE MATERIALIZED VIEW w17_comma AS SELECT j0.k, j16.v FROM j0, j1, j2, j3, j4, j5, j6, j7, j8, j9, j10, j11, j12, j13, j14, j15, j16 WHERE j1.k = j0.k AND j2.k = j0.k AND j3.k = j0.k AND j4.k = j0.k AND j5.k = j0.k AND j6.k = j0.k AND j7.k = j0.k AND j8.k = j0.k AND j9.k = j0.k AND j10.k = j0.k AND j11.k = j0.k AND j12.k = j0.k AND j13.k = j0.k AND j14.k = j0.k AND j15.k = j0.k AND j16.k = j0.k;
+----
+Cannot create materialized view 'w17_comma': it joins 17 tables, and incremental maintenance supports at most 16 tables per join
+
+statement error
+CREATE MATERIALIZED VIEW w17_agg AS SELECT count(*) AS c FROM (SELECT j0.k, j16.v FROM j0 JOIN j1 ON j1.k = j0.k JOIN j2 ON j2.k = j0.k JOIN j3 ON j3.k = j0.k JOIN j4 ON j4.k = j0.k JOIN j5 ON j5.k = j0.k JOIN j6 ON j6.k = j0.k JOIN j7 ON j7.k = j0.k JOIN j8 ON j8.k = j0.k JOIN j9 ON j9.k = j0.k JOIN j10 ON j10.k = j0.k JOIN j11 ON j11.k = j0.k JOIN j12 ON j12.k = j0.k JOIN j13 ON j13.k = j0.k JOIN j14 ON j14.k = j0.k JOIN j15 ON j15.k = j0.k JOIN j16 ON j16.k = j0.k);
+----
+Cannot create materialized view 'w17_agg': it joins 17 tables, and incremental maintenance supports at most 16 tables per join
+
+statement error
+CREATE MATERIALIZED VIEW w17_having AS SELECT j0.k, count(*) AS c FROM j0 JOIN j1 ON j1.k = j0.k JOIN j2 ON j2.k = j0.k JOIN j3 ON j3.k = j0.k JOIN j4 ON j4.k = j0.k JOIN j5 ON j5.k = j0.k JOIN j6 ON j6.k = j0.k JOIN j7 ON j7.k = j0.k JOIN j8 ON j8.k = j0.k JOIN j9 ON j9.k = j0.k JOIN j10 ON j10.k = j0.k JOIN j11 ON j11.k = j0.k JOIN j12 ON j12.k = j0.k JOIN j13 ON j13.k = j0.k JOIN j14 ON j14.k = j0.k JOIN j15 ON j15.k = j0.k JOIN j16 ON j16.k = j0.k GROUP BY j0.k HAVING count(*) > 1;
+----
+Cannot create materialized view 'w17_having': it joins 17 tables
+
+query I
+SELECT count(*) FROM openivm_views WHERE view_sql_name LIKE 'w17%';
+----
+0
+
+# Group recompute derives affected groups without the per-input delta join, so a wider join is accepted.
+statement ok
+CREATE MATERIALIZED VIEW w17_group AS SELECT j0.k, count(DISTINCT j3.v) AS c FROM j0 JOIN j1 ON j1.k = j0.k JOIN j2 ON j2.k = j0.k JOIN j3 ON j3.k = j0.k JOIN j4 ON j4.k = j0.k JOIN j5 ON j5.k = j0.k JOIN j6 ON j6.k = j0.k JOIN j7 ON j7.k = j0.k JOIN j8 ON j8.k = j0.k JOIN j9 ON j9.k = j0.k JOIN j10 ON j10.k = j0.k JOIN j11 ON j11.k = j0.k JOIN j12 ON j12.k = j0.k JOIN j13 ON j13.k = j0.k JOIN j14 ON j14.k = j0.k JOIN j15 ON j15.k = j0.k JOIN j16 ON j16.k = j0.k GROUP BY j0.k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'w17_group';
+----
+6
+
+# 16 tables, the documented maximum, are maintained incrementally.
+statement ok
+CREATE MATERIALIZED VIEW w16 AS SELECT j0.k, j15.v FROM j0 JOIN j1 ON j1.k = j0.k JOIN j2 ON j2.k = j0.k JOIN j3 ON j3.k = j0.k JOIN j4 ON j4.k = j0.k JOIN j5 ON j5.k = j0.k JOIN j6 ON j6.k = j0.k JOIN j7 ON j7.k = j0.k JOIN j8 ON j8.k = j0.k JOIN j9 ON j9.k = j0.k JOIN j10 ON j10.k = j0.k JOIN j11 ON j11.k = j0.k JOIN j12 ON j12.k = j0.k JOIN j13 ON j13.k = j0.k JOIN j14 ON j14.k = j0.k JOIN j15 ON j15.k = j0.k;
+
+statement ok
+CREATE MATERIALIZED VIEW w16_comma AS SELECT j0.k, j15.v FROM j0, j1, j2, j3, j4, j5, j6, j7, j8, j9, j10, j11, j12, j13, j14, j15 WHERE j1.k = j0.k AND j2.k = j0.k AND j3.k = j0.k AND j4.k = j0.k AND j5.k = j0.k AND j6.k = j0.k AND j7.k = j0.k AND j8.k = j0.k AND j9.k = j0.k AND j10.k = j0.k AND j11.k = j0.k AND j12.k = j0.k AND j13.k = j0.k AND j14.k = j0.k AND j15.k = j0.k;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'w16%' ORDER BY 1;
+----
+w16	2
+w16_comma	2
+
+# Conflicting changes on several inputs in one batch.
+statement ok
+INSERT INTO j3 VALUES (1, 99), (4, 3);
+DELETE FROM j5 WHERE k = 2;
+UPDATE j15 SET v = v + 100 WHERE k IN (1, 3);
+DELETE FROM j3 WHERE k = 3;
+INSERT INTO j0 VALUES (4, 0), (1, 0);
+UPDATE j7 SET k = 2 WHERE k = 3;
+
+statement ok
+PRAGMA refresh('w16');
+
+query I
+SELECT count(*) FROM (SELECT * FROM w16 EXCEPT ALL SELECT j0.k, j15.v FROM j0 JOIN j1 ON j1.k = j0.k JOIN j2 ON j2.k = j0.k JOIN j3 ON j3.k = j0.k JOIN j4 ON j4.k = j0.k JOIN j5 ON j5.k = j0.k JOIN j6 ON j6.k = j0.k JOIN j7 ON j7.k = j0.k JOIN j8 ON j8.k = j0.k JOIN j9 ON j9.k = j0.k JOIN j10 ON j10.k = j0.k JOIN j11 ON j11.k = j0.k JOIN j12 ON j12.k = j0.k JOIN j13 ON j13.k = j0.k JOIN j14 ON j14.k = j0.k JOIN j15 ON j15.k = j0.k);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT j0.k, j15.v FROM j0 JOIN j1 ON j1.k = j0.k JOIN j2 ON j2.k = j0.k JOIN j3 ON j3.k = j0.k JOIN j4 ON j4.k = j0.k JOIN j5 ON j5.k = j0.k JOIN j6 ON j6.k = j0.k JOIN j7 ON j7.k = j0.k JOIN j8 ON j8.k = j0.k JOIN j9 ON j9.k = j0.k JOIN j10 ON j10.k = j0.k JOIN j11 ON j11.k = j0.k JOIN j12 ON j12.k = j0.k JOIN j13 ON j13.k = j0.k JOIN j14 ON j14.k = j0.k JOIN j15 ON j15.k = j0.k EXCEPT ALL SELECT * FROM w16);
+----
+0
+
+statement ok
+PRAGMA refresh('w16_comma');
+
+query I
+SELECT count(*) FROM (SELECT * FROM w16_comma EXCEPT ALL SELECT j0.k, j15.v FROM j0, j1, j2, j3, j4, j5, j6, j7, j8, j9, j10, j11, j12, j13, j14, j15 WHERE j1.k = j0.k AND j2.k = j0.k AND j3.k = j0.k AND j4.k = j0.k AND j5.k = j0.k AND j6.k = j0.k AND j7.k = j0.k AND j8.k = j0.k AND j9.k = j0.k AND j10.k = j0.k AND j11.k = j0.k AND j12.k = j0.k AND j13.k = j0.k AND j14.k = j0.k AND j15.k = j0.k);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT j0.k, j15.v FROM j0, j1, j2, j3, j4, j5, j6, j7, j8, j9, j10, j11, j12, j13, j14, j15 WHERE j1.k = j0.k AND j2.k = j0.k AND j3.k = j0.k AND j4.k = j0.k AND j5.k = j0.k AND j6.k = j0.k AND j7.k = j0.k AND j8.k = j0.k AND j9.k = j0.k AND j10.k = j0.k AND j11.k = j0.k AND j12.k = j0.k AND j13.k = j0.k AND j14.k = j0.k AND j15.k = j0.k EXCEPT ALL SELECT * FROM w16_comma);
+----
+0
+
+statement ok
+PRAGMA refresh('w17_group');
+
+query I
+SELECT count(*) FROM (SELECT * FROM w17_group EXCEPT ALL SELECT j0.k, count(DISTINCT j3.v) AS c FROM j0 JOIN j1 ON j1.k = j0.k JOIN j2 ON j2.k = j0.k JOIN j3 ON j3.k = j0.k JOIN j4 ON j4.k = j0.k JOIN j5 ON j5.k = j0.k JOIN j6 ON j6.k = j0.k JOIN j7 ON j7.k = j0.k JOIN j8 ON j8.k = j0.k JOIN j9 ON j9.k = j0.k JOIN j10 ON j10.k = j0.k JOIN j11 ON j11.k = j0.k JOIN j12 ON j12.k = j0.k JOIN j13 ON j13.k = j0.k JOIN j14 ON j14.k = j0.k JOIN j15 ON j15.k = j0.k JOIN j16 ON j16.k = j0.k GROUP BY j0.k);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT j0.k, count(DISTINCT j3.v) AS c FROM j0 JOIN j1 ON j1.k = j0.k JOIN j2 ON j2.k = j0.k JOIN j3 ON j3.k = j0.k JOIN j4 ON j4.k = j0.k JOIN j5 ON j5.k = j0.k JOIN j6 ON j6.k = j0.k JOIN j7 ON j7.k = j0.k JOIN j8 ON j8.k = j0.k JOIN j9 ON j9.k = j0.k JOIN j10 ON j10.k = j0.k JOIN j11 ON j11.k = j0.k JOIN j12 ON j12.k = j0.k JOIN j13 ON j13.k = j0.k JOIN j14 ON j14.k = j0.k JOIN j15 ON j15.k = j0.k JOIN j16 ON j16.k = j0.k GROUP BY j0.k EXCEPT ALL SELECT * FROM w17_group);
+----
+0
+
+# ==========================================
+# CREATE over an existing name names the existing object (#314)
+# ==========================================
+
+statement ok
+CREATE TABLE taken_table(k INT);
+
+statement ok
+CREATE VIEW taken_view AS SELECT 1 AS k;
+
+statement error
+CREATE MATERIALIZED VIEW taken_table AS SELECT k FROM t;
+----
+table "taken_table" already exists
+
+statement error
+CREATE MATERIALIZED VIEW taken_view AS SELECT k FROM t;
+----
+Catalog Error: view "taken_view" already exists
+
+statement error
+CREATE MATERIALIZED VIEW r_manual AS SELECT k FROM t;
+----
+materialized view "r_manual" already exists
+
+# ==========================================
+# Temporary sources are rejected clearly (#314)
+# ==========================================
+
+statement ok
+CREATE TEMP TABLE temp_src(k INT);
+
+statement error
+CREATE MATERIALIZED VIEW mv_temp AS SELECT k FROM temp_src;
+----
+Cannot create materialized view 'mv_temp': it reads temporary table 'temp_src', and materialized views cannot read temporary tables
+
+statement error
+CREATE MATERIALIZED VIEW mv_temp_join AS SELECT t.k FROM t JOIN temp.main.temp_src USING (k);
+----
+it reads temporary table 'temp_src'
+
+query I
+SELECT count(*) FROM openivm_views WHERE view_sql_name LIKE 'mv\_temp%' ESCAPE '\';
+----
+0
+
+# ==========================================
+# Messages name the view, not its internal key (#314)
+# ==========================================
+
+statement ok
+CREATE TABLE dep_src(k INT, v INT);
+
+statement ok
+INSERT INTO dep_src VALUES (1, 1);
+
+statement ok
+CREATE MATERIALIZED VIEW dep_parent AS SELECT k, SUM(v) AS t FROM dep_src GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW dep_child AS SELECT k, t FROM dep_parent;
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW dep_parent AS SELECT k, SUM(v) AS t, COUNT(*) AS n FROM dep_src GROUP BY k;
+----
+Cannot change the visible schema of materialized view 'dep_parent' while dependent views exist
+
+# Corrupt metadata reports the view name.
+statement ok
+UPDATE openivm_views SET type = 99 WHERE view_sql_name = 'dep_child';
+
+statement error
+PRAGMA refresh('dep_child');
+----
+Invalid refresh type 99 in IVM metadata for materialized view 'main.dep_child'
+
+
+# ==========================================
+# Plain view DDL on a materialized view is rejected (#309)
+# ==========================================
+
+statement ok
+CREATE TABLE vdl_src(k INT);
+
+statement ok
+INSERT INTO vdl_src VALUES (1);
+
+statement ok
+CREATE MATERIALIZED VIEW vdl_mv AS SELECT k FROM vdl_src;
+
+statement error
+ALTER VIEW vdl_mv RENAME TO vdl_mv_new;
+----
+Cannot ALTER VIEW 'vdl_mv': it is a materialized view
+
+statement error
+CREATE OR REPLACE VIEW vdl_mv AS SELECT 99 AS z;
+----
+Cannot CREATE OR REPLACE VIEW 'vdl_mv': it is a materialized view
+
+# Through a schema-qualified name and the search path too.
+statement error
+ALTER VIEW main.vdl_mv RENAME TO vdl_mv_new;
+----
+Cannot ALTER VIEW 'vdl_mv': it is a materialized view
+
+# The view, its metadata and change capture are untouched.
+query I
+SELECT count(*) FROM openivm_views WHERE view_sql_name = 'vdl_mv';
+----
+1
+
+statement ok
+INSERT INTO vdl_src VALUES (2), (3);
+
+statement ok
+DELETE FROM vdl_src WHERE k = 1;
+
+statement ok
+PRAGMA refresh('vdl_mv');
+
+query I
+SELECT count(*) FROM (SELECT * FROM vdl_mv EXCEPT ALL SELECT k FROM vdl_src);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT k FROM vdl_src EXCEPT ALL SELECT * FROM vdl_mv);
+----
+0
+
+# Plain views are unaffected, including ones that read the materialized view.
+statement ok
+CREATE VIEW vdl_plain AS SELECT k FROM vdl_mv;
+
+statement ok
+CREATE OR REPLACE VIEW vdl_plain AS SELECT k + 1 AS k FROM vdl_mv;
+
+statement ok
+ALTER VIEW vdl_plain RENAME TO vdl_plain2;
+
+query I
+SELECT count(*) FROM vdl_plain2;
+----
+2
+
+statement ok
+DROP VIEW vdl_plain2;
+
+# The materialized-view statements still work.
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW vdl_mv AS SELECT k * 10 AS k FROM vdl_src;
+
+query I
+SELECT count(*) FROM (SELECT * FROM vdl_mv EXCEPT ALL SELECT k * 10 FROM vdl_src);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT k * 10 FROM vdl_src EXCEPT ALL SELECT * FROM vdl_mv);
+----
+0
+
+# DROP VIEW on a materialized view remains its full cleanup.
+statement ok
+DROP VIEW vdl_mv;
+
+query II
+SELECT (SELECT count(*) FROM openivm_views WHERE view_sql_name = 'vdl_mv'),
+       (SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE '%vdl\_mv%' ESCAPE '\');
+----
+0	0
+
+# ==========================================
+# Refresh after openivm_metadata_catalog moved explains where views are registered (#314)
+# ==========================================
+
+statement ok
+ATTACH ':memory:' AS moved_ctl;
+
+statement ok
+SET openivm_metadata_catalog='moved_ctl';
+
+statement error
+PRAGMA refresh('r_manual');
+----
+materialized view(s) are already registered in memory.main
+

@@ -8,6 +8,96 @@ statement ok
 SET openivm_files_path='__TEST_DIR__';
 
 statement ok
+CREATE TABLE cgr_union_left (item INT, payload INT);
+
+statement ok
+CREATE TABLE cgr_union_right (item INT, payload INT);
+
+statement ok
+INSERT INTO cgr_union_left VALUES (1, NULL), (1, NULL), (NULL, 9), (3, 10), (6, 8);
+
+statement ok
+INSERT INTO cgr_union_right VALUES (1, NULL), (NULL, 9), (5, 5), (2, 20);
+
+statement ok
+CREATE VIEW cgr_union_expected AS
+WITH combined AS (
+    SELECT item, payload FROM cgr_union_left
+    UNION
+    SELECT item, payload FROM cgr_union_right
+)
+SELECT item % 2 AS bucket FROM combined WHERE item >= 0 OR item IS NULL;
+
+statement ok
+CREATE MATERIALIZED VIEW cgr_union_mv AS
+WITH combined AS (
+    SELECT item, payload FROM cgr_union_left
+    UNION
+    SELECT item, payload FROM cgr_union_right
+)
+SELECT item % 2 AS bucket FROM combined WHERE item >= 0 OR item IS NULL;
+
+statement ok
+CREATE MATERIALIZED VIEW cgr_union_consumer AS SELECT bucket FROM cgr_union_mv;
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('cgr_union_mv',
+    '{"target_dialect":"duckdb","compile_only":true,"force_view_delta_cascade":true}')
+WHERE sql LIKE '%openivm_union_delta_keys%'
+  AND sql LIKE '%openivm_delta_cgr_union_left%'
+  AND sql LIKE '%openivm_delta_cgr_union_right%'
+  AND sql NOT LIKE '%openivm_src_%';
+----
+1
+
+statement ok
+DELETE FROM cgr_union_right WHERE item = 1 OR item IS NULL OR item = 5;
+
+statement ok
+UPDATE cgr_union_right SET item = 3 WHERE item = 2;
+
+statement ok
+INSERT INTO cgr_union_right VALUES (7, 7), (7, 7), (NULL, 12);
+
+statement ok
+PRAGMA refresh('cgr_union_mv');
+
+statement ok
+PRAGMA refresh('cgr_union_consumer');
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM ((SELECT * FROM cgr_union_mv EXCEPT ALL SELECT * FROM cgr_union_expected)
+        UNION ALL (SELECT * FROM cgr_union_expected EXCEPT ALL SELECT * FROM cgr_union_mv))),
+    (SELECT COUNT(*) FROM ((SELECT * FROM cgr_union_consumer EXCEPT ALL SELECT * FROM cgr_union_expected)
+        UNION ALL (SELECT * FROM cgr_union_expected EXCEPT ALL SELECT * FROM cgr_union_consumer)));
+----
+0	0
+
+statement ok
+CREATE TABLE cgr_union_fp_left (x DOUBLE);
+
+statement ok
+CREATE TABLE cgr_union_fp_right (x DOUBLE);
+
+statement ok
+INSERT INTO cgr_union_fp_left VALUES (0.0);
+
+statement ok
+INSERT INTO cgr_union_fp_right VALUES ('-0.0'::DOUBLE);
+
+statement ok
+CREATE MATERIALIZED VIEW cgr_union_fp AS SELECT SIGNBIT(x) AS negative FROM (
+    SELECT x FROM cgr_union_fp_left UNION SELECT x FROM cgr_union_fp_right
+);
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('cgr_union_fp', '{"target_dialect":"duckdb","compile_only":true}')
+WHERE contains(sql, 'openivm_union_delta_keys');
+----
+0
+
+statement ok
 CREATE TABLE cgr_items (id INT, warehouse INT, district INT, item INT, amount INT);
 
 statement ok
@@ -97,6 +187,183 @@ WHERE stmt_kind = 'data';
 
 # ASOF GROUP_RECOMPUTE block moved to cascade_group_recompute_delta_asof.test.
 
+statement ok
+CREATE TABLE scores(item INT, tag VARCHAR, v INT);
+
+statement ok
+INSERT INTO scores VALUES (2,'x',6), (3,'y',9), (4,'z',8), (4,'z',7);
+
+statement ok
+CREATE MATERIALIZED VIEW filtered_scores AS
+SELECT DISTINCT tag, m FROM (SELECT item, tag, MAX(v) m FROM scores GROUP BY item, tag) WHERE m > 3;
+
+statement ok
+CREATE MATERIALIZED VIEW having_scores AS
+SELECT DISTINCT tag, MAX(v) m FROM scores GROUP BY item, tag HAVING COUNT(*) > 1;
+
+statement ok
+CREATE VIEW expected_filtered AS
+SELECT DISTINCT tag, m FROM (SELECT item, tag, MAX(v) m FROM scores GROUP BY item, tag) WHERE m > 3;
+
+statement ok
+CREATE VIEW expected_having AS
+SELECT DISTINCT tag, MAX(v) m FROM scores GROUP BY item, tag HAVING COUNT(*) > 1;
+
+statement ok
+INSERT INTO scores VALUES (2,'x',10),(3,'y',4);
+
+statement ok
+DELETE FROM scores WHERE tag='z' AND v=8;
+
+statement ok
+UPDATE scores SET v=2 WHERE tag='z';
+
+statement ok
+PRAGMA refresh('filtered_scores');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM filtered_scores EXCEPT ALL FROM expected_filtered)),
+       (SELECT COUNT(*) FROM (FROM expected_filtered EXCEPT ALL FROM filtered_scores));
+----
+0	0
+
+statement ok
+PRAGMA refresh('having_scores');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM having_scores EXCEPT ALL FROM expected_having)),
+       (SELECT COUNT(*) FROM (FROM expected_having EXCEPT ALL FROM having_scores));
+----
+0	0
+
+query TT
+SELECT min(refresh_type_name), max(refresh_type_name) FROM (
+  SELECT refresh_type_name FROM openivm_compile_with_facts('filtered_scores','{"target_dialect":"duckdb","compile_only":true}')
+  UNION ALL SELECT refresh_type_name FROM openivm_compile_with_facts('having_scores','{"target_dialect":"duckdb","compile_only":true}')
+);
+----
+GROUP_RECOMPUTE	GROUP_RECOMPUTE
+
+# Mixed qualification of one source in two UNION arms must leave untouched tags alone.
+statement ok
+CREATE MATERIALIZED VIEW mixed_refs AS SELECT DISTINCT tag, MAX(v) m FROM (
+  SELECT * FROM memory.main.scores UNION ALL SELECT * FROM main.scores UNION ALL SELECT * FROM scores
+) u GROUP BY item,tag;
+
+statement ok
+INSERT INTO scores VALUES (2,'x',12), (2,'x',13);
+
+statement ok
+DELETE FROM scores WHERE tag='x' AND v=13;
+
+statement ok
+PRAGMA refresh('mixed_refs');
+
+query II
+WITH expected AS (SELECT DISTINCT tag, MAX(v) m FROM scores GROUP BY item,tag)
+SELECT (SELECT COUNT(*) FROM (FROM mixed_refs EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM mixed_refs));
+----
+0	0
+
+statement ok
+CREATE TABLE other_scores(item INT, label VARCHAR, v INT);
+
+statement ok
+CREATE MATERIALIZED VIEW mixed_names AS SELECT DISTINCT tag, MAX(v) m
+FROM (SELECT * FROM scores UNION ALL SELECT * FROM other_scores) u GROUP BY item,tag;
+
+statement ok
+CREATE MATERIALIZED VIEW fixed_tag AS SELECT DISTINCT tag, MAX(v) m
+FROM (SELECT * FROM scores UNION ALL SELECT item,'k' AS tag,v FROM scores) u GROUP BY item,tag;
+
+statement ok
+CREATE MATERIALIZED VIEW folded_tag AS SELECT DISTINCT upper(tag), MAX(v) m FROM scores GROUP BY item,tag;
+
+statement ok
+CREATE MATERIALIZED VIEW only_max AS SELECT DISTINCT MAX(v) m FROM scores GROUP BY item;
+
+query IIII
+SELECT (SELECT min(refresh_type) FROM openivm_compile_with_facts('mixed_names','{"target_dialect":"duckdb","compile_only":true}')),
+       (SELECT min(refresh_type) FROM openivm_compile_with_facts('fixed_tag','{"target_dialect":"duckdb","compile_only":true}')),
+       (SELECT min(refresh_type) FROM openivm_compile_with_facts('folded_tag','{"target_dialect":"duckdb","compile_only":true}')),
+       (SELECT min(refresh_type) FROM openivm_compile_with_facts('only_max','{"target_dialect":"duckdb","compile_only":true}'));
+----
+3	3	3	3
+
+statement ok
+CREATE TABLE peak_a(item INT, tag VARCHAR, observed INT, v INT);
+
+statement ok
+CREATE TABLE peak_b AS SELECT * FROM peak_a;
+
+statement ok
+INSERT INTO peak_a VALUES (1,'x',1,2), (1,'x',1,5), (2,'x',2,5), (3,'y',1,20);
+
+statement ok
+INSERT INTO peak_b VALUES (4,'z',1,8), (5,'z',1,8);
+
+statement ok
+CREATE MATERIALIZED VIEW scoped_peaks AS
+WITH u AS (SELECT * FROM peak_a WHERE tag IN ('x','y') UNION ALL SELECT * FROM peak_b WHERE tag='z'),
+g AS (SELECT tag, observed, MAX(v) AS peak FROM u GROUP BY item, tag, observed)
+SELECT DISTINCT tag AS target_type, peak FROM g;
+
+statement ok
+CREATE VIEW expected_peaks AS
+SELECT DISTINCT tag AS target_type, MAX(v) AS peak
+FROM (SELECT * FROM peak_a WHERE tag IN ('x','y') UNION ALL SELECT * FROM peak_b WHERE tag='z') u
+GROUP BY item, tag, observed;
+
+# Spark renders the stored query itself and restricts every scan of each source to the affected keys in the rendered
+# plan; the affected keys come from both sources' deltas.
+query TI
+SELECT min(refresh_type_name), (regexp_matches(string_agg(sql,' '), 'openivm_aff WHERE openivm_aff\.target_type\s+<=>\s+`peak_a`\.`tag`')
+  AND regexp_matches(string_agg(sql,' '), 'openivm_aff WHERE openivm_aff\.target_type\s+<=>\s+`peak_b`\.`tag`')
+  AND contains(string_agg(sql,' '), 'openivm_delta_peak_a') AND contains(string_agg(sql,' '), 'openivm_delta_peak_b'))::INT
+FROM openivm_compile_with_facts('scoped_peaks','{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}');
+----
+GROUP_RECOMPUTE	1
+
+statement ok
+CREATE VIEW peak_diff AS
+(SELECT * FROM expected_peaks EXCEPT ALL SELECT * FROM scoped_peaks)
+UNION ALL (SELECT * FROM scoped_peaks EXCEPT ALL SELECT * FROM expected_peaks);
+
+statement ok
+DELETE FROM peak_a WHERE item=1 AND v=5;
+
+statement ok
+UPDATE peak_a SET tag='y' WHERE item=2;
+
+statement ok
+INSERT INTO peak_a VALUES (6,'x',3,2), (6,'x',3,10);
+
+statement ok
+PRAGMA refresh('scoped_peaks');
+
+query I
+SELECT COUNT(*) FROM peak_diff;
+----
+0
+
+statement ok
+UPDATE peak_a SET v=2 WHERE item=6 AND v=10;
+
+statement ok
+UPDATE peak_b SET v=11 WHERE item=4;
+
+statement ok
+DELETE FROM peak_b WHERE item=5;
+
+statement ok
+PRAGMA refresh('scoped_peaks');
+
+query I
+SELECT COUNT(*) FROM peak_diff;
+----
+0
+
 # Direct source keys: latest rows per ID, including ties and duplicate bags.
 statement ok
 CREATE TABLE cgr_history (id INTEGER, ts INTEGER, payload INTEGER);
@@ -119,13 +386,36 @@ SELECT group_recompute_affected_mode FROM openivm_views WHERE view_name='__openi
 direct_source_keys
 
 query I
-SELECT CASE WHEN string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%openivm_source_keys%'
- AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%AS openivm_src WHERE EXISTS%'
+SELECT CASE WHEN regexp_matches(string_agg(sql, ' ' ORDER BY stmt_order), 'AS openivm_aff WHERE [^)]*<=>\s+`[^`]+`\.`')
  AND string_agg(sql, ' ' ORDER BY stmt_order) NOT LIKE '%openivm_current___openivm_mv_6d656d6f7279_6d61696e_6367725f6c6174657374_%'
 THEN 1 ELSE 0 END FROM openivm_compile_with_facts('cgr_latest',
 '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}');
 ----
 1
+
+# The source restrictions and final insert filter must read the same Spark stage.
+foreach cascade false true
+
+query III
+WITH program AS MATERIALIZED (
+    SELECT sql FROM openivm_compile_with_facts('cgr_latest',
+        '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":{cascade}}')
+), stage AS (
+    SELECT regexp_extract(sql, '^CREATE TABLE ([^ ]+) AS', 1) AS relation
+    FROM program
+    WHERE regexp_matches(sql, '^CREATE TABLE `[^`]+`\.`main`\.`openivm_affected_')
+), scans AS (
+    SELECT unnest(regexp_extract_all(sql, 'FROM ([^[:space:]]*openivm_affected_[^[:space:]]*)', 1)) AS relation
+    FROM program
+    WHERE regexp_matches(sql, 'AS openivm_aff WHERE [^)]*<=>\s+`[^`]+`\.`')
+)
+SELECT (SELECT count(*) FROM stage), count(*),
+       count(*) FILTER (WHERE scans.relation = stage.relation)
+FROM scans CROSS JOIN stage;
+----
+1	3	3
+
+endloop
 
 # Out-of-order insert and conflicting updates, including a moved key.
 
@@ -255,10 +545,11 @@ CREATE VIEW cgr_renamed_query AS SELECT id AS renamed,ts,payload FROM cgr_latest
 statement ok
 CREATE MATERIALIZED VIEW cgr_renamed AS SELECT * FROM cgr_renamed_query;
 
+# A key renamed on its way to the output still restricts the source by its source column (#367).
 query I
 SELECT COUNT(*) FROM openivm_views WHERE view_name='__openivm_mv_6d656d6f7279_6d61696e_6367725f72656e616d6564_' AND group_recompute_affected_mode='direct_source_keys';
 ----
-0
+1
 
 statement ok
 CREATE VIEW cgr_computed_query AS WITH rows AS (SELECT id+1 AS id,ts,payload FROM cgr_history) SELECT r.* FROM rows r JOIN (SELECT id,MAX(ts) ts FROM rows GROUP BY id) m ON r.id=m.id AND r.ts=m.ts;
@@ -485,6 +776,73 @@ SELECT COUNT(*) FROM (
 ----
 0
 
+# The affected diff must replace a visible spelling even if NOCASE equates the old and new rows.
+statement ok
+SET SESSION default_collation = 'nocase';
+SET openivm_archive_compiled_sql = true;
+CREATE TABLE cgr_spellings(id INT, k INT, g VARCHAR, v INT);
+CREATE TABLE cgr_spelling_keys(id INT);
+INSERT INTO cgr_spellings VALUES (1, 1, 'a', 10);
+INSERT INTO cgr_spelling_keys VALUES (1), (2), (3);
+CREATE VIEW cgr_spelling_query AS
+WITH c AS MATERIALIZED (
+    SELECT t.k, t.g, t.v FROM cgr_spellings t JOIN cgr_spelling_keys s ON t.id = s.id
+)
+SELECT p.k, MIN(q.g) AS g FROM c p JOIN c q ON p.k = q.k GROUP BY p.k;
+CREATE MATERIALIZED VIEW cgr_spelling_mv AS
+WITH c AS MATERIALIZED (
+    SELECT t.k, t.g, t.v FROM cgr_spellings t JOIN cgr_spelling_keys s ON t.id = s.id
+)
+SELECT p.k, MIN(q.g) AS g FROM c p JOIN c q ON p.k = q.k GROUP BY p.k;
+
+query IT
+SELECT type, group_recompute_affected_mode FROM openivm_views WHERE view_sql_name = 'cgr_spelling_mv';
+----
+6	current_diff
+
+statement ok
+INSERT INTO cgr_spellings VALUES (2, 1, 'A', 10), (4, 9, 'Z', 10);
+UPDATE cgr_spellings SET v = 11 WHERE id = 4;
+DELETE FROM cgr_spellings WHERE id IN (1, 4);
+DELETE FROM cgr_spelling_keys WHERE id = 3;
+
+# Exported programs compare the non-key spelling byte for byte.
+foreach compile_only true false
+
+query III
+SELECT min(refresh_type), bool_or(contains(sql, 'openivm_current_')),
+       bool_or(contains(sql, 'REPLACE (g COLLATE "binary" AS g)') AND contains(sql, 'EXCEPT ALL'))
+FROM openivm_compile_with_facts('cgr_spelling_mv', '{"target_dialect":"duckdb","compile_only":{compile_only}}');
+----
+6	true	true
+
+endloop
+
+statement ok
+RESET SESSION default_collation;
+SET GLOBAL default_collation = 'nocase';
+PRAGMA refresh('cgr_spelling_mv');
+
+query IIII
+SELECT (SELECT COUNT(*) FROM (FROM cgr_spelling_mv EXCEPT ALL FROM cgr_spelling_query)),
+       (SELECT COUNT(*) FROM (FROM cgr_spelling_query EXCEPT ALL FROM cgr_spelling_mv)),
+       (SELECT COUNT(*) FROM (SELECT k, hex(g) FROM cgr_spelling_mv EXCEPT ALL SELECT k, hex(g) FROM cgr_spelling_query)),
+       (SELECT COUNT(*) FROM (SELECT k, hex(g) FROM cgr_spelling_query EXCEPT ALL SELECT k, hex(g) FROM cgr_spelling_mv));
+----
+0	0	0	0
+
+query II
+SELECT bool_or(contains(s.sql, 'openivm_current_')),
+       bool_or(contains(s.sql, 'REPLACE (g COLLATE "binary" AS g)') AND contains(s.sql, 'EXCEPT ALL'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation = 'refresh' AND p.view_sql_name = 'cgr_spelling_mv';
+----
+true	true
+
+statement ok
+RESET GLOBAL default_collation;
+RESET openivm_archive_compiled_sql;
+
 statement ok
 UPDATE cgr_items SET amount = 4 WHERE id = 6;
 
@@ -536,3 +894,88 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+# The original SQL for a join with a MARK filter keeps its quoted output names.
+statement ok
+CREATE TABLE cgr351_t(id BIGINT, v BIGINT, a VARCHAR);
+CREATE TABLE cgr351_s(id BIGINT);
+INSERT INTO cgr351_t VALUES (1, 1, 'x'), (2, 2, 'y'), (NULL, 3, 'ignored');
+INSERT INTO cgr351_s VALUES (1), (2), (NULL);
+
+statement ok
+CREATE VIEW cgr351_expected AS
+SELECT t.id AS "l1.id", t.a AS "l1,a" FROM cgr351_t t
+JOIN (SELECT id, max(v) AS mv FROM cgr351_t GROUP BY id) l ON t.id = l.id AND t.v = l.mv
+WHERE t.id IN (SELECT id FROM cgr351_s);
+
+statement ok
+CREATE MATERIALIZED VIEW cgr351_mv AS
+SELECT t.id AS "l1.id", t.a AS "l1,a" FROM cgr351_t t
+JOIN (SELECT id, max(v) AS mv FROM cgr351_t GROUP BY id) l ON t.id = l.id AND t.v = l.mv
+WHERE t.id IN (SELECT id FROM cgr351_s);
+
+query IT
+SELECT type, group_columns FROM openivm_views WHERE view_sql_name = 'cgr351_mv';
+----
+6	json:["l1.id","l1,a"]
+
+statement ok
+INSERT INTO cgr351_t VALUES (1, 3, 'z'), (2, 5, 'temporary');
+UPDATE cgr351_t SET a = 'new' WHERE id = 1 AND v = 3;
+DELETE FROM cgr351_t WHERE id = 2 AND v = 5;
+DELETE FROM cgr351_s WHERE id = 2;
+
+statement ok
+PRAGMA refresh('cgr351_mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT "l1.id", "l1,a" FROM cgr351_mv EXCEPT ALL FROM cgr351_expected)),
+       (SELECT count(*) FROM (FROM cgr351_expected EXCEPT ALL SELECT "l1.id", "l1,a" FROM cgr351_mv));
+----
+0	0
+
+# Older views can already have the normalized group names in metadata.
+statement ok
+UPDATE openivm_views SET group_columns = 'l1_id,l1_a' WHERE view_sql_name = 'cgr351_mv';
+INSERT INTO cgr351_s VALUES (2);
+DELETE FROM cgr351_t WHERE id = 1 AND v = 3;
+
+statement ok
+PRAGMA refresh('cgr351_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM cgr351_mv EXCEPT ALL FROM cgr351_expected)),
+       (SELECT count(*) FROM (FROM cgr351_expected EXCEPT ALL FROM cgr351_mv));
+----
+0	0
+
+# CTAS deduplicates raw aliases, but the old metadata deduplicated after sanitizing them.
+statement ok
+CREATE VIEW cgr351_duplicate_expected AS
+SELECT t.id AS "a.b", t.v AS a_b, t.a AS "a.b" FROM cgr351_t t
+JOIN (SELECT id, max(v) AS mv FROM cgr351_t GROUP BY id) l ON t.id = l.id AND t.v = l.mv
+WHERE t.id IN (SELECT id FROM cgr351_s);
+
+statement ok
+CREATE MATERIALIZED VIEW cgr351_duplicate_mv AS
+SELECT t.id AS "a.b", t.v AS a_b, t.a AS "a.b" FROM cgr351_t t
+JOIN (SELECT id, max(v) AS mv FROM cgr351_t GROUP BY id) l ON t.id = l.id AND t.v = l.mv
+WHERE t.id IN (SELECT id FROM cgr351_s);
+
+query IT
+SELECT type, group_columns FROM openivm_views WHERE view_sql_name = 'cgr351_duplicate_mv';
+----
+6	a.b,a_b,a.b_1
+
+statement ok
+UPDATE openivm_views SET group_columns = 'a_b,a_b_1,a_b_2' WHERE view_sql_name = 'cgr351_duplicate_mv';
+INSERT INTO cgr351_t VALUES (1, 4, 'later');
+
+statement ok
+PRAGMA refresh('cgr351_duplicate_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM cgr351_duplicate_mv EXCEPT ALL FROM cgr351_duplicate_expected)),
+       (SELECT count(*) FROM (FROM cgr351_duplicate_expected EXCEPT ALL FROM cgr351_duplicate_mv));
+----
+0	0

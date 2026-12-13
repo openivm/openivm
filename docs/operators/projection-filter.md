@@ -159,5 +159,8 @@ WHERE openivm_net._net > 0;
 ## Limitations
 
 - Projection-only views support full bag semantics including duplicate rows, mixed INSERT/DELETE/UPDATE in a single refresh cycle, and computed expressions.
-- Filters work with any predicate that DuckDB supports in WHERE clauses.
-- When a filter is combined with grouped aggregates, the HAVING clause forces a group-recompute for affected groups (see [Grouped Aggregates](grouped-aggregates.md)).
+- Deterministic `WHERE` expressions over row values can be applied to the delta.
+  Subqueries depend on the operators in the lowered plan. Volatile expressions
+  such as `random()` trigger [full refresh](../limitations.md#expressions).
+- A `HAVING` predicate filters aggregate groups. Supported shapes can use MERGE;
+  other shapes recompute the affected groups. See [Grouped aggregates](grouped-aggregates.md#supported-aggregates).

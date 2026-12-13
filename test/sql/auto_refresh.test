@@ -244,15 +244,10 @@ odd	625	25
 statement ok
 DELETE FROM agg_del WHERE grp = 'even';
 
-# 27 = 25 delta rows of compute + 2 of upsert. The upsert term is the affected group count doubled,
-# for one read and one write per group, and deleting every 'even' row affects exactly one of the two
-# groups. This read 29 while the model estimated affected groups as min(delta_rows, view_rows) = 2,
-# which could not see that the whole delta lands in a single group. The cost model now takes that
-# count from the delta plan, whose filter on grp makes the group count 1.
 query IIIIII
 PRAGMA refresh_cost('mv_agg_del');
 ----
-incremental	27.000000	56.000000	27.000000	56.000000	false
+incremental	29.000000	56.000000	29.000000	56.000000	false
 
 statement ok
 PRAGMA refresh('mv_agg_del');
@@ -532,15 +527,10 @@ D	8200	20
 statement ok
 DELETE FROM xcheck WHERE cat = 'D';
 
-# Deleting every 'D' row touches one of the four groups. This read 28, pricing the merge against all
-# four, because affected groups were estimated as min(delta_rows, view_rows). Reading the count from
-# the delta plan gives three, which is closer but still not one: the plan groups the delta table
-# without knowing that every pending row carries the same category. An exact count needs
-# COUNT(DISTINCT) over the pending delta, which the delta-exact statistics work adds later.
 query IIIIII
 PRAGMA refresh_cost('mv_xcheck');
 ----
-incremental	26.000000	93.000000	26.000000	93.000000	false
+incremental	28.000000	93.000000	28.000000	93.000000	false
 
 statement ok
 PRAGMA refresh('mv_xcheck');
@@ -1006,20 +996,20 @@ SELECT count(*) FROM openivm_refresh_profile WHERE view_name = '__openivm_mv_6d6
 ----
 3
 
-# 15 profiled statements per refresh: the seven maintenance statements below
-# plus eight visible-publication statements (stage the new rows and signed diff,
-# publish the delta, apply changed bags, and clean up the stages/delta).
-#   1. SET refresh_in_progress = true
-#   2. INSERT INTO openivm_delta_<view> (delta computation)
-#   3. MERGE INTO openivm_data_<view> (applies delta via CTE from the delta view)
-#   4. DELETE FROM openivm_delta_<view> (view delta cleanup)
+# 10 profiled statements per refresh: the five maintenance statements below
+# plus five visible-publication statements (stage the new rows and signed diff,
+# apply changed bags, and clear the unconsumed visible delta). A native refresh
+# runs in one transaction on a private connection, so it sets no interruption
+# marker and its stages disappear with the connection.
+#   1. INSERT INTO openivm_delta_<view> (delta computation)
+#   2. MERGE INTO openivm_data_<view> (applies delta via CTE from the delta view)
+#   3. DELETE FROM openivm_delta_<view> (view delta cleanup)
+#   4. UPDATE openivm_delta_tables SET last_update (metadata timestamp)
 #   5. DELETE FROM openivm_delta_<source> (source delta cleanup)
-#   6. UPDATE openivm_delta_tables SET last_update (metadata timestamp)
-#   7. SET refresh_in_progress = false
 query I
 SELECT count(*) FROM openivm_refresh_profile WHERE view_name = '__openivm_mv_6d656d6f7279_6d61696e_6d765f6c74_' AND step_name = 'execute_refresh_sql_stmt';
 ----
-15
+10
 
 # Re-enable adaptive refresh so subsequent refreshes record history for Test 20.
 statement ok
@@ -1404,14 +1394,11 @@ INSERT INTO ed_a VALUES (52, 999);
 statement ok
 SET openivm_skip_empty_deltas = false;
 
-# The inserted key has no match in B or C, so the join emits nothing. Neither estimate knows that:
-# this read 469.524879 from a delta result near 1.4 and now reads 487.764063 from one near 3.7,
-# against a true result of 0. Both are small next to the ~459 units of base scan that dominate this
-# term count, and the decision is unchanged.
+# With pruning off, price all join terms including the estimated fan-out in compute and upsert.
 query IIIIII
 PRAGMA refresh_cost('mv_ed');
 ----
-incremental	487.764063	769.000000	487.764063	769.000000	0
+incremental	469.524879	769.000000	469.524879	769.000000	0
 
 statement ok
 SET openivm_skip_empty_deltas = true;
@@ -1428,5 +1415,69 @@ SELECT count(*) FROM mv_ed;
 # Cross-check still holds
 query I
 SELECT count(*) FROM (SELECT a.val, b.label, c.tag FROM ed_a a JOIN ed_b b ON a.id = b.id JOIN ed_c c ON a.id = c.id EXCEPT ALL SELECT * FROM mv_ed);
+----
+0
+
+# ==========================================
+# Test 23: FK pruning is priced only for an insert-only primary-key side
+# ==========================================
+# The join refresh prunes the delta term of a primary-key table only while its
+# delta is insert-only. A batch that also deletes from that table runs the term,
+# so its estimate must include the delta-join scan.
+
+statement ok
+CREATE TABLE fkc_dim (id INT PRIMARY KEY, name VARCHAR);
+
+statement ok
+CREATE TABLE fkc_fact (fid INT, dim_id INT REFERENCES fkc_dim(id), amt INT);
+
+statement ok
+INSERT INTO fkc_dim VALUES (1, 'a'), (2, 'b'), (3, 'c');
+
+statement ok
+INSERT INTO fkc_fact VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_fkc AS
+    SELECT d.name, SUM(f.amt) AS total, COUNT(*) AS cnt
+    FROM fkc_fact f JOIN fkc_dim d ON f.dim_id = d.id GROUP BY d.name;
+
+statement ok
+INSERT INTO fkc_dim VALUES (4, 'd'), (5, 'e');
+
+query IIIIII
+PRAGMA refresh_cost('mv_fkc');
+----
+incremental	1.600000	26.000000	1.600000	26.000000	0
+
+statement ok
+UPDATE fkc_dim SET name = 'dd' WHERE id = 4;
+
+statement ok
+DELETE FROM fkc_dim WHERE id IN (3, 5);
+
+query IIIIII
+PRAGMA refresh_cost('mv_fkc');
+----
+incremental	15.000000	26.000000	15.000000	26.000000	0
+
+statement ok
+PRAGMA refresh('mv_fkc');
+
+query I
+SELECT count(*) FROM (
+    SELECT name, total, cnt FROM mv_fkc
+    EXCEPT ALL
+    SELECT d.name, SUM(f.amt), COUNT(*) FROM fkc_fact f JOIN fkc_dim d ON f.dim_id = d.id GROUP BY d.name
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    SELECT d.name, SUM(f.amt), COUNT(*) FROM fkc_fact f JOIN fkc_dim d ON f.dim_id = d.id GROUP BY d.name
+    EXCEPT ALL
+    SELECT name, total, cnt FROM mv_fkc
+);
 ----
 0

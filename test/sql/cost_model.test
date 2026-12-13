@@ -491,14 +491,14 @@ DELETE FROM openivm_refresh_history;
 # The competitor already has enough evidence for its full regression.
 statement ok
 INSERT INTO openivm_refresh_history
-(view_name, refresh_timestamp, method, recompute_compute_est, recompute_replace_est, actual_duration_ms)
-SELECT (SELECT view_name FROM openivm_views WHERE view_sql_name = 'early_mv'), TIMESTAMP '2020-01-01' + i * INTERVAL '1 second', 'full', 0, 0, 1000
+(view_name, refresh_timestamp, method, recompute_compute_est, recompute_replace_est, actual_duration_ms, duration_schema)
+SELECT (SELECT view_name FROM openivm_views WHERE view_sql_name = 'early_mv'), TIMESTAMP '2020-01-01' + i * INTERVAL '1 second', 'full', 0, 0, 1000, 1
 FROM range(9) t(i);
 
 statement ok
 INSERT INTO openivm_refresh_history
-(view_name, refresh_timestamp, method, incremental_compute_est, incremental_upsert_est, actual_duration_ms)
-SELECT (SELECT view_name FROM openivm_views WHERE view_sql_name = 'early_mv'), TIMESTAMP '2020-01-02' + i * INTERVAL '1 second', 'incremental', 1, 1, 1000000000
+(view_name, refresh_timestamp, method, incremental_compute_est, incremental_upsert_est, actual_duration_ms, duration_schema)
+SELECT (SELECT view_name FROM openivm_views WHERE view_sql_name = 'early_mv'), TIMESTAMP '2020-01-02' + i * INTERVAL '1 second', 'incremental', 1, 1, 1000000000, 1
 FROM range(${samples}) t(i);
 
 statement ok
@@ -542,15 +542,15 @@ DELETE FROM openivm_refresh_history;
 
 statement ok
 INSERT INTO openivm_refresh_history
-(view_name, refresh_timestamp, method, recompute_compute_est, recompute_replace_est, actual_duration_ms)
-SELECT (SELECT view_name FROM openivm_views WHERE view_sql_name = 'early_mv'), TIMESTAMP '2020-01-01' + i * INTERVAL '1 second', 'full', 0, 0, 1000
+(view_name, refresh_timestamp, method, recompute_compute_est, recompute_replace_est, actual_duration_ms, duration_schema)
+SELECT (SELECT view_name FROM openivm_views WHERE view_sql_name = 'early_mv'), TIMESTAMP '2020-01-01' + i * INTERVAL '1 second', 'full', 0, 0, 1000, 1
 FROM range(9) t(i);
 
 statement ok
 INSERT INTO openivm_refresh_history
-(view_name, refresh_timestamp, method, incremental_compute_est, incremental_upsert_est, actual_duration_ms)
+(view_name, refresh_timestamp, method, incremental_compute_est, incremental_upsert_est, actual_duration_ms, duration_schema)
 SELECT (SELECT view_name FROM openivm_views WHERE view_sql_name = 'early_mv'), TIMESTAMP '2020-01-02' + i * INTERVAL '1 second', 'incremental', 1000000, 1000000,
-       CASE WHEN i < CASE WHEN ${decay} = 0 THEN 39 ELSE 20 END THEN 1000000000 ELSE 1 END
+       CASE WHEN i < CASE WHEN ${decay} = 0 THEN 39 ELSE 20 END THEN 1000000000 ELSE 1 END, 1
 FROM range(40) t(i);
 
 statement ok
@@ -585,14 +585,14 @@ DELETE FROM openivm_refresh_history;
 
 statement ok
 INSERT INTO openivm_refresh_history
-(view_name, refresh_timestamp, method, recompute_compute_est, recompute_replace_est, actual_duration_ms)
-SELECT (SELECT view_name FROM openivm_views WHERE view_sql_name = 'early_mv'), TIMESTAMP '2020-01-01' + i * INTERVAL '1 second', 'full', 0, 0, 1000
+(view_name, refresh_timestamp, method, recompute_compute_est, recompute_replace_est, actual_duration_ms, duration_schema)
+SELECT (SELECT view_name FROM openivm_views WHERE view_sql_name = 'early_mv'), TIMESTAMP '2020-01-01' + i * INTERVAL '1 second', 'full', 0, 0, 1000, 1
 FROM range(9) t(i);
 
 statement ok
 INSERT INTO openivm_refresh_history
-(view_name, refresh_timestamp, method, incremental_compute_est, incremental_upsert_est, actual_duration_ms)
-SELECT (SELECT view_name FROM openivm_views WHERE view_sql_name = 'early_mv'), TIMESTAMP '2020-01-02' + i * INTERVAL '1 second', 'incremental', i + 1, 0, 100
+(view_name, refresh_timestamp, method, incremental_compute_est, incremental_upsert_est, actual_duration_ms, duration_schema)
+SELECT (SELECT view_name FROM openivm_views WHERE view_sql_name = 'early_mv'), TIMESTAMP '2020-01-02' + i * INTERVAL '1 second', 'incremental', i + 1, 0, 100, 1
 FROM range(3) t(i);
 
 statement ok
@@ -611,3 +611,80 @@ SELECT count(*) FROM ((SELECT * FROM early_mv EXCEPT ALL SELECT g,SUM(v),COUNT(*
 UNION ALL (SELECT g,SUM(v),COUNT(*) FROM early_base GROUP BY g EXCEPT ALL SELECT * FROM early_mv));
 ----
 0
+
+# Only another view has observations. A constant target isolates the pooled intercept.
+statement ok
+DELETE FROM openivm_refresh_history;
+
+statement ok
+INSERT INTO openivm_refresh_history
+(view_name, refresh_timestamp, method, actual_duration_ms, plan_features, feature_schema, duration_schema)
+SELECT 'donor', TIMESTAMP '2020-01-01' + i * INTERVAL '1 second', 'full', 777,
+       list_transform(range(12), lambda x: i::DOUBLE), 1, 1 FROM range(48) t(i);
+
+statement ok
+INSERT INTO early_base VALUES (103, 1, 30);
+
+query TTTTTT
+PRAGMA refresh_cost('early_mv');
+----
+incremental	<REGEX>:.*	<REGEX>:.*	<REGEX>:.*	<REGEX>:777(\.0+)?	true
+
+# Once retention is full, exploration must still back off after a single override.
+statement ok
+DELETE FROM openivm_refresh_history;
+
+statement ok
+INSERT INTO openivm_refresh_history
+(view_name, refresh_timestamp, method, recompute_compute_est, recompute_replace_est, actual_duration_ms, duration_schema)
+SELECT (SELECT view_name FROM openivm_views WHERE view_sql_name = 'early_mv'),
+       TIMESTAMP '2020-01-01' + i * INTERVAL '1 second', 'full', 0, 0, 1, 1 FROM range(100) t(i);
+
+statement ok
+SET openivm_adaptive_explore=true;
+
+statement ok
+PRAGMA refresh('early_mv');
+
+statement ok
+INSERT INTO early_base VALUES (104, 1, 40);
+
+statement ok
+PRAGMA refresh('early_mv');
+
+query II
+SELECT count(*), count(*) FILTER (WHERE exploratory) FROM openivm_refresh_history;
+----
+100	1
+
+# A pre-upgrade attached database must migrate in place on adaptive refresh.
+statement ok
+ATTACH ':memory:' AS cost_attached;
+
+statement ok
+USE cost_attached;
+
+statement ok
+CREATE TABLE legacy_source AS SELECT 1 AS g, 1 AS v;
+
+statement ok
+CREATE MATERIALIZED VIEW legacy_mv AS SELECT g, SUM(v) AS s FROM legacy_source GROUP BY g;
+
+statement ok
+ALTER TABLE openivm_refresh_history DROP COLUMN duration_schema;
+
+statement ok
+INSERT INTO legacy_source VALUES (1, 2);
+
+statement ok
+PRAGMA refresh('legacy_mv');
+
+query II
+SELECT count(*), max(duration_schema) FROM cost_attached.main.openivm_refresh_history;
+----
+1	1
+
+query I
+SELECT s FROM legacy_mv;
+----
+3

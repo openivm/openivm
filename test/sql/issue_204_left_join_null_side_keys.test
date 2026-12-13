@@ -1,0 +1,4948 @@
+# name: test/sql/issue_204_left_join_null_side_keys.test
+# description: Issue #204: group-recompute over an outer join finds the null-extended groups a null-supplying-side change adds or removes
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+CREATE TABLE t(id INT, a INT, w INT);
+
+statement ok
+CREATE TABLE u(a INT, x INT, y INT);
+
+statement ok
+CREATE TABLE z(x INT, c INT);
+
+statement ok
+INSERT INTO t VALUES (1, 1, 10), (2, 2, 20), (3, 3, 10), (4, 4, 30), (5, NULL, 20), (6, 6, 40), (7, 6, 40);
+
+statement ok
+INSERT INTO u VALUES (2, 20, 1), (3, 30, 0), (3, 31, 1), (NULL, 99, 1), (8, 80, 1);
+
+statement ok
+INSERT INTO z VALUES (10, 100), (20, 200), (30, 300), (31, 310), (1, 1), (2, 2), (3, 3);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_dl AS SELECT DISTINCT t.a, u.x FROM t LEFT JOIN u ON t.a = u.a;
+
+statement ok
+CREATE VIEW q_dl AS SELECT DISTINCT t.a, u.x FROM t LEFT JOIN u ON t.a = u.a;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gl AS SELECT t.a, u.x, COUNT(*) AS n, SUM(t.w) AS s FROM t LEFT JOIN u ON t.a = u.a GROUP BY t.a, u.x;
+
+statement ok
+CREATE VIEW q_gl AS SELECT t.a, u.x, COUNT(*) AS n, SUM(t.w) AS s FROM t LEFT JOIN u ON t.a = u.a GROUP BY t.a, u.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gx AS SELECT u.x, COUNT(*) AS n, SUM(u.y) AS s FROM t LEFT JOIN u ON t.a = u.a GROUP BY u.x;
+
+statement ok
+CREATE VIEW q_gx AS SELECT u.x, COUNT(*) AS n, SUM(u.y) AS s FROM t LEFT JOIN u ON t.a = u.a GROUP BY u.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gc AS SELECT t.id, u.x, COUNT(*) AS n FROM t LEFT JOIN u ON t.a = u.a AND u.y > 0 GROUP BY t.id, u.x;
+
+statement ok
+CREATE VIEW q_gc AS SELECT t.id, u.x, COUNT(*) AS n FROM t LEFT JOIN u ON t.a = u.a AND u.y > 0 GROUP BY t.id, u.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gm AS SELECT t.a, u.x, MIN(t.w) AS m FROM t LEFT JOIN u ON t.a = u.a GROUP BY t.a, u.x;
+
+statement ok
+CREATE VIEW q_gm AS SELECT t.a, u.x, MIN(t.w) AS m FROM t LEFT JOIN u ON t.a = u.a GROUP BY t.a, u.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gmax AS SELECT t.a, MAX(u.x) AS m FROM t LEFT JOIN u ON t.a = u.a GROUP BY t.a;
+
+statement ok
+CREATE VIEW q_gmax AS SELECT t.a, MAX(u.x) AS m FROM t LEFT JOIN u ON t.a = u.a GROUP BY t.a;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gr AS SELECT t.w, u.x, COUNT(*) AS n FROM u RIGHT JOIN t ON t.a = u.a GROUP BY t.w, u.x;
+
+statement ok
+CREATE VIEW q_gr AS SELECT t.w, u.x, COUNT(*) AS n FROM u RIGHT JOIN t ON t.a = u.a GROUP BY t.w, u.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gf AS SELECT t.w, u.x, COUNT(*) AS n FROM t FULL OUTER JOIN u ON t.a = u.a GROUP BY t.w, u.x;
+
+statement ok
+CREATE VIEW q_gf AS SELECT t.w, u.x, COUNT(*) AS n FROM t FULL OUTER JOIN u ON t.a = u.a GROUP BY t.w, u.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_g3 AS SELECT u.x, z.c, COUNT(*) AS n FROM t LEFT JOIN u ON t.a = u.a LEFT JOIN z ON u.x = z.x GROUP BY u.x, z.c;
+
+statement ok
+CREATE VIEW q_g3 AS SELECT u.x, z.c, COUNT(*) AS n FROM t LEFT JOIN u ON t.a = u.a LEFT JOIN z ON u.x = z.x GROUP BY u.x, z.c;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gn AS SELECT z.c, u.x, COUNT(*) AS n FROM z LEFT JOIN (t LEFT JOIN u ON t.a = u.a) ON z.x = t.w GROUP BY z.c, u.x;
+
+statement ok
+CREATE VIEW q_gn AS SELECT z.c, u.x, COUNT(*) AS n FROM z LEFT JOIN (t LEFT JOIN u ON t.a = u.a) ON z.x = t.w GROUP BY z.c, u.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gi AS SELECT u.x, COUNT(*) AS n FROM t LEFT JOIN u ON t.a = u.a JOIN z ON t.a = z.x GROUP BY u.x;
+
+statement ok
+CREATE VIEW q_gi AS SELECT u.x, COUNT(*) AS n FROM t LEFT JOIN u ON t.a = u.a JOIN z ON t.a = z.x GROUP BY u.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gs AS SELECT a.w, b.w AS next_w, COUNT(b.id) AS n FROM t a LEFT JOIN t b ON a.id + 1 = b.id GROUP BY a.w, b.w;
+
+statement ok
+CREATE VIEW q_gs AS SELECT a.w, b.w AS next_w, COUNT(b.id) AS n FROM t a LEFT JOIN t b ON a.id + 1 = b.id GROUP BY a.w, b.w;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gstar AS SELECT u.x, z.c, COUNT(*) AS n FROM t LEFT JOIN u ON t.a = u.a LEFT JOIN z ON t.w = z.x GROUP BY u.x, z.c;
+
+statement ok
+CREATE VIEW q_gstar AS SELECT u.x, z.c, COUNT(*) AS n FROM t LEFT JOIN u ON t.a = u.a LEFT JOIN z ON t.w = z.x GROUP BY u.x, z.c;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gself2 AS SELECT t.w, u1.x, u2.x AS x2, COUNT(*) AS n FROM t LEFT JOIN u u1 ON t.a = u1.a LEFT JOIN u u2 ON t.id = u2.a GROUP BY t.w, u1.x, u2.x;
+
+statement ok
+CREATE VIEW q_gself2 AS SELECT t.w, u1.x, u2.x AS x2, COUNT(*) AS n FROM t LEFT JOIN u u1 ON t.a = u1.a LEFT JOIN u u2 ON t.id = u2.a GROUP BY t.w, u1.x, u2.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gfstar AS SELECT u.x, z.c, COUNT(*) AS n FROM t FULL OUTER JOIN u ON t.a = u.a LEFT JOIN z ON t.w = z.x GROUP BY u.x, z.c;
+
+statement ok
+CREATE VIEW q_gfstar AS SELECT u.x, z.c, COUNT(*) AS n FROM t FULL OUTER JOIN u ON t.a = u.a LEFT JOIN z ON t.w = z.x GROUP BY u.x, z.c;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gsdist AS SELECT t.w, s.x, COUNT(*) AS n FROM t LEFT JOIN (SELECT DISTINCT a, x FROM u) s ON t.a = s.a GROUP BY t.w, s.x;
+
+statement ok
+CREATE VIEW q_gsdist AS SELECT t.w, s.x, COUNT(*) AS n FROM t LEFT JOIN (SELECT DISTINCT a, x FROM u) s ON t.a = s.a GROUP BY t.w, s.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gbushy AS SELECT u.x, z.c, u2.x AS x2, COUNT(*) AS n FROM t LEFT JOIN u ON t.a = u.a LEFT JOIN (z LEFT JOIN u u2 ON z.c = u2.a) ON t.w = z.x GROUP BY u.x, z.c, u2.x;
+
+statement ok
+CREATE VIEW q_gbushy AS SELECT u.x, z.c, u2.x AS x2, COUNT(*) AS n FROM t LEFT JOIN u ON t.a = u.a LEFT JOIN (z LEFT JOIN u u2 ON z.c = u2.a) ON t.w = z.x GROUP BY u.x, z.c, u2.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_gsagg AS SELECT t.w, s.sy, COUNT(*) AS n FROM t LEFT JOIN (SELECT a, SUM(y) AS sy FROM u GROUP BY a) s ON t.a = s.a GROUP BY t.w, s.sy;
+
+statement ok
+CREATE VIEW q_gsagg AS SELECT t.w, s.sy, COUNT(*) AS n FROM t LEFT JOIN (SELECT a, SUM(y) AS sy FROM u GROUP BY a) s ON t.a = s.a GROUP BY t.w, s.sy;
+
+# Every view stays on scoped group-recompute.
+query II
+SELECT view_sql_name, type FROM openivm_views ORDER BY 1;
+----
+mv_dl	6
+mv_g3	6
+mv_gbushy	6
+mv_gc	6
+mv_gf	6
+mv_gfstar	6
+mv_gi	6
+mv_gl	6
+mv_gm	6
+mv_gmax	6
+mv_gn	6
+mv_gr	6
+mv_gs	6
+mv_gsagg	6
+mv_gsdist	6
+mv_gself2	6
+mv_gstar	6
+mv_gx	6
+
+# Issue repro: a = 1 gains its first match and a = 2 loses its only match in one batch.
+
+statement ok
+INSERT INTO u VALUES (1, 10, 1);
+
+statement ok
+DELETE FROM u WHERE a = 2;
+
+query II
+SELECT * FROM mv_dl WHERE a IN (1, 2) ORDER BY ALL;
+----
+1	NULL
+2	20
+
+statement ok
+PRAGMA refresh('mv_dl');
+
+statement ok
+PRAGMA refresh('mv_gl');
+
+statement ok
+PRAGMA refresh('mv_gx');
+
+statement ok
+PRAGMA refresh('mv_gc');
+
+statement ok
+PRAGMA refresh('mv_gm');
+
+statement ok
+PRAGMA refresh('mv_gmax');
+
+statement ok
+PRAGMA refresh('mv_gr');
+
+statement ok
+PRAGMA refresh('mv_gf');
+
+statement ok
+PRAGMA refresh('mv_g3');
+
+statement ok
+PRAGMA refresh('mv_gn');
+
+statement ok
+PRAGMA refresh('mv_gi');
+
+statement ok
+PRAGMA refresh('mv_gs');
+
+statement ok
+PRAGMA refresh('mv_gstar');
+
+statement ok
+PRAGMA refresh('mv_gself2');
+
+statement ok
+PRAGMA refresh('mv_gfstar');
+
+statement ok
+PRAGMA refresh('mv_gsdist');
+
+statement ok
+PRAGMA refresh('mv_gbushy');
+
+statement ok
+PRAGMA refresh('mv_gsagg');
+
+query II
+SELECT * FROM mv_dl WHERE a IN (1, 2) ORDER BY ALL;
+----
+1	10
+2	NULL
+
+query IIII
+SELECT * FROM mv_gl WHERE a IN (1, 2) ORDER BY ALL;
+----
+1	10	1	10
+2	NULL	1	20
+
+# issue repro: mv_dl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_dl EXCEPT ALL SELECT * FROM q_dl);
+----
+0
+
+# issue repro: query minus mv_dl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_dl EXCEPT ALL SELECT * FROM mv_dl);
+----
+0
+
+# issue repro: mv_gl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gl EXCEPT ALL SELECT * FROM q_gl);
+----
+0
+
+# issue repro: query minus mv_gl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gl EXCEPT ALL SELECT * FROM mv_gl);
+----
+0
+
+# issue repro: mv_gx minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gx EXCEPT ALL SELECT * FROM q_gx);
+----
+0
+
+# issue repro: query minus mv_gx
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gx EXCEPT ALL SELECT * FROM mv_gx);
+----
+0
+
+# issue repro: mv_gc minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gc EXCEPT ALL SELECT * FROM q_gc);
+----
+0
+
+# issue repro: query minus mv_gc
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gc EXCEPT ALL SELECT * FROM mv_gc);
+----
+0
+
+# issue repro: mv_gm minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gm EXCEPT ALL SELECT * FROM q_gm);
+----
+0
+
+# issue repro: query minus mv_gm
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gm EXCEPT ALL SELECT * FROM mv_gm);
+----
+0
+
+# issue repro: mv_gmax minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gmax EXCEPT ALL SELECT * FROM q_gmax);
+----
+0
+
+# issue repro: query minus mv_gmax
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gmax EXCEPT ALL SELECT * FROM mv_gmax);
+----
+0
+
+# issue repro: mv_gr minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gr EXCEPT ALL SELECT * FROM q_gr);
+----
+0
+
+# issue repro: query minus mv_gr
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gr EXCEPT ALL SELECT * FROM mv_gr);
+----
+0
+
+# issue repro: mv_gf minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gf EXCEPT ALL SELECT * FROM q_gf);
+----
+0
+
+# issue repro: query minus mv_gf
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gf EXCEPT ALL SELECT * FROM mv_gf);
+----
+0
+
+# issue repro: mv_g3 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_g3 EXCEPT ALL SELECT * FROM q_g3);
+----
+0
+
+# issue repro: query minus mv_g3
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_g3 EXCEPT ALL SELECT * FROM mv_g3);
+----
+0
+
+# issue repro: mv_gn minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gn EXCEPT ALL SELECT * FROM q_gn);
+----
+0
+
+# issue repro: query minus mv_gn
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gn EXCEPT ALL SELECT * FROM mv_gn);
+----
+0
+
+# issue repro: mv_gi minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gi EXCEPT ALL SELECT * FROM q_gi);
+----
+0
+
+# issue repro: query minus mv_gi
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gi EXCEPT ALL SELECT * FROM mv_gi);
+----
+0
+
+# issue repro: mv_gs minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gs EXCEPT ALL SELECT * FROM q_gs);
+----
+0
+
+# issue repro: query minus mv_gs
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gs EXCEPT ALL SELECT * FROM mv_gs);
+----
+0
+
+# issue repro: mv_gstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gstar EXCEPT ALL SELECT * FROM q_gstar);
+----
+0
+
+# issue repro: query minus mv_gstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gstar EXCEPT ALL SELECT * FROM mv_gstar);
+----
+0
+
+# issue repro: mv_gself2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gself2 EXCEPT ALL SELECT * FROM q_gself2);
+----
+0
+
+# issue repro: query minus mv_gself2
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gself2 EXCEPT ALL SELECT * FROM mv_gself2);
+----
+0
+
+# issue repro: mv_gfstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gfstar EXCEPT ALL SELECT * FROM q_gfstar);
+----
+0
+
+# issue repro: query minus mv_gfstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gfstar EXCEPT ALL SELECT * FROM mv_gfstar);
+----
+0
+
+# issue repro: mv_gsdist minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsdist EXCEPT ALL SELECT * FROM q_gsdist);
+----
+0
+
+# issue repro: query minus mv_gsdist
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsdist EXCEPT ALL SELECT * FROM mv_gsdist);
+----
+0
+
+# issue repro: mv_gbushy minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gbushy EXCEPT ALL SELECT * FROM q_gbushy);
+----
+0
+
+# issue repro: query minus mv_gbushy
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gbushy EXCEPT ALL SELECT * FROM mv_gbushy);
+----
+0
+
+# issue repro: mv_gsagg minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsagg EXCEPT ALL SELECT * FROM q_gsagg);
+----
+0
+
+# issue repro: query minus mv_gsagg
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsagg EXCEPT ALL SELECT * FROM mv_gsagg);
+----
+0
+
+# Last of several matches lost, and a second match added to a matched row.
+
+statement ok
+DELETE FROM u WHERE a = 3 AND x = 30;
+
+statement ok
+DELETE FROM u WHERE a = 3;
+
+statement ok
+INSERT INTO u VALUES (4, 40, 1), (4, 41, 1), (1, 11, 0);
+
+statement ok
+PRAGMA refresh('mv_dl');
+
+statement ok
+PRAGMA refresh('mv_gl');
+
+statement ok
+PRAGMA refresh('mv_gx');
+
+statement ok
+PRAGMA refresh('mv_gc');
+
+statement ok
+PRAGMA refresh('mv_gm');
+
+statement ok
+PRAGMA refresh('mv_gmax');
+
+statement ok
+PRAGMA refresh('mv_gr');
+
+statement ok
+PRAGMA refresh('mv_gf');
+
+statement ok
+PRAGMA refresh('mv_g3');
+
+statement ok
+PRAGMA refresh('mv_gn');
+
+statement ok
+PRAGMA refresh('mv_gi');
+
+statement ok
+PRAGMA refresh('mv_gs');
+
+statement ok
+PRAGMA refresh('mv_gstar');
+
+statement ok
+PRAGMA refresh('mv_gself2');
+
+statement ok
+PRAGMA refresh('mv_gfstar');
+
+statement ok
+PRAGMA refresh('mv_gsdist');
+
+statement ok
+PRAGMA refresh('mv_gbushy');
+
+statement ok
+PRAGMA refresh('mv_gsagg');
+
+# multiple matches: mv_dl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_dl EXCEPT ALL SELECT * FROM q_dl);
+----
+0
+
+# multiple matches: query minus mv_dl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_dl EXCEPT ALL SELECT * FROM mv_dl);
+----
+0
+
+# multiple matches: mv_gl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gl EXCEPT ALL SELECT * FROM q_gl);
+----
+0
+
+# multiple matches: query minus mv_gl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gl EXCEPT ALL SELECT * FROM mv_gl);
+----
+0
+
+# multiple matches: mv_gx minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gx EXCEPT ALL SELECT * FROM q_gx);
+----
+0
+
+# multiple matches: query minus mv_gx
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gx EXCEPT ALL SELECT * FROM mv_gx);
+----
+0
+
+# multiple matches: mv_gc minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gc EXCEPT ALL SELECT * FROM q_gc);
+----
+0
+
+# multiple matches: query minus mv_gc
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gc EXCEPT ALL SELECT * FROM mv_gc);
+----
+0
+
+# multiple matches: mv_gm minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gm EXCEPT ALL SELECT * FROM q_gm);
+----
+0
+
+# multiple matches: query minus mv_gm
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gm EXCEPT ALL SELECT * FROM mv_gm);
+----
+0
+
+# multiple matches: mv_gmax minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gmax EXCEPT ALL SELECT * FROM q_gmax);
+----
+0
+
+# multiple matches: query minus mv_gmax
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gmax EXCEPT ALL SELECT * FROM mv_gmax);
+----
+0
+
+# multiple matches: mv_gr minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gr EXCEPT ALL SELECT * FROM q_gr);
+----
+0
+
+# multiple matches: query minus mv_gr
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gr EXCEPT ALL SELECT * FROM mv_gr);
+----
+0
+
+# multiple matches: mv_gf minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gf EXCEPT ALL SELECT * FROM q_gf);
+----
+0
+
+# multiple matches: query minus mv_gf
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gf EXCEPT ALL SELECT * FROM mv_gf);
+----
+0
+
+# multiple matches: mv_g3 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_g3 EXCEPT ALL SELECT * FROM q_g3);
+----
+0
+
+# multiple matches: query minus mv_g3
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_g3 EXCEPT ALL SELECT * FROM mv_g3);
+----
+0
+
+# multiple matches: mv_gn minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gn EXCEPT ALL SELECT * FROM q_gn);
+----
+0
+
+# multiple matches: query minus mv_gn
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gn EXCEPT ALL SELECT * FROM mv_gn);
+----
+0
+
+# multiple matches: mv_gi minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gi EXCEPT ALL SELECT * FROM q_gi);
+----
+0
+
+# multiple matches: query minus mv_gi
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gi EXCEPT ALL SELECT * FROM mv_gi);
+----
+0
+
+# multiple matches: mv_gs minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gs EXCEPT ALL SELECT * FROM q_gs);
+----
+0
+
+# multiple matches: query minus mv_gs
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gs EXCEPT ALL SELECT * FROM mv_gs);
+----
+0
+
+# multiple matches: mv_gstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gstar EXCEPT ALL SELECT * FROM q_gstar);
+----
+0
+
+# multiple matches: query minus mv_gstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gstar EXCEPT ALL SELECT * FROM mv_gstar);
+----
+0
+
+# multiple matches: mv_gself2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gself2 EXCEPT ALL SELECT * FROM q_gself2);
+----
+0
+
+# multiple matches: query minus mv_gself2
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gself2 EXCEPT ALL SELECT * FROM mv_gself2);
+----
+0
+
+# multiple matches: mv_gfstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gfstar EXCEPT ALL SELECT * FROM q_gfstar);
+----
+0
+
+# multiple matches: query minus mv_gfstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gfstar EXCEPT ALL SELECT * FROM mv_gfstar);
+----
+0
+
+# multiple matches: mv_gsdist minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsdist EXCEPT ALL SELECT * FROM q_gsdist);
+----
+0
+
+# multiple matches: query minus mv_gsdist
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsdist EXCEPT ALL SELECT * FROM mv_gsdist);
+----
+0
+
+# multiple matches: mv_gbushy minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gbushy EXCEPT ALL SELECT * FROM q_gbushy);
+----
+0
+
+# multiple matches: query minus mv_gbushy
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gbushy EXCEPT ALL SELECT * FROM mv_gbushy);
+----
+0
+
+# multiple matches: mv_gsagg minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsagg EXCEPT ALL SELECT * FROM q_gsagg);
+----
+0
+
+# multiple matches: query minus mv_gsagg
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsagg EXCEPT ALL SELECT * FROM mv_gsagg);
+----
+0
+
+# Join-key updates on both sides: a match moves between preserved rows.
+
+statement ok
+UPDATE u SET a = 6 WHERE a = 4 AND x = 40;
+
+statement ok
+UPDATE t SET a = 3 WHERE id = 1;
+
+statement ok
+UPDATE t SET a = 8 WHERE id = 4;
+
+statement ok
+UPDATE u SET x = 12 WHERE a = 1;
+
+statement ok
+PRAGMA refresh('mv_dl');
+
+statement ok
+PRAGMA refresh('mv_gl');
+
+statement ok
+PRAGMA refresh('mv_gx');
+
+statement ok
+PRAGMA refresh('mv_gc');
+
+statement ok
+PRAGMA refresh('mv_gm');
+
+statement ok
+PRAGMA refresh('mv_gmax');
+
+statement ok
+PRAGMA refresh('mv_gr');
+
+statement ok
+PRAGMA refresh('mv_gf');
+
+statement ok
+PRAGMA refresh('mv_g3');
+
+statement ok
+PRAGMA refresh('mv_gn');
+
+statement ok
+PRAGMA refresh('mv_gi');
+
+statement ok
+PRAGMA refresh('mv_gs');
+
+statement ok
+PRAGMA refresh('mv_gstar');
+
+statement ok
+PRAGMA refresh('mv_gself2');
+
+statement ok
+PRAGMA refresh('mv_gfstar');
+
+statement ok
+PRAGMA refresh('mv_gsdist');
+
+statement ok
+PRAGMA refresh('mv_gbushy');
+
+statement ok
+PRAGMA refresh('mv_gsagg');
+
+# key updates: mv_dl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_dl EXCEPT ALL SELECT * FROM q_dl);
+----
+0
+
+# key updates: query minus mv_dl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_dl EXCEPT ALL SELECT * FROM mv_dl);
+----
+0
+
+# key updates: mv_gl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gl EXCEPT ALL SELECT * FROM q_gl);
+----
+0
+
+# key updates: query minus mv_gl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gl EXCEPT ALL SELECT * FROM mv_gl);
+----
+0
+
+# key updates: mv_gx minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gx EXCEPT ALL SELECT * FROM q_gx);
+----
+0
+
+# key updates: query minus mv_gx
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gx EXCEPT ALL SELECT * FROM mv_gx);
+----
+0
+
+# key updates: mv_gc minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gc EXCEPT ALL SELECT * FROM q_gc);
+----
+0
+
+# key updates: query minus mv_gc
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gc EXCEPT ALL SELECT * FROM mv_gc);
+----
+0
+
+# key updates: mv_gm minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gm EXCEPT ALL SELECT * FROM q_gm);
+----
+0
+
+# key updates: query minus mv_gm
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gm EXCEPT ALL SELECT * FROM mv_gm);
+----
+0
+
+# key updates: mv_gmax minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gmax EXCEPT ALL SELECT * FROM q_gmax);
+----
+0
+
+# key updates: query minus mv_gmax
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gmax EXCEPT ALL SELECT * FROM mv_gmax);
+----
+0
+
+# key updates: mv_gr minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gr EXCEPT ALL SELECT * FROM q_gr);
+----
+0
+
+# key updates: query minus mv_gr
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gr EXCEPT ALL SELECT * FROM mv_gr);
+----
+0
+
+# key updates: mv_gf minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gf EXCEPT ALL SELECT * FROM q_gf);
+----
+0
+
+# key updates: query minus mv_gf
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gf EXCEPT ALL SELECT * FROM mv_gf);
+----
+0
+
+# key updates: mv_g3 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_g3 EXCEPT ALL SELECT * FROM q_g3);
+----
+0
+
+# key updates: query minus mv_g3
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_g3 EXCEPT ALL SELECT * FROM mv_g3);
+----
+0
+
+# key updates: mv_gn minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gn EXCEPT ALL SELECT * FROM q_gn);
+----
+0
+
+# key updates: query minus mv_gn
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gn EXCEPT ALL SELECT * FROM mv_gn);
+----
+0
+
+# key updates: mv_gi minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gi EXCEPT ALL SELECT * FROM q_gi);
+----
+0
+
+# key updates: query minus mv_gi
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gi EXCEPT ALL SELECT * FROM mv_gi);
+----
+0
+
+# key updates: mv_gs minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gs EXCEPT ALL SELECT * FROM q_gs);
+----
+0
+
+# key updates: query minus mv_gs
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gs EXCEPT ALL SELECT * FROM mv_gs);
+----
+0
+
+# key updates: mv_gstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gstar EXCEPT ALL SELECT * FROM q_gstar);
+----
+0
+
+# key updates: query minus mv_gstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gstar EXCEPT ALL SELECT * FROM mv_gstar);
+----
+0
+
+# key updates: mv_gself2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gself2 EXCEPT ALL SELECT * FROM q_gself2);
+----
+0
+
+# key updates: query minus mv_gself2
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gself2 EXCEPT ALL SELECT * FROM mv_gself2);
+----
+0
+
+# key updates: mv_gfstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gfstar EXCEPT ALL SELECT * FROM q_gfstar);
+----
+0
+
+# key updates: query minus mv_gfstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gfstar EXCEPT ALL SELECT * FROM mv_gfstar);
+----
+0
+
+# key updates: mv_gsdist minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsdist EXCEPT ALL SELECT * FROM q_gsdist);
+----
+0
+
+# key updates: query minus mv_gsdist
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsdist EXCEPT ALL SELECT * FROM mv_gsdist);
+----
+0
+
+# key updates: mv_gbushy minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gbushy EXCEPT ALL SELECT * FROM q_gbushy);
+----
+0
+
+# key updates: query minus mv_gbushy
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gbushy EXCEPT ALL SELECT * FROM mv_gbushy);
+----
+0
+
+# key updates: mv_gsagg minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsagg EXCEPT ALL SELECT * FROM q_gsagg);
+----
+0
+
+# key updates: query minus mv_gsagg
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsagg EXCEPT ALL SELECT * FROM mv_gsagg);
+----
+0
+
+# NULL join keys on both sides: NULL never matches, so these rows stay null-extended or unmatched.
+
+statement ok
+INSERT INTO t VALUES (8, NULL, 10);
+
+statement ok
+INSERT INTO u VALUES (NULL, 98, 1);
+
+statement ok
+UPDATE u SET a = NULL WHERE a = 8;
+
+statement ok
+UPDATE t SET a = NULL WHERE id = 2;
+
+statement ok
+UPDATE t SET a = 1 WHERE id = 5;
+
+statement ok
+PRAGMA refresh('mv_dl');
+
+statement ok
+PRAGMA refresh('mv_gl');
+
+statement ok
+PRAGMA refresh('mv_gx');
+
+statement ok
+PRAGMA refresh('mv_gc');
+
+statement ok
+PRAGMA refresh('mv_gm');
+
+statement ok
+PRAGMA refresh('mv_gmax');
+
+statement ok
+PRAGMA refresh('mv_gr');
+
+statement ok
+PRAGMA refresh('mv_gf');
+
+statement ok
+PRAGMA refresh('mv_g3');
+
+statement ok
+PRAGMA refresh('mv_gn');
+
+statement ok
+PRAGMA refresh('mv_gi');
+
+statement ok
+PRAGMA refresh('mv_gs');
+
+statement ok
+PRAGMA refresh('mv_gstar');
+
+statement ok
+PRAGMA refresh('mv_gself2');
+
+statement ok
+PRAGMA refresh('mv_gfstar');
+
+statement ok
+PRAGMA refresh('mv_gsdist');
+
+statement ok
+PRAGMA refresh('mv_gbushy');
+
+statement ok
+PRAGMA refresh('mv_gsagg');
+
+# null keys: mv_dl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_dl EXCEPT ALL SELECT * FROM q_dl);
+----
+0
+
+# null keys: query minus mv_dl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_dl EXCEPT ALL SELECT * FROM mv_dl);
+----
+0
+
+# null keys: mv_gl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gl EXCEPT ALL SELECT * FROM q_gl);
+----
+0
+
+# null keys: query minus mv_gl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gl EXCEPT ALL SELECT * FROM mv_gl);
+----
+0
+
+# null keys: mv_gx minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gx EXCEPT ALL SELECT * FROM q_gx);
+----
+0
+
+# null keys: query minus mv_gx
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gx EXCEPT ALL SELECT * FROM mv_gx);
+----
+0
+
+# null keys: mv_gc minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gc EXCEPT ALL SELECT * FROM q_gc);
+----
+0
+
+# null keys: query minus mv_gc
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gc EXCEPT ALL SELECT * FROM mv_gc);
+----
+0
+
+# null keys: mv_gm minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gm EXCEPT ALL SELECT * FROM q_gm);
+----
+0
+
+# null keys: query minus mv_gm
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gm EXCEPT ALL SELECT * FROM mv_gm);
+----
+0
+
+# null keys: mv_gmax minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gmax EXCEPT ALL SELECT * FROM q_gmax);
+----
+0
+
+# null keys: query minus mv_gmax
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gmax EXCEPT ALL SELECT * FROM mv_gmax);
+----
+0
+
+# null keys: mv_gr minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gr EXCEPT ALL SELECT * FROM q_gr);
+----
+0
+
+# null keys: query minus mv_gr
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gr EXCEPT ALL SELECT * FROM mv_gr);
+----
+0
+
+# null keys: mv_gf minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gf EXCEPT ALL SELECT * FROM q_gf);
+----
+0
+
+# null keys: query minus mv_gf
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gf EXCEPT ALL SELECT * FROM mv_gf);
+----
+0
+
+# null keys: mv_g3 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_g3 EXCEPT ALL SELECT * FROM q_g3);
+----
+0
+
+# null keys: query minus mv_g3
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_g3 EXCEPT ALL SELECT * FROM mv_g3);
+----
+0
+
+# null keys: mv_gn minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gn EXCEPT ALL SELECT * FROM q_gn);
+----
+0
+
+# null keys: query minus mv_gn
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gn EXCEPT ALL SELECT * FROM mv_gn);
+----
+0
+
+# null keys: mv_gi minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gi EXCEPT ALL SELECT * FROM q_gi);
+----
+0
+
+# null keys: query minus mv_gi
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gi EXCEPT ALL SELECT * FROM mv_gi);
+----
+0
+
+# null keys: mv_gs minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gs EXCEPT ALL SELECT * FROM q_gs);
+----
+0
+
+# null keys: query minus mv_gs
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gs EXCEPT ALL SELECT * FROM mv_gs);
+----
+0
+
+# null keys: mv_gstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gstar EXCEPT ALL SELECT * FROM q_gstar);
+----
+0
+
+# null keys: query minus mv_gstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gstar EXCEPT ALL SELECT * FROM mv_gstar);
+----
+0
+
+# null keys: mv_gself2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gself2 EXCEPT ALL SELECT * FROM q_gself2);
+----
+0
+
+# null keys: query minus mv_gself2
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gself2 EXCEPT ALL SELECT * FROM mv_gself2);
+----
+0
+
+# null keys: mv_gfstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gfstar EXCEPT ALL SELECT * FROM q_gfstar);
+----
+0
+
+# null keys: query minus mv_gfstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gfstar EXCEPT ALL SELECT * FROM mv_gfstar);
+----
+0
+
+# null keys: mv_gsdist minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsdist EXCEPT ALL SELECT * FROM q_gsdist);
+----
+0
+
+# null keys: query minus mv_gsdist
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsdist EXCEPT ALL SELECT * FROM mv_gsdist);
+----
+0
+
+# null keys: mv_gbushy minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gbushy EXCEPT ALL SELECT * FROM q_gbushy);
+----
+0
+
+# null keys: query minus mv_gbushy
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gbushy EXCEPT ALL SELECT * FROM mv_gbushy);
+----
+0
+
+# null keys: mv_gsagg minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsagg EXCEPT ALL SELECT * FROM q_gsagg);
+----
+0
+
+# null keys: query minus mv_gsagg
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsagg EXCEPT ALL SELECT * FROM mv_gsagg);
+----
+0
+
+# Both rows of a matched pair change in one batch (#214), and a row joined through two changed sources (#209).
+
+statement ok
+UPDATE t SET w = 50 WHERE a = 6;
+
+statement ok
+DELETE FROM u WHERE a = 6 AND x = 40;
+
+statement ok
+INSERT INTO u VALUES (6, 60, 1);
+
+statement ok
+UPDATE z SET c = 101 WHERE x = 10;
+
+statement ok
+DELETE FROM z WHERE x = 1;
+
+statement ok
+UPDATE u SET x = 31 WHERE a = 1 AND x = 12;
+
+statement ok
+PRAGMA refresh('mv_dl');
+
+statement ok
+PRAGMA refresh('mv_gl');
+
+statement ok
+PRAGMA refresh('mv_gx');
+
+statement ok
+PRAGMA refresh('mv_gc');
+
+statement ok
+PRAGMA refresh('mv_gm');
+
+statement ok
+PRAGMA refresh('mv_gmax');
+
+statement ok
+PRAGMA refresh('mv_gr');
+
+statement ok
+PRAGMA refresh('mv_gf');
+
+statement ok
+PRAGMA refresh('mv_g3');
+
+statement ok
+PRAGMA refresh('mv_gn');
+
+statement ok
+PRAGMA refresh('mv_gi');
+
+statement ok
+PRAGMA refresh('mv_gs');
+
+statement ok
+PRAGMA refresh('mv_gstar');
+
+statement ok
+PRAGMA refresh('mv_gself2');
+
+statement ok
+PRAGMA refresh('mv_gfstar');
+
+statement ok
+PRAGMA refresh('mv_gsdist');
+
+statement ok
+PRAGMA refresh('mv_gbushy');
+
+statement ok
+PRAGMA refresh('mv_gsagg');
+
+# matched pair: mv_dl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_dl EXCEPT ALL SELECT * FROM q_dl);
+----
+0
+
+# matched pair: query minus mv_dl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_dl EXCEPT ALL SELECT * FROM mv_dl);
+----
+0
+
+# matched pair: mv_gl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gl EXCEPT ALL SELECT * FROM q_gl);
+----
+0
+
+# matched pair: query minus mv_gl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gl EXCEPT ALL SELECT * FROM mv_gl);
+----
+0
+
+# matched pair: mv_gx minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gx EXCEPT ALL SELECT * FROM q_gx);
+----
+0
+
+# matched pair: query minus mv_gx
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gx EXCEPT ALL SELECT * FROM mv_gx);
+----
+0
+
+# matched pair: mv_gc minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gc EXCEPT ALL SELECT * FROM q_gc);
+----
+0
+
+# matched pair: query minus mv_gc
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gc EXCEPT ALL SELECT * FROM mv_gc);
+----
+0
+
+# matched pair: mv_gm minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gm EXCEPT ALL SELECT * FROM q_gm);
+----
+0
+
+# matched pair: query minus mv_gm
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gm EXCEPT ALL SELECT * FROM mv_gm);
+----
+0
+
+# matched pair: mv_gmax minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gmax EXCEPT ALL SELECT * FROM q_gmax);
+----
+0
+
+# matched pair: query minus mv_gmax
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gmax EXCEPT ALL SELECT * FROM mv_gmax);
+----
+0
+
+# matched pair: mv_gr minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gr EXCEPT ALL SELECT * FROM q_gr);
+----
+0
+
+# matched pair: query minus mv_gr
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gr EXCEPT ALL SELECT * FROM mv_gr);
+----
+0
+
+# matched pair: mv_gf minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gf EXCEPT ALL SELECT * FROM q_gf);
+----
+0
+
+# matched pair: query minus mv_gf
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gf EXCEPT ALL SELECT * FROM mv_gf);
+----
+0
+
+# matched pair: mv_g3 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_g3 EXCEPT ALL SELECT * FROM q_g3);
+----
+0
+
+# matched pair: query minus mv_g3
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_g3 EXCEPT ALL SELECT * FROM mv_g3);
+----
+0
+
+# matched pair: mv_gn minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gn EXCEPT ALL SELECT * FROM q_gn);
+----
+0
+
+# matched pair: query minus mv_gn
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gn EXCEPT ALL SELECT * FROM mv_gn);
+----
+0
+
+# matched pair: mv_gi minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gi EXCEPT ALL SELECT * FROM q_gi);
+----
+0
+
+# matched pair: query minus mv_gi
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gi EXCEPT ALL SELECT * FROM mv_gi);
+----
+0
+
+# matched pair: mv_gs minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gs EXCEPT ALL SELECT * FROM q_gs);
+----
+0
+
+# matched pair: query minus mv_gs
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gs EXCEPT ALL SELECT * FROM mv_gs);
+----
+0
+
+# matched pair: mv_gstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gstar EXCEPT ALL SELECT * FROM q_gstar);
+----
+0
+
+# matched pair: query minus mv_gstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gstar EXCEPT ALL SELECT * FROM mv_gstar);
+----
+0
+
+# matched pair: mv_gself2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gself2 EXCEPT ALL SELECT * FROM q_gself2);
+----
+0
+
+# matched pair: query minus mv_gself2
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gself2 EXCEPT ALL SELECT * FROM mv_gself2);
+----
+0
+
+# matched pair: mv_gfstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gfstar EXCEPT ALL SELECT * FROM q_gfstar);
+----
+0
+
+# matched pair: query minus mv_gfstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gfstar EXCEPT ALL SELECT * FROM mv_gfstar);
+----
+0
+
+# matched pair: mv_gsdist minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsdist EXCEPT ALL SELECT * FROM q_gsdist);
+----
+0
+
+# matched pair: query minus mv_gsdist
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsdist EXCEPT ALL SELECT * FROM mv_gsdist);
+----
+0
+
+# matched pair: mv_gbushy minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gbushy EXCEPT ALL SELECT * FROM q_gbushy);
+----
+0
+
+# matched pair: query minus mv_gbushy
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gbushy EXCEPT ALL SELECT * FROM mv_gbushy);
+----
+0
+
+# matched pair: mv_gsagg minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsagg EXCEPT ALL SELECT * FROM q_gsagg);
+----
+0
+
+# matched pair: query minus mv_gsagg
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsagg EXCEPT ALL SELECT * FROM mv_gsagg);
+----
+0
+
+# Batched mixed DML on all tables, round 1: inserts, deletes and updates on the same rows.
+
+statement ok
+INSERT INTO t SELECT 100 + 0 + i, i % 5, (i % 3) * 10 FROM range(8) r(i);
+
+statement ok
+INSERT INTO u SELECT (i * 3) % 7, i % 4 * 10, i % 2 FROM range(6) r(i);
+
+statement ok
+UPDATE u SET a = (a + 1) % 6 WHERE x = 10;
+
+statement ok
+DELETE FROM t WHERE id = 100 + 0 + 2;
+
+statement ok
+UPDATE t SET a = NULL WHERE id = 100 + 0 + 3;
+
+statement ok
+UPDATE t SET a = a + 1, w = w + 10 WHERE id % 4 = 0;
+
+statement ok
+DELETE FROM u WHERE y = 0 AND a = 1;
+
+statement ok
+INSERT INTO u VALUES (2, 0, 0), (NULL, 0, 1);
+
+statement ok
+UPDATE u SET y = 1 - y WHERE a = 0;
+
+statement ok
+INSERT INTO z VALUES (0, 0), (1, 0);
+
+statement ok
+DELETE FROM z WHERE c = 1;
+
+statement ok
+UPDATE z SET x = x + 1 WHERE c = 0;
+
+statement ok
+DELETE FROM t WHERE id = 6;
+
+statement ok
+PRAGMA refresh('mv_dl');
+
+statement ok
+PRAGMA refresh('mv_gl');
+
+statement ok
+PRAGMA refresh('mv_gx');
+
+statement ok
+PRAGMA refresh('mv_gc');
+
+statement ok
+PRAGMA refresh('mv_gm');
+
+statement ok
+PRAGMA refresh('mv_gmax');
+
+statement ok
+PRAGMA refresh('mv_gr');
+
+statement ok
+PRAGMA refresh('mv_gf');
+
+statement ok
+PRAGMA refresh('mv_g3');
+
+statement ok
+PRAGMA refresh('mv_gn');
+
+statement ok
+PRAGMA refresh('mv_gi');
+
+statement ok
+PRAGMA refresh('mv_gs');
+
+statement ok
+PRAGMA refresh('mv_gstar');
+
+statement ok
+PRAGMA refresh('mv_gself2');
+
+statement ok
+PRAGMA refresh('mv_gfstar');
+
+statement ok
+PRAGMA refresh('mv_gsdist');
+
+statement ok
+PRAGMA refresh('mv_gbushy');
+
+statement ok
+PRAGMA refresh('mv_gsagg');
+
+# mixed round 1: mv_dl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_dl EXCEPT ALL SELECT * FROM q_dl);
+----
+0
+
+# mixed round 1: query minus mv_dl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_dl EXCEPT ALL SELECT * FROM mv_dl);
+----
+0
+
+# mixed round 1: mv_gl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gl EXCEPT ALL SELECT * FROM q_gl);
+----
+0
+
+# mixed round 1: query minus mv_gl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gl EXCEPT ALL SELECT * FROM mv_gl);
+----
+0
+
+# mixed round 1: mv_gx minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gx EXCEPT ALL SELECT * FROM q_gx);
+----
+0
+
+# mixed round 1: query minus mv_gx
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gx EXCEPT ALL SELECT * FROM mv_gx);
+----
+0
+
+# mixed round 1: mv_gc minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gc EXCEPT ALL SELECT * FROM q_gc);
+----
+0
+
+# mixed round 1: query minus mv_gc
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gc EXCEPT ALL SELECT * FROM mv_gc);
+----
+0
+
+# mixed round 1: mv_gm minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gm EXCEPT ALL SELECT * FROM q_gm);
+----
+0
+
+# mixed round 1: query minus mv_gm
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gm EXCEPT ALL SELECT * FROM mv_gm);
+----
+0
+
+# mixed round 1: mv_gmax minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gmax EXCEPT ALL SELECT * FROM q_gmax);
+----
+0
+
+# mixed round 1: query minus mv_gmax
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gmax EXCEPT ALL SELECT * FROM mv_gmax);
+----
+0
+
+# mixed round 1: mv_gr minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gr EXCEPT ALL SELECT * FROM q_gr);
+----
+0
+
+# mixed round 1: query minus mv_gr
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gr EXCEPT ALL SELECT * FROM mv_gr);
+----
+0
+
+# mixed round 1: mv_gf minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gf EXCEPT ALL SELECT * FROM q_gf);
+----
+0
+
+# mixed round 1: query minus mv_gf
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gf EXCEPT ALL SELECT * FROM mv_gf);
+----
+0
+
+# mixed round 1: mv_g3 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_g3 EXCEPT ALL SELECT * FROM q_g3);
+----
+0
+
+# mixed round 1: query minus mv_g3
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_g3 EXCEPT ALL SELECT * FROM mv_g3);
+----
+0
+
+# mixed round 1: mv_gn minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gn EXCEPT ALL SELECT * FROM q_gn);
+----
+0
+
+# mixed round 1: query minus mv_gn
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gn EXCEPT ALL SELECT * FROM mv_gn);
+----
+0
+
+# mixed round 1: mv_gi minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gi EXCEPT ALL SELECT * FROM q_gi);
+----
+0
+
+# mixed round 1: query minus mv_gi
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gi EXCEPT ALL SELECT * FROM mv_gi);
+----
+0
+
+# mixed round 1: mv_gs minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gs EXCEPT ALL SELECT * FROM q_gs);
+----
+0
+
+# mixed round 1: query minus mv_gs
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gs EXCEPT ALL SELECT * FROM mv_gs);
+----
+0
+
+# mixed round 1: mv_gstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gstar EXCEPT ALL SELECT * FROM q_gstar);
+----
+0
+
+# mixed round 1: query minus mv_gstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gstar EXCEPT ALL SELECT * FROM mv_gstar);
+----
+0
+
+# mixed round 1: mv_gself2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gself2 EXCEPT ALL SELECT * FROM q_gself2);
+----
+0
+
+# mixed round 1: query minus mv_gself2
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gself2 EXCEPT ALL SELECT * FROM mv_gself2);
+----
+0
+
+# mixed round 1: mv_gfstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gfstar EXCEPT ALL SELECT * FROM q_gfstar);
+----
+0
+
+# mixed round 1: query minus mv_gfstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gfstar EXCEPT ALL SELECT * FROM mv_gfstar);
+----
+0
+
+# mixed round 1: mv_gsdist minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsdist EXCEPT ALL SELECT * FROM q_gsdist);
+----
+0
+
+# mixed round 1: query minus mv_gsdist
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsdist EXCEPT ALL SELECT * FROM mv_gsdist);
+----
+0
+
+# mixed round 1: mv_gbushy minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gbushy EXCEPT ALL SELECT * FROM q_gbushy);
+----
+0
+
+# mixed round 1: query minus mv_gbushy
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gbushy EXCEPT ALL SELECT * FROM mv_gbushy);
+----
+0
+
+# mixed round 1: mv_gsagg minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsagg EXCEPT ALL SELECT * FROM q_gsagg);
+----
+0
+
+# mixed round 1: query minus mv_gsagg
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsagg EXCEPT ALL SELECT * FROM mv_gsagg);
+----
+0
+
+# Batched mixed DML on all tables, round 2: inserts, deletes and updates on the same rows.
+
+statement ok
+INSERT INTO t SELECT 100 + 10 + i, i % 5, (i % 3) * 10 FROM range(8) r(i);
+
+statement ok
+INSERT INTO u SELECT (i * 3) % 7, i % 4 * 10, i % 2 FROM range(6) r(i);
+
+statement ok
+UPDATE u SET a = (a + 1) % 6 WHERE x = 10;
+
+statement ok
+DELETE FROM t WHERE id = 100 + 10 + 2;
+
+statement ok
+UPDATE t SET a = NULL WHERE id = 100 + 10 + 3;
+
+statement ok
+UPDATE t SET a = a + 1, w = w + 10 WHERE id % 4 = 1;
+
+statement ok
+DELETE FROM u WHERE y = 0 AND a = 2;
+
+statement ok
+INSERT INTO u VALUES (3, 1, 0), (NULL, 1, 1);
+
+statement ok
+UPDATE u SET y = 1 - y WHERE a = 1;
+
+statement ok
+INSERT INTO z VALUES (10, 1), (2, 1);
+
+statement ok
+DELETE FROM z WHERE c = 2;
+
+statement ok
+UPDATE z SET x = x + 1 WHERE c = 1;
+
+statement ok
+DELETE FROM t WHERE id = 7;
+
+statement ok
+PRAGMA refresh('mv_dl');
+
+statement ok
+PRAGMA refresh('mv_gl');
+
+statement ok
+PRAGMA refresh('mv_gx');
+
+statement ok
+PRAGMA refresh('mv_gc');
+
+statement ok
+PRAGMA refresh('mv_gm');
+
+statement ok
+PRAGMA refresh('mv_gmax');
+
+statement ok
+PRAGMA refresh('mv_gr');
+
+statement ok
+PRAGMA refresh('mv_gf');
+
+statement ok
+PRAGMA refresh('mv_g3');
+
+statement ok
+PRAGMA refresh('mv_gn');
+
+statement ok
+PRAGMA refresh('mv_gi');
+
+statement ok
+PRAGMA refresh('mv_gs');
+
+statement ok
+PRAGMA refresh('mv_gstar');
+
+statement ok
+PRAGMA refresh('mv_gself2');
+
+statement ok
+PRAGMA refresh('mv_gfstar');
+
+statement ok
+PRAGMA refresh('mv_gsdist');
+
+statement ok
+PRAGMA refresh('mv_gbushy');
+
+statement ok
+PRAGMA refresh('mv_gsagg');
+
+# mixed round 2: mv_dl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_dl EXCEPT ALL SELECT * FROM q_dl);
+----
+0
+
+# mixed round 2: query minus mv_dl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_dl EXCEPT ALL SELECT * FROM mv_dl);
+----
+0
+
+# mixed round 2: mv_gl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gl EXCEPT ALL SELECT * FROM q_gl);
+----
+0
+
+# mixed round 2: query minus mv_gl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gl EXCEPT ALL SELECT * FROM mv_gl);
+----
+0
+
+# mixed round 2: mv_gx minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gx EXCEPT ALL SELECT * FROM q_gx);
+----
+0
+
+# mixed round 2: query minus mv_gx
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gx EXCEPT ALL SELECT * FROM mv_gx);
+----
+0
+
+# mixed round 2: mv_gc minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gc EXCEPT ALL SELECT * FROM q_gc);
+----
+0
+
+# mixed round 2: query minus mv_gc
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gc EXCEPT ALL SELECT * FROM mv_gc);
+----
+0
+
+# mixed round 2: mv_gm minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gm EXCEPT ALL SELECT * FROM q_gm);
+----
+0
+
+# mixed round 2: query minus mv_gm
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gm EXCEPT ALL SELECT * FROM mv_gm);
+----
+0
+
+# mixed round 2: mv_gmax minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gmax EXCEPT ALL SELECT * FROM q_gmax);
+----
+0
+
+# mixed round 2: query minus mv_gmax
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gmax EXCEPT ALL SELECT * FROM mv_gmax);
+----
+0
+
+# mixed round 2: mv_gr minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gr EXCEPT ALL SELECT * FROM q_gr);
+----
+0
+
+# mixed round 2: query minus mv_gr
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gr EXCEPT ALL SELECT * FROM mv_gr);
+----
+0
+
+# mixed round 2: mv_gf minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gf EXCEPT ALL SELECT * FROM q_gf);
+----
+0
+
+# mixed round 2: query minus mv_gf
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gf EXCEPT ALL SELECT * FROM mv_gf);
+----
+0
+
+# mixed round 2: mv_g3 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_g3 EXCEPT ALL SELECT * FROM q_g3);
+----
+0
+
+# mixed round 2: query minus mv_g3
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_g3 EXCEPT ALL SELECT * FROM mv_g3);
+----
+0
+
+# mixed round 2: mv_gn minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gn EXCEPT ALL SELECT * FROM q_gn);
+----
+0
+
+# mixed round 2: query minus mv_gn
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gn EXCEPT ALL SELECT * FROM mv_gn);
+----
+0
+
+# mixed round 2: mv_gi minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gi EXCEPT ALL SELECT * FROM q_gi);
+----
+0
+
+# mixed round 2: query minus mv_gi
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gi EXCEPT ALL SELECT * FROM mv_gi);
+----
+0
+
+# mixed round 2: mv_gs minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gs EXCEPT ALL SELECT * FROM q_gs);
+----
+0
+
+# mixed round 2: query minus mv_gs
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gs EXCEPT ALL SELECT * FROM mv_gs);
+----
+0
+
+# mixed round 2: mv_gstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gstar EXCEPT ALL SELECT * FROM q_gstar);
+----
+0
+
+# mixed round 2: query minus mv_gstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gstar EXCEPT ALL SELECT * FROM mv_gstar);
+----
+0
+
+# mixed round 2: mv_gself2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gself2 EXCEPT ALL SELECT * FROM q_gself2);
+----
+0
+
+# mixed round 2: query minus mv_gself2
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gself2 EXCEPT ALL SELECT * FROM mv_gself2);
+----
+0
+
+# mixed round 2: mv_gfstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gfstar EXCEPT ALL SELECT * FROM q_gfstar);
+----
+0
+
+# mixed round 2: query minus mv_gfstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gfstar EXCEPT ALL SELECT * FROM mv_gfstar);
+----
+0
+
+# mixed round 2: mv_gsdist minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsdist EXCEPT ALL SELECT * FROM q_gsdist);
+----
+0
+
+# mixed round 2: query minus mv_gsdist
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsdist EXCEPT ALL SELECT * FROM mv_gsdist);
+----
+0
+
+# mixed round 2: mv_gbushy minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gbushy EXCEPT ALL SELECT * FROM q_gbushy);
+----
+0
+
+# mixed round 2: query minus mv_gbushy
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gbushy EXCEPT ALL SELECT * FROM mv_gbushy);
+----
+0
+
+# mixed round 2: mv_gsagg minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsagg EXCEPT ALL SELECT * FROM q_gsagg);
+----
+0
+
+# mixed round 2: query minus mv_gsagg
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsagg EXCEPT ALL SELECT * FROM mv_gsagg);
+----
+0
+
+# Batched mixed DML on all tables, round 3: inserts, deletes and updates on the same rows.
+
+statement ok
+INSERT INTO t SELECT 100 + 20 + i, i % 5, (i % 3) * 10 FROM range(8) r(i);
+
+statement ok
+INSERT INTO u SELECT (i * 3) % 7, i % 4 * 10, i % 2 FROM range(6) r(i);
+
+statement ok
+UPDATE u SET a = (a + 1) % 6 WHERE x = 10;
+
+statement ok
+DELETE FROM t WHERE id = 100 + 20 + 2;
+
+statement ok
+UPDATE t SET a = NULL WHERE id = 100 + 20 + 3;
+
+statement ok
+UPDATE t SET a = a + 1, w = w + 10 WHERE id % 4 = 2;
+
+statement ok
+DELETE FROM u WHERE y = 0 AND a = 3;
+
+statement ok
+INSERT INTO u VALUES (4, 2, 0), (NULL, 2, 1);
+
+statement ok
+UPDATE u SET y = 1 - y WHERE a = 2;
+
+statement ok
+INSERT INTO z VALUES (20, 2), (3, 2);
+
+statement ok
+DELETE FROM z WHERE c = 3;
+
+statement ok
+UPDATE z SET x = x + 1 WHERE c = 2;
+
+statement ok
+DELETE FROM t WHERE id = 8;
+
+statement ok
+PRAGMA refresh('mv_dl');
+
+statement ok
+PRAGMA refresh('mv_gl');
+
+statement ok
+PRAGMA refresh('mv_gx');
+
+statement ok
+PRAGMA refresh('mv_gc');
+
+statement ok
+PRAGMA refresh('mv_gm');
+
+statement ok
+PRAGMA refresh('mv_gmax');
+
+statement ok
+PRAGMA refresh('mv_gr');
+
+statement ok
+PRAGMA refresh('mv_gf');
+
+statement ok
+PRAGMA refresh('mv_g3');
+
+statement ok
+PRAGMA refresh('mv_gn');
+
+statement ok
+PRAGMA refresh('mv_gi');
+
+statement ok
+PRAGMA refresh('mv_gs');
+
+statement ok
+PRAGMA refresh('mv_gstar');
+
+statement ok
+PRAGMA refresh('mv_gself2');
+
+statement ok
+PRAGMA refresh('mv_gfstar');
+
+statement ok
+PRAGMA refresh('mv_gsdist');
+
+statement ok
+PRAGMA refresh('mv_gbushy');
+
+statement ok
+PRAGMA refresh('mv_gsagg');
+
+# mixed round 3: mv_dl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_dl EXCEPT ALL SELECT * FROM q_dl);
+----
+0
+
+# mixed round 3: query minus mv_dl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_dl EXCEPT ALL SELECT * FROM mv_dl);
+----
+0
+
+# mixed round 3: mv_gl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gl EXCEPT ALL SELECT * FROM q_gl);
+----
+0
+
+# mixed round 3: query minus mv_gl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gl EXCEPT ALL SELECT * FROM mv_gl);
+----
+0
+
+# mixed round 3: mv_gx minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gx EXCEPT ALL SELECT * FROM q_gx);
+----
+0
+
+# mixed round 3: query minus mv_gx
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gx EXCEPT ALL SELECT * FROM mv_gx);
+----
+0
+
+# mixed round 3: mv_gc minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gc EXCEPT ALL SELECT * FROM q_gc);
+----
+0
+
+# mixed round 3: query minus mv_gc
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gc EXCEPT ALL SELECT * FROM mv_gc);
+----
+0
+
+# mixed round 3: mv_gm minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gm EXCEPT ALL SELECT * FROM q_gm);
+----
+0
+
+# mixed round 3: query minus mv_gm
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gm EXCEPT ALL SELECT * FROM mv_gm);
+----
+0
+
+# mixed round 3: mv_gmax minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gmax EXCEPT ALL SELECT * FROM q_gmax);
+----
+0
+
+# mixed round 3: query minus mv_gmax
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gmax EXCEPT ALL SELECT * FROM mv_gmax);
+----
+0
+
+# mixed round 3: mv_gr minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gr EXCEPT ALL SELECT * FROM q_gr);
+----
+0
+
+# mixed round 3: query minus mv_gr
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gr EXCEPT ALL SELECT * FROM mv_gr);
+----
+0
+
+# mixed round 3: mv_gf minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gf EXCEPT ALL SELECT * FROM q_gf);
+----
+0
+
+# mixed round 3: query minus mv_gf
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gf EXCEPT ALL SELECT * FROM mv_gf);
+----
+0
+
+# mixed round 3: mv_g3 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_g3 EXCEPT ALL SELECT * FROM q_g3);
+----
+0
+
+# mixed round 3: query minus mv_g3
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_g3 EXCEPT ALL SELECT * FROM mv_g3);
+----
+0
+
+# mixed round 3: mv_gn minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gn EXCEPT ALL SELECT * FROM q_gn);
+----
+0
+
+# mixed round 3: query minus mv_gn
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gn EXCEPT ALL SELECT * FROM mv_gn);
+----
+0
+
+# mixed round 3: mv_gi minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gi EXCEPT ALL SELECT * FROM q_gi);
+----
+0
+
+# mixed round 3: query minus mv_gi
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gi EXCEPT ALL SELECT * FROM mv_gi);
+----
+0
+
+# mixed round 3: mv_gs minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gs EXCEPT ALL SELECT * FROM q_gs);
+----
+0
+
+# mixed round 3: query minus mv_gs
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gs EXCEPT ALL SELECT * FROM mv_gs);
+----
+0
+
+# mixed round 3: mv_gstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gstar EXCEPT ALL SELECT * FROM q_gstar);
+----
+0
+
+# mixed round 3: query minus mv_gstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gstar EXCEPT ALL SELECT * FROM mv_gstar);
+----
+0
+
+# mixed round 3: mv_gself2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gself2 EXCEPT ALL SELECT * FROM q_gself2);
+----
+0
+
+# mixed round 3: query minus mv_gself2
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gself2 EXCEPT ALL SELECT * FROM mv_gself2);
+----
+0
+
+# mixed round 3: mv_gfstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gfstar EXCEPT ALL SELECT * FROM q_gfstar);
+----
+0
+
+# mixed round 3: query minus mv_gfstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gfstar EXCEPT ALL SELECT * FROM mv_gfstar);
+----
+0
+
+# mixed round 3: mv_gsdist minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsdist EXCEPT ALL SELECT * FROM q_gsdist);
+----
+0
+
+# mixed round 3: query minus mv_gsdist
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsdist EXCEPT ALL SELECT * FROM mv_gsdist);
+----
+0
+
+# mixed round 3: mv_gbushy minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gbushy EXCEPT ALL SELECT * FROM q_gbushy);
+----
+0
+
+# mixed round 3: query minus mv_gbushy
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gbushy EXCEPT ALL SELECT * FROM mv_gbushy);
+----
+0
+
+# mixed round 3: mv_gsagg minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsagg EXCEPT ALL SELECT * FROM q_gsagg);
+----
+0
+
+# mixed round 3: query minus mv_gsagg
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsagg EXCEPT ALL SELECT * FROM mv_gsagg);
+----
+0
+
+# Delete every match, then every preserved row.
+
+statement ok
+DELETE FROM u;
+
+statement ok
+PRAGMA refresh('mv_dl');
+
+statement ok
+PRAGMA refresh('mv_gl');
+
+statement ok
+PRAGMA refresh('mv_gx');
+
+statement ok
+PRAGMA refresh('mv_gc');
+
+statement ok
+PRAGMA refresh('mv_gm');
+
+statement ok
+PRAGMA refresh('mv_gmax');
+
+statement ok
+PRAGMA refresh('mv_gr');
+
+statement ok
+PRAGMA refresh('mv_gf');
+
+statement ok
+PRAGMA refresh('mv_g3');
+
+statement ok
+PRAGMA refresh('mv_gn');
+
+statement ok
+PRAGMA refresh('mv_gi');
+
+statement ok
+PRAGMA refresh('mv_gs');
+
+statement ok
+PRAGMA refresh('mv_gstar');
+
+statement ok
+PRAGMA refresh('mv_gself2');
+
+statement ok
+PRAGMA refresh('mv_gfstar');
+
+statement ok
+PRAGMA refresh('mv_gsdist');
+
+statement ok
+PRAGMA refresh('mv_gbushy');
+
+statement ok
+PRAGMA refresh('mv_gsagg');
+
+# empty null side: mv_dl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_dl EXCEPT ALL SELECT * FROM q_dl);
+----
+0
+
+# empty null side: query minus mv_dl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_dl EXCEPT ALL SELECT * FROM mv_dl);
+----
+0
+
+# empty null side: mv_gl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gl EXCEPT ALL SELECT * FROM q_gl);
+----
+0
+
+# empty null side: query minus mv_gl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gl EXCEPT ALL SELECT * FROM mv_gl);
+----
+0
+
+# empty null side: mv_gx minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gx EXCEPT ALL SELECT * FROM q_gx);
+----
+0
+
+# empty null side: query minus mv_gx
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gx EXCEPT ALL SELECT * FROM mv_gx);
+----
+0
+
+# empty null side: mv_gc minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gc EXCEPT ALL SELECT * FROM q_gc);
+----
+0
+
+# empty null side: query minus mv_gc
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gc EXCEPT ALL SELECT * FROM mv_gc);
+----
+0
+
+# empty null side: mv_gm minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gm EXCEPT ALL SELECT * FROM q_gm);
+----
+0
+
+# empty null side: query minus mv_gm
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gm EXCEPT ALL SELECT * FROM mv_gm);
+----
+0
+
+# empty null side: mv_gmax minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gmax EXCEPT ALL SELECT * FROM q_gmax);
+----
+0
+
+# empty null side: query minus mv_gmax
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gmax EXCEPT ALL SELECT * FROM mv_gmax);
+----
+0
+
+# empty null side: mv_gr minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gr EXCEPT ALL SELECT * FROM q_gr);
+----
+0
+
+# empty null side: query minus mv_gr
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gr EXCEPT ALL SELECT * FROM mv_gr);
+----
+0
+
+# empty null side: mv_gf minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gf EXCEPT ALL SELECT * FROM q_gf);
+----
+0
+
+# empty null side: query minus mv_gf
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gf EXCEPT ALL SELECT * FROM mv_gf);
+----
+0
+
+# empty null side: mv_g3 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_g3 EXCEPT ALL SELECT * FROM q_g3);
+----
+0
+
+# empty null side: query minus mv_g3
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_g3 EXCEPT ALL SELECT * FROM mv_g3);
+----
+0
+
+# empty null side: mv_gn minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gn EXCEPT ALL SELECT * FROM q_gn);
+----
+0
+
+# empty null side: query minus mv_gn
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gn EXCEPT ALL SELECT * FROM mv_gn);
+----
+0
+
+# empty null side: mv_gi minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gi EXCEPT ALL SELECT * FROM q_gi);
+----
+0
+
+# empty null side: query minus mv_gi
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gi EXCEPT ALL SELECT * FROM mv_gi);
+----
+0
+
+# empty null side: mv_gs minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gs EXCEPT ALL SELECT * FROM q_gs);
+----
+0
+
+# empty null side: query minus mv_gs
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gs EXCEPT ALL SELECT * FROM mv_gs);
+----
+0
+
+# empty null side: mv_gstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gstar EXCEPT ALL SELECT * FROM q_gstar);
+----
+0
+
+# empty null side: query minus mv_gstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gstar EXCEPT ALL SELECT * FROM mv_gstar);
+----
+0
+
+# empty null side: mv_gself2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gself2 EXCEPT ALL SELECT * FROM q_gself2);
+----
+0
+
+# empty null side: query minus mv_gself2
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gself2 EXCEPT ALL SELECT * FROM mv_gself2);
+----
+0
+
+# empty null side: mv_gfstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gfstar EXCEPT ALL SELECT * FROM q_gfstar);
+----
+0
+
+# empty null side: query minus mv_gfstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gfstar EXCEPT ALL SELECT * FROM mv_gfstar);
+----
+0
+
+# empty null side: mv_gsdist minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsdist EXCEPT ALL SELECT * FROM q_gsdist);
+----
+0
+
+# empty null side: query minus mv_gsdist
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsdist EXCEPT ALL SELECT * FROM mv_gsdist);
+----
+0
+
+# empty null side: mv_gbushy minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gbushy EXCEPT ALL SELECT * FROM q_gbushy);
+----
+0
+
+# empty null side: query minus mv_gbushy
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gbushy EXCEPT ALL SELECT * FROM mv_gbushy);
+----
+0
+
+# empty null side: mv_gsagg minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsagg EXCEPT ALL SELECT * FROM q_gsagg);
+----
+0
+
+# empty null side: query minus mv_gsagg
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsagg EXCEPT ALL SELECT * FROM mv_gsagg);
+----
+0
+
+statement ok
+INSERT INTO u VALUES (1, 1, 1), (2, 2, 0), (NULL, 3, 1);
+
+statement ok
+DELETE FROM t WHERE a = 2;
+
+statement ok
+UPDATE t SET a = 2 WHERE a = 1;
+
+statement ok
+PRAGMA refresh('mv_dl');
+
+statement ok
+PRAGMA refresh('mv_gl');
+
+statement ok
+PRAGMA refresh('mv_gx');
+
+statement ok
+PRAGMA refresh('mv_gc');
+
+statement ok
+PRAGMA refresh('mv_gm');
+
+statement ok
+PRAGMA refresh('mv_gmax');
+
+statement ok
+PRAGMA refresh('mv_gr');
+
+statement ok
+PRAGMA refresh('mv_gf');
+
+statement ok
+PRAGMA refresh('mv_g3');
+
+statement ok
+PRAGMA refresh('mv_gn');
+
+statement ok
+PRAGMA refresh('mv_gi');
+
+statement ok
+PRAGMA refresh('mv_gs');
+
+statement ok
+PRAGMA refresh('mv_gstar');
+
+statement ok
+PRAGMA refresh('mv_gself2');
+
+statement ok
+PRAGMA refresh('mv_gfstar');
+
+statement ok
+PRAGMA refresh('mv_gsdist');
+
+statement ok
+PRAGMA refresh('mv_gbushy');
+
+statement ok
+PRAGMA refresh('mv_gsagg');
+
+# refill: mv_dl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_dl EXCEPT ALL SELECT * FROM q_dl);
+----
+0
+
+# refill: query minus mv_dl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_dl EXCEPT ALL SELECT * FROM mv_dl);
+----
+0
+
+# refill: mv_gl minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gl EXCEPT ALL SELECT * FROM q_gl);
+----
+0
+
+# refill: query minus mv_gl
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gl EXCEPT ALL SELECT * FROM mv_gl);
+----
+0
+
+# refill: mv_gx minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gx EXCEPT ALL SELECT * FROM q_gx);
+----
+0
+
+# refill: query minus mv_gx
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gx EXCEPT ALL SELECT * FROM mv_gx);
+----
+0
+
+# refill: mv_gc minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gc EXCEPT ALL SELECT * FROM q_gc);
+----
+0
+
+# refill: query minus mv_gc
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gc EXCEPT ALL SELECT * FROM mv_gc);
+----
+0
+
+# refill: mv_gm minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gm EXCEPT ALL SELECT * FROM q_gm);
+----
+0
+
+# refill: query minus mv_gm
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gm EXCEPT ALL SELECT * FROM mv_gm);
+----
+0
+
+# refill: mv_gmax minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gmax EXCEPT ALL SELECT * FROM q_gmax);
+----
+0
+
+# refill: query minus mv_gmax
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gmax EXCEPT ALL SELECT * FROM mv_gmax);
+----
+0
+
+# refill: mv_gr minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gr EXCEPT ALL SELECT * FROM q_gr);
+----
+0
+
+# refill: query minus mv_gr
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gr EXCEPT ALL SELECT * FROM mv_gr);
+----
+0
+
+# refill: mv_gf minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gf EXCEPT ALL SELECT * FROM q_gf);
+----
+0
+
+# refill: query minus mv_gf
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gf EXCEPT ALL SELECT * FROM mv_gf);
+----
+0
+
+# refill: mv_g3 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_g3 EXCEPT ALL SELECT * FROM q_g3);
+----
+0
+
+# refill: query minus mv_g3
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_g3 EXCEPT ALL SELECT * FROM mv_g3);
+----
+0
+
+# refill: mv_gn minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gn EXCEPT ALL SELECT * FROM q_gn);
+----
+0
+
+# refill: query minus mv_gn
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gn EXCEPT ALL SELECT * FROM mv_gn);
+----
+0
+
+# refill: mv_gi minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gi EXCEPT ALL SELECT * FROM q_gi);
+----
+0
+
+# refill: query minus mv_gi
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gi EXCEPT ALL SELECT * FROM mv_gi);
+----
+0
+
+# refill: mv_gs minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gs EXCEPT ALL SELECT * FROM q_gs);
+----
+0
+
+# refill: query minus mv_gs
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gs EXCEPT ALL SELECT * FROM mv_gs);
+----
+0
+
+# refill: mv_gstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gstar EXCEPT ALL SELECT * FROM q_gstar);
+----
+0
+
+# refill: query minus mv_gstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gstar EXCEPT ALL SELECT * FROM mv_gstar);
+----
+0
+
+# refill: mv_gself2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gself2 EXCEPT ALL SELECT * FROM q_gself2);
+----
+0
+
+# refill: query minus mv_gself2
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gself2 EXCEPT ALL SELECT * FROM mv_gself2);
+----
+0
+
+# refill: mv_gfstar minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gfstar EXCEPT ALL SELECT * FROM q_gfstar);
+----
+0
+
+# refill: query minus mv_gfstar
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gfstar EXCEPT ALL SELECT * FROM mv_gfstar);
+----
+0
+
+# refill: mv_gsdist minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsdist EXCEPT ALL SELECT * FROM q_gsdist);
+----
+0
+
+# refill: query minus mv_gsdist
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsdist EXCEPT ALL SELECT * FROM mv_gsdist);
+----
+0
+
+# refill: mv_gbushy minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gbushy EXCEPT ALL SELECT * FROM q_gbushy);
+----
+0
+
+# refill: query minus mv_gbushy
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gbushy EXCEPT ALL SELECT * FROM mv_gbushy);
+----
+0
+
+# refill: mv_gsagg minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_gsagg EXCEPT ALL SELECT * FROM q_gsagg);
+----
+0
+
+# refill: query minus mv_gsagg
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_gsagg EXCEPT ALL SELECT * FROM mv_gsagg);
+----
+0
+
+# Every view stays on scoped group-recompute.
+query II
+SELECT view_sql_name, type FROM openivm_views ORDER BY 1;
+----
+mv_dl	6
+mv_g3	6
+mv_gbushy	6
+mv_gc	6
+mv_gf	6
+mv_gfstar	6
+mv_gi	6
+mv_gl	6
+mv_gm	6
+mv_gmax	6
+mv_gn	6
+mv_gr	6
+mv_gs	6
+mv_gsagg	6
+mv_gsdist	6
+mv_gself2	6
+mv_gstar	6
+mv_gx	6
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side
+
+statement ok
+CREATE TABLE ca(k1 INT, k2 INT, v INT);
+
+statement ok
+CREATE TABLE cb(k INT, j INT);
+
+statement ok
+CREATE TABLE cc(k INT, z INT);
+
+statement ok
+INSERT INTO ca VALUES (5, 5, 4), (6, 7, 1), (7, 6, 2);
+
+statement ok
+INSERT INTO cb VALUES (6, 1), (7, 2);
+
+statement ok
+INSERT INTO cc VALUES (6, 3);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_star2 AS SELECT cb.j, cc.z, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cc ON ca.k2 = cc.k GROUP BY cb.j, cc.z;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_self_twice AS SELECT ca.v, cb.j, b2.j AS j2, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cb b2 ON ca.k2 = b2.k GROUP BY ca.v, cb.j, b2.j;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_sub_distinct AS SELECT ca.v, s.j, COUNT(*) AS n FROM ca LEFT JOIN (SELECT DISTINCT k, j FROM cb) s ON ca.k1 = s.k GROUP BY ca.v, s.j;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_sub_sum AS SELECT ca.v, s.sj, COUNT(*) AS n FROM ca LEFT JOIN (SELECT k, SUM(j) AS sj FROM cb GROUP BY k) s ON ca.k1 = s.k GROUP BY ca.v, s.sj;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_star2', 'mv_self_twice', 'mv_sub_distinct', 'mv_sub_sum') ORDER BY 1;
+----
+mv_self_twice	6
+mv_star2	6
+mv_sub_distinct	6
+mv_sub_sum	6
+
+statement ok
+INSERT INTO cb VALUES (5, 0);
+
+statement ok
+INSERT INTO cc VALUES (5, 0);
+
+statement ok
+UPDATE ca SET v = 2 WHERE k1 = 7;
+
+statement ok
+PRAGMA refresh('mv_star2');
+
+statement ok
+PRAGMA refresh('mv_self_twice');
+
+statement ok
+PRAGMA refresh('mv_sub_distinct');
+
+statement ok
+PRAGMA refresh('mv_sub_sum');
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides gain the first match of a = 5: mv_star2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_star2 EXCEPT ALL (SELECT cb.j, cc.z, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cc ON ca.k2 = cc.k GROUP BY cb.j, cc.z));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides gain the first match of a = 5: query minus mv_star2
+query I
+SELECT COUNT(*) FROM ((SELECT cb.j, cc.z, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cc ON ca.k2 = cc.k GROUP BY cb.j, cc.z) EXCEPT ALL SELECT * FROM mv_star2);
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides gain the first match of a = 5: mv_self_twice minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_self_twice EXCEPT ALL (SELECT ca.v, cb.j, b2.j AS j2, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cb b2 ON ca.k2 = b2.k GROUP BY ca.v, cb.j, b2.j));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides gain the first match of a = 5: query minus mv_self_twice
+query I
+SELECT COUNT(*) FROM ((SELECT ca.v, cb.j, b2.j AS j2, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cb b2 ON ca.k2 = b2.k GROUP BY ca.v, cb.j, b2.j) EXCEPT ALL SELECT * FROM mv_self_twice);
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides gain the first match of a = 5: mv_sub_distinct minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_sub_distinct EXCEPT ALL (SELECT ca.v, s.j, COUNT(*) AS n FROM ca LEFT JOIN (SELECT DISTINCT k, j FROM cb) s ON ca.k1 = s.k GROUP BY ca.v, s.j));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides gain the first match of a = 5: query minus mv_sub_distinct
+query I
+SELECT COUNT(*) FROM ((SELECT ca.v, s.j, COUNT(*) AS n FROM ca LEFT JOIN (SELECT DISTINCT k, j FROM cb) s ON ca.k1 = s.k GROUP BY ca.v, s.j) EXCEPT ALL SELECT * FROM mv_sub_distinct);
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides gain the first match of a = 5: mv_sub_sum minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_sub_sum EXCEPT ALL (SELECT ca.v, s.sj, COUNT(*) AS n FROM ca LEFT JOIN (SELECT k, SUM(j) AS sj FROM cb GROUP BY k) s ON ca.k1 = s.k GROUP BY ca.v, s.sj));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides gain the first match of a = 5: query minus mv_sub_sum
+query I
+SELECT COUNT(*) FROM ((SELECT ca.v, s.sj, COUNT(*) AS n FROM ca LEFT JOIN (SELECT k, SUM(j) AS sj FROM cb GROUP BY k) s ON ca.k1 = s.k GROUP BY ca.v, s.sj) EXCEPT ALL SELECT * FROM mv_sub_sum);
+----
+0
+
+statement ok
+DELETE FROM cb WHERE k = 5;
+
+statement ok
+DELETE FROM cc WHERE k = 5;
+
+statement ok
+UPDATE ca SET v = 3 WHERE k1 = 6;
+
+statement ok
+PRAGMA refresh('mv_star2');
+
+statement ok
+PRAGMA refresh('mv_self_twice');
+
+statement ok
+PRAGMA refresh('mv_sub_distinct');
+
+statement ok
+PRAGMA refresh('mv_sub_sum');
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides lose the last match of a = 5: mv_star2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_star2 EXCEPT ALL (SELECT cb.j, cc.z, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cc ON ca.k2 = cc.k GROUP BY cb.j, cc.z));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides lose the last match of a = 5: query minus mv_star2
+query I
+SELECT COUNT(*) FROM ((SELECT cb.j, cc.z, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cc ON ca.k2 = cc.k GROUP BY cb.j, cc.z) EXCEPT ALL SELECT * FROM mv_star2);
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides lose the last match of a = 5: mv_self_twice minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_self_twice EXCEPT ALL (SELECT ca.v, cb.j, b2.j AS j2, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cb b2 ON ca.k2 = b2.k GROUP BY ca.v, cb.j, b2.j));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides lose the last match of a = 5: query minus mv_self_twice
+query I
+SELECT COUNT(*) FROM ((SELECT ca.v, cb.j, b2.j AS j2, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cb b2 ON ca.k2 = b2.k GROUP BY ca.v, cb.j, b2.j) EXCEPT ALL SELECT * FROM mv_self_twice);
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides lose the last match of a = 5: mv_sub_distinct minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_sub_distinct EXCEPT ALL (SELECT ca.v, s.j, COUNT(*) AS n FROM ca LEFT JOIN (SELECT DISTINCT k, j FROM cb) s ON ca.k1 = s.k GROUP BY ca.v, s.j));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides lose the last match of a = 5: query minus mv_sub_distinct
+query I
+SELECT COUNT(*) FROM ((SELECT ca.v, s.j, COUNT(*) AS n FROM ca LEFT JOIN (SELECT DISTINCT k, j FROM cb) s ON ca.k1 = s.k GROUP BY ca.v, s.j) EXCEPT ALL SELECT * FROM mv_sub_distinct);
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides lose the last match of a = 5: mv_sub_sum minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_sub_sum EXCEPT ALL (SELECT ca.v, s.sj, COUNT(*) AS n FROM ca LEFT JOIN (SELECT k, SUM(j) AS sj FROM cb GROUP BY k) s ON ca.k1 = s.k GROUP BY ca.v, s.sj));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, both null sides lose the last match of a = 5: query minus mv_sub_sum
+query I
+SELECT COUNT(*) FROM ((SELECT ca.v, s.sj, COUNT(*) AS n FROM ca LEFT JOIN (SELECT k, SUM(j) AS sj FROM cb GROUP BY k) s ON ca.k1 = s.k GROUP BY ca.v, s.sj) EXCEPT ALL SELECT * FROM mv_sub_sum);
+----
+0
+
+statement ok
+UPDATE ca SET v = 2;
+
+statement ok
+DELETE FROM cb;
+
+statement ok
+INSERT INTO cc VALUES (7, 9);
+
+statement ok
+PRAGMA refresh('mv_star2');
+
+statement ok
+PRAGMA refresh('mv_self_twice');
+
+statement ok
+PRAGMA refresh('mv_sub_distinct');
+
+statement ok
+PRAGMA refresh('mv_sub_sum');
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, preserved and null rows change together: mv_star2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_star2 EXCEPT ALL (SELECT cb.j, cc.z, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cc ON ca.k2 = cc.k GROUP BY cb.j, cc.z));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, preserved and null rows change together: query minus mv_star2
+query I
+SELECT COUNT(*) FROM ((SELECT cb.j, cc.z, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cc ON ca.k2 = cc.k GROUP BY cb.j, cc.z) EXCEPT ALL SELECT * FROM mv_star2);
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, preserved and null rows change together: mv_self_twice minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_self_twice EXCEPT ALL (SELECT ca.v, cb.j, b2.j AS j2, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cb b2 ON ca.k2 = b2.k GROUP BY ca.v, cb.j, b2.j));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, preserved and null rows change together: query minus mv_self_twice
+query I
+SELECT COUNT(*) FROM ((SELECT ca.v, cb.j, b2.j AS j2, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cb b2 ON ca.k2 = b2.k GROUP BY ca.v, cb.j, b2.j) EXCEPT ALL SELECT * FROM mv_self_twice);
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, preserved and null rows change together: mv_sub_distinct minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_sub_distinct EXCEPT ALL (SELECT ca.v, s.j, COUNT(*) AS n FROM ca LEFT JOIN (SELECT DISTINCT k, j FROM cb) s ON ca.k1 = s.k GROUP BY ca.v, s.j));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, preserved and null rows change together: query minus mv_sub_distinct
+query I
+SELECT COUNT(*) FROM ((SELECT ca.v, s.j, COUNT(*) AS n FROM ca LEFT JOIN (SELECT DISTINCT k, j FROM cb) s ON ca.k1 = s.k GROUP BY ca.v, s.j) EXCEPT ALL SELECT * FROM mv_sub_distinct);
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, preserved and null rows change together: mv_sub_sum minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_sub_sum EXCEPT ALL (SELECT ca.v, s.sj, COUNT(*) AS n FROM ca LEFT JOIN (SELECT k, SUM(j) AS sj FROM cb GROUP BY k) s ON ca.k1 = s.k GROUP BY ca.v, s.sj));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, preserved and null rows change together: query minus mv_sub_sum
+query I
+SELECT COUNT(*) FROM ((SELECT ca.v, s.sj, COUNT(*) AS n FROM ca LEFT JOIN (SELECT k, SUM(j) AS sj FROM cb GROUP BY k) s ON ca.k1 = s.k GROUP BY ca.v, s.sj) EXCEPT ALL SELECT * FROM mv_sub_sum);
+----
+0
+
+statement ok
+INSERT INTO cb VALUES (5, 1), (6, 1), (7, 4), (7, 4);
+
+statement ok
+UPDATE cc SET k = 5 WHERE z = 9;
+
+statement ok
+DELETE FROM ca WHERE k1 = 6;
+
+statement ok
+INSERT INTO ca VALUES (6, 5, 8);
+
+statement ok
+UPDATE cb SET j = j + 1 WHERE k = 7;
+
+statement ok
+PRAGMA refresh('mv_star2');
+
+statement ok
+PRAGMA refresh('mv_self_twice');
+
+statement ok
+PRAGMA refresh('mv_sub_distinct');
+
+statement ok
+PRAGMA refresh('mv_sub_sum');
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, refill and move keys: mv_star2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_star2 EXCEPT ALL (SELECT cb.j, cc.z, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cc ON ca.k2 = cc.k GROUP BY cb.j, cc.z));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, refill and move keys: query minus mv_star2
+query I
+SELECT COUNT(*) FROM ((SELECT cb.j, cc.z, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cc ON ca.k2 = cc.k GROUP BY cb.j, cc.z) EXCEPT ALL SELECT * FROM mv_star2);
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, refill and move keys: mv_self_twice minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_self_twice EXCEPT ALL (SELECT ca.v, cb.j, b2.j AS j2, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cb b2 ON ca.k2 = b2.k GROUP BY ca.v, cb.j, b2.j));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, refill and move keys: query minus mv_self_twice
+query I
+SELECT COUNT(*) FROM ((SELECT ca.v, cb.j, b2.j AS j2, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cb b2 ON ca.k2 = b2.k GROUP BY ca.v, cb.j, b2.j) EXCEPT ALL SELECT * FROM mv_self_twice);
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, refill and move keys: mv_sub_distinct minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_sub_distinct EXCEPT ALL (SELECT ca.v, s.j, COUNT(*) AS n FROM ca LEFT JOIN (SELECT DISTINCT k, j FROM cb) s ON ca.k1 = s.k GROUP BY ca.v, s.j));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, refill and move keys: query minus mv_sub_distinct
+query I
+SELECT COUNT(*) FROM ((SELECT ca.v, s.j, COUNT(*) AS n FROM ca LEFT JOIN (SELECT DISTINCT k, j FROM cb) s ON ca.k1 = s.k GROUP BY ca.v, s.j) EXCEPT ALL SELECT * FROM mv_sub_distinct);
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, refill and move keys: mv_sub_sum minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_sub_sum EXCEPT ALL (SELECT ca.v, s.sj, COUNT(*) AS n FROM ca LEFT JOIN (SELECT k, SUM(j) AS sj FROM cb GROUP BY k) s ON ca.k1 = s.k GROUP BY ca.v, s.sj));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, refill and move keys: query minus mv_sub_sum
+query I
+SELECT COUNT(*) FROM ((SELECT ca.v, s.sj, COUNT(*) AS n FROM ca LEFT JOIN (SELECT k, SUM(j) AS sj FROM cb GROUP BY k) s ON ca.k1 = s.k GROUP BY ca.v, s.sj) EXCEPT ALL SELECT * FROM mv_sub_sum);
+----
+0
+
+statement ok
+DELETE FROM cb;
+
+statement ok
+DELETE FROM cc;
+
+statement ok
+INSERT INTO ca VALUES (8, 8, 8);
+
+statement ok
+PRAGMA refresh('mv_star2');
+
+statement ok
+PRAGMA refresh('mv_self_twice');
+
+statement ok
+PRAGMA refresh('mv_sub_distinct');
+
+statement ok
+PRAGMA refresh('mv_sub_sum');
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, delete everything on the null sides: mv_star2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_star2 EXCEPT ALL (SELECT cb.j, cc.z, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cc ON ca.k2 = cc.k GROUP BY cb.j, cc.z));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, delete everything on the null sides: query minus mv_star2
+query I
+SELECT COUNT(*) FROM ((SELECT cb.j, cc.z, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cc ON ca.k2 = cc.k GROUP BY cb.j, cc.z) EXCEPT ALL SELECT * FROM mv_star2);
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, delete everything on the null sides: mv_self_twice minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_self_twice EXCEPT ALL (SELECT ca.v, cb.j, b2.j AS j2, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cb b2 ON ca.k2 = b2.k GROUP BY ca.v, cb.j, b2.j));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, delete everything on the null sides: query minus mv_self_twice
+query I
+SELECT COUNT(*) FROM ((SELECT ca.v, cb.j, b2.j AS j2, COUNT(*) AS n FROM ca LEFT JOIN cb ON ca.k1 = cb.k LEFT JOIN cb b2 ON ca.k2 = b2.k GROUP BY ca.v, cb.j, b2.j) EXCEPT ALL SELECT * FROM mv_self_twice);
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, delete everything on the null sides: mv_sub_distinct minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_sub_distinct EXCEPT ALL (SELECT ca.v, s.j, COUNT(*) AS n FROM ca LEFT JOIN (SELECT DISTINCT k, j FROM cb) s ON ca.k1 = s.k GROUP BY ca.v, s.j));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, delete everything on the null sides: query minus mv_sub_distinct
+query I
+SELECT COUNT(*) FROM ((SELECT ca.v, s.j, COUNT(*) AS n FROM ca LEFT JOIN (SELECT DISTINCT k, j FROM cb) s ON ca.k1 = s.k GROUP BY ca.v, s.j) EXCEPT ALL SELECT * FROM mv_sub_distinct);
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, delete everything on the null sides: mv_sub_sum minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_sub_sum EXCEPT ALL (SELECT ca.v, s.sj, COUNT(*) AS n FROM ca LEFT JOIN (SELECT k, SUM(j) AS sj FROM cb GROUP BY k) s ON ca.k1 = s.k GROUP BY ca.v, s.sj));
+----
+0
+
+# Two null-supplying sources change together: a star LEFT JOIN chain, a LEFT self-join twice, and a DISTINCT or aggregate subquery on the null side, delete everything on the null sides: query minus mv_sub_sum
+query I
+SELECT COUNT(*) FROM ((SELECT ca.v, s.sj, COUNT(*) AS n FROM ca LEFT JOIN (SELECT k, SUM(j) AS sj FROM cb GROUP BY k) s ON ca.k1 = s.k GROUP BY ca.v, s.sj) EXCEPT ALL SELECT * FROM mv_sub_sum);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins)
+
+statement ok
+CREATE TABLE sa(id INT, k INT);
+
+statement ok
+CREATE TABLE sb(k INT, x INT);
+
+statement ok
+CREATE TABLE sc(id INT, v INT);
+
+statement ok
+INSERT INTO sa VALUES (1, 1), (2, 2), (3, 3);
+
+statement ok
+INSERT INTO sb VALUES (2, 20);
+
+statement ok
+INSERT INTO sc VALUES (1, 5), (2, 6), (3, 7);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_scalar_distinct AS SELECT DISTINCT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_scalar_distinct2 AS SELECT DISTINCT sc.v, (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_in_key AS SELECT sc.id IN (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k) AS g, COUNT(*) AS n FROM sc GROUP BY 1;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_scalar_key AS SELECT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g, COUNT(*) AS n FROM sc GROUP BY 1;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_scalar_distinct', 'mv_scalar_distinct2', 'mv_in_key', 'mv_scalar_key') ORDER BY 1;
+----
+mv_in_key	6
+mv_scalar_distinct	6
+mv_scalar_distinct2	6
+mv_scalar_key	6
+
+statement ok
+INSERT INTO sb VALUES (1, 10), (3, 30);
+
+statement ok
+INSERT INTO sc VALUES (3, 9), (4, 1);
+
+statement ok
+UPDATE sa SET k = 1 WHERE id = 2;
+
+statement ok
+DELETE FROM sb WHERE k = 2;
+
+statement ok
+INSERT INTO sa VALUES (4, 3);
+
+statement ok
+PRAGMA refresh('mv_scalar_distinct');
+
+statement ok
+PRAGMA refresh('mv_scalar_distinct2');
+
+statement ok
+PRAGMA refresh('mv_in_key');
+
+statement ok
+PRAGMA refresh('mv_scalar_key');
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: mv_scalar_distinct minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_distinct EXCEPT ALL (SELECT DISTINCT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: query minus mv_scalar_distinct
+query I
+SELECT COUNT(*) FROM ((SELECT DISTINCT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc) EXCEPT ALL SELECT * FROM mv_scalar_distinct);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: mv_scalar_distinct2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_distinct2 EXCEPT ALL (SELECT DISTINCT sc.v, (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: query minus mv_scalar_distinct2
+query I
+SELECT COUNT(*) FROM ((SELECT DISTINCT sc.v, (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc) EXCEPT ALL SELECT * FROM mv_scalar_distinct2);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: mv_in_key minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_in_key EXCEPT ALL (SELECT sc.id IN (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k) AS g, COUNT(*) AS n FROM sc GROUP BY 1));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: query minus mv_in_key
+query I
+SELECT COUNT(*) FROM ((SELECT sc.id IN (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k) AS g, COUNT(*) AS n FROM sc GROUP BY 1) EXCEPT ALL SELECT * FROM mv_in_key);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: mv_scalar_key minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_key EXCEPT ALL (SELECT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g, COUNT(*) AS n FROM sc GROUP BY 1));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: query minus mv_scalar_key
+query I
+SELECT COUNT(*) FROM ((SELECT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g, COUNT(*) AS n FROM sc GROUP BY 1) EXCEPT ALL SELECT * FROM mv_scalar_key);
+----
+0
+
+statement ok
+DELETE FROM sb WHERE k IN (1, 3);
+
+statement ok
+UPDATE sc SET v = v + 1 WHERE id = 1;
+
+statement ok
+INSERT INTO sb VALUES (4, 40);
+
+statement ok
+PRAGMA refresh('mv_scalar_distinct');
+
+statement ok
+PRAGMA refresh('mv_scalar_distinct2');
+
+statement ok
+PRAGMA refresh('mv_in_key');
+
+statement ok
+PRAGMA refresh('mv_scalar_key');
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: mv_scalar_distinct minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_distinct EXCEPT ALL (SELECT DISTINCT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: query minus mv_scalar_distinct
+query I
+SELECT COUNT(*) FROM ((SELECT DISTINCT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc) EXCEPT ALL SELECT * FROM mv_scalar_distinct);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: mv_scalar_distinct2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_distinct2 EXCEPT ALL (SELECT DISTINCT sc.v, (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: query minus mv_scalar_distinct2
+query I
+SELECT COUNT(*) FROM ((SELECT DISTINCT sc.v, (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc) EXCEPT ALL SELECT * FROM mv_scalar_distinct2);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: mv_in_key minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_in_key EXCEPT ALL (SELECT sc.id IN (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k) AS g, COUNT(*) AS n FROM sc GROUP BY 1));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: query minus mv_in_key
+query I
+SELECT COUNT(*) FROM ((SELECT sc.id IN (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k) AS g, COUNT(*) AS n FROM sc GROUP BY 1) EXCEPT ALL SELECT * FROM mv_in_key);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: mv_scalar_key minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_key EXCEPT ALL (SELECT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g, COUNT(*) AS n FROM sc GROUP BY 1));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: query minus mv_scalar_key
+query I
+SELECT COUNT(*) FROM ((SELECT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g, COUNT(*) AS n FROM sc GROUP BY 1) EXCEPT ALL SELECT * FROM mv_scalar_key);
+----
+0
+
+statement ok
+INSERT INTO sb VALUES (3, 31), (NULL, 1);
+
+statement ok
+UPDATE sa SET k = NULL WHERE id = 1;
+
+statement ok
+DELETE FROM sc WHERE id = 4;
+
+statement ok
+INSERT INTO sc VALUES (5, 1);
+
+statement ok
+INSERT INTO sa VALUES (5, 3);
+
+statement ok
+PRAGMA refresh('mv_scalar_distinct');
+
+statement ok
+PRAGMA refresh('mv_scalar_distinct2');
+
+statement ok
+PRAGMA refresh('mv_in_key');
+
+statement ok
+PRAGMA refresh('mv_scalar_key');
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: mv_scalar_distinct minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_distinct EXCEPT ALL (SELECT DISTINCT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: query minus mv_scalar_distinct
+query I
+SELECT COUNT(*) FROM ((SELECT DISTINCT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc) EXCEPT ALL SELECT * FROM mv_scalar_distinct);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: mv_scalar_distinct2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_distinct2 EXCEPT ALL (SELECT DISTINCT sc.v, (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: query minus mv_scalar_distinct2
+query I
+SELECT COUNT(*) FROM ((SELECT DISTINCT sc.v, (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc) EXCEPT ALL SELECT * FROM mv_scalar_distinct2);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: mv_in_key minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_in_key EXCEPT ALL (SELECT sc.id IN (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k) AS g, COUNT(*) AS n FROM sc GROUP BY 1));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: query minus mv_in_key
+query I
+SELECT COUNT(*) FROM ((SELECT sc.id IN (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k) AS g, COUNT(*) AS n FROM sc GROUP BY 1) EXCEPT ALL SELECT * FROM mv_in_key);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: mv_scalar_key minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_key EXCEPT ALL (SELECT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g, COUNT(*) AS n FROM sc GROUP BY 1));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: query minus mv_scalar_key
+query I
+SELECT COUNT(*) FROM ((SELECT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g, COUNT(*) AS n FROM sc GROUP BY 1) EXCEPT ALL SELECT * FROM mv_scalar_key);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN
+
+statement ok
+CREATE TABLE nt(id INT, a INT, w INT);
+
+statement ok
+CREATE TABLE nu(a INT, x INT);
+
+statement ok
+INSERT INTO nt VALUES (1, 1, 10), (2, 2, 20), (3, 3, 10), (4, NULL, 30);
+
+statement ok
+INSERT INTO nu VALUES (2, 20), (3, 3), (3, 4), (NULL, 9);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_occ_alias AS SELECT x.w, y.x, z.x AS x2, COUNT(*) AS n FROM nt AS x LEFT JOIN (SELECT a, x FROM nu AS x) AS y ON x.a = y.a LEFT JOIN nu AS z ON x.id = z.a GROUP BY x.w, y.x, z.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_occ_cte AS WITH s AS (SELECT a, x FROM nu WHERE x IS NOT NULL) SELECT nt.a, s.x, s2.x AS x2, COUNT(*) AS n FROM nt LEFT JOIN s ON nt.a = s.a LEFT JOIN s AS s2 ON nt.id = s2.a GROUP BY nt.a, s.x, s2.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_occ_not_exists AS SELECT nt.w, nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE NOT EXISTS (SELECT 1 FROM nu AS u2 WHERE u2.a = nt.id) GROUP BY nt.w, nu.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_occ_not_in AS SELECT nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE nt.id NOT IN (SELECT a FROM nt AS t2 WHERE a IS NOT NULL) GROUP BY nu.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_occ_self AS SELECT a.w, b.x, COUNT(c.id) AS n FROM nt AS a LEFT JOIN nu AS b ON a.a = b.a LEFT JOIN nt AS c ON b.x = c.id GROUP BY a.w, b.x;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_occ_alias', 'mv_occ_cte', 'mv_occ_not_exists', 'mv_occ_not_in', 'mv_occ_self') ORDER BY 1;
+----
+mv_occ_alias	6
+mv_occ_cte	6
+mv_occ_not_exists	6
+mv_occ_not_in	6
+mv_occ_self	6
+
+statement ok
+INSERT INTO nu VALUES (1, 1), (4, 2);
+
+statement ok
+DELETE FROM nu WHERE a = 2;
+
+statement ok
+UPDATE nt SET a = 2 WHERE id = 3;
+
+statement ok
+INSERT INTO nt VALUES (5, 3, 20);
+
+statement ok
+PRAGMA refresh('mv_occ_alias');
+
+statement ok
+PRAGMA refresh('mv_occ_cte');
+
+statement ok
+PRAGMA refresh('mv_occ_not_exists');
+
+statement ok
+PRAGMA refresh('mv_occ_not_in');
+
+statement ok
+PRAGMA refresh('mv_occ_self');
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: mv_occ_alias minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_alias EXCEPT ALL (SELECT x.w, y.x, z.x AS x2, COUNT(*) AS n FROM nt AS x LEFT JOIN (SELECT a, x FROM nu AS x) AS y ON x.a = y.a LEFT JOIN nu AS z ON x.id = z.a GROUP BY x.w, y.x, z.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: query minus mv_occ_alias
+query I
+SELECT COUNT(*) FROM ((SELECT x.w, y.x, z.x AS x2, COUNT(*) AS n FROM nt AS x LEFT JOIN (SELECT a, x FROM nu AS x) AS y ON x.a = y.a LEFT JOIN nu AS z ON x.id = z.a GROUP BY x.w, y.x, z.x) EXCEPT ALL SELECT * FROM mv_occ_alias);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: mv_occ_cte minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_cte EXCEPT ALL (WITH s AS (SELECT a, x FROM nu WHERE x IS NOT NULL) SELECT nt.a, s.x, s2.x AS x2, COUNT(*) AS n FROM nt LEFT JOIN s ON nt.a = s.a LEFT JOIN s AS s2 ON nt.id = s2.a GROUP BY nt.a, s.x, s2.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: query minus mv_occ_cte
+query I
+SELECT COUNT(*) FROM ((WITH s AS (SELECT a, x FROM nu WHERE x IS NOT NULL) SELECT nt.a, s.x, s2.x AS x2, COUNT(*) AS n FROM nt LEFT JOIN s ON nt.a = s.a LEFT JOIN s AS s2 ON nt.id = s2.a GROUP BY nt.a, s.x, s2.x) EXCEPT ALL SELECT * FROM mv_occ_cte);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: mv_occ_not_exists minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_not_exists EXCEPT ALL (SELECT nt.w, nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE NOT EXISTS (SELECT 1 FROM nu AS u2 WHERE u2.a = nt.id) GROUP BY nt.w, nu.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: query minus mv_occ_not_exists
+query I
+SELECT COUNT(*) FROM ((SELECT nt.w, nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE NOT EXISTS (SELECT 1 FROM nu AS u2 WHERE u2.a = nt.id) GROUP BY nt.w, nu.x) EXCEPT ALL SELECT * FROM mv_occ_not_exists);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: mv_occ_not_in minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_not_in EXCEPT ALL (SELECT nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE nt.id NOT IN (SELECT a FROM nt AS t2 WHERE a IS NOT NULL) GROUP BY nu.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: query minus mv_occ_not_in
+query I
+SELECT COUNT(*) FROM ((SELECT nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE nt.id NOT IN (SELECT a FROM nt AS t2 WHERE a IS NOT NULL) GROUP BY nu.x) EXCEPT ALL SELECT * FROM mv_occ_not_in);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: mv_occ_self minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_self EXCEPT ALL (SELECT a.w, b.x, COUNT(c.id) AS n FROM nt AS a LEFT JOIN nu AS b ON a.a = b.a LEFT JOIN nt AS c ON b.x = c.id GROUP BY a.w, b.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: query minus mv_occ_self
+query I
+SELECT COUNT(*) FROM ((SELECT a.w, b.x, COUNT(c.id) AS n FROM nt AS a LEFT JOIN nu AS b ON a.a = b.a LEFT JOIN nt AS c ON b.x = c.id GROUP BY a.w, b.x) EXCEPT ALL SELECT * FROM mv_occ_self);
+----
+0
+
+statement ok
+UPDATE nu SET a = a + 1 WHERE x < 5;
+
+statement ok
+DELETE FROM nt WHERE id = 1;
+
+statement ok
+INSERT INTO nt VALUES (1, 4, 40), (6, 1, 10);
+
+statement ok
+UPDATE nu SET x = NULL WHERE a = 3;
+
+statement ok
+DELETE FROM nu WHERE x = 9;
+
+statement ok
+PRAGMA refresh('mv_occ_alias');
+
+statement ok
+PRAGMA refresh('mv_occ_cte');
+
+statement ok
+PRAGMA refresh('mv_occ_not_exists');
+
+statement ok
+PRAGMA refresh('mv_occ_not_in');
+
+statement ok
+PRAGMA refresh('mv_occ_self');
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: mv_occ_alias minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_alias EXCEPT ALL (SELECT x.w, y.x, z.x AS x2, COUNT(*) AS n FROM nt AS x LEFT JOIN (SELECT a, x FROM nu AS x) AS y ON x.a = y.a LEFT JOIN nu AS z ON x.id = z.a GROUP BY x.w, y.x, z.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: query minus mv_occ_alias
+query I
+SELECT COUNT(*) FROM ((SELECT x.w, y.x, z.x AS x2, COUNT(*) AS n FROM nt AS x LEFT JOIN (SELECT a, x FROM nu AS x) AS y ON x.a = y.a LEFT JOIN nu AS z ON x.id = z.a GROUP BY x.w, y.x, z.x) EXCEPT ALL SELECT * FROM mv_occ_alias);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: mv_occ_cte minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_cte EXCEPT ALL (WITH s AS (SELECT a, x FROM nu WHERE x IS NOT NULL) SELECT nt.a, s.x, s2.x AS x2, COUNT(*) AS n FROM nt LEFT JOIN s ON nt.a = s.a LEFT JOIN s AS s2 ON nt.id = s2.a GROUP BY nt.a, s.x, s2.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: query minus mv_occ_cte
+query I
+SELECT COUNT(*) FROM ((WITH s AS (SELECT a, x FROM nu WHERE x IS NOT NULL) SELECT nt.a, s.x, s2.x AS x2, COUNT(*) AS n FROM nt LEFT JOIN s ON nt.a = s.a LEFT JOIN s AS s2 ON nt.id = s2.a GROUP BY nt.a, s.x, s2.x) EXCEPT ALL SELECT * FROM mv_occ_cte);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: mv_occ_not_exists minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_not_exists EXCEPT ALL (SELECT nt.w, nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE NOT EXISTS (SELECT 1 FROM nu AS u2 WHERE u2.a = nt.id) GROUP BY nt.w, nu.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: query minus mv_occ_not_exists
+query I
+SELECT COUNT(*) FROM ((SELECT nt.w, nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE NOT EXISTS (SELECT 1 FROM nu AS u2 WHERE u2.a = nt.id) GROUP BY nt.w, nu.x) EXCEPT ALL SELECT * FROM mv_occ_not_exists);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: mv_occ_not_in minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_not_in EXCEPT ALL (SELECT nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE nt.id NOT IN (SELECT a FROM nt AS t2 WHERE a IS NOT NULL) GROUP BY nu.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: query minus mv_occ_not_in
+query I
+SELECT COUNT(*) FROM ((SELECT nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE nt.id NOT IN (SELECT a FROM nt AS t2 WHERE a IS NOT NULL) GROUP BY nu.x) EXCEPT ALL SELECT * FROM mv_occ_not_in);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: mv_occ_self minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_self EXCEPT ALL (SELECT a.w, b.x, COUNT(c.id) AS n FROM nt AS a LEFT JOIN nu AS b ON a.a = b.a LEFT JOIN nt AS c ON b.x = c.id GROUP BY a.w, b.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: query minus mv_occ_self
+query I
+SELECT COUNT(*) FROM ((SELECT a.w, b.x, COUNT(c.id) AS n FROM nt AS a LEFT JOIN nu AS b ON a.a = b.a LEFT JOIN nt AS c ON b.x = c.id GROUP BY a.w, b.x) EXCEPT ALL SELECT * FROM mv_occ_self);
+----
+0
+
+statement ok
+DELETE FROM nu;
+
+statement ok
+INSERT INTO nu VALUES (1, 1), (2, 2), (5, 3);
+
+statement ok
+UPDATE nt SET a = NULL WHERE id = 2;
+
+statement ok
+DELETE FROM nt WHERE id = 6;
+
+statement ok
+PRAGMA refresh('mv_occ_alias');
+
+statement ok
+PRAGMA refresh('mv_occ_cte');
+
+statement ok
+PRAGMA refresh('mv_occ_not_exists');
+
+statement ok
+PRAGMA refresh('mv_occ_not_in');
+
+statement ok
+PRAGMA refresh('mv_occ_self');
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: mv_occ_alias minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_alias EXCEPT ALL (SELECT x.w, y.x, z.x AS x2, COUNT(*) AS n FROM nt AS x LEFT JOIN (SELECT a, x FROM nu AS x) AS y ON x.a = y.a LEFT JOIN nu AS z ON x.id = z.a GROUP BY x.w, y.x, z.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: query minus mv_occ_alias
+query I
+SELECT COUNT(*) FROM ((SELECT x.w, y.x, z.x AS x2, COUNT(*) AS n FROM nt AS x LEFT JOIN (SELECT a, x FROM nu AS x) AS y ON x.a = y.a LEFT JOIN nu AS z ON x.id = z.a GROUP BY x.w, y.x, z.x) EXCEPT ALL SELECT * FROM mv_occ_alias);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: mv_occ_cte minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_cte EXCEPT ALL (WITH s AS (SELECT a, x FROM nu WHERE x IS NOT NULL) SELECT nt.a, s.x, s2.x AS x2, COUNT(*) AS n FROM nt LEFT JOIN s ON nt.a = s.a LEFT JOIN s AS s2 ON nt.id = s2.a GROUP BY nt.a, s.x, s2.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: query minus mv_occ_cte
+query I
+SELECT COUNT(*) FROM ((WITH s AS (SELECT a, x FROM nu WHERE x IS NOT NULL) SELECT nt.a, s.x, s2.x AS x2, COUNT(*) AS n FROM nt LEFT JOIN s ON nt.a = s.a LEFT JOIN s AS s2 ON nt.id = s2.a GROUP BY nt.a, s.x, s2.x) EXCEPT ALL SELECT * FROM mv_occ_cte);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: mv_occ_not_exists minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_not_exists EXCEPT ALL (SELECT nt.w, nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE NOT EXISTS (SELECT 1 FROM nu AS u2 WHERE u2.a = nt.id) GROUP BY nt.w, nu.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: query minus mv_occ_not_exists
+query I
+SELECT COUNT(*) FROM ((SELECT nt.w, nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE NOT EXISTS (SELECT 1 FROM nu AS u2 WHERE u2.a = nt.id) GROUP BY nt.w, nu.x) EXCEPT ALL SELECT * FROM mv_occ_not_exists);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: mv_occ_not_in minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_not_in EXCEPT ALL (SELECT nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE nt.id NOT IN (SELECT a FROM nt AS t2 WHERE a IS NOT NULL) GROUP BY nu.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: query minus mv_occ_not_in
+query I
+SELECT COUNT(*) FROM ((SELECT nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE nt.id NOT IN (SELECT a FROM nt AS t2 WHERE a IS NOT NULL) GROUP BY nu.x) EXCEPT ALL SELECT * FROM mv_occ_not_in);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: mv_occ_self minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_self EXCEPT ALL (SELECT a.w, b.x, COUNT(c.id) AS n FROM nt AS a LEFT JOIN nu AS b ON a.a = b.a LEFT JOIN nt AS c ON b.x = c.id GROUP BY a.w, b.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: query minus mv_occ_self
+query I
+SELECT COUNT(*) FROM ((SELECT a.w, b.x, COUNT(c.id) AS n FROM nt AS a LEFT JOIN nu AS b ON a.a = b.a LEFT JOIN nt AS c ON b.x = c.id GROUP BY a.w, b.x) EXCEPT ALL SELECT * FROM mv_occ_self);
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together
+
+statement ok
+CREATE TABLE qa(k1 INT, k2 INT, v INT);
+
+statement ok
+CREATE TABLE "q""t"(a INT, x INT);
+
+statement ok
+CREATE TABLE "w.z"(a INT, c INT);
+
+statement ok
+INSERT INTO qa VALUES (5, 5, 4), (6, 7, 1), (7, 6, 2);
+
+statement ok
+INSERT INTO "q""t" VALUES (6, 1), (7, 2);
+
+statement ok
+INSERT INTO "w.z" VALUES (6, 3);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_quoted_star AS SELECT q.x, w.c, COUNT(*) AS n FROM qa LEFT JOIN "q""t" AS q ON qa.k1 = q.a LEFT JOIN "w.z" AS w ON qa.k2 = w.a GROUP BY q.x, w.c;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_quoted_lj AS SELECT qa.v, "q""t".x, COUNT(*) AS n FROM qa LEFT JOIN "q""t" ON qa.k1 = "q""t".a GROUP BY qa.v, "q""t".x;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_quoted_star', 'mv_quoted_lj') ORDER BY 1;
+----
+mv_quoted_lj	6
+mv_quoted_star	6
+
+statement ok
+INSERT INTO "q""t" VALUES (5, 0);
+
+statement ok
+INSERT INTO "w.z" VALUES (5, 0);
+
+statement ok
+UPDATE qa SET v = 2 WHERE k1 = 7;
+
+statement ok
+PRAGMA refresh('mv_quoted_star');
+
+statement ok
+PRAGMA refresh('mv_quoted_lj');
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides gain the first match of a = 5: mv_quoted_star minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_quoted_star EXCEPT ALL (SELECT q.x, w.c, COUNT(*) AS n FROM qa LEFT JOIN "q""t" AS q ON qa.k1 = q.a LEFT JOIN "w.z" AS w ON qa.k2 = w.a GROUP BY q.x, w.c));
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides gain the first match of a = 5: query minus mv_quoted_star
+query I
+SELECT COUNT(*) FROM ((SELECT q.x, w.c, COUNT(*) AS n FROM qa LEFT JOIN "q""t" AS q ON qa.k1 = q.a LEFT JOIN "w.z" AS w ON qa.k2 = w.a GROUP BY q.x, w.c) EXCEPT ALL SELECT * FROM mv_quoted_star);
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides gain the first match of a = 5: mv_quoted_lj minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_quoted_lj EXCEPT ALL (SELECT qa.v, "q""t".x, COUNT(*) AS n FROM qa LEFT JOIN "q""t" ON qa.k1 = "q""t".a GROUP BY qa.v, "q""t".x));
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides gain the first match of a = 5: query minus mv_quoted_lj
+query I
+SELECT COUNT(*) FROM ((SELECT qa.v, "q""t".x, COUNT(*) AS n FROM qa LEFT JOIN "q""t" ON qa.k1 = "q""t".a GROUP BY qa.v, "q""t".x) EXCEPT ALL SELECT * FROM mv_quoted_lj);
+----
+0
+
+statement ok
+DELETE FROM "q""t" WHERE a = 5;
+
+statement ok
+DELETE FROM "w.z" WHERE a = 5;
+
+statement ok
+UPDATE qa SET v = 3 WHERE k1 = 6;
+
+statement ok
+PRAGMA refresh('mv_quoted_star');
+
+statement ok
+PRAGMA refresh('mv_quoted_lj');
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides lose the last match of a = 5: mv_quoted_star minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_quoted_star EXCEPT ALL (SELECT q.x, w.c, COUNT(*) AS n FROM qa LEFT JOIN "q""t" AS q ON qa.k1 = q.a LEFT JOIN "w.z" AS w ON qa.k2 = w.a GROUP BY q.x, w.c));
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides lose the last match of a = 5: query minus mv_quoted_star
+query I
+SELECT COUNT(*) FROM ((SELECT q.x, w.c, COUNT(*) AS n FROM qa LEFT JOIN "q""t" AS q ON qa.k1 = q.a LEFT JOIN "w.z" AS w ON qa.k2 = w.a GROUP BY q.x, w.c) EXCEPT ALL SELECT * FROM mv_quoted_star);
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides lose the last match of a = 5: mv_quoted_lj minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_quoted_lj EXCEPT ALL (SELECT qa.v, "q""t".x, COUNT(*) AS n FROM qa LEFT JOIN "q""t" ON qa.k1 = "q""t".a GROUP BY qa.v, "q""t".x));
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides lose the last match of a = 5: query minus mv_quoted_lj
+query I
+SELECT COUNT(*) FROM ((SELECT qa.v, "q""t".x, COUNT(*) AS n FROM qa LEFT JOIN "q""t" ON qa.k1 = "q""t".a GROUP BY qa.v, "q""t".x) EXCEPT ALL SELECT * FROM mv_quoted_lj);
+----
+0
+
+statement ok
+UPDATE qa SET k1 = 6 WHERE k1 = 7;
+
+statement ok
+INSERT INTO "q""t" VALUES (5, 9), (NULL, 1);
+
+statement ok
+UPDATE "w.z" SET a = 7 WHERE a = 6;
+
+statement ok
+DELETE FROM qa WHERE k1 = 5;
+
+statement ok
+INSERT INTO qa VALUES (5, 6, 8);
+
+statement ok
+PRAGMA refresh('mv_quoted_star');
+
+statement ok
+PRAGMA refresh('mv_quoted_lj');
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, mixed batch on all three tables: mv_quoted_star minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_quoted_star EXCEPT ALL (SELECT q.x, w.c, COUNT(*) AS n FROM qa LEFT JOIN "q""t" AS q ON qa.k1 = q.a LEFT JOIN "w.z" AS w ON qa.k2 = w.a GROUP BY q.x, w.c));
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, mixed batch on all three tables: query minus mv_quoted_star
+query I
+SELECT COUNT(*) FROM ((SELECT q.x, w.c, COUNT(*) AS n FROM qa LEFT JOIN "q""t" AS q ON qa.k1 = q.a LEFT JOIN "w.z" AS w ON qa.k2 = w.a GROUP BY q.x, w.c) EXCEPT ALL SELECT * FROM mv_quoted_star);
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, mixed batch on all three tables: mv_quoted_lj minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_quoted_lj EXCEPT ALL (SELECT qa.v, "q""t".x, COUNT(*) AS n FROM qa LEFT JOIN "q""t" ON qa.k1 = "q""t".a GROUP BY qa.v, "q""t".x));
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, mixed batch on all three tables: query minus mv_quoted_lj
+query I
+SELECT COUNT(*) FROM ((SELECT qa.v, "q""t".x, COUNT(*) AS n FROM qa LEFT JOIN "q""t" ON qa.k1 = "q""t".a GROUP BY qa.v, "q""t".x) EXCEPT ALL SELECT * FROM mv_quoted_lj);
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side
+
+statement ok
+CREATE TABLE fs(id INT, k INT);
+
+statement ok
+CREATE TABLE fd(a INT, x INT);
+
+statement ok
+CREATE TABLE fe(x INT);
+
+statement ok
+INSERT INTO fs VALUES (1, 10), (2, 20), (3, 30), (4, 10), (5, 50);
+
+statement ok
+INSERT INTO fd VALUES (2, 7), (3, 1);
+
+statement ok
+INSERT INTO fe VALUES (0), (1), (7), (9);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_filter_above AS SELECT fs.k, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a WHERE fd.x IS NULL OR fd.x > 5 GROUP BY fs.k;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_join_above AS SELECT fs.k, MAX(fd.x) AS m, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a JOIN fe ON coalesce(fd.x, 0) = fe.x GROUP BY fs.k;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_filter_above', 'mv_join_above') ORDER BY 1;
+----
+mv_filter_above	6
+mv_join_above	6
+
+statement ok
+INSERT INTO fd VALUES (1, 1), (4, 9), (5, 1);
+
+statement ok
+DELETE FROM fd WHERE a = 2;
+
+statement ok
+PRAGMA refresh('mv_filter_above');
+
+statement ok
+PRAGMA refresh('mv_join_above');
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, a first match that the filter rejects, and a last match lost: mv_filter_above minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_filter_above EXCEPT ALL (SELECT fs.k, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a WHERE fd.x IS NULL OR fd.x > 5 GROUP BY fs.k));
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, a first match that the filter rejects, and a last match lost: query minus mv_filter_above
+query I
+SELECT COUNT(*) FROM ((SELECT fs.k, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a WHERE fd.x IS NULL OR fd.x > 5 GROUP BY fs.k) EXCEPT ALL SELECT * FROM mv_filter_above);
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, a first match that the filter rejects, and a last match lost: mv_join_above minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_join_above EXCEPT ALL (SELECT fs.k, MAX(fd.x) AS m, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a JOIN fe ON coalesce(fd.x, 0) = fe.x GROUP BY fs.k));
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, a first match that the filter rejects, and a last match lost: query minus mv_join_above
+query I
+SELECT COUNT(*) FROM ((SELECT fs.k, MAX(fd.x) AS m, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a JOIN fe ON coalesce(fd.x, 0) = fe.x GROUP BY fs.k) EXCEPT ALL SELECT * FROM mv_join_above);
+----
+0
+
+statement ok
+UPDATE fd SET x = 8 WHERE a = 1;
+
+statement ok
+UPDATE fd SET x = 0 WHERE a = 4;
+
+statement ok
+UPDATE fs SET k = 20 WHERE id = 3;
+
+statement ok
+INSERT INTO fs VALUES (6, 30);
+
+statement ok
+INSERT INTO fd VALUES (6, 2);
+
+statement ok
+UPDATE fd SET x = 6 WHERE a = 5;
+
+statement ok
+DELETE FROM fe WHERE x = 9;
+
+statement ok
+PRAGMA refresh('mv_filter_above');
+
+statement ok
+PRAGMA refresh('mv_join_above');
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, matches change value and preserved rows move: mv_filter_above minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_filter_above EXCEPT ALL (SELECT fs.k, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a WHERE fd.x IS NULL OR fd.x > 5 GROUP BY fs.k));
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, matches change value and preserved rows move: query minus mv_filter_above
+query I
+SELECT COUNT(*) FROM ((SELECT fs.k, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a WHERE fd.x IS NULL OR fd.x > 5 GROUP BY fs.k) EXCEPT ALL SELECT * FROM mv_filter_above);
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, matches change value and preserved rows move: mv_join_above minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_join_above EXCEPT ALL (SELECT fs.k, MAX(fd.x) AS m, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a JOIN fe ON coalesce(fd.x, 0) = fe.x GROUP BY fs.k));
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, matches change value and preserved rows move: query minus mv_join_above
+query I
+SELECT COUNT(*) FROM ((SELECT fs.k, MAX(fd.x) AS m, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a JOIN fe ON coalesce(fd.x, 0) = fe.x GROUP BY fs.k) EXCEPT ALL SELECT * FROM mv_join_above);
+----
+0
+
+statement ok
+DELETE FROM fd;
+
+statement ok
+INSERT INTO fe VALUES (2);
+
+statement ok
+DELETE FROM fs WHERE id = 2;
+
+statement ok
+PRAGMA refresh('mv_filter_above');
+
+statement ok
+PRAGMA refresh('mv_join_above');
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, empty the null side: mv_filter_above minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_filter_above EXCEPT ALL (SELECT fs.k, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a WHERE fd.x IS NULL OR fd.x > 5 GROUP BY fs.k));
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, empty the null side: query minus mv_filter_above
+query I
+SELECT COUNT(*) FROM ((SELECT fs.k, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a WHERE fd.x IS NULL OR fd.x > 5 GROUP BY fs.k) EXCEPT ALL SELECT * FROM mv_filter_above);
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, empty the null side: mv_join_above minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_join_above EXCEPT ALL (SELECT fs.k, MAX(fd.x) AS m, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a JOIN fe ON coalesce(fd.x, 0) = fe.x GROUP BY fs.k));
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, empty the null side: query minus mv_join_above
+query I
+SELECT COUNT(*) FROM ((SELECT fs.k, MAX(fd.x) AS m, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a JOIN fe ON coalesce(fd.x, 0) = fe.x GROUP BY fs.k) EXCEPT ALL SELECT * FROM mv_join_above);
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates
+
+statement ok
+CREATE TABLE gt(a INT, fallback VARCHAR);
+
+statement ok
+CREATE TABLE gu(a INT, x VARCHAR);
+
+statement ok
+CREATE TABLE gw(k INT, c INT);
+
+statement ok
+INSERT INTO gt VALUES (1, 'bad'), (2, '7');
+
+statement ok
+INSERT INTO gu VALUES (1, '1');
+
+statement ok
+INSERT INTO gw VALUES (1, 10), (2, 20), (7, 70);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_guard_cast AS SELECT gt.a, CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a GROUP BY gt.a, g;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_guard_cast_join AS SELECT CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, gw.c, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a LEFT JOIN gw ON CAST(COALESCE(gu.x, gt.fallback) AS INT) = gw.k GROUP BY 1, gw.c;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_guard_cast', 'mv_guard_cast_join') ORDER BY 1;
+----
+mv_guard_cast	6
+mv_guard_cast_join	6
+
+statement ok
+UPDATE gu SET x = '2';
+
+statement ok
+PRAGMA refresh('mv_guard_cast');
+
+statement ok
+PRAGMA refresh('mv_guard_cast_join');
+
+# Expressions that fail on a null-extended copy the view never evaluates, a matched row changes to another match: mv_guard_cast minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_guard_cast EXCEPT ALL (SELECT gt.a, CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a GROUP BY gt.a, g));
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, a matched row changes to another match: query minus mv_guard_cast
+query I
+SELECT COUNT(*) FROM ((SELECT gt.a, CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a GROUP BY gt.a, g) EXCEPT ALL SELECT * FROM mv_guard_cast);
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, a matched row changes to another match: mv_guard_cast_join minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_guard_cast_join EXCEPT ALL (SELECT CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, gw.c, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a LEFT JOIN gw ON CAST(COALESCE(gu.x, gt.fallback) AS INT) = gw.k GROUP BY 1, gw.c));
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, a matched row changes to another match: query minus mv_guard_cast_join
+query I
+SELECT COUNT(*) FROM ((SELECT CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, gw.c, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a LEFT JOIN gw ON CAST(COALESCE(gu.x, gt.fallback) AS INT) = gw.k GROUP BY 1, gw.c) EXCEPT ALL SELECT * FROM mv_guard_cast_join);
+----
+0
+
+statement ok
+UPDATE gu SET x = '1' WHERE a = 1;
+
+statement ok
+INSERT INTO gu VALUES (1, '7'), (2, '2');
+
+statement ok
+UPDATE gw SET c = c + 1;
+
+statement ok
+INSERT INTO gw VALUES (3, 30);
+
+statement ok
+PRAGMA refresh('mv_guard_cast');
+
+statement ok
+PRAGMA refresh('mv_guard_cast_join');
+
+# Expressions that fail on a null-extended copy the view never evaluates, matches and the join above change together: mv_guard_cast minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_guard_cast EXCEPT ALL (SELECT gt.a, CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a GROUP BY gt.a, g));
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, matches and the join above change together: query minus mv_guard_cast
+query I
+SELECT COUNT(*) FROM ((SELECT gt.a, CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a GROUP BY gt.a, g) EXCEPT ALL SELECT * FROM mv_guard_cast);
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, matches and the join above change together: mv_guard_cast_join minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_guard_cast_join EXCEPT ALL (SELECT CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, gw.c, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a LEFT JOIN gw ON CAST(COALESCE(gu.x, gt.fallback) AS INT) = gw.k GROUP BY 1, gw.c));
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, matches and the join above change together: query minus mv_guard_cast_join
+query I
+SELECT COUNT(*) FROM ((SELECT CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, gw.c, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a LEFT JOIN gw ON CAST(COALESCE(gu.x, gt.fallback) AS INT) = gw.k GROUP BY 1, gw.c) EXCEPT ALL SELECT * FROM mv_guard_cast_join);
+----
+0
+
+statement ok
+DELETE FROM gu WHERE a = 2;
+
+statement ok
+INSERT INTO gt VALUES (3, '2');
+
+statement ok
+PRAGMA refresh('mv_guard_cast');
+
+statement ok
+PRAGMA refresh('mv_guard_cast_join');
+
+# Expressions that fail on a null-extended copy the view never evaluates, the preserved row without a match keeps its fallback: mv_guard_cast minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_guard_cast EXCEPT ALL (SELECT gt.a, CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a GROUP BY gt.a, g));
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, the preserved row without a match keeps its fallback: query minus mv_guard_cast
+query I
+SELECT COUNT(*) FROM ((SELECT gt.a, CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a GROUP BY gt.a, g) EXCEPT ALL SELECT * FROM mv_guard_cast);
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, the preserved row without a match keeps its fallback: mv_guard_cast_join minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_guard_cast_join EXCEPT ALL (SELECT CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, gw.c, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a LEFT JOIN gw ON CAST(COALESCE(gu.x, gt.fallback) AS INT) = gw.k GROUP BY 1, gw.c));
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, the preserved row without a match keeps its fallback: query minus mv_guard_cast_join
+query I
+SELECT COUNT(*) FROM ((SELECT CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, gw.c, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a LEFT JOIN gw ON CAST(COALESCE(gu.x, gt.fallback) AS INT) = gw.k GROUP BY 1, gw.c) EXCEPT ALL SELECT * FROM mv_guard_cast_join);
+----
+0
+
+# DuckLake sources: the issue repro and a star chain.
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+ATTACH '__TEST_DIR__/issue_204_ducklake.db' AS dl (TYPE ducklake, DATA_PATH '__TEST_DIR__/issue_204_ducklake_data');
+
+# DuckLake
+
+statement ok
+CREATE TABLE dl.t(id INT, a INT, w INT);
+
+statement ok
+CREATE TABLE dl.u(a INT, x INT);
+
+statement ok
+CREATE TABLE dl.z(x INT, c INT);
+
+statement ok
+INSERT INTO dl.t VALUES (1, 1, 10), (2, 2, 20), (3, 3, 10);
+
+statement ok
+INSERT INTO dl.u VALUES (2, 20), (3, 30);
+
+statement ok
+INSERT INTO dl.z VALUES (10, 1), (30, 3);
+
+statement ok
+CREATE MATERIALIZED VIEW dl_lj AS SELECT t.a, u.x, COUNT(*) AS n FROM dl.t t LEFT JOIN dl.u u ON t.a = u.a GROUP BY t.a, u.x;
+
+statement ok
+CREATE MATERIALIZED VIEW dl_star AS SELECT u.x, z.c, COUNT(*) AS n FROM dl.t t LEFT JOIN dl.u u ON t.a = u.a LEFT JOIN dl.z z ON t.w = z.x GROUP BY u.x, z.c;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('dl_lj', 'dl_star') ORDER BY 1;
+----
+dl_lj	6
+dl_star	6
+
+statement ok
+INSERT INTO dl.u VALUES (1, 10);
+
+statement ok
+DELETE FROM dl.u WHERE a = 2;
+
+statement ok
+UPDATE dl.t SET a = 2 WHERE id = 3;
+
+statement ok
+INSERT INTO dl.z VALUES (20, 2);
+
+statement ok
+DELETE FROM dl.z WHERE x = 10;
+
+statement ok
+PRAGMA refresh('dl_lj');
+
+statement ok
+PRAGMA refresh('dl_star');
+
+# DuckLake, issue repro with both sides and the chain changed: dl_lj minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM dl_lj EXCEPT ALL (SELECT t.a, u.x, COUNT(*) AS n FROM dl.t t LEFT JOIN dl.u u ON t.a = u.a GROUP BY t.a, u.x));
+----
+0
+
+# DuckLake, issue repro with both sides and the chain changed: query minus dl_lj
+query I
+SELECT COUNT(*) FROM ((SELECT t.a, u.x, COUNT(*) AS n FROM dl.t t LEFT JOIN dl.u u ON t.a = u.a GROUP BY t.a, u.x) EXCEPT ALL SELECT * FROM dl_lj);
+----
+0
+
+# DuckLake, issue repro with both sides and the chain changed: dl_star minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM dl_star EXCEPT ALL (SELECT u.x, z.c, COUNT(*) AS n FROM dl.t t LEFT JOIN dl.u u ON t.a = u.a LEFT JOIN dl.z z ON t.w = z.x GROUP BY u.x, z.c));
+----
+0
+
+# DuckLake, issue repro with both sides and the chain changed: query minus dl_star
+query I
+SELECT COUNT(*) FROM ((SELECT u.x, z.c, COUNT(*) AS n FROM dl.t t LEFT JOIN dl.u u ON t.a = u.a LEFT JOIN dl.z z ON t.w = z.x GROUP BY u.x, z.c) EXCEPT ALL SELECT * FROM dl_star);
+----
+0
+
+statement ok
+INSERT INTO dl.u VALUES (2, 21), (NULL, 5);
+
+statement ok
+UPDATE dl.u SET a = 3 WHERE x = 10;
+
+statement ok
+DELETE FROM dl.t WHERE id = 1;
+
+statement ok
+INSERT INTO dl.t VALUES (4, 1, 30), (5, NULL, 20);
+
+statement ok
+UPDATE dl.z SET c = 9 WHERE x = 30;
+
+statement ok
+PRAGMA refresh('dl_lj');
+
+statement ok
+PRAGMA refresh('dl_star');
+
+# DuckLake, mixed batch: dl_lj minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM dl_lj EXCEPT ALL (SELECT t.a, u.x, COUNT(*) AS n FROM dl.t t LEFT JOIN dl.u u ON t.a = u.a GROUP BY t.a, u.x));
+----
+0
+
+# DuckLake, mixed batch: query minus dl_lj
+query I
+SELECT COUNT(*) FROM ((SELECT t.a, u.x, COUNT(*) AS n FROM dl.t t LEFT JOIN dl.u u ON t.a = u.a GROUP BY t.a, u.x) EXCEPT ALL SELECT * FROM dl_lj);
+----
+0
+
+# DuckLake, mixed batch: dl_star minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM dl_star EXCEPT ALL (SELECT u.x, z.c, COUNT(*) AS n FROM dl.t t LEFT JOIN dl.u u ON t.a = u.a LEFT JOIN dl.z z ON t.w = z.x GROUP BY u.x, z.c));
+----
+0
+
+# DuckLake, mixed batch: query minus dl_star
+query I
+SELECT COUNT(*) FROM ((SELECT u.x, z.c, COUNT(*) AS n FROM dl.t t LEFT JOIN dl.u u ON t.a = u.a LEFT JOIN dl.z z ON t.w = z.x GROUP BY u.x, z.c) EXCEPT ALL SELECT * FROM dl_star);
+----
+0
+
+# Scale: the null-extended discovery reads the 2M preserved rows only through hash joins with the delta.
+statement ok
+CREATE TABLE st AS SELECT i AS id, i AS a, (i % 1000)::INT AS w FROM range(2000000) r(i);
+
+statement ok
+CREATE TABLE su AS SELECT i * 7 AS a, (i % 100)::INT AS x FROM range(200000) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_scale AS SELECT st.a, su.x, COUNT(*) AS n FROM st LEFT JOIN su ON st.a = su.a GROUP BY st.a, su.x;
+
+statement ok
+CREATE VIEW q_scale AS SELECT st.a, su.x, COUNT(*) AS n FROM st LEFT JOIN su ON st.a = su.a GROUP BY st.a, su.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_scale_max AS SELECT st.w, MAX(su.x) AS m FROM st LEFT JOIN su ON st.a = su.a GROUP BY st.w;
+
+statement ok
+CREATE VIEW q_scale_max AS SELECT st.w, MAX(su.x) AS m FROM st LEFT JOIN su ON st.a = su.a GROUP BY st.w;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'mv_scale%' ORDER BY 1;
+----
+mv_scale	6
+mv_scale_max	6
+
+statement ok
+INSERT INTO su SELECT i * 97 + 1, (i % 100)::INT FROM range(20000) r(i);
+
+statement ok
+DELETE FROM su WHERE a % 1001 = 0;
+
+statement ok
+UPDATE su SET a = a + 3 WHERE a % 999 = 0;
+
+statement ok
+UPDATE st SET a = a + 1 WHERE id % 100003 = 0;
+
+statement ok
+SET GLOBAL max_execution_time = 10000;
+
+statement ok
+PRAGMA refresh('mv_scale');
+
+statement ok
+PRAGMA refresh('mv_scale_max');
+
+statement ok
+SET GLOBAL max_execution_time = 0;
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scale EXCEPT ALL SELECT * FROM q_scale);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_scale EXCEPT ALL SELECT * FROM mv_scale);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scale_max EXCEPT ALL SELECT * FROM q_scale_max);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_scale_max EXCEPT ALL SELECT * FROM mv_scale_max);
+----
+0
+
+# A changed preserved-side join can widen with deleted rows even when the null side is unchanged.
+# A widened tuple that qualified in neither snapshot must not fail the view's CAST.
+statement ok
+CREATE TABLE wide_t(k INT);
+
+statement ok
+CREATE TABLE wide_s(k INT, v VARCHAR);
+
+statement ok
+CREATE TABLE wide_r(k INT, w VARCHAR);
+
+statement ok
+CREATE TABLE wide_d(k INT, y INT);
+
+statement ok
+INSERT INTO wide_s VALUES (1, '1'), (2, '2');
+
+statement ok
+INSERT INTO wide_r VALUES (1, 'x'), (2, '0');
+
+statement ok
+INSERT INTO wide_d VALUES (1, 10), (2, 20);
+
+statement ok
+CREATE VIEW q_wide_cast AS SELECT t.k, CAST(s.v || r.w AS INT) AS g, d.y, MIN(t.k) AS n
+FROM wide_t t JOIN wide_s s USING(k) JOIN wide_r r USING(k) LEFT JOIN wide_d d ON t.k = d.k GROUP BY t.k, g, d.y;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_wide_cast AS SELECT t.k, CAST(s.v || r.w AS INT) AS g, d.y, MIN(t.k) AS n
+FROM wide_t t JOIN wide_s s USING(k) JOIN wide_r r USING(k) LEFT JOIN wide_d d ON t.k = d.k GROUP BY t.k, g, d.y;
+
+# The stored-SQL path retains scalar macros in the expressions being guarded.
+statement ok
+CREATE MACRO wide_text(s, w) AS s || w;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_wide_cast_stored AS SELECT t.k, CAST(wide_text(s.v, r.w) AS INT) AS g, d.y, MIN(t.k) AS n
+FROM wide_t t JOIN wide_s s USING(k) JOIN wide_r r USING(k) LEFT JOIN wide_d d ON t.k = d.k GROUP BY t.k, g, d.y;
+
+statement ok
+UPDATE openivm_views
+SET sql_string = replace('SELECT t.k, CAST(wide_text(s.v, r.w) AS INT) AS g, d.y, MIN(t.k) AS n,
+    COUNT(*) AS openivm_count_star, COUNT(d.k) AS openivm_match_count
+FROM @catalog@.main.wide_t t JOIN @catalog@.main.wide_s s ON t.k = s.k
+JOIN @catalog@.main.wide_r r ON t.k = r.k LEFT JOIN @catalog@.main.wide_d d ON t.k = d.k
+GROUP BY t.k, g, d.y', '@catalog@', current_database())
+WHERE view_sql_name = 'mv_wide_cast_stored';
+
+statement ok
+INSERT INTO wide_t VALUES (1), (2);
+
+statement ok
+UPDATE wide_s SET v = '3' WHERE k = 2;
+
+statement ok
+DELETE FROM wide_s WHERE k = 1;
+
+statement ok
+DELETE FROM wide_r WHERE k = 1;
+
+foreach mv mv_wide_cast mv_wide_cast_stored
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM ((FROM {mv} EXCEPT ALL FROM q_wide_cast)
+UNION ALL (FROM q_wide_cast EXCEPT ALL FROM {mv}));
+----
+0
+
+endloop
+
+# The null side of the join produces subtotal rows as well as rows carried through from the delta.
+statement ok
+CREATE TABLE subtotal_l(a INT);
+
+statement ok
+CREATE TABLE subtotal_r(k INT, j INT);
+
+statement ok
+INSERT INTO subtotal_l VALUES (5), (6);
+
+statement ok
+INSERT INTO subtotal_r VALUES (6, 8), (6, 9);
+
+statement ok
+CREATE VIEW q_subtotal AS SELECT DISTINCT l.a, r.k, r.j FROM subtotal_l l
+LEFT JOIN (SELECT k, j FROM subtotal_r GROUP BY ROLLUP(k, j)) r ON l.a = r.k;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_subtotal AS SELECT DISTINCT l.a, r.k, r.j FROM subtotal_l l
+LEFT JOIN (SELECT k, j FROM subtotal_r GROUP BY ROLLUP(k, j)) r ON l.a = r.k;
+
+statement ok
+INSERT INTO subtotal_r VALUES (5, 7), (6, 10);
+
+statement ok
+UPDATE subtotal_r SET k = 5, j = 11 WHERE j = 8;
+
+statement ok
+DELETE FROM subtotal_r WHERE k = 6;
+
+statement ok
+PRAGMA refresh('mv_subtotal');
+
+query I
+SELECT COUNT(*) FROM ((FROM mv_subtotal EXCEPT ALL FROM q_subtotal)
+UNION ALL (FROM q_subtotal EXCEPT ALL FROM mv_subtotal));
+----
+0
+
+# A changed DISTINCT ON winner depends on unchanged candidates with the same key.
+statement ok
+CREATE TABLE winner_l(a INT);
+
+statement ok
+CREATE TABLE winner_r(k INT, j INT);
+
+statement ok
+INSERT INTO winner_l VALUES (5), (6);
+
+statement ok
+INSERT INTO winner_r VALUES (5, 3), (6, 8), (6, 9);
+
+statement ok
+CREATE VIEW q_winner AS SELECT l.a, r.j, MIN(l.a) AS n FROM winner_l l
+LEFT JOIN (SELECT DISTINCT ON (k) k, j FROM winner_r ORDER BY k, j) r ON l.a = r.k GROUP BY l.a, r.j;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_winner AS SELECT l.a, r.j, MIN(l.a) AS n FROM winner_l l
+LEFT JOIN (SELECT DISTINCT ON (k) k, j FROM winner_r ORDER BY k, j) r ON l.a = r.k GROUP BY l.a, r.j;
+
+# Older stored SQL can contain DISTINCT ON directly; LPTS currently renders the same choice via ROW_NUMBER.
+statement ok
+UPDATE openivm_views
+SET sql_string = replace('SELECT l.a, r.j, MIN(l.a) AS n,
+    COUNT(*) AS openivm_count_star, COUNT(r.k) AS openivm_match_count
+FROM @catalog@.main.winner_l l LEFT JOIN
+    (SELECT DISTINCT ON (k) k, j FROM @catalog@.main.winner_r ORDER BY k, j) r ON l.a = r.k
+GROUP BY l.a, r.j', '@catalog@', current_database()), group_recompute_affected_query = NULL
+WHERE view_sql_name = 'mv_winner';
+
+statement ok
+INSERT INTO winner_r VALUES (5, 1), (6, 10);
+
+statement ok
+UPDATE winner_r SET j = 7 WHERE k = 6 AND j = 10;
+
+statement ok
+DELETE FROM winner_r WHERE k = 6 AND j = 8;
+
+statement ok
+PRAGMA refresh('mv_winner');
+
+query I
+SELECT COUNT(*) FROM ((FROM mv_winner EXCEPT ALL FROM q_winner)
+UNION ALL (FROM q_winner EXCEPT ALL FROM mv_winner));
+----
+0
+
+query TI
+SELECT view_sql_name, type FROM openivm_views
+WHERE view_sql_name IN ('mv_wide_cast', 'mv_wide_cast_stored', 'mv_subtotal', 'mv_winner') ORDER BY 1;
+----
+mv_subtotal	6
+mv_wide_cast	6
+mv_wide_cast_stored	6
+mv_winner	6
+
+# A guarded GROUP BY expression must still bind inside a larger select expression.
+statement ok
+CREATE TABLE guard_group_l(a INT);
+CREATE TABLE guard_group_r(a INT, x VARCHAR);
+INSERT INTO guard_group_l VALUES (1), (2);
+INSERT INTO guard_group_r VALUES (1, '7'), (2, '8');
+
+statement ok
+CREATE VIEW q_guard_group AS
+SELECT l.a, CAST(r.x AS INT) AS g, CAST(r.x AS INT) * 10 AS g10, MIN(l.a) AS n
+FROM guard_group_l l LEFT JOIN guard_group_r r ON l.a = r.a GROUP BY l.a, CAST(r.x AS INT);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_guard_group AS
+SELECT l.a, CAST(r.x AS INT) AS g, CAST(r.x AS INT) * 10 AS g10, MIN(l.a) AS n
+FROM guard_group_l l LEFT JOIN guard_group_r r ON l.a = r.a GROUP BY l.a, CAST(r.x AS INT);
+
+# Exercise persisted source-delta discovery with original SQL and its backing columns.
+statement ok
+UPDATE openivm_views
+SET sql_string = replace('SELECT l.a, CAST(r.x AS INT) AS g, CAST(r.x AS INT) * 10 AS g10, MIN(l.a) AS n,
+    COUNT(*) AS openivm_count_star, COUNT(r.a) AS openivm_match_count
+FROM @catalog@.main.guard_group_l l LEFT JOIN @catalog@.main.guard_group_r r ON l.a = r.a
+GROUP BY l.a, CAST(r.x AS INT)', '@catalog@', current_database()),
+    group_recompute_affected_mode = 'source_delta', group_recompute_affected_query = NULL
+WHERE view_sql_name = 'mv_guard_group';
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_guard_group';
+----
+6
+
+statement ok
+SET openivm_archive_compiled_sql = true;
+
+statement ok
+INSERT INTO guard_group_r VALUES (1, '9'), (2, '10'), (3, '11');
+UPDATE guard_group_r SET x = '12' WHERE a = 1 AND x = '9';
+DELETE FROM guard_group_r WHERE x IN ('7', '10', '11');
+
+statement ok
+PRAGMA refresh('mv_guard_group');
+
+query I
+SELECT COUNT(*) FROM ((FROM mv_guard_group EXCEPT ALL FROM q_guard_group)
+UNION ALL (FROM q_guard_group EXCEPT ALL FROM mv_guard_group));
+----
+0
+
+# Confirm the refresh used the guarded source-delta query.
+query I
+SELECT EXISTS (
+    SELECT 1 FROM openivm_compiled_statements
+    WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'mv_guard_group')
+      AND operation = 'refresh' AND contains(upper(sql), 'TRY(')
+);
+----
+1
+
+statement ok
+RESET openivm_archive_compiled_sql;

@@ -1,0 +1,638 @@
+# name: test/sql/spark_expression_marker.test
+# description: Compiler-only opaque Spark expression markers
+# group: [sql]
+
+require openivm
+
+statement error
+SELECT __openivm_spark_expression('disabled', NULL::INTEGER, 1);
+----
+restricted to compiler-only use
+
+statement ok
+SET SESSION openivm_spark_expression_markers = true;
+
+statement error
+SELECT __openivm_spark_expression('never_execute', NULL::INTEGER, 1);
+----
+cannot be evaluated by OpenIVM
+
+query T
+SELECT typeof(__openivm_spark_expression('type', NULL::VARCHAR[], NULL));
+----
+VARCHAR[]
+
+# Marker permission alone must still load and maintain ordinary native data.
+statement ok
+CREATE TABLE marker_permission_source (id INTEGER);
+
+statement ok
+INSERT INTO marker_permission_source VALUES (1), (2);
+
+statement ok
+CREATE MATERIALIZED VIEW marker_permission_mv AS SELECT * FROM marker_permission_source;
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM marker_permission_mv EXCEPT ALL SELECT * FROM marker_permission_source)
+    UNION ALL
+    (SELECT * FROM marker_permission_source EXCEPT ALL SELECT * FROM marker_permission_mv)
+) difference;
+----
+0
+
+statement ok
+UPDATE marker_permission_source SET id = 3 WHERE id = 2;
+
+statement ok
+INSERT INTO marker_permission_source VALUES (1), (4);
+
+statement ok
+DELETE FROM marker_permission_source WHERE id = 3;
+
+statement ok
+PRAGMA refresh('marker_permission_mv');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM marker_permission_mv EXCEPT ALL SELECT * FROM marker_permission_source)
+    UNION ALL
+    (SELECT * FROM marker_permission_source EXCEPT ALL SELECT * FROM marker_permission_mv)
+) difference;
+----
+0
+
+statement ok
+SET SESSION openivm_spark_expression_markers = false;
+
+statement ok
+SET openivm_input_dialect = 'spark';
+
+statement ok
+CREATE TABLE spark_quoted_source (payload VARCHAR, "amount$usd" INTEGER, region VARCHAR);
+
+statement ok
+CREATE MATERIALIZED VIEW spark_quoted_projection AS
+SELECT payload AS `payload__entry$id_` FROM spark_quoted_source WHERE region = 'east';
+
+query I
+SELECT COUNT(*) FROM duckdb_columns()
+WHERE table_name = 'spark_quoted_projection' AND column_name = 'payload__entry$id_';
+----
+1
+
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_projection', '{"target_dialect":"spark","compile_only":true}')
+WHERE refresh_type_name = 'SIMPLE_PROJECTION'
+  AND contains(sql, 'INSERT INTO memory.main.openivm_delta_')
+  AND contains(sql, '(`payload__entry$id_`, openivm_multiplicity)');
+----
+true
+
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_projection',
+    '{"target_dialect":"spark","compile_only":true,"assume_insert_only":true}')
+WHERE starts_with(sql, 'INSERT INTO memory.main.openivm_data_')
+  AND contains(sql, 'SELECT `payload__entry$id_`')
+  AND NOT contains(sql, '"payload__entry$id_"');
+----
+true
+
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_projection',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, 'v.`payload__entry$id_` AS `payload__entry$id_`')
+  AND contains(sql, 'PARTITION BY `payload__entry$id_`')
+  AND NOT contains(sql, '"payload__entry$id_"');
+----
+true
+
+statement ok
+CREATE MATERIALIZED VIEW spark_quoted_aggregate AS SELECT SUM(`amount$usd`) FROM spark_quoted_source;
+
+query I
+SELECT COUNT(*) FROM duckdb_columns()
+WHERE table_name = 'spark_quoted_aggregate' AND column_name = 'sum_amount$usd';
+----
+1
+
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_aggregate',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, 'SUM(openivm_multiplicity * `sum_amount$usd`) AS `d_sum_amount$usd`')
+  AND contains(sql, '`sum_amount$usd` = ')
+  AND contains(sql, 'COALESCE(`sum_amount$usd`, 0)')
+  AND contains(sql, '(SELECT `d_sum_amount$usd` FROM openivm_delta)')
+  AND NOT contains(sql, '"sum_amount$usd"')
+  AND NOT contains(sql, '"d_sum_amount$usd"');
+----
+true
+
+statement ok
+CREATE TABLE spark_key_input (id INTEGER, k INTEGER);
+
+statement ok
+INSERT INTO spark_key_input VALUES (1, 10), (2, 20), (3, 10);
+
+statement ok
+CREATE MATERIALIZED VIEW spark_quoted_group AS
+SELECT k AS `k$id`, COUNT(id) AS n FROM spark_key_input GROUP BY k;
+
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_group',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE refresh_type_name = 'AGGREGATE_GROUP'
+  AND contains(sql, '(`k$id`, n,')
+  AND contains(sql, 'SELECT d.`k$id`, NULL')
+  AND regexp_matches(sql, 'd\.`k\$id` +<=> +m\.`k\$id`')
+  AND NOT contains(sql, '"k$id"');
+----
+true
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_group',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE contains(sql, '"k$id"');
+----
+0
+
+statement ok
+CREATE MATERIALIZED VIEW spark_quoted_derived_group AS
+SELECT k AS `k$id`, COUNT(*) AS n, COUNT(*) + 1 AS next_n FROM spark_key_input GROUP BY k;
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_derived_group',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE refresh_type_name = 'AGGREGATE_GROUP'
+  AND contains(sql, 'SELECT DISTINCT `k$id`')
+  AND contains(sql, 'openivm_old_affected_');
+----
+1
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_derived_group',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE contains(sql, '"k$id"');
+----
+0
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_derived_group',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE contains(sql, 'SELECT openivm_new.`k$id`')
+  AND regexp_matches(sql, 'openivm_aff\.`k\$id` +<=> +openivm_new\.`k\$id`');
+----
+1
+
+statement ok
+CREATE MATERIALIZED VIEW spark_quoted_min AS
+SELECT k AS `k$id`, MIN(id) AS `n$id` FROM spark_key_input GROUP BY k;
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_min',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, 'MERGE INTO')
+  AND contains(sql, 'INSERT (`k$id`, `n$id`')
+  AND contains(sql, '`n$id` = d.`n$id`')
+  AND regexp_matches(sql, 'v\.`k\$id` +<=> +d\.`k\$id`');
+----
+1
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_min',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, '"k$id"') OR contains(sql, '"n$id"');
+----
+0
+
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_min',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE contains(sql, 'CREATE TABLE `memory`.`main`.`openivm_affected_')
+  AND contains(sql, '`k$id`');
+----
+true
+
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_min',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE contains(sql, 'openivm_aff.`k$id`')
+  AND contains(sql, 'openivm_target.`k$id`');
+----
+true
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_min',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE contains(sql, '"k$id"') OR contains(sql, '"n$id"');
+----
+0
+
+# Use enough distinct delta sources to take the current-diff cascade.
+foreach arm 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+
+statement ok
+CREATE TABLE spark_witness_{arm}(k INTEGER, v DOUBLE);
+
+endloop
+
+statement ok
+CREATE MATERIALIZED VIEW spark_quoted_witness AS
+SELECT k AS `k$id`, MIN(v) AS `n$id`
+FROM query_table(list_transform(range(32), lambda i: 'spark_witness_' || CAST(i AS VARCHAR)))
+GROUP BY k;
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_witness',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE contains(sql, 'openivm_current_')
+  AND contains(sql, 'concat(`n$id`,')
+  AND NOT contains(sql, '"n$id"');
+----
+1
+
+statement ok
+CREATE MATERIALIZED VIEW spark_window_key AS
+SELECT k AS `k$id`, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn
+FROM (SELECT * FROM spark_key_input ORDER BY id LIMIT 2) s;
+
+query I
+SELECT COUNT(*) FROM openivm_views WHERE view_sql_name = 'spark_window_key' AND type = 5;
+----
+1
+
+statement ok
+RESET openivm_input_dialect;
+
+statement ok
+DELETE FROM spark_key_input WHERE id = 1;
+
+statement ok
+UPDATE spark_key_input SET k = 10 WHERE id = 2;
+
+statement ok
+INSERT INTO spark_key_input VALUES (0, 10);
+
+statement ok
+PRAGMA refresh('spark_window_key');
+
+query I
+WITH expected AS (
+    SELECT k AS "k$id", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn
+    FROM (SELECT * FROM spark_key_input ORDER BY id LIMIT 2) s
+)
+SELECT COUNT(*) FROM (
+    (SELECT * FROM spark_window_key EXCEPT ALL SELECT * FROM expected)
+    UNION ALL
+    (SELECT * FROM expected EXCEPT ALL SELECT * FROM spark_window_key)
+) difference;
+----
+0
+
+statement ok
+CREATE TABLE spark_preserved (id INTEGER NOT NULL);
+CREATE TABLE spark_nullable (id INTEGER, preserved_id INTEGER);
+INSERT INTO spark_preserved VALUES (1);
+INSERT INTO spark_nullable VALUES (1, 1);
+SET openivm_left_join_merge = true;
+SET openivm_input_dialect = 'spark';
+CREATE MATERIALIZED VIEW spark_quoted_left_join AS
+SELECT l.id, COUNT(l.id) AS `n$id`, COUNT(r.id) AS matches
+FROM spark_preserved l LEFT JOIN spark_nullable r ON l.id = r.preserved_id
+GROUP BY l.id;
+RESET openivm_input_dialect;
+
+query I
+SELECT COUNT(*) FROM openivm_views WHERE view_sql_name = 'spark_quoted_left_join' AND type = 0;
+----
+1
+
+statement ok
+INSERT INTO spark_preserved VALUES (1), (2);
+INSERT INTO spark_nullable VALUES (2, 1);
+UPDATE spark_nullable SET preserved_id = 2 WHERE id = 2;
+DELETE FROM spark_nullable WHERE id = 1;
+PRAGMA refresh('spark_quoted_left_join');
+RESET openivm_left_join_merge;
+
+query I
+WITH expected AS (
+    SELECT l.id, COUNT(l.id) AS "n$id", COUNT(r.id) AS matches
+    FROM spark_preserved l LEFT JOIN spark_nullable r ON l.id = r.preserved_id
+    GROUP BY l.id
+)
+SELECT COUNT(*) FROM (
+    (SELECT * FROM spark_quoted_left_join EXCEPT ALL SELECT * FROM expected)
+    UNION ALL
+    (SELECT * FROM expected EXCEPT ALL SELECT * FROM spark_quoted_left_join)
+) difference;
+----
+0
+
+statement ok
+SET SESSION openivm_spark_expression_markers = true;
+
+statement ok
+SET SESSION openivm_spark_schema_only = true;
+
+statement ok
+CREATE TABLE marker_source (id INTEGER, txt VARCHAR);
+
+statement ok
+SET openivm_files_path='__TEST_DIR__';
+
+statement ok
+CREATE MATERIALIZED VIEW marker_scalar_aggregate AS
+SELECT __openivm_spark_expression('scalar_aggregate_marker', NULL::INTEGER, lo) AS x
+FROM (SELECT MIN(id) AS lo FROM marker_source) bounds;
+
+query I
+SELECT COUNT(*) FROM marker_scalar_aggregate;
+----
+0
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('marker_scalar_aggregate', '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, 'scalar_aggregate_marker');
+----
+1
+
+query I
+SELECT regexp_matches(content, '(?is)create table [^;]*scalar_aggregate_marker[^;]*WITH NO DATA;')
+FROM read_text('__TEST_DIR__/openivm_compiled_queries___openivm_mv_6d656d6f7279_6d61696e_' ||
+               lower(hex('marker_scalar_aggregate')) || '_.sql');
+----
+true
+
+statement ok
+CREATE TABLE marker_anti_right (id INTEGER);
+
+statement ok
+CREATE MATERIALIZED VIEW marker_anti AS
+SELECT l.id, __openivm_spark_expression('anti_projection_marker', NULL::INTEGER, l.id) AS payload
+FROM (SELECT id FROM marker_source UNION ALL SELECT 1) l ANTI JOIN marker_anti_right r ON l.id = r.id;
+
+query I
+SELECT COUNT(*) FROM openivm_views
+WHERE view_sql_name = 'marker_anti' AND semi_anti_aux_meta_json IS NOT NULL;
+----
+1
+
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('marker_anti', '{"target_dialect":"spark","compile_only":true}')
+WHERE refresh_type_name = 'SEMI_ANTI_RECOMPUTE' AND contains(sql, 'anti_projection_marker');
+----
+true
+
+statement ok
+CREATE MATERIALIZED VIEW marker_projection AS
+SELECT id, __openivm_spark_expression('projection_marker', NULL::BOOLEAN, 'Ä', '(?i)ä') AS x
+FROM marker_source;
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('marker_projection', '{"target_dialect":"spark","compile_only":true}')
+WHERE refresh_type_name = 'SIMPLE_PROJECTION' AND contains(sql, 'projection_marker');
+----
+1
+
+statement ok
+CREATE MATERIALIZED VIEW marker_filter AS
+SELECT id FROM marker_source
+WHERE __openivm_spark_expression('filter_marker', NULL::BOOLEAN, txt, 'p');
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('marker_filter', '{"target_dialect":"spark","compile_only":true}')
+WHERE refresh_type_name = 'SIMPLE_PROJECTION' AND contains(sql, 'filter_marker');
+----
+1
+
+statement ok
+CREATE MATERIALIZED VIEW marker_having AS
+SELECT id, COUNT(*) n FROM marker_source GROUP BY id
+HAVING __openivm_spark_expression('having_marker', NULL::BOOLEAN, id, COUNT(*));
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('marker_having', '{"target_dialect":"spark","compile_only":true}')
+WHERE refresh_type_name = 'AGGREGATE_HAVING' AND contains(sql, 'having_marker');
+----
+1
+
+statement ok
+CREATE MATERIALIZED VIEW marker_window AS
+SELECT id, ROW_NUMBER() OVER (
+  PARTITION BY __openivm_spark_expression('window_marker', NULL::VARCHAR, txt)
+  ORDER BY __openivm_spark_expression('window_order_marker', NULL::INTEGER, id)
+) rn FROM marker_source;
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('marker_window', '{"target_dialect":"spark","compile_only":true}')
+WHERE refresh_type_name = 'WINDOW_PARTITION' AND contains(sql, 'window_marker');
+----
+1
+
+statement ok
+CREATE TABLE marker_other (id INTEGER, txt VARCHAR);
+
+statement ok
+CREATE TABLE marker_double_left (id VARCHAR, x DOUBLE);
+
+statement ok
+CREATE TABLE marker_double_right (id VARCHAR, x DOUBLE);
+
+statement ok
+CREATE MATERIALIZED VIEW marker_union_text_repair AS
+SELECT lower(id) AS repair_id, SIGNBIT(x) AS negative
+FROM (SELECT id, x FROM marker_double_left UNION SELECT id, x FROM marker_double_right);
+
+# The UNION key path reads its affected keys from the delta images of both arms alone (never a current base scan);
+# Spark renders that query itself.
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('marker_union_text_repair',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_')
+  AND contains(sql, 'openivm_delta_marker_double_left') AND contains(sql, 'openivm_delta_marker_double_right')
+  AND NOT regexp_matches(sql, '`marker_double_(left|right)`');
+----
+1
+
+statement ok
+CREATE MATERIALIZED VIEW marker_union_float_repair AS
+SELECT CASE WHEN SIGNBIT(x) THEN 'negative' ELSE 'positive' END AS repair_id, id
+FROM (SELECT id, x FROM marker_double_left UNION SELECT id, x FROM marker_double_right);
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('marker_union_float_repair',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_')
+  AND contains(sql, 'openivm_delta_marker_double_left') AND contains(sql, 'openivm_delta_marker_double_right')
+  AND NOT regexp_matches(sql, '`marker_double_(left|right)`');
+----
+0
+
+statement ok
+CREATE MATERIALIZED VIEW marker_union_row_local AS
+SELECT CASE WHEN __openivm_spark_expression('__openivm_row_local_expr_probe_0__', NULL::BOOLEAN, txt)
+            THEN lower(txt) ELSE txt END AS label
+FROM (SELECT txt FROM marker_source UNION SELECT txt FROM marker_other);
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('marker_union_row_local', '{"target_dialect":"spark","compile_only":true}')
+WHERE starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_')
+  AND contains(sql, 'openivm_delta_marker_source') AND contains(sql, 'openivm_delta_marker_other')
+  AND NOT regexp_matches(sql, '`marker_(source|other)`');
+----
+1
+
+statement ok
+CREATE MATERIALIZED VIEW marker_union_unproven AS
+SELECT CASE WHEN __openivm_spark_expression('__openivm_expr_probe_0__', NULL::BOOLEAN, txt)
+            THEN lower(txt) ELSE txt END AS label
+FROM (SELECT txt FROM marker_source UNION SELECT txt FROM marker_other);
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('marker_union_unproven', '{"target_dialect":"spark","compile_only":true}')
+WHERE starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_')
+  AND contains(sql, 'openivm_delta_marker_source') AND contains(sql, 'openivm_delta_marker_other')
+  AND NOT regexp_matches(sql, '`marker_(source|other)`');
+----
+0
+
+statement ok
+CREATE MATERIALIZED VIEW marker_union_window AS
+WITH pooled AS (
+    SELECT id, txt FROM marker_source
+    WHERE __openivm_spark_expression('union_filter_marker', NULL::BOOLEAN, txt)
+    UNION ALL
+    SELECT id, txt FROM marker_other
+), keyed AS (
+    SELECT id, __openivm_spark_expression('union_key_marker', NULL::VARCHAR, txt) AS partition_key FROM pooled
+), ranked AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY partition_key
+        ORDER BY __openivm_spark_expression('union_order_marker', NULL::INTEGER, id) DESC) AS rn FROM keyed
+)
+SELECT partition_key, id FROM ranked WHERE rn = 1;
+
+query I
+SELECT count(*) FROM openivm_compile_with_facts('marker_union_window',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE refresh_type_name = 'WINDOW_PARTITION' AND stmt_order = 1
+    AND contains(lower(sql), 'openivm_affected_')
+    AND contains(lower(sql), 'openivm_delta_marker_source')
+    AND contains(lower(sql), 'openivm_delta_marker_other')
+    AND contains(sql, 'union_filter_marker') AND contains(sql, 'union_key_marker')
+    AND contains(sql, 'union_order_marker');
+----
+1
+
+statement ok
+CREATE MATERIALIZED VIEW marker_volatile AS
+SELECT __openivm_spark_expression('volatile_marker', NULL::VARCHAR, random()) r FROM marker_source;
+
+query I
+SELECT COUNT(*) FROM duckdb_tables() tables
+JOIN openivm_views views ON tables.table_name = 'openivm_data_' || views.view_name
+WHERE views.view_sql_name = 'marker_volatile';
+----
+1
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('marker_volatile', '{"target_dialect":"spark","compile_only":true}')
+WHERE refresh_type_name != 'FULL_REFRESH';
+----
+0
+
+statement ok
+CREATE MATERIALIZED VIEW marker_volatile_list AS
+SELECT random() AS r, list_value(id) AS ids, 'it''s now() * EXCLUDE' AS txt FROM marker_source;
+
+query I
+SELECT count(*) FROM openivm_compile_with_facts('marker_volatile_list',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE refresh_type_name = 'FULL_REFRESH'
+    AND contains(lower(sql), 'array(')
+    AND contains(sql, '/*openivm:spark-literal*/' || chr(39) || 'it' || chr(92) || chr(39) ||
+                       's now() * EXCLUDE' || chr(39));
+----
+1
+
+statement ok
+CREATE MATERIALIZED VIEW marker_derived_string AS
+SELECT CASE WHEN COUNT(*) > 0 THEN 'it''s ready' ELSE '' END AS state FROM marker_source;
+
+query I
+SELECT count(*) FROM openivm_compile_with_facts('marker_derived_string',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE refresh_type_name = 'SIMPLE_AGGREGATE' AND starts_with(ltrim(lower(sql)), 'update ')
+    AND contains(sql, '/*openivm:spark-literal*/' || chr(39) || 'it' || chr(92) || chr(39) || 's ready' || chr(39));
+----
+1
+
+statement ok
+SET openivm_distinct_aux_state = true;
+
+statement ok
+CREATE TABLE marker_distinct_full_input(x DOUBLE, txt VARCHAR);
+
+statement ok
+CREATE MATERIALIZED VIEW marker_distinct_full AS
+SELECT SUM(x) AS total FROM (SELECT DISTINCT x FROM marker_distinct_full_input WHERE txt = 'it''s') d;
+
+query I
+SELECT count(*) FROM openivm_views WHERE view_sql_name = 'marker_distinct_full' AND distinct_aux_meta_json IS NOT NULL;
+----
+1
+
+statement ok
+SET openivm_refresh_mode = 'full';
+
+query I
+SELECT count(*) > 0 FROM openivm_compile_with_facts('marker_distinct_full',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(lower(sql), 'sum(') AND contains(sql, 'openivm_distinct_count_');
+----
+true
+
+statement ok
+RESET openivm_refresh_mode;
+
+statement ok
+RESET openivm_distinct_aux_state;
+
+statement ok
+CREATE TABLE marker_extrema_input(k BIGINT, state BIGINT, n BIGINT);
+
+statement ok
+CREATE MATERIALIZED VIEW marker_extrema_spark AS
+SELECT k, CASE WHEN MIN(state) = MAX(state) THEN SUM(n) ELSE COUNT(*) END AS result
+FROM marker_extrema_input GROUP BY k;
+
+# Append-only Spark refreshes keep the extrema required by the projected expression.
+query I
+SELECT count(*) FROM openivm_compile_with_facts('marker_extrema_spark',
+    '{"target_dialect":"spark","compile_only":true,"assume_insert_only":true}')
+WHERE refresh_type_name = 'AGGREGATE_GROUP'
+    AND contains(lower(sql), 'least(') AND contains(lower(sql), 'greatest(');
+----
+1
+
+# A mixed change still repairs affected groups from the current input.
+query I
+SELECT count(*) FROM openivm_compile_with_facts('marker_extrema_spark',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true,"delta_shape":{"marker_extrema_input":"GENERAL"}}')
+WHERE stmt_order = 1 AND contains(lower(sql), 'openivm_affected_');
+----
+1
+
+statement ok
+SET SESSION openivm_spark_expression_markers = false;
+
+statement ok
+CREATE MATERIALIZED VIEW marker_extrema_native AS
+SELECT k, CASE WHEN MIN(state) = MAX(state) THEN SUM(n) ELSE COUNT(*) END AS result
+FROM marker_extrema_input GROUP BY k;
+
+query T
+SELECT DISTINCT refresh_type_name FROM openivm_compile_with_facts('marker_extrema_native',
+    '{"target_dialect":"duckdb","compile_only":true,"assume_insert_only":true}');
+----
+GROUP_RECOMPUTE

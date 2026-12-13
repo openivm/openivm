@@ -9,17 +9,21 @@ CREATE MATERIALIZED VIEW top_sales AS
   SELECT product, SUM(revenue) AS total
   FROM orders
   GROUP BY product
-  ORDER BY total DESC
+  ORDER BY total DESC, product
   LIMIT 5;
 ```
 
-**Strategy**: fully incremental — classified as `AGGREGATE_GROUP`.
+This example uses incremental aggregate maintenance (`AGGREGATE_GROUP`).
 
-The data table `openivm_data_top_sales` stores **all groups**, not just the top-5. On every `PRAGMA refresh()`, the normal delta-MERGE path updates exactly the groups that changed. The VIEW definition wraps the data table with `ORDER BY total DESC LIMIT 5`, applying the top-k filter at read time.
+The backing table stores **all groups**. The aggregate MERGE updates the groups
+affected by the delta. At creation and refresh, OpenIVM selects the top five from
+that updated state and assigns their ranks in a separate publication table. Reads
+of the MV use that published selection in rank order.
 
-**Why this is correct (DBSP decomposition)**: `GROUP BY + aggregation` is a Z-set-linear operator — each delta row updates exactly one group, independently. `ORDER BY LIMIT k` is a monotone selection over the aggregate output. Separating them lets the linear part (group maintenance) run incrementally while the monotone selection is applied at read time without any re-evaluation cost.
-
-**Complexity**: O(D + G) per refresh, where D = delta size, G = number of affected groups. Reading the view is O(G log G) for the sort, which DuckDB can push down with `top_n` when `k` is small.
+The top-k boundary can change even for groups untouched by the delta. For
+example, when the current winner is deleted, a previously excluded group can
+enter the top five. Publication can scan the maintained group state to find
+that replacement.
 
 **Caveats**:
 - Ties on the `ORDER BY` key are non-deterministic across refreshes. If multiple groups have the same aggregate value at position k, different refreshes may return different subsets at the boundary. Add a tie-breaking column (e.g. `ORDER BY total DESC, product`) for deterministic results.
@@ -31,7 +35,7 @@ The data table `openivm_data_top_sales` stores **all groups**, not just the top-
 CREATE MATERIALIZED VIEW top_scores AS
   SELECT player, score
   FROM leaderboard
-  ORDER BY score DESC
+  ORDER BY score DESC, player
   LIMIT 10;
 ```
 
@@ -43,17 +47,32 @@ CREATE MATERIALIZED VIEW top_scores AS
 delta(top_k(R)) != top_k(delta(R))
 ```
 
-OpenIVM handles this with the same DBSP-style split used for aggregate top-k: the maintained data table stores the full projected Z-set, and the user-facing view applies `ORDER BY … LIMIT k` at read time. Inserts and deletes update the projection state incrementally; reading the MV asks DuckDB to compute the top-k over that maintained state.
+The backing table stores the result of the unlimited projection, including
+duplicate rows. Inserts and deletes update this state incrementally.
+At publication, OpenIVM selects the top-k rows from the updated projection,
+including any previously excluded rows entering the result. Downstream views
+receive the resulting changes to the selected rows.
 
-**Complexity**: refresh cost is proportional to the source deltas plus normal projection maintenance. Reading the view sorts/selects from the maintained projected state; DuckDB can use `TopN` for small `k`.
+Publication can scan the full maintained projection and uses extra storage for
+the selected rows. See [refresh pipelines](../refresh/pipelines.md)
+for how this interacts with cascaded refreshes.
 
 **Caveats**:
 - Same tie-breaking caveat as aggregate top-k.
 - `OFFSET` is supported; `LIMIT WITH TIES` is not.
 
+## Windows and nested top-k
+
+A window over a stored top-k refreshes the partitions of rows that enter or leave
+the selection. If a stored LIMIT selects across window partitions and the compiler
+cannot scope the refresh, OpenIVM recomputes all partitions. Recreate older window
+views with stale top-k partition lineage using `CREATE OR REPLACE MATERIALIZED VIEW`
+before refreshing them again.
+
 ## Implementation notes
 
 - DuckDB's `top_n` optimizer normally fuses `ORDER BY + LIMIT` into a single `LOGICAL_TOP_N` node, but LPTS disables `top_n`, so the planner emits separate `LOGICAL_LIMIT → LOGICAL_ORDER_BY` nodes. The checker handles both shapes transparently.
-- For aggregate top-k, the parser strips `LOGICAL_LIMIT + LOGICAL_ORDER_BY` from `select_plan` before LPTS serialization, so the stored `sql_string` contains only the aggregate query. The `ORDER BY … LIMIT k` suffix is appended to the `CREATE VIEW` DDL.
-- For projection top-k, the parser performs the same split: the stored `sql_string` contains the unlimited projection, and the `ORDER BY … LIMIT k` suffix is appended to the `CREATE VIEW` DDL.
+- For aggregate and projection top-k, the parser separates a supported constant
+  outer `ORDER BY … LIMIT k` from the maintenance query and stores it in the
+  publication query. The user-facing view hides the publication's rank column.
 - Only constant `LIMIT` / `OFFSET` values are split off. If the stored query falls back to the original SQL (for example, when LPTS cannot serialize the plan), `ORDER BY … LIMIT k` stays in the stored query; when such a view is maintained by affected-group recompute, affected keys are found by diffing the current result against the stored one, so groups entering the top-k without a delta are still picked up.

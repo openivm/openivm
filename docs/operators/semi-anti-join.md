@@ -70,6 +70,24 @@ The aux-state path supports:
 - Arbitrary predicates, including non-equality predicates and right-side filters inside the `EXISTS` subquery.
 - Duplicate left rows under bag semantics.
 
+## Projected existence checks
+
+A projection can use `CASE WHEN EXISTS (SELECT 1 FROM dim d WHERE f.key = d.key) THEN ... ELSE ... END`
+without filtering fact rows. For qualified equality keys of the same integral or uncollated string type,
+OpenIVM rewrites the lookup internally to a left join against distinct dimension keys. Repeated matches
+never multiply fact rows, and a null key never matches. Incremental left-join repair updates affected
+facts when a dimension gains its first match or loses its last one. This rewrite does not apply to `IN`
+marks, whose result can be unknown, or to keys requiring an implicit cast. Queries with scope-dependent
+star expressions (such as `WHERE COLUMNS(*) IS NOT NULL`) or more than 16 resulting join leaves keep
+their original refresh path.
+
+When compiling for Spark, a chain of these lookups over direct table scans uses a bounded affected-key
+plan. Fact deltas supply affected rows even when they delete the last fact for a key, while dimension
+deltas identify affected current facts by the corresponding lookup key. Sources proven unchanged by
+compile facts contribute no affected-key delta scan. The compiler evaluates the old
+and current lookup results only for those fact keys; the SQL grows linearly with the number of lookups.
+Other join shapes use the general delta compiler.
+
 ## Limitations
 
 Aggregates over semi/anti output do not use the aux state. They are classified `GROUP_RECOMPUTE`: with `GROUP BY` keys only the affected groups are recomputed; without group keys the whole (single-row) result is recomputed and diffed against the stored one.

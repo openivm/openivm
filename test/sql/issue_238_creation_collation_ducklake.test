@@ -1,0 +1,473 @@
+# name: test/sql/issue_238_creation_collation_ducklake.test
+# description: Issue #238: DuckLake NOCASE views keep case-only changes (projection, LEFT JOIN hybrid) under any session
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+ATTACH '__TEST_DIR__/issue_238_collation_ducklake.db' AS dl (TYPE ducklake);
+
+# Bag equality in both directions, under the session's collation at the call.
+statement ok
+CREATE MACRO chk(a, b) AS TABLE SELECT count(*) AS c FROM ((FROM query_table(a) EXCEPT ALL FROM query_table(b))
+    UNION ALL (FROM query_table(b) EXCEPT ALL FROM query_table(a)));
+
+statement ok
+CREATE TABLE dl.t (id INT, g VARCHAR, v INT, l VARCHAR[]);
+
+statement ok
+CREATE TABLE dl.d (k VARCHAR, w INT);
+
+statement ok
+INSERT INTO dl.t VALUES (1, 'A', 1, ['A']), (2, 'a', 2, ['a']), (3, 'b', 3, ['b']), (4, 'B', 4, ['B']), (5, 'c', 5, ['c']);
+
+statement ok
+INSERT INTO dl.d VALUES ('A', 10), ('b', 30), ('x', 2), ('y', 2);
+
+# The definitions as plain views; none of them compares strings, so they evaluate alike under either collation.
+statement ok
+CREATE VIEW q_proj AS SELECT id, g, v, l FROM dl.t WHERE v > 0;
+
+statement ok
+CREATE VIEW q_lj AS SELECT t.g, t.l, d.w, d.k FROM dl.t t LEFT JOIN dl.d d ON t.id = d.w;
+
+# Created under NOCASE: their rows still differ by case, which every refresh must keep byte for byte.
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.n_proj AS SELECT id, g, v, l FROM dl.t WHERE v > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.n_lj AS SELECT t.g, t.l, d.w, d.k FROM dl.t t LEFT JOIN dl.d d ON t.id = d.w;
+
+statement ok
+SET default_collation = '';
+
+query II
+SELECT (FROM chk('dl.n_proj', 'q_proj')), (FROM chk('dl.n_lj', 'q_lj'));
+----
+0	0
+
+# Round 1, refreshed under the binary default: case-only updates of the preserved side only, with value updates,
+# inserts and deletes in the same batch.
+statement ok
+UPDATE dl.t SET g = 'a', l = ['a'] WHERE id = 1;
+
+statement ok
+UPDATE dl.t SET g = 'A' WHERE id = 2;
+
+statement ok
+UPDATE dl.t SET g = 'b', v = v + 10 WHERE id = 4;
+
+statement ok
+UPDATE dl.t SET l = ['C'] WHERE id = 5;
+
+statement ok
+INSERT INTO dl.t VALUES (6, 'D', 6, ['d']), (7, 'e', 7, ['E']);
+
+statement ok
+UPDATE dl.t SET g = 'd' WHERE id = 6;
+
+statement ok
+DELETE FROM dl.t WHERE id = 7;
+
+statement ok
+PRAGMA refresh('dl.n_proj');
+
+statement ok
+PRAGMA refresh('dl.n_lj');
+
+query II
+SELECT (FROM chk('dl.n_proj', 'q_proj')), (FROM chk('dl.n_lj', 'q_lj'));
+----
+0	0
+
+# Round 2, refreshed under NOCASE: case-only updates on both sides of the join.
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+UPDATE dl.t SET g = 'A', l = ['A'] WHERE id = 1;
+
+statement ok
+UPDATE dl.t SET g = 'B' WHERE id = 3;
+
+statement ok
+UPDATE dl.d SET k = 'X' WHERE k = 'x';
+
+statement ok
+UPDATE dl.d SET k = 'a' WHERE w = 10;
+
+statement ok
+INSERT INTO dl.d VALUES ('C', 5), ('z', 6);
+
+statement ok
+UPDATE dl.d SET k = 'Z' WHERE w = 6;
+
+statement ok
+PRAGMA refresh('dl.n_proj');
+
+statement ok
+PRAGMA refresh('dl.n_lj');
+
+statement ok
+SET default_collation = '';
+
+query II
+SELECT (FROM chk('dl.n_proj', 'q_proj')), (FROM chk('dl.n_lj', 'q_lj'));
+----
+0	0
+
+# Round 3, under the binary default again: deletes and a case-only update on the nullable side.
+statement ok
+UPDATE dl.d SET k = 'y' WHERE k = 'Y';
+
+statement ok
+UPDATE dl.d SET k = 'c' WHERE w = 5;
+
+statement ok
+DELETE FROM dl.d WHERE k = 'X';
+
+statement ok
+UPDATE dl.t SET g = 'c' WHERE id = 5;
+
+statement ok
+PRAGMA refresh('dl.n_proj');
+
+statement ok
+PRAGMA refresh('dl.n_lj');
+
+query II
+SELECT (FROM chk('dl.n_proj', 'q_proj')), (FROM chk('dl.n_lj', 'q_lj'));
+----
+0	0
+
+# Window views over DuckLake compare old and recomputed rows to find what changed: the single-source compact row
+# diff, and the multi-source view diff used when partition lineage is unavailable (here a join on an expression).
+# Both compare rows byte for byte, so a case-only change of a non-key column is applied.
+statement ok
+CREATE TABLE dl.wt (id INT, k INT, name VARCHAR, j INT);
+
+statement ok
+CREATE TABLE dl.wd (j INT, lbl VARCHAR);
+
+statement ok
+INSERT INTO dl.wt VALUES (1, 1, 'bob', 1), (2, 1, 'al', 1), (3, 2, 'cy', 2), (4, 2, 'Di', 2), (5, 3, 'ed', 1);
+
+statement ok
+INSERT INTO dl.wd VALUES (1, 'x'), (2, 'y');
+
+statement ok
+CREATE VIEW q_w1 AS SELECT id, k, name, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM dl.wt;
+
+statement ok
+CREATE VIEW q_w2 AS SELECT t.id, t.k, t.name, d.lbl, row_number() OVER (PARTITION BY t.k ORDER BY t.id) AS rn
+    FROM dl.wt t JOIN dl.wd d ON t.j = d.j + 0;
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.n_w1 AS SELECT id, k, name, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM dl.wt;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.n_w2 AS SELECT t.id, t.k, t.name, d.lbl, row_number() OVER (PARTITION BY t.k ORDER BY t.id) AS rn
+    FROM dl.wt t JOIN dl.wd d ON t.j = d.j + 0;
+
+statement ok
+SET default_collation = '';
+
+query II
+SELECT (FROM chk('dl.n_w1', 'q_w1')), (FROM chk('dl.n_w2', 'q_w2'));
+----
+0	0
+
+# Refreshed under the binary default.
+statement ok
+UPDATE dl.wt SET name = 'BOB' WHERE id = 1;
+
+statement ok
+UPDATE dl.wt SET name = 'di' WHERE id = 4;
+
+statement ok
+UPDATE dl.wd SET lbl = 'Y' WHERE j = 2;
+
+statement ok
+INSERT INTO dl.wt VALUES (6, 3, 'zz', 1);
+
+statement ok
+DELETE FROM dl.wt WHERE id = 6;
+
+statement ok
+PRAGMA refresh('dl.n_w1');
+
+statement ok
+PRAGMA refresh('dl.n_w2');
+
+query II
+SELECT (FROM chk('dl.n_w1', 'q_w1')), (FROM chk('dl.n_w2', 'q_w2'));
+----
+0	0
+
+# Refreshed under NOCASE.
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+UPDATE dl.wt SET name = 'Al' WHERE id = 2;
+
+statement ok
+UPDATE dl.wd SET lbl = 'X' WHERE j = 1;
+
+statement ok
+INSERT INTO dl.wt VALUES (7, 2, 'gi', 2);
+
+statement ok
+UPDATE dl.wt SET name = 'GI' WHERE id = 7;
+
+statement ok
+DELETE FROM dl.wt WHERE id = 3;
+
+statement ok
+PRAGMA refresh('dl.n_w1');
+
+statement ok
+PRAGMA refresh('dl.n_w2');
+
+statement ok
+SET default_collation = '';
+
+query II
+SELECT (FROM chk('dl.n_w1', 'q_w1')), (FROM chk('dl.n_w2', 'q_w2'));
+----
+0	0
+
+# CREATE captures the collation once: a DuckLake window view created under NOCASE while another connection resets the
+# database default between planning and running the staged CREATE program is populated under NOCASE.
+statement ok
+INSERT INTO dl.wt VALUES (8, 1, 'al', 1), (9, 1, 'AL', 1), (10, 2, 'gi', 2);
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+SET openivm_test_concurrent_sql = 'SET GLOBAL default_collation = ''''';
+
+statement ok
+SET openivm_test_fail_point = 'concurrent_commit_before_create';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.n_cw AS SELECT id, k, name, row_number() OVER (PARTITION BY name ORDER BY id) AS rn FROM dl.wt;
+
+statement ok
+SET openivm_test_fail_point = '';
+
+statement ok
+RESET openivm_test_concurrent_sql;
+
+query T
+SELECT current_setting('default_collation');
+----
+(empty)
+
+query T
+SELECT default_collation FROM openivm_views WHERE view_sql_name = 'n_cw';
+----
+nocase
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE OR REPLACE TABLE e_cw AS SELECT id, k, name, row_number() OVER (PARTITION BY name ORDER BY id) AS rn FROM dl.wt;
+
+statement ok
+SET default_collation = '';
+
+query I
+FROM chk('dl.n_cw', 'e_cw');
+----
+0
+
+# A DuckLake window created by #189 can have its collation in the partition metadata alone.
+statement ok
+UPDATE openivm_views SET default_collation = NULL WHERE view_sql_name = 'n_cw';
+
+query II
+SELECT type, contains(group_columns, '"creation_collation":"nocase"') FROM openivm_views WHERE view_sql_name = 'n_cw';
+----
+5	true
+
+query T
+SELECT DISTINCT default_collation FROM openivm_compile_with_facts('dl.n_cw',
+    '{"target_dialect":"duckdb","compile_only":true}');
+----
+nocase
+
+statement ok
+INSERT INTO dl.wt VALUES (11, 1, 'aL', 1), (12, 1, 'AL', 2), (13, NULL, NULL, 3);
+UPDATE dl.wt SET name = 'al' WHERE id = 11;
+DELETE FROM dl.wt WHERE id IN (8, 12);
+
+statement ok
+PRAGMA refresh('dl.n_cw');
+
+statement ok
+SET default_collation = 'nocase';
+CREATE OR REPLACE TABLE e_cw AS SELECT id, k, name, row_number() OVER (PARTITION BY name ORDER BY id) AS rn FROM dl.wt;
+SET default_collation = '';
+
+query I
+FROM chk('dl.n_cw', 'e_cw');
+----
+0
+
+# A native target over a DuckLake source can recover the metadata in the
+# refresh transaction. Keep the legacy collation when committing that recovery.
+statement ok
+SET default_collation = 'nocase';
+CREATE MATERIALIZED VIEW native_legacy_cw AS
+SELECT id, k, name, row_number() OVER (PARTITION BY name ORDER BY id) AS rn FROM dl.wt;
+SET default_collation = '';
+UPDATE openivm_views
+SET default_collation = NULL, lineage_json = NULL,
+    group_columns = regexp_replace(group_columns, ',"requires_result_diff":"[^"]+"', '')
+WHERE view_sql_name = 'native_legacy_cw';
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'native_legacy_cw';
+----
+5
+
+foreach i 20 30
+
+statement ok
+INSERT INTO dl.wt VALUES ({i}, 1, 'AL', 2), ({i} + 1, 1, 'aL', 3);
+UPDATE dl.wt SET name = 'al' WHERE id = {i};
+DELETE FROM dl.wt WHERE id IN (11, {i} + 1);
+
+statement ok
+PRAGMA refresh('native_legacy_cw');
+
+statement ok
+SET default_collation = 'nocase';
+CREATE OR REPLACE TABLE e_cw AS
+SELECT id, k, name, row_number() OVER (PARTITION BY name ORDER BY id) AS rn FROM dl.wt;
+SET default_collation = '';
+
+query I
+FROM chk('native_legacy_cw', 'e_cw');
+----
+0
+
+query III
+SELECT default_collation IS NULL, contains(group_columns, '"recovered":"true"'),
+       contains(group_columns, '"creation_collation":"nocase"')
+FROM openivm_views WHERE view_sql_name = 'native_legacy_cw';
+----
+true	true	true
+
+endloop
+
+# Legacy metadata keys were raw view names. Recover the partition metadata
+# for one view without changing its accent-equivalent sibling.
+statement ok
+SET openivm_cascade_refresh = 'off';
+CREATE TABLE dl.legacy_window_source(id INT, k INT, g VARCHAR);
+INSERT INTO dl.legacy_window_source VALUES (1,1,'Cafe'), (2,1,'Café'), (3,2,'X');
+SET default_collation = 'noaccent';
+CREATE MATERIALIZED VIEW legacy_window_donor_g AS
+SELECT id, k, g, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM dl.legacy_window_source;
+SET default_collation = 'nocase';
+CREATE MATERIALIZED VIEW legacy_window_donor_k AS
+SELECT id, k, g, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM dl.legacy_window_source;
+SET default_collation = '';
+CREATE TABLE openivm_data_legacy_window_cafe AS SELECT * FROM legacy_window_donor_g;
+CREATE TABLE "openivm_data_legacy_window_café" AS SELECT * FROM legacy_window_donor_k;
+CREATE VIEW legacy_window_cafe AS SELECT * FROM openivm_data_legacy_window_cafe;
+CREATE VIEW "legacy_window_café" AS SELECT * FROM "openivm_data_legacy_window_café";
+CREATE TABLE openivm_delta_legacy_window_cafe(id INT, k INT, g VARCHAR, rn BIGINT, openivm_multiplicity INTEGER,
+                                             openivm_timestamp TIMESTAMP DEFAULT (make_timestamp(epoch_us(now()))));
+CREATE TABLE "openivm_delta_legacy_window_café"(id INT, k INT, g VARCHAR, rn BIGINT, openivm_multiplicity INTEGER,
+                                               openivm_timestamp TIMESTAMP DEFAULT (make_timestamp(epoch_us(now()))));
+INSERT INTO openivm_views
+SELECT * REPLACE ('legacy_window_cafe' AS view_name, NULL AS view_sql_name, NULL AS published_query,
+                 NULL AS default_collation, NULL AS lineage_json,
+                 regexp_replace(group_columns, ',"requires_result_diff":"[^"]+"', '') AS group_columns)
+FROM openivm_views WHERE view_sql_name = 'legacy_window_donor_g';
+INSERT INTO openivm_views
+SELECT * REPLACE ('legacy_window_café' AS view_name, NULL AS view_sql_name, NULL AS published_query,
+                 NULL AS default_collation)
+FROM openivm_views WHERE view_sql_name = 'legacy_window_donor_k';
+INSERT INTO openivm_delta_tables
+SELECT d.* REPLACE (CASE v.view_sql_name WHEN 'legacy_window_donor_g' THEN 'legacy_window_cafe'
+                                       ELSE 'legacy_window_café' END AS view_name)
+FROM openivm_delta_tables d JOIN openivm_views v USING (view_name)
+WHERE v.view_sql_name IN ('legacy_window_donor_g', 'legacy_window_donor_k');
+CREATE TEMP TABLE legacy_window_sibling_before AS
+SELECT group_columns, lineage_json FROM openivm_views WHERE view_name = 'legacy_window_café';
+
+query II
+SELECT count(*) FILTER (WHERE type = 5), count(*) FROM openivm_views
+WHERE view_name IN ('legacy_window_cafe', 'legacy_window_café')
+   OR view_sql_name IN ('legacy_window_donor_g', 'legacy_window_donor_k');
+----
+4	4
+
+statement ok
+SET default_collation = 'noaccent';
+INSERT INTO dl.legacy_window_source VALUES (4,1,'Cafe'), (5,2,'Y'), (6,NULL,NULL);
+UPDATE dl.legacy_window_source SET g = 'Café' WHERE id = 4;
+DELETE FROM dl.legacy_window_source WHERE id IN (2,5);
+PRAGMA refresh('legacy_window_cafe');
+
+query II
+SELECT contains(v.group_columns, '"recovered":"true"'),
+       contains(v.group_columns, '"creation_collation":"noaccent"')
+FROM openivm_views v WHERE v.view_name COLLATE "binary" = 'legacy_window_cafe';
+----
+true	true
+
+query II
+SELECT hex(v.group_columns) IS NOT DISTINCT FROM hex(b.group_columns),
+       hex(v.lineage_json) IS NOT DISTINCT FROM hex(b.lineage_json)
+FROM openivm_views v, legacy_window_sibling_before b WHERE v.view_name COLLATE "binary" = 'legacy_window_café';
+----
+true	true
+
+query II
+WITH expected AS (SELECT id, k, hex(g) AS h, row_number() OVER (PARTITION BY g COLLATE "noaccent" ORDER BY id) AS rn
+                  FROM dl.legacy_window_source),
+     actual AS (SELECT id, k, hex(g) AS h, rn FROM legacy_window_cafe)
+SELECT (SELECT count(*) FROM (FROM actual EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM actual));
+----
+0	0
+
+statement ok
+PRAGMA refresh('legacy_window_café');
+
+query II
+WITH expected AS (SELECT id, k, hex(g) AS h, row_number() OVER (PARTITION BY k ORDER BY id) AS rn
+                  FROM dl.legacy_window_source),
+     actual AS (SELECT id, k, hex(g) AS h, rn FROM "legacy_window_café")
+SELECT (SELECT count(*) FROM (FROM actual EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM actual));
+----
+0	0
+
+statement ok
+RESET default_collation;
+RESET openivm_cascade_refresh;

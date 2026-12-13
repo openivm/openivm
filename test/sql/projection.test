@@ -844,6 +844,128 @@ SELECT count(*) FROM (
 0
 
 # ==========================================
+# Computed outputs in publication ordering
+# ==========================================
+
+# ORDER BY above an inlined CTE may have no outer projection. Computed
+# outputs must render through their aliases instead of hidden input columns.
+statement ok
+CREATE TABLE publication_expr_src(k INT, v INT);
+
+statement ok
+INSERT INTO publication_expr_src VALUES (NULL,30),(2,20),(2,25),(1,10),(3,5);
+
+statement ok
+CREATE VIEW publication_expr_expected AS
+WITH named AS (SELECT coalesce(k,-1) AS label, abs(v) AS amount FROM publication_expr_src)
+SELECT label, amount FROM named ORDER BY label, amount DESC;
+
+statement ok
+CREATE MATERIALIZED VIEW publication_expr_mv AS
+WITH named AS (SELECT coalesce(k,-1) AS label, abs(v) AS amount FROM publication_expr_src)
+SELECT label, amount FROM named ORDER BY label, amount DESC;
+
+query II
+SELECT * FROM publication_expr_mv;
+----
+-1	30
+1	10
+2	25
+2	20
+3	5
+
+statement ok
+CREATE VIEW publication_expr_top_expected AS
+WITH named AS (SELECT coalesce(k,-1) AS label, abs(v) AS amount FROM publication_expr_src)
+SELECT label, amount FROM named ORDER BY label, amount DESC LIMIT 3 OFFSET 1;
+
+statement ok
+CREATE MATERIALIZED VIEW publication_expr_top AS
+WITH named AS (SELECT coalesce(k,-1) AS label, abs(v) AS amount FROM publication_expr_src)
+SELECT label, amount FROM named ORDER BY label, amount DESC LIMIT 3 OFFSET 1;
+
+query II
+SELECT * FROM publication_expr_top;
+----
+1	10
+2	25
+2	20
+
+query I
+SELECT count(*) FROM openivm_views WHERE view_sql_name IN ('publication_expr_mv','publication_expr_top') AND type=2;
+----
+2
+
+# DISTINCT normalizes its computed key to a group binding while ORDER BY
+# can still reference the corresponding projection binding.
+statement ok
+CREATE VIEW publication_expr_distinct_expected AS
+WITH named AS (SELECT coalesce(k,-1) AS label, abs(v) AS amount FROM publication_expr_src)
+SELECT DISTINCT label, amount FROM named ORDER BY label, amount DESC;
+
+statement ok
+CREATE MATERIALIZED VIEW publication_expr_distinct_mv AS
+WITH named AS (SELECT coalesce(k,-1) AS label, abs(v) AS amount FROM publication_expr_src)
+SELECT DISTINCT label, amount FROM named ORDER BY label, amount DESC;
+
+query II
+SELECT * FROM publication_expr_distinct_mv;
+----
+-1	30
+1	10
+2	25
+2	20
+3	5
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='publication_expr_distinct_mv';
+----
+0
+
+statement ok
+INSERT INTO publication_expr_src VALUES (NULL,15),(2,20),(4,40);
+
+statement ok
+UPDATE publication_expr_src SET v=-35 WHERE k=2 AND v=25;
+
+statement ok
+DELETE FROM publication_expr_src WHERE k IS NULL AND v=30;
+
+statement ok
+UPDATE publication_expr_src SET k=0 WHERE k=3;
+
+statement ok
+PRAGMA refresh('publication_expr_mv');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM publication_expr_mv EXCEPT ALL SELECT * FROM publication_expr_expected) UNION ALL (SELECT * FROM publication_expr_expected EXCEPT ALL SELECT * FROM publication_expr_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('publication_expr_top');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM publication_expr_top EXCEPT ALL SELECT * FROM publication_expr_top_expected) UNION ALL (SELECT * FROM publication_expr_top_expected EXCEPT ALL SELECT * FROM publication_expr_top));
+----
+0
+
+query II
+SELECT * FROM publication_expr_top;
+----
+0	5
+1	10
+2	35
+
+statement ok
+PRAGMA refresh('publication_expr_distinct_mv');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM publication_expr_distinct_mv EXCEPT ALL SELECT * FROM publication_expr_distinct_expected) UNION ALL (SELECT * FROM publication_expr_distinct_expected EXCEPT ALL SELECT * FROM publication_expr_distinct_mv));
+----
+0
+
+# ==========================================
 # Source-dependent UNNEST projection
 # ==========================================
 
@@ -987,6 +1109,29 @@ CREATE MATERIALIZED VIEW proj_join_mv AS
 
 statement ok
 UPDATE proj_join_stock SET s_quantity = 11 WHERE s_w_id = 1 AND s_i_id = 1;
+
+# Both portable compilers must keep i_id as the join key when rebuilding the
+# filtered item's old state; the source scan has a filter-only i_price column.
+query I
+WITH compiled AS (
+    SELECT 'spark' AS dialect, refresh_type, sql
+    FROM openivm_compile_with_facts('proj_join_mv', '{"target_dialect":"spark","compile_only":true}')
+    WHERE stmt_kind = 'data'
+    UNION ALL
+    SELECT 'duckdb' AS dialect, refresh_type, sql
+    FROM openivm_compile_with_facts('proj_join_mv', '{"target_dialect":"duckdb","compile_only":true}')
+    WHERE stmt_kind = 'data'
+)
+SELECT CASE WHEN min(refresh_type) = 2
+             AND bool_and(NOT regexp_matches(sql,
+                 't[0-9]+_s_i_id\) = \(t[0-9]+_i_name|t[0-9]+_i_name\) = \(t[0-9]+_s_i_id'))
+             AND bool_or(regexp_matches(sql,
+                 't[0-9]+_s_i_id\) = \(t[0-9]+_i_id|t[0-9]+_i_id\) = \(t[0-9]+_s_i_id'))
+            THEN 1 ELSE 0 END
+FROM compiled GROUP BY dialect ORDER BY dialect;
+----
+1
+1
 
 statement ok
 PRAGMA refresh('proj_join_mv');
@@ -1207,3 +1352,93 @@ query I
 SELECT count(*) FROM limit_refill_mv;
 ----
 4
+
+statement ok
+CREATE TABLE projection_collated_source (id INT, k INT, label VARCHAR COLLATE NOCASE);
+INSERT INTO projection_collated_source VALUES (1,1,'A'),(2,1,'a'),(3,2,'C');
+CREATE MATERIALIZED VIEW projection_collated_mv AS SELECT k,label FROM projection_collated_source;
+CREATE VIEW projection_collated_expected AS SELECT k,label FROM projection_collated_source;
+
+statement ok
+DELETE FROM projection_collated_source WHERE id=2;
+INSERT INTO projection_collated_source VALUES (2,1,'c'),(4,2,'D');
+UPDATE projection_collated_source SET label='E' WHERE id=4;
+DELETE FROM projection_collated_source WHERE id=4;
+
+statement ok
+PRAGMA refresh('projection_collated_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT *,hex(label) FROM projection_collated_mv EXCEPT ALL SELECT *,hex(label) FROM projection_collated_expected)
+    UNION ALL
+    (SELECT *,hex(label) FROM projection_collated_expected EXCEPT ALL SELECT *,hex(label) FROM projection_collated_mv)
+);
+----
+0
+
+# Identity-bearing columns keep their representations, but the delete still joins the
+# view on plain columns and compares identities only on the matching rows.
+statement ok
+SET SESSION default_collation = 'nocase';
+CREATE TABLE identity_join_src (id INT, iv INTERVAL, l DOUBLE[], s VARCHAR);
+INSERT INTO identity_join_src VALUES
+    (1, INTERVAL 1 DAY, [0.0, 1.0], 'a'), (1, INTERVAL 24 HOUR, ['-0.0'::DOUBLE, 1.0], 'A'),
+    (2, INTERVAL 1 MONTH, [2.0], 'b'), (3, INTERVAL 30 DAY, [3.0], 'B');
+CREATE VIEW identity_join_expected AS SELECT id, iv, l, s FROM identity_join_src;
+CREATE MATERIALIZED VIEW identity_join_mv AS SELECT id, iv, l, s FROM identity_join_src;
+
+statement ok
+DELETE FROM identity_join_src WHERE iv = INTERVAL 24 HOUR AND datepart('hour', iv) = 24;
+INSERT INTO identity_join_src VALUES (2, INTERVAL 30 DAY, [2.0], 'B'), (4, INTERVAL 1 DAY, ['-0.0'::DOUBLE], 'c');
+UPDATE identity_join_src SET s = 'b' WHERE id = 3;
+DELETE FROM identity_join_src WHERE id = 4;
+
+query I
+SELECT bool_or(contains(sql, 'openivm_delete_matches AS MATERIALIZED')
+               AND contains(sql, 'JOIN openivm_delete_net d ON v.id IS NOT DISTINCT FROM d.id AND v.iv IS NOT DISTINCT FROM d.iv')
+               AND contains(sql, 'signbit(openivm_element)'))
+       AND NOT bool_or(contains(sql, 'openivm_internal_value_key') OR contains(sql, 'unhex(hex('))
+FROM openivm_compile_with_facts('identity_join_mv', '{"target_dialect":"duckdb","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+statement ok
+PRAGMA refresh('identity_join_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, iv::VARCHAR, l::VARCHAR, hex(s) FROM identity_join_mv
+     EXCEPT ALL SELECT id, iv::VARCHAR, l::VARCHAR, hex(s) FROM identity_join_expected)
+    UNION ALL
+    (SELECT id, iv::VARCHAR, l::VARCHAR, hex(s) FROM identity_join_expected
+     EXCEPT ALL SELECT id, iv::VARCHAR, l::VARCHAR, hex(s) FROM identity_join_mv)
+);
+----
+0
+
+statement ok
+SET SESSION default_collation = '';
+
+# The tuple witness and a case-insensitively equal visible alias must remain distinct.
+statement ok
+CREATE TABLE identity_alias_src (id INT, tag VARCHAR, duration INTERVAL);
+INSERT INTO identity_alias_src VALUES (1,'tag',INTERVAL '1 day'),(2,'tag',INTERVAL '24 hours'),(3,'other',INTERVAL '3 days');
+CREATE VIEW identity_alias_expected AS SELECT tag AS "OPENIVM_IDENTITY_0", duration FROM identity_alias_src;
+CREATE MATERIALIZED VIEW identity_alias_mv AS SELECT tag AS "OPENIVM_IDENTITY_0", duration FROM identity_alias_src;
+
+statement ok
+INSERT INTO identity_alias_src VALUES (4,'tag',INTERVAL '2 days'),(5,'temporary',INTERVAL '3 days');
+UPDATE identity_alias_src SET duration=INTERVAL '48 hours' WHERE id IN (4,5);
+DELETE FROM identity_alias_src WHERE id IN (1,5);
+
+statement ok
+PRAGMA refresh('identity_alias_mv');
+
+query I
+WITH actual AS (SELECT "OPENIVM_IDENTITY_0", duration::VARCHAR FROM identity_alias_mv),
+     expected AS (SELECT "OPENIVM_IDENTITY_0", duration::VARCHAR FROM identity_alias_expected)
+SELECT count(*) FROM ((FROM actual EXCEPT ALL FROM expected) UNION ALL (FROM expected EXCEPT ALL FROM actual));
+----
+0

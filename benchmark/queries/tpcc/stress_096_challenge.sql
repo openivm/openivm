@@ -1,0 +1,12 @@
+-- {"suite": "stress", "family": "null_join", "pair": "stress_096", "variant": "challenge"}
+WITH src AS (
+    SELECT h_c_w_id AS w, h_c_d_id AS d, h_c_id AS k,
+           h_d_id AS j, CAST(h_amount AS DECIMAL(18,2)) AS v
+    FROM history WHERE h_c_id BETWEEN 1 AND 24
+),
+keyed AS (SELECT *, CASE WHEN j % 2 = 0 THEN d END AS nk FROM src),
+rhs AS (
+    SELECT w, d, nk, MAX(v) AS v FROM keyed GROUP BY w, d, nk
+)
+SELECT l.w, l.d, l.k, l.nk, l.v FROM keyed l
+WHERE NOT EXISTS (SELECT 1 FROM rhs r WHERE l.w = r.w AND l.d = r.d AND (l.nk = r.nk OR (l.nk IS NULL AND r.nk IS NULL)) AND r.v > l.v);

@@ -1,0 +1,13 @@
+-- {"suite": "stress", "family": "aggregate", "pair": "stress_050", "variant": "control"}
+WITH src AS (
+    SELECT h_c_w_id AS w, h_c_d_id AS d, h_c_id AS k,
+           h_d_id AS j, CAST(h_amount AS DECIMAL(18,2)) AS v
+    FROM history WHERE h_c_id BETWEEN 1 AND 24
+),
+district_map AS (
+    SELECT d_w_id AS w, d_id AS d, MIN(d_state) AS segment
+    FROM district GROUP BY d_w_id, d_id
+)
+SELECT p.w, m.segment, MAX(v) AS result
+FROM src p LEFT JOIN district_map m ON p.w = m.w AND p.d = m.d
+GROUP BY p.w, m.segment;

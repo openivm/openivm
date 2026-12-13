@@ -1,0 +1,83 @@
+# name: test/sql/issue_200_replace_refresh_transaction.test
+# description: Refresh a replacement aggregate in the transaction that creates it
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+CREATE TABLE t(id INT, k INT, v INT);
+CREATE TABLE u(id INT, w INT);
+INSERT INTO t SELECT i, i % 5, i FROM range(50) r(i);
+INSERT INTO u SELECT i, i FROM range(50) r(i);
+CREATE VIEW original AS SELECT k, SUM(v) AS s, COUNT(*) AS c FROM t GROUP BY k;
+CREATE VIEW replacement AS
+SELECT t.k, SUM(v * w) AS s, COUNT(*) AS c FROM t JOIN u ON t.id = u.id GROUP BY t.k;
+CREATE MATERIALIZED VIEW mv AS SELECT k, SUM(v) AS s, COUNT(*) AS c FROM t GROUP BY k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv';
+----
+0
+
+statement ok
+BEGIN;
+CREATE OR REPLACE MATERIALIZED VIEW mv AS
+SELECT t.k, SUM(v * w) AS s, COUNT(*) AS c FROM t JOIN u ON t.id = u.id GROUP BY t.k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv';
+----
+0
+
+statement ok
+DELETE FROM t WHERE id = 5;
+PRAGMA refresh('mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv EXCEPT ALL FROM replacement)),
+       (SELECT count(*) FROM (FROM replacement EXCEPT ALL FROM mv));
+----
+0	0
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv EXCEPT ALL FROM original)),
+       (SELECT count(*) FROM (FROM original EXCEPT ALL FROM mv));
+----
+0	0
+
+statement ok
+BEGIN;
+CREATE OR REPLACE MATERIALIZED VIEW mv AS
+SELECT t.k, SUM(v * w) AS s, COUNT(*) AS c FROM t JOIN u ON t.id = u.id GROUP BY t.k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv';
+----
+0
+
+statement ok
+INSERT INTO t VALUES (50, NULL, 5), (51, 0, 6), (NULL, 0, 7);
+INSERT INTO u VALUES (50, 9), (51, 10), (NULL, 11);
+UPDATE t SET v = 12 WHERE id IN (5, 50, 51);
+DELETE FROM t WHERE id IN (5, 51);
+UPDATE u SET w = 13 WHERE id = 50;
+PRAGMA refresh('mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv EXCEPT ALL FROM replacement)),
+       (SELECT count(*) FROM (FROM replacement EXCEPT ALL FROM mv));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv EXCEPT ALL FROM replacement)),
+       (SELECT count(*) FROM (FROM replacement EXCEPT ALL FROM mv));
+----
+0	0

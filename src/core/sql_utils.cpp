@@ -1,15 +1,819 @@
 #include "core/sql_utils.hpp"
 
 #include "core/openivm_constants.hpp"
+#include "core/openivm_debug.hpp"
 #include "duckdb.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/common/local_file_system.hpp"
+#include "duckdb/common/type_visitor.hpp"
+#include "duckdb/common/error_data.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/keyword_helper.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/query_node/cte_node.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
+#include "duckdb/parser/tableref/pivotref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/peg/keyword_helper/duckdb_keyword_helper.hpp"
+#include "duckdb/parser/peg/tokenizer/highlight_tokenizer.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "lpts_sql_scanner.hpp"
 
 #include <cctype>
 #include <cstring>
-#include <fstream>
 #include <regex>
-#include <sstream>
 
 namespace duckdb {
+
+string SqlUtils::NegativeZeroSQL(const string &value) {
+	return "CASE WHEN (" + value + ") = 0 THEN concat(" + value + ", '') LIKE '-%' ELSE FALSE END";
+}
+
+string SqlUtils::NegativeZeroSQL(const string &value, SqlDialect dialect) {
+	if (dialect != SqlDialect::DUCKDB) {
+		return NegativeZeroSQL(value);
+	}
+	return "CASE WHEN (" + value + ") = 0 THEN signbit(" + value + ") ELSE FALSE END";
+}
+
+string SqlUtils::FloatingRepresentativeSQL(const string &value, const string &negative_count,
+                                           const string &total_count) {
+	return "CASE WHEN (" + value + ") = 0 THEN CASE WHEN " + negative_count + " = 0 THEN abs(" + value + ") WHEN " +
+	       negative_count + " = " + total_count + " THEN -abs(" + value + ") ELSE " + value + " END ELSE " + value +
+	       " END";
+}
+
+static bool HasFloatingLeaf(const LogicalType &type) {
+	return TypeVisitor::Contains(type, [](const LogicalType &child) { return child.IsFloating(); });
+}
+
+// A map is walked as its entries: a list of (key, value) structs.
+static LogicalType MapEntriesType(const LogicalType &type) {
+	return LogicalType::LIST(
+	    LogicalType::STRUCT({{"key", MapType::KeyType(type)}, {"value", MapType::ValueType(type)}}));
+}
+
+// Whether the nested SQL below can reach every floating leaf of `type`: lists, arrays, structs, tuples, maps and
+// unions at any depth. A floating leaf under any other kind cannot be walked in SQL, so it fails loudly instead of
+// leaving a zero's sign unmaintained. (VARIANT has no typed leaves; DuckDB groups it by a sort key, which OpenIVM
+// maintains by full refresh.)
+static bool ReachesFloatingLeaves(const LogicalType &type) {
+	if (!HasFloatingLeaf(type)) {
+		return false;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+		return true;
+	case LogicalTypeId::LIST:
+		return ReachesFloatingLeaves(ListType::GetChildType(type));
+	case LogicalTypeId::ARRAY:
+		return ReachesFloatingLeaves(ArrayType::GetChildType(type));
+	case LogicalTypeId::MAP:
+		return ReachesFloatingLeaves(MapEntriesType(type));
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE:
+		return std::all_of(StructType::GetChildTypes(type).begin(), StructType::GetChildTypes(type).end(),
+		                   [](const child_list_t<LogicalType>::value_type &field) {
+			                   return !HasFloatingLeaf(field.second) || ReachesFloatingLeaves(field.second);
+		                   });
+	case LogicalTypeId::UNION:
+		for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
+			auto &member = UnionType::GetMemberType(type, i);
+			if (HasFloatingLeaf(member) && !ReachesFloatingLeaves(member)) {
+				return false;
+			}
+		}
+		return true;
+	default:
+		throw NotImplementedException("OpenIVM cannot maintain the sign of floating zeros inside %s", type.ToString());
+	}
+}
+
+// Only DuckDB programs evaluate this (nested zero-sign state is DuckDB-only), but its lambda element names
+// (openivm_zero_<depth>) let the refresh compiler refuse to emit it for any other target. A zero's sign
+// is its sign bit, the same openivm_neg_sign witness as the scalar zero-sign counts.
+static string NestedSignedZero(const string &value, const LogicalType &type, bool negative, idx_t depth) {
+	if (type.IsFloating()) {
+		return "CASE WHEN " + value + " = 0 THEN " + (negative ? "" : "NOT ") + openivm::NEGATIVE_SIGN_FUNCTION +
+		       "(CAST(" + value + " AS DOUBLE)) ELSE false END";
+	}
+	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
+		auto &child = type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+		auto element = "openivm_zero_" + to_string(depth);
+		return "COALESCE(list_contains(list_transform(" + value + ", lambda " + element + ": COALESCE(" +
+		       NestedSignedZero(element, child, negative, depth + 1) + ", false)), true), false)";
+	}
+	if (type.id() == LogicalTypeId::MAP) {
+		return NestedSignedZero("map_entries(" + value + ")", MapEntriesType(type), negative, depth);
+	}
+	vector<string> fields;
+	if (type.id() == LogicalTypeId::UNION) {
+		// union_extract is NULL unless the member is the value's tag.
+		for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
+			auto &member = UnionType::GetMemberType(type, i);
+			if (HasFloatingLeaf(member)) {
+				auto name = Value(UnionType::GetMemberName(type, i).GetIdentifierName()).ToSQLString();
+				fields.push_back(
+				    "COALESCE(" +
+				    NestedSignedZero("union_extract(" + value + ", " + name + ")", member, negative, depth) +
+				    ", false)");
+			}
+		}
+		return "(" + StringUtil::Join(fields, " OR ") + ")";
+	}
+	auto &children = StructType::GetChildTypes(type);
+	const bool unnamed = StructType::IsUnnamed(type);
+	for (idx_t i = 0; i < children.size(); i++) {
+		if (HasFloatingLeaf(children[i].second)) {
+			auto field = unnamed ? "struct_extract_at(" + value + ", " + to_string(i + 1) + ")"
+			                     : "struct_extract(" + value + ", " + Value(children[i].first).ToSQLString() + ")";
+			fields.push_back("COALESCE(" + NestedSignedZero(field, children[i].second, negative, depth) + ", false)");
+		}
+	}
+	return "(" + StringUtil::Join(fields, " OR ") + ")";
+}
+
+static string NestedZeroSign(const string &value, const LogicalType &type, bool negative, idx_t depth) {
+	if (!HasFloatingLeaf(type)) {
+		return value;
+	}
+	if (type.IsFloating()) {
+		return "CASE WHEN " + value + " = 0 THEN " + (negative ? "-" : "") + "abs(" + value + ") ELSE " + value +
+		       " END";
+	}
+	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
+		auto &child = type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+		auto element = "openivm_zero_" + to_string(depth);
+		auto list = "list_transform(" + value + ", lambda " + element + ": " +
+		            NestedZeroSign(element, child, negative, depth + 1) + ")";
+		return type.id() == LogicalTypeId::LIST ? list : "CAST(" + list + " AS " + type.ToString() + ")";
+	}
+	if (type.id() == LogicalTypeId::MAP) {
+		return "CASE WHEN " + value + " IS NULL THEN NULL ELSE map_from_entries(" +
+		       NestedZeroSign("map_entries(" + value + ")", MapEntriesType(type), negative, depth) + ") END";
+	}
+	if (type.id() == LogicalTypeId::UNION) {
+		// Rebuild the active member; a union of that one member casts back to the full union type.
+		string cases;
+		for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
+			auto &member = UnionType::GetMemberType(type, i);
+			if (!HasFloatingLeaf(member)) {
+				continue;
+			}
+			auto &name = UnionType::GetMemberName(type, i).GetIdentifierName();
+			auto literal = Value(name).ToSQLString();
+			cases += " WHEN union_tag(" + value + ") = " + literal + " THEN CAST(union_value(" +
+			         SqlUtils::QuoteIdentifier(name) +
+			         " := " + NestedZeroSign("union_extract(" + value + ", " + literal + ")", member, negative, depth) +
+			         ") AS " + type.ToString() + ")";
+		}
+		return "CASE WHEN " + value + " IS NULL THEN NULL" + cases + " ELSE " + value + " END";
+	}
+	vector<string> fields;
+	auto &children = StructType::GetChildTypes(type);
+	const bool unnamed = StructType::IsUnnamed(type);
+	for (idx_t i = 0; i < children.size(); i++) {
+		auto field = NestedZeroSign("struct_extract_at(" + value + ", " + to_string(i + 1) + ")", children[i].second,
+		                            negative, depth);
+		fields.push_back(unnamed ? field : SqlUtils::QuoteIdentifier(children[i].first) + " := " + field);
+	}
+	return "CASE WHEN " + value + " IS NULL THEN NULL ELSE " + (unnamed ? "row(" : "struct_pack(") +
+	       StringUtil::Join(fields, ", ") + ") END";
+}
+
+string SqlUtils::NestedSignedZeroSQL(const string &value, const LogicalType &type, bool negative) {
+	if (!type.IsNested() || !ReachesFloatingLeaves(type)) {
+		return "";
+	}
+	return NestedSignedZero(value, type, negative, 0);
+}
+
+string SqlUtils::NestedZeroSignSQL(const string &value, const LogicalType &type, bool negative) {
+	if (!type.IsNested() || !ReachesFloatingLeaves(type)) {
+		return value;
+	}
+	return NestedZeroSign(value, type, negative, 0);
+}
+
+string SqlUtils::NestedZeroRepresentativeSQL(const string &value, const LogicalType &type, const string &negative_count,
+                                             const string &positive_count) {
+	if (!type.IsNested() || !ReachesFloatingLeaves(type)) {
+		return value;
+	}
+	return "CASE WHEN " + negative_count + " = 0 AND " + NestedSignedZeroSQL(value, type, true) + " THEN " +
+	       NestedZeroSignSQL(value, type, false) + " WHEN " + positive_count + " = 0 AND " +
+	       NestedSignedZeroSQL(value, type, false) + " THEN " + NestedZeroSignSQL(value, type, true) + " ELSE " +
+	       value + " END";
+}
+
+static string SparkFloatingValue(const string &value, const LogicalType &type, bool decode, idx_t depth) {
+	if (type.IsFloating()) {
+		auto target_type = decode ? (type.id() == LogicalTypeId::FLOAT ? "FLOAT" : "DOUBLE") : "STRING";
+		return "CAST(" + value + " AS " + target_type + ")";
+	}
+	if (type.id() == LogicalTypeId::STRUCT) {
+		vector<string> fields;
+		bool changed = false;
+		for (auto &field : StructType::GetChildTypes(type)) {
+			auto name = DialectQuoteIdent(field.first.GetIdentifierName(), SqlDialect::SPARK);
+			auto access = value + "." + name;
+			auto converted = SparkFloatingValue(access, field.second, decode, depth);
+			changed = changed || converted != access;
+			fields.push_back(converted + " AS " + name);
+		}
+		if (changed) {
+			return "CASE WHEN " + value + " IS NULL THEN NULL ELSE struct(" + StringUtil::Join(fields, ", ") + ") END";
+		}
+	}
+	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
+		const auto &child_type =
+		    type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+		auto element = "openivm_element_" + to_string(depth);
+		auto converted = SparkFloatingValue(element, child_type, decode, depth + 1);
+		if (converted != element) {
+			return "transform(" + value + ", " + element + " -> " + converted + ")";
+		}
+	}
+	return value;
+}
+
+string SqlUtils::SparkFloatingValueSQL(const string &value, const LogicalType &type, bool decode) {
+	return SparkFloatingValue(value, type, decode, 0);
+}
+
+string SqlUtils::ValueIdentitySQL(const string &value, const LogicalType &type, const string &default_collation) {
+	if (type.IsFloating()) {
+		return NegativeZeroSQL(value);
+	}
+	if (IsCollatedString(type, default_collation)) {
+		return "unhex(hex(" + value + "))";
+	}
+	return EqualityCanHideValueIdentity(type) ? "openivm_internal_value_key(" + value + ")" : "";
+}
+
+string SqlUtils::ComparisonIdentitySQL(const string &value, const LogicalType &type, SqlDialect dialect,
+                                       const string &default_collation) {
+	if (type.IsFloating()) {
+		return NegativeZeroSQL(value, dialect);
+	}
+	if (dialect != SqlDialect::DUCKDB) {
+		return "";
+	}
+	if (type.id() == LogicalTypeId::VARCHAR && ContainsCollatedString(type, default_collation)) {
+		// Byte comparison, without copying the string. Only for comparisons: the type stays VARCHAR.
+		return "(" + value + ") COLLATE \"binary\"";
+	}
+	if (ContainsCollatedString(type, default_collation)) {
+		return RowIdentity {default_collation, dialect}.KeySQL(value, type);
+	}
+	if (type.id() == LogicalTypeId::LIST && ListType::GetChildType(type).IsFloating()) {
+		// Among SQL-equal lists only the signs of zeros differ.
+		return "list_transform(" + value + ", lambda openivm_element: signbit(openivm_element))";
+	}
+	if (IsTextIdentityType(type)) {
+		return "CAST(" + value + " AS VARCHAR)";
+	}
+	return EqualityCanHideValueIdentity(type) ? "openivm_internal_value_key(" + value + ")" : "";
+}
+
+bool SqlUtils::IsTextIdentityType(const LogicalType &type) {
+	// Among SQL-equal values, the text form still shows interval components and the
+	// signs of nested floating zeros. A VARIANT keeps the serialized value key.
+	return !type.IsFloating() && EqualityCanHideValueIdentity(type) &&
+	       !TypeVisitor::Contains(type, [](const LogicalType &child) { return child.id() == LogicalTypeId::VARIANT; });
+}
+
+void SqlUtils::CopyDefaultCollation(ClientContext &from, ClientContext &to) {
+	auto collation = Settings::Get<DefaultCollationSetting>(from);
+	if (collation != Settings::Get<DefaultCollationSetting>(to)) {
+		Settings::Set<DefaultCollationSetting>(to, SetScope::SESSION, Value(std::move(collation)));
+	}
+}
+
+bool SqlUtils::EqualityCanHideValueIdentity(const LogicalType &type) {
+	return TypeVisitor::Contains(type, [](const LogicalType &child) {
+		return child.id() == LogicalTypeId::VARIANT || child.id() == LogicalTypeId::INTERVAL || child.IsFloating();
+	});
+}
+
+void SqlUtils::CopyExpressionDepth(ClientContext &from, ClientContext &to) {
+	auto depth = Settings::Get<MaxExpressionDepthSetting>(from);
+	if (depth != Settings::Get<MaxExpressionDepthSetting>(to)) {
+		Settings::Set<MaxExpressionDepthSetting>(to, SetScope::SESSION, Value::UBIGINT(depth));
+	}
+}
+
+void SqlUtils::CopySessionSetting(ClientContext &from, ClientContext &to, const string &name) {
+	auto &db_config = DBConfig::GetConfig(to);
+	ExtensionOption option;
+	if (!db_config.TryGetExtensionOption(Identifier(name), option) || !option.setting_index.IsValid()) {
+		return;
+	}
+	Value value;
+	if (from.TryGetCurrentSetting(Identifier(name), value) && !value.IsNull()) {
+		to.config.user_settings.SetUserSetting(option.setting_index.GetIndex(), value);
+	} else {
+		to.config.user_settings.ClearSetting(option.setting_index.GetIndex());
+	}
+}
+
+// Mirrors DuckDB's collation binding: a column's own collation, else the default; these compare bytes.
+static bool IsByteWiseCollation(const string &collation) {
+	auto name = StringUtil::Lower(collation);
+	return name.empty() || name == "binary" || name == "c" || name == "posix";
+}
+
+bool SqlUtils::IsCollatedString(const LogicalType &type, const string &default_collation) {
+	return type.id() == LogicalTypeId::VARCHAR &&
+	       (!StringType::GetCollation(type).empty() || !default_collation.empty());
+}
+
+bool SqlUtils::ContainsCollatedString(const LogicalType &type, const string &default_collation) {
+	return TypeVisitor::Contains(type, [&](const LogicalType &child) {
+		if (child.id() != LogicalTypeId::VARCHAR) {
+			return false;
+		}
+		auto own = StringType::GetCollation(child);
+		return !IsByteWiseCollation(own.empty() ? default_collation : own);
+	});
+}
+
+string RowIdentity::KeySQL(const string &value, const LogicalType &type) const {
+	if (dialect != SqlDialect::DUCKDB || !SqlUtils::ContainsCollatedString(type, collation)) {
+		return "";
+	}
+	// A binary collation compares bytes at no extra cost; nested values compare their serialized form.
+	return type.id() == LogicalTypeId::VARCHAR ? value + " COLLATE \"binary\""
+	                                           : "openivm_internal_value_key(" + value + ")";
+}
+
+string RowIdentity::CollatedKeySQL(const string &value, const LogicalType &type) const {
+	if (dialect == SqlDialect::DUCKDB && SqlUtils::IsCollatedString(type, "")) {
+		const auto &bound = StringType::GetCollation(type);
+		if (!StringUtil::CIEquals(bound, collation) &&
+		    (!IsByteWiseCollation(bound) || !IsByteWiseCollation(collation))) {
+			return "(" + value + ") COLLATE " + SqlUtils::QuoteIdentifier(bound);
+		}
+	}
+	return value;
+}
+
+vector<LogicalType> RowIdentity::TypesOf(const vector<string> &names) const {
+	vector<LogicalType> result;
+	for (auto &name : names) {
+		auto it = std::find(columns.begin(), columns.end(), name);
+		result.push_back(it == columns.end() ? LogicalType::INTEGER : types[it - columns.begin()]);
+	}
+	return result;
+}
+
+string RowIdentity::Join(const vector<string> &names, const vector<LogicalType> &name_types, const string &separator,
+                         const std::function<string(idx_t, const string &, const string &)> &term,
+                         const Quote &quote) const {
+	D_ASSERT(names.size() == name_types.size());
+	vector<string> terms;
+	for (idx_t i = 0; i < names.size(); i++) {
+		auto name = quote ? quote(names[i]) : SqlUtils::QuoteIdentifier(names[i]);
+		auto rendered = names[i] == openivm::MULTIPLICITY_COL ? "" : term(i, name, KeySQL(name, name_types[i]));
+		if (!rendered.empty()) {
+			terms.push_back(std::move(rendered));
+		}
+	}
+	return StringUtil::Join(terms, separator);
+}
+
+string RowIdentity::KeyList(const vector<string> &names, const vector<LogicalType> &name_types, const string &prefix,
+                            const Quote &quote) const {
+	return Join(
+	    names, name_types, ", ",
+	    [&](idx_t i, const string &name, const string &key) {
+		    return key.empty() ? prefix + name : KeySQL(prefix + name, name_types[i]);
+	    },
+	    quote);
+}
+
+string RowIdentity::GroupedSelect(const vector<string> &names, const vector<LogicalType> &name_types,
+                                  const string &prefix, const Quote &quote) const {
+	return Join(
+	    names, name_types, ", ",
+	    [&](idx_t, const string &name, const string &key) {
+		    return key.empty() ? prefix + name : "any_value(" + prefix + name + ") AS " + name;
+	    },
+	    quote);
+}
+
+string RowIdentity::Match(const vector<string> &names, const vector<LogicalType> &name_types, const string &left,
+                          const string &right) const {
+	return Join(names, name_types, " AND ", [&](idx_t i, const string &name, const string &key) {
+		return key.empty() ? left + "." + name + " IS NOT DISTINCT FROM " + right + "." + name
+		                   : KeySQL(left + "." + name, name_types[i]) + " IS NOT DISTINCT FROM " +
+		                         KeySQL(right + "." + name, name_types[i]);
+	});
+}
+
+string RowIdentity::SelectKeys() const {
+	return Join(columns, types, "", [&](idx_t i, const string &, const string &key) {
+		return key.empty() ? "" : ", " + key + " AS " + SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(i));
+	});
+}
+
+string RowIdentity::DiffSelect(const vector<string> &keys) const {
+	auto is_key = [&](idx_t i) {
+		return std::any_of(keys.begin(), keys.end(),
+		                   [&](const string &key) { return StringUtil::CIEquals(key, columns[i]); });
+	};
+	auto replaced = Join(columns, types, ", ", [&](idx_t i, const string &name, const string &key) {
+		return key.empty() || is_key(i) ? "" : key + " AS " + name;
+	});
+	auto appended = Join(columns, types, "", [&](idx_t i, const string &, const string &key) {
+		return key.empty() || !is_key(i)
+		           ? ""
+		           : ", " + key + " AS " + SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(i));
+	});
+	return "SELECT *" + (replaced.empty() ? string() : " REPLACE (" + replaced + ")") + appended;
+}
+
+ScopedViewSearchPath::ScopedViewSearchPath(ClientContext &context, const Value &search_path) : context(context) {
+	if (search_path.IsNull()) {
+		return;
+	}
+	auto path = make_uniq<CatalogSearchPath>(context, CatalogSearchEntry::ParseList(search_path.ToString()));
+	auto &current = ClientData::Get(context).catalog_search_path;
+	previous = std::move(current);
+	current = std::move(path);
+	OPENIVM_DEBUG_PRINT("[REFRESH] Using the stored query's search path\n");
+}
+
+ScopedViewSearchPath::~ScopedViewSearchPath() {
+	if (previous) {
+		ClientData::Get(context).catalog_search_path = std::move(previous);
+	}
+}
+
+SessionCollation SessionCollation::Capture(ClientContext &context) {
+	return {context.config.user_settings.IsSet(DefaultCollationSetting::SettingIndex),
+	        Settings::Get<DefaultCollationSetting>(context)};
+}
+
+void SessionCollation::Restore(ClientContext &context) const {
+	auto &settings = context.config.user_settings;
+	if (is_set) {
+		settings.SetUserSetting(DefaultCollationSetting::SettingIndex, Value(value));
+	} else {
+		settings.ClearSetting(DefaultCollationSetting::SettingIndex);
+	}
+}
+
+ScopedDefaultCollation::ScopedDefaultCollation(ClientContext &context, const Value &collation_p) : context(context) {
+	if (collation_p.IsNull()) {
+		return;
+	}
+	collation = collation_p.ToString();
+	previous = SessionCollation::Capture(context);
+	if (previous.is_set && previous.value == collation) {
+		return;
+	}
+	Settings::Set<DefaultCollationSetting>(context, SetScope::SESSION, Value(collation));
+	applied = true;
+	OPENIVM_DEBUG_PRINT("[COLLATION] Using default_collation '%s' instead of '%s'\n", collation.c_str(),
+	                    previous.value.c_str());
+}
+
+ScopedDefaultCollation::~ScopedDefaultCollation() {
+	if (applied && Settings::Get<DefaultCollationSetting>(context) == collation) {
+		previous.Restore(context);
+	}
+}
+
+// A `BaseTableRef` whose unqualified name matches a CTE visible at that point is a reference to
+// the CTE, not a scan of a same-named relation, so it must never be treated as an unpinned scan.
+struct SourceRefVisitor {
+	const std::function<void(unique_ptr<TableRef> &)> &callback;
+	case_insensitive_set_t cte_names;
+	// Optionally called for every query node, including CTE bodies, set-operation arms and subqueries.
+	const std::function<void(QueryNode &)> *node_callback = nullptr;
+	bool *has_table_function = nullptr;
+};
+
+static void SourceVisitQueryNode(QueryNode &node, const SourceRefVisitor &visitor);
+
+static void SourceVisitExpression(ParsedExpression &expression, const SourceRefVisitor &visitor) {
+	if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		auto &subquery = expression.Cast<SubqueryExpression>();
+		if (subquery.Subquery() && subquery.Subquery()->node) {
+			SourceVisitQueryNode(*subquery.Subquery()->node, visitor);
+		}
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    expression, [&](ParsedExpression &child) { SourceVisitExpression(child, visitor); });
+}
+
+static void SourceVisitTableRef(unique_ptr<TableRef> &ref, const SourceRefVisitor &visitor) {
+	switch (ref->type) {
+	case TableReferenceType::BASE_TABLE: {
+		auto &base_table = ref->Cast<BaseTableRef>();
+		bool unqualified = base_table.GetQualifiedName().Catalog().GetIdentifierName().empty() &&
+		                   base_table.GetQualifiedName().Schema().GetIdentifierName().empty();
+		if (unqualified && visitor.cte_names.find(base_table.Table().GetIdentifierName()) != visitor.cte_names.end()) {
+			break;
+		}
+		visitor.callback(ref);
+		break;
+	}
+	case TableReferenceType::JOIN: {
+		auto &join = ref->Cast<JoinRef>();
+		if (join.left) {
+			SourceVisitTableRef(join.left, visitor);
+		}
+		if (join.right) {
+			SourceVisitTableRef(join.right, visitor);
+		}
+		if (join.condition) {
+			SourceVisitExpression(*join.condition, visitor);
+		}
+		break;
+	}
+	case TableReferenceType::SUBQUERY: {
+		auto &subquery = ref->Cast<SubqueryRef>();
+		if (subquery.subquery && subquery.subquery->node) {
+			SourceVisitQueryNode(*subquery.subquery->node, visitor);
+		}
+		break;
+	}
+	case TableReferenceType::PIVOT: {
+		auto &pivot = ref->Cast<PivotRef>();
+		if (pivot.source) {
+			SourceVisitTableRef(pivot.source, visitor);
+		}
+		for (auto &aggregate : pivot.aggregates) {
+			SourceVisitExpression(*aggregate, visitor);
+		}
+		break;
+	}
+	case TableReferenceType::EXPRESSION_LIST:
+	case TableReferenceType::TABLE_FUNCTION: {
+		ParsedExpressionIterator::EnumerateTableRefChildren(*ref, [&](unique_ptr<ParsedExpression> &expression) {
+			if (expression) {
+				SourceVisitExpression(*expression, visitor);
+			}
+		});
+		if (ref->type == TableReferenceType::TABLE_FUNCTION) {
+			if (visitor.has_table_function) {
+				*visitor.has_table_function = true;
+			}
+			auto &function = ref->Cast<TableFunctionRef>();
+			if (function.subquery && function.subquery->node) {
+				SourceVisitQueryNode(*function.subquery->node, visitor);
+			}
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+static void SourceVisitQueryNode(QueryNode &node, const SourceRefVisitor &visitor) {
+	if (visitor.node_callback) {
+		(*visitor.node_callback)(node);
+	}
+	// Each CTE body sees preceding siblings, but not its own name.
+	SourceRefVisitor scoped {visitor.callback, visitor.cte_names, visitor.node_callback, visitor.has_table_function};
+	for (auto &cte : node.cte_map.map) {
+		if (cte.second->query_node) {
+			SourceVisitQueryNode(*cte.second->query_node, scoped);
+		}
+		scoped.cte_names.insert(cte.first.GetIdentifierName());
+	}
+	switch (node.type) {
+	case QueryNodeType::SELECT_NODE: {
+		auto &select = node.Cast<SelectNode>();
+		if (select.from_table) {
+			SourceVisitTableRef(select.from_table, scoped);
+		}
+		auto visit = [&](unique_ptr<ParsedExpression> &expression) {
+			if (expression) {
+				SourceVisitExpression(*expression, scoped);
+			}
+		};
+		for (auto &expression : select.select_list) {
+			visit(expression);
+		}
+		for (auto &expression : select.groups.group_expressions) {
+			visit(expression);
+		}
+		visit(select.where_clause);
+		visit(select.having);
+		visit(select.qualify);
+		break;
+	}
+	case QueryNodeType::SET_OPERATION_NODE: {
+		auto &set_operation = node.Cast<SetOperationNode>();
+		for (auto &child : set_operation.children) {
+			if (child) {
+				SourceVisitQueryNode(*child, scoped);
+			}
+		}
+		break;
+	}
+	case QueryNodeType::RECURSIVE_CTE_NODE: {
+		auto &recursive_cte = node.Cast<RecursiveCTENode>();
+		SourceRefVisitor recursive_scope {visitor.callback, scoped.cte_names, visitor.node_callback,
+		                                  visitor.has_table_function};
+		recursive_scope.cte_names.insert(recursive_cte.ctename.GetIdentifierName());
+		if (recursive_cte.left) {
+			SourceVisitQueryNode(*recursive_cte.left, recursive_scope);
+		}
+		if (recursive_cte.right) {
+			SourceVisitQueryNode(*recursive_cte.right, recursive_scope);
+		}
+		break;
+	}
+	case QueryNodeType::CTE_NODE: {
+		auto &cte = node.Cast<CTENode>();
+		if (cte.query) {
+			SourceVisitQueryNode(*cte.query, scoped);
+		}
+		if (cte.child) {
+			SourceRefVisitor child_scope {visitor.callback, scoped.cte_names, visitor.node_callback,
+			                              visitor.has_table_function};
+			child_scope.cte_names.insert(cte.ctename.GetIdentifierName());
+			SourceVisitQueryNode(*cte.child, child_scope);
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, [&](unique_ptr<ParsedExpression> &expression) {
+		if (expression) {
+			SourceVisitExpression(*expression, scoped);
+		}
+	});
+}
+
+static void SourceVisitStatement(SQLStatement &statement, const SourceRefVisitor &visitor) {
+	switch (statement.type) {
+	case StatementType::SELECT_STATEMENT: {
+		auto &select = statement.Cast<SelectStatement>();
+		if (select.node) {
+			SourceVisitQueryNode(*select.node, visitor);
+		}
+		break;
+	}
+	case StatementType::CREATE_STATEMENT: {
+		auto &create = statement.Cast<CreateStatement>();
+		if (create.info && create.info->type == CatalogType::TABLE_ENTRY) {
+			auto &table_info = create.info->Cast<CreateTableInfo>();
+			if (table_info.query && table_info.query->node) {
+				SourceVisitQueryNode(*table_info.query->node, visitor);
+			}
+		}
+		break;
+	}
+	case StatementType::INSERT_STATEMENT: {
+		auto &insert = statement.Cast<InsertStatement>();
+		if (insert.node->select_statement && insert.node->select_statement->node) {
+			SourceVisitQueryNode(*insert.node->select_statement->node, visitor);
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+void SqlUtils::RewriteSourceReferences(SQLStatement &statement,
+                                       const std::function<void(unique_ptr<TableRef> &)> &callback) {
+	SourceVisitStatement(statement, SourceRefVisitor {callback, {}});
+}
+
+void SqlUtils::VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback) {
+	VisitSourceReferences(statement, callback, nullptr);
+}
+
+void SqlUtils::VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback,
+                                     bool *has_table_function) {
+	const std::function<void(unique_ptr<TableRef> &)> visit = [&](unique_ptr<TableRef> &ref) {
+		callback(ref->Cast<BaseTableRef>());
+	};
+	SourceVisitStatement(statement, SourceRefVisitor {visit, {}, nullptr, has_table_function});
+}
+
+optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const QualifiedName &source,
+                                                    const optional<QualifiedName> &public_source,
+                                                    const std::function<string(const string &)> &predicate) {
+	auto statement = TryParseSelect(sql);
+	if (!statement) {
+		return {};
+	}
+	SelectNode *source_select = nullptr;
+	idx_t sources = 0, selects = 0, ctes = 0;
+	bool linear = true;
+	const std::function<void(unique_ptr<TableRef> &)> count_sources = [&](unique_ptr<TableRef> &) {
+		sources++;
+	};
+	const std::function<void(QueryNode &)> inspect = [&](QueryNode &node) {
+		if (!linear || node.type != QueryNodeType::SELECT_NODE || !node.modifiers.empty()) {
+			linear = false;
+			return;
+		}
+		auto &select = node.Cast<SelectNode>();
+		if (!select.from_table || select.from_table->type != TableReferenceType::BASE_TABLE || select.sample ||
+		    select.from_table->sample || select.aggregate_handling == AggregateHandling::FORCE_AGGREGATES ||
+		    !select.groups.group_expressions.empty() || select.having) {
+			linear = false;
+			return;
+		}
+		selects++;
+		ctes += node.cte_map.map.size();
+		auto &base = select.from_table->Cast<BaseTableRef>();
+		const auto &name = base.GetQualifiedName();
+		if (base.column_name_alias.empty() && (name == source || (public_source && name == *public_source))) {
+			source_select = &select;
+		}
+	};
+	SourceVisitStatement(*statement, SourceRefVisitor {count_sources, {}, &inspect});
+	// A subquery in a projection, filter or window adds a SELECT outside the CTE chain.
+	if (!linear || sources != 1 || !source_select || selects != ctes + 1) {
+		return {};
+	}
+	auto &base = source_select->from_table->Cast<BaseTableRef>();
+	auto alias = base.alias.empty() ? base.Table().GetIdentifierName() : base.alias.GetIdentifierName();
+	auto filters = Parser::GetBuiltinParser().ParseExpressionList(predicate(alias));
+	D_ASSERT(filters.size() == 1);
+	auto condition = std::move(filters.front());
+	if (source_select->where_clause) {
+		condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+		                                             std::move(source_select->where_clause), std::move(condition));
+	}
+	source_select->where_clause = std::move(condition);
+	return statement->ToString();
+}
+
+static bool HasRowSelection(SQLStatement &statement, bool include_windows, bool *has_set_operation = nullptr) {
+	bool found = false;
+	const std::function<void(unique_ptr<TableRef> &)> ignore_refs = [](unique_ptr<TableRef> &) {
+	};
+	const std::function<void(QueryNode &)> find_selection = [&](QueryNode &node) {
+		if (has_set_operation && node.type == QueryNodeType::SET_OPERATION_NODE) {
+			*has_set_operation = true;
+		}
+		for (auto &modifier : node.modifiers) {
+			found = found || modifier->type == ResultModifierType::LIMIT_MODIFIER ||
+			        modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER ||
+			        (include_windows && modifier->type == ResultModifierType::DISTINCT_MODIFIER &&
+			         !modifier->Cast<DistinctModifier>().distinct_on_targets.empty());
+		}
+		if (include_windows && !found) {
+			// The stored SQL can represent DISTINCT ON as a row_number filter.
+			SqlUtils::ForEachNodeExpression(
+			    node, [&](ParsedExpression &expression) { found = found || expression.IsWindow(); });
+		}
+	};
+	SourceRefVisitor visitor {ignore_refs, {}, &find_selection};
+	SourceVisitStatement(statement, visitor);
+	return found;
+}
+
+static bool HasRowSelection(const string &query_sql, bool include_windows, bool *has_set_operation = nullptr) {
+	auto statement = SqlUtils::TryParseSelect(query_sql);
+	// Unknown shape: report a limit, which only disables optimizations.
+	return !statement || HasRowSelection(*statement, include_windows, has_set_operation);
+}
+
+bool SqlUtils::HasRowLimit(SQLStatement &statement) {
+	return HasRowSelection(statement, false);
+}
+
+bool SqlUtils::HasRowLimit(const string &query_sql, bool *has_set_operation) {
+	if (has_set_operation) {
+		*has_set_operation = false;
+	}
+	return HasRowSelection(query_sql, false, has_set_operation);
+}
+
+bool SqlUtils::CanRetractOnInsert(const string &query_sql, bool projection) {
+	return HasRowSelection(query_sql, projection);
+}
 
 static constexpr const char *CAST_EXPRESSION_PREFIX = "openivm_expr:";
 static constexpr const char *CAST_COLUMN_PLACEHOLDER = "{openivm_column}";
@@ -18,23 +822,7 @@ static bool IsIdentifierChar(char c) {
 	return static_cast<unsigned char>(c) >= 128 || std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$';
 }
 
-template <class INDEX>
-static void SkipWhitespace(const string &sql, INDEX &pos) {
-	while (pos < sql.size() && std::isspace(static_cast<unsigned char>(sql[pos]))) {
-		pos++;
-	}
-}
-
-static bool StartsWithKeyword(const string &sql, size_t pos, const string &keyword) {
-	if (pos + keyword.size() > sql.size()) {
-		return false;
-	}
-	if (!StringUtil::CIEquals(sql.substr(pos, keyword.size()), keyword)) {
-		return false;
-	}
-	return pos + keyword.size() == sql.size() || !IsIdentifierChar(sql[pos + keyword.size()]);
-}
-
+// Trim whitespace without stripping non-ASCII identifier bytes on signed-char builds.
 string SqlUtils::TrimSQLFragment(const string &input) {
 	idx_t start = 0;
 	while (start < input.size() && std::isspace(static_cast<unsigned char>(input[start]))) {
@@ -45,6 +833,41 @@ string SqlUtils::TrimSQLFragment(const string &input) {
 		end--;
 	}
 	return input.substr(start, end - start);
+}
+
+string SqlUtils::IdentifierEqualsSQL(const string &left, const string &right) {
+	// SQL lower() folds Unicode, whereas StringUtil::CIEquals and catalog lookup
+	// fold only A-Z. Preserve every other code point, including quoted identifiers.
+	auto fold = [](const string &expression) {
+		// A string literal (Value::ToSQLString) folds here instead of in every evaluation; quotes
+		// inside it are doubled, so folding the SQL text folds exactly the literal's value.
+		bool literal = expression.size() >= 2 && expression.front() == '\'' && expression.back() == '\'';
+		for (idx_t i = 1; literal && i + 1 < expression.size(); i++) {
+			if (expression[i] == '\'') {
+				literal = i + 2 < expression.size() && expression[i + 1] == '\'';
+				i++;
+			}
+		}
+		if (literal) {
+			string folded = expression;
+			for (auto &c : folded) {
+				if (c >= 'A' && c <= 'Z') {
+					c = static_cast<char>(c - 'A' + 'a');
+				}
+			}
+			return folded;
+		}
+		return "translate(" + expression + ", 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')";
+	};
+	// An application collation must not widen physical identifier equality either.
+	auto exact = "(" + fold(left) + " COLLATE \"binary\" = " + fold(right) + " COLLATE \"binary\")";
+	// translate() rebuilds its character map for every row, which made each metadata lookup cost
+	// linear time with a large constant in the number of views (#336). Identifiers that are equal
+	// under A-Z folding are also equal under lower(), so a cheap lower() comparison rejects almost
+	// every row first. CASE keeps that order (the optimizer may reorder AND), and its ELSE branch
+	// returns the same false-or-NULL the exact comparison would.
+	auto prefilter = "(lower(" + left + ") COLLATE \"binary\" = lower(" + right + ") COLLATE \"binary\")";
+	return "(CASE WHEN " + prefilter + " THEN " + exact + " ELSE " + prefilter + " END)";
 }
 
 string SqlUtils::BuildCastSpec(const string &target_type, bool try_cast) {
@@ -79,100 +902,6 @@ string SqlUtils::ComposeCastSpecs(const string &outer_cast_spec, const string &i
 	}
 	string inner_expression = ApplyCastSpec(CAST_COLUMN_PLACEHOLDER, inner_cast_spec);
 	return string(CAST_EXPRESSION_PREFIX) + ApplyCastSpec(inner_expression, outer_cast_spec);
-}
-
-static bool ReadCreateTargetName(const string &sql, const string &object_keyword, string &out) {
-	string lower = StringUtil::Lower(sql);
-	size_t pos = lower.find("create");
-	if (pos == string::npos) {
-		return false;
-	}
-	pos += strlen("create");
-	SkipWhitespace(sql, pos);
-	if (StartsWithKeyword(lower, pos, "or")) {
-		pos += strlen("or");
-		SkipWhitespace(sql, pos);
-		if (!StartsWithKeyword(lower, pos, "replace")) {
-			return false;
-		}
-		pos += strlen("replace");
-		SkipWhitespace(sql, pos);
-	}
-	if (object_keyword == "table") {
-		if (!StartsWithKeyword(lower, pos, "table")) {
-			return false;
-		}
-		pos += strlen("table");
-	} else {
-		if (StartsWithKeyword(lower, pos, "materialized")) {
-			pos += strlen("materialized");
-			SkipWhitespace(sql, pos);
-		}
-		if (!StartsWithKeyword(lower, pos, "view")) {
-			return false;
-		}
-		pos += strlen("view");
-	}
-	SkipWhitespace(sql, pos);
-	if (StartsWithKeyword(lower, pos, "if")) {
-		pos += strlen("if");
-		SkipWhitespace(sql, pos);
-		if (!StartsWithKeyword(lower, pos, "not")) {
-			return false;
-		}
-		pos += strlen("not");
-		SkipWhitespace(sql, pos);
-		if (!StartsWithKeyword(lower, pos, "exists")) {
-			return false;
-		}
-		pos += strlen("exists");
-		SkipWhitespace(sql, pos);
-	}
-
-	vector<string> parts;
-	while (pos < sql.size()) {
-		SkipWhitespace(sql, pos);
-		string part;
-		if (pos < sql.size() && sql[pos] == '"') {
-			pos++;
-			while (pos < sql.size()) {
-				if (sql[pos] == '"') {
-					if (pos + 1 < sql.size() && sql[pos + 1] == '"') {
-						part += '"';
-						pos += 2;
-						continue;
-					}
-					pos++;
-					break;
-				}
-				part += sql[pos++];
-			}
-		} else {
-			while (pos < sql.size() && (IsIdentifierChar(sql[pos]) || sql[pos] == '-')) {
-				part += sql[pos++];
-			}
-		}
-		if (part.empty()) {
-			break;
-		}
-		parts.push_back(part);
-		SkipWhitespace(sql, pos);
-		if (pos >= sql.size() || sql[pos] != '.') {
-			break;
-		}
-		pos++;
-	}
-	if (parts.empty()) {
-		return false;
-	}
-	out.clear();
-	for (idx_t i = 0; i < parts.size(); i++) {
-		if (i > 0) {
-			out += ".";
-		}
-		out += SqlUtils::QuoteIdentifier(parts[i]);
-	}
-	return true;
 }
 
 struct IdentifierSegmentSpan {
@@ -215,26 +944,17 @@ static bool ReadIdentifierSegmentSpan(const string &sql, idx_t &pos, IdentifierS
 	return true;
 }
 
-static bool ReadIdentifierSegment(const string &sql, idx_t &pos, string &segment) {
-	IdentifierSegmentSpan span;
-	if (!ReadIdentifierSegmentSpan(sql, pos, span)) {
-		return false;
-	}
-	segment = std::move(span.value);
-	return true;
-}
-
 vector<string> SqlUtils::ParseQualifiedIdentifier(const string &name) {
 	vector<string> parts;
 	idx_t pos = 0;
 	while (true) {
-		SkipWhitespace(name, pos);
-		string part;
-		if (!ReadIdentifierSegment(name, pos, part)) {
+		pos = SkipWhitespace(name, pos);
+		IdentifierSegmentSpan part;
+		if (!ReadIdentifierSegmentSpan(name, pos, part)) {
 			throw ParserException("Invalid qualified identifier '%s'", name);
 		}
-		parts.push_back(std::move(part));
-		SkipWhitespace(name, pos);
+		parts.push_back(std::move(part.value));
+		pos = SkipWhitespace(name, pos);
 		if (pos == name.size()) {
 			return parts;
 		}
@@ -242,25 +962,6 @@ vector<string> SqlUtils::ParseQualifiedIdentifier(const string &name) {
 			throw ParserException("Invalid qualified identifier '%s'", name);
 		}
 	}
-}
-
-static bool ReadQualifiedIdentifier(const string &sql, idx_t start, idx_t &end, string &identifier) {
-	idx_t pos = start;
-	string segment;
-	if (!ReadIdentifierSegment(sql, pos, segment)) {
-		return false;
-	}
-	identifier = segment;
-	while (pos < sql.size() && sql[pos] == '.') {
-		idx_t dot_pos = pos++;
-		if (!ReadIdentifierSegment(sql, pos, segment)) {
-			pos = dot_pos;
-			break;
-		}
-		identifier += "." + segment;
-	}
-	end = pos;
-	return true;
 }
 
 static bool ReadQualifiedIdentifierSpans(const string &sql, idx_t start, idx_t &end,
@@ -284,10 +985,18 @@ static bool ReadQualifiedIdentifierSpans(const string &sql, idx_t start, idx_t &
 	return true;
 }
 
-static bool QualifierMatches(const vector<IdentifierSegmentSpan> &segments, const unordered_set<string> &qualifiers) {
-	if (segments.size() <= 1) {
-		return false;
+vector<string> SqlUtils::ReadQualifiedIdentifier(const string &sql, idx_t start, idx_t &end) {
+	vector<IdentifierSegmentSpan> spans;
+	vector<string> parts;
+	if (ReadQualifiedIdentifierSpans(sql, start, end, spans)) {
+		for (auto &span : spans) {
+			parts.push_back(std::move(span.value));
+		}
 	}
+	return parts;
+}
+
+static bool QualifierMatches(const vector<IdentifierSegmentSpan> &segments, const unordered_set<string> &qualifiers) {
 	for (idx_t i = 0; i + 1 < segments.size(); i++) {
 		if (qualifiers.count(StringUtil::Lower(segments[i].value))) {
 			return true;
@@ -296,304 +1005,126 @@ static bool QualifierMatches(const vector<IdentifierSegmentSpan> &segments, cons
 	return false;
 }
 
-static idx_t CopySingleQuotedLiteral(const string &sql, idx_t start, string &out) {
-	idx_t i = start + 1;
-	while (i < sql.size()) {
-		if (sql[i] == '\'' && i + 1 < sql.size() && sql[i + 1] == '\'') {
-			i += 2;
-			continue;
-		}
-		if (sql[i++] == '\'') {
-			break;
-		}
-	}
-	out += sql.substr(start, i - start);
-	return i;
-}
-
-static idx_t CopyLineComment(const string &sql, idx_t start, string &out) {
-	idx_t i = start + 2;
-	while (i < sql.size() && sql[i] != '\n') {
-		i++;
-	}
-	if (i < sql.size()) {
-		i++;
-	}
-	out += sql.substr(start, i - start);
-	return i;
-}
-
-static idx_t CopyBlockComment(const string &sql, idx_t start, string &out) {
-	idx_t i = start + 2;
-	while (i + 1 < sql.size()) {
-		if (sql[i] == '*' && sql[i + 1] == '/') {
-			i += 2;
-			out += sql.substr(start, i - start);
-			return i;
-		}
-		i++;
-	}
-	out += sql.substr(start);
-	return sql.size();
-}
-
 void SqlUtils::WriteFile(const string &filename, bool append, const string &compiled_query) {
-	std::ofstream file;
-	if (append) {
-		file.open(filename, std::ios_base::app);
-	} else {
-		file.open(filename);
-	}
-	if (!file.is_open()) {
-		throw IOException(
-		    "OpenIVM could not open compiled SQL file '%s'. Create the directory set by "
-		    "openivm_files_path and check write permissions; relative paths use the process working directory.",
-		    filename);
-	}
-	file << compiled_query << '\n';
-	file.close();
-	if (file.fail()) {
-		throw IOException("OpenIVM could not finish writing compiled SQL file '%s'. Check free space and permissions.",
-		                  filename);
-	}
-}
-
-string SqlUtils::ExtractTableName(const string &sql) {
-	string name;
-	if (ReadCreateTargetName(sql, "table", name)) {
-		return name;
-	}
-	// Matches: CREATE TABLE [IF NOT EXISTS] name|"quoted name" (AS ...|(...))
-	std::regex table_name_regex(
-	    R"re(create\s+table\s+(?:if\s+not\s+exists\s+)?("(?:[^"]+)"|[a-zA-Z0-9_.]+)(?:\s*\([^)]*\)|\s+as\s+(.*)))re");
-	std::smatch match;
-	if (std::regex_search(sql, match, table_name_regex)) {
-		auto name = match[1].str();
-		if (name.size() >= 2 && name.front() == '"' && name.back() == '"') {
-			name = StringUtil::Replace(name.substr(1, name.size() - 2), "\"\"", "\"");
+	LocalFileSystem fs;
+	auto flags =
+	    FileFlags::FILE_FLAGS_WRITE | (append ? FileFlags::FILE_FLAGS_FILE_CREATE | FileFlags::FILE_FLAGS_APPEND
+	                                          : FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+	try {
+		auto file = fs.OpenFile(filename, flags);
+		auto output = compiled_query + "\n";
+		auto output_bytes = NumericCast<int64_t>(output.size());
+		if (fs.Write(*file, output.data(), output_bytes) != output_bytes) {
+			throw IOException("short write");
 		}
-		return name;
+	} catch (const IOException &error) {
+		throw IOException("OpenIVM could not write compiled SQL file '%s': %s. Create the directory set by "
+		                  "openivm_files_path and check free space and permissions; relative paths use the process "
+		                  "working directory.",
+		                  filename, error.what());
 	}
-	return "";
 }
 
 string SqlUtils::EscapeSingleQuotes(const string &input) {
-	std::stringstream escaped_stream;
-	for (char c : input) {
-		if (c == '\'') {
-			escaped_stream << "''";
-		} else {
-			escaped_stream << c;
-		}
-	}
-	return escaped_stream.str();
+	return StringUtil::Replace(input, "'", "''");
 }
 
-void SqlUtils::ReplaceMaterializedView(string &query) {
-	query = std::regex_replace(query, std::regex("\\bmaterialized\\s+view\\b"), "table if not exists");
-	query = regex_replace(query, std::regex("\\s*;$"), "");
-}
-
-string SqlUtils::ExtractViewQuery(string &query) {
-	string lower = StringUtil::Lower(query);
-	size_t pos = lower.find("create");
-	if (pos != string::npos) {
-		pos += strlen("create");
-		SkipWhitespace(query, pos);
-		if (StartsWithKeyword(lower, pos, "or")) {
-			pos += strlen("or");
-			SkipWhitespace(query, pos);
-			if (StartsWithKeyword(lower, pos, "replace")) {
-				pos += strlen("replace");
-				SkipWhitespace(query, pos);
-			}
+void SqlUtils::ForEachNodeExpression(QueryNode &node, const std::function<void(ParsedExpression &)> &callback) {
+	if (node.type == QueryNodeType::SELECT_NODE) {
+		auto &select = node.Cast<SelectNode>();
+		for (auto &expression : select.select_list) {
+			callback(*expression);
 		}
-		bool found_object = false;
-		if (StartsWithKeyword(lower, pos, "table")) {
-			pos += strlen("table");
-			found_object = true;
-		} else if (StartsWithKeyword(lower, pos, "materialized")) {
-			pos += strlen("materialized");
-			SkipWhitespace(query, pos);
-			if (StartsWithKeyword(lower, pos, "view")) {
-				pos += strlen("view");
-				found_object = true;
-			}
+		for (auto &expression : select.groups.group_expressions) {
+			callback(*expression);
 		}
-		if (found_object) {
-			SkipWhitespace(query, pos);
-			if (StartsWithKeyword(lower, pos, "if")) {
-				pos += strlen("if");
-				SkipWhitespace(query, pos);
-				if (StartsWithKeyword(lower, pos, "not")) {
-					pos += strlen("not");
-					SkipWhitespace(query, pos);
-				}
-				if (StartsWithKeyword(lower, pos, "exists")) {
-					pos += strlen("exists");
-					SkipWhitespace(query, pos);
-				}
-			}
-			while (pos < query.size()) {
-				SkipWhitespace(query, pos);
-				if (pos < query.size() && query[pos] == '"') {
-					pos++;
-					while (pos < query.size()) {
-						if (query[pos] == '"') {
-							pos++;
-							if (pos < query.size() && query[pos] == '"') {
-								pos++;
-								continue;
-							}
-							break;
-						}
-						pos++;
-					}
-				} else {
-					while (pos < query.size() && (IsIdentifierChar(query[pos]) || query[pos] == '-')) {
-						pos++;
-					}
-				}
-				SkipWhitespace(query, pos);
-				if (pos >= query.size() || query[pos] != '.') {
-					break;
-				}
-				pos++;
-			}
-			SkipWhitespace(query, pos);
-			if (StartsWithKeyword(lower, pos, "as")) {
-				pos += strlen("as");
-				return query.substr(pos);
+		for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
+			if (*clause) {
+				callback(**clause);
 			}
 		}
 	}
-	// Match only up through "AS " — then return everything after as a raw substr so
-	// multi-line CTE bodies (which contain '\n') are not truncated by regex '.' semantics.
-	std::regex rgx_create_view(
-	    R"re(create\s+(table|materialized view)\s+(?:if\s+not\s+exists\s+)?("(?:[^"]+)"|[a-zA-Z0-9_.]+)\s+as\s+)re");
-	std::smatch match;
-	if (std::regex_search(query, match, rgx_create_view)) {
-		return query.substr(static_cast<size_t>(match.position()) + static_cast<size_t>(match.length()));
+	ParsedExpressionIterator::EnumerateQueryNodeModifiers(
+	    node, [&](unique_ptr<ParsedExpression> &expression) { callback(*expression); });
+}
+
+optional_ptr<CatalogEntry> SqlUtils::TryGetEntry(ClientContext &context, CatalogType type, const string &catalog,
+                                                 const string &schema, const string &name) {
+	return Catalog::GetEntry(
+	    context, EntryLookupInfo(type, QualifiedName(Identifier(catalog), Identifier(schema), Identifier(name))),
+	    OnEntryNotFound::RETURN_NULL);
+}
+
+optional_ptr<TableCatalogEntry> SqlUtils::TryGetTable(ClientContext &context, const string &catalog,
+                                                      const string &schema, const string &name) {
+	return Catalog::GetEntry<TableCatalogEntry>(
+	    context, QualifiedName(Identifier(catalog), Identifier(schema), Identifier(name)),
+	    OnEntryNotFound::RETURN_NULL);
+}
+
+TableCatalogEntry &SqlUtils::GetTable(ClientContext &context, const string &catalog, const string &schema,
+                                      const string &name) {
+	return Catalog::GetEntry<TableCatalogEntry>(
+	    context, QualifiedName(Identifier(catalog), Identifier(schema), Identifier(name)));
+}
+
+ParserOptions SqlUtils::BuiltinParserOptions(ClientContext &context) {
+	auto options = ParserOptions::Builtin();
+	options.max_expression_depth = Settings::Get<MaxExpressionDepthSetting>(context);
+	return options;
+}
+
+unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql) {
+	auto parser = Parser::GetBuiltinParser();
+	try {
+		parser.ParseQuery(sql);
+	} catch (const ParserException &) {
+		return nullptr;
 	}
-	return "";
-}
-
-string SqlUtils::SQLToLowercase(const string &sql) {
-	std::stringstream lowercase_stream;
-	bool in_string = false;
-	for (char c : sql) {
-		if (c == '\'') {
-			in_string = !in_string;
-		}
-		if (!in_string) {
-			lowercase_stream << (char)tolower(c);
-		} else {
-			lowercase_stream << c;
-		}
+	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+		return nullptr;
 	}
-	return lowercase_stream.str();
+	return unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
 }
 
-void SqlUtils::RemoveRedundantWhitespaces(string &query) {
-	query = std::regex_replace(query, std::regex("\\s+"), " ");
-}
+namespace {
 
-void SqlUtils::StripLineComments(string &query) {
-	string out;
-	out.reserve(query.size());
-	bool in_string = false;
-	for (size_t i = 0; i < query.size(); ++i) {
-		char c = query[i];
-		if (c == '\'' && !in_string) {
-			in_string = true;
-			out += c;
-		} else if (c == '\'' && in_string) {
-			in_string = false;
-			out += c;
-		} else if (!in_string && c == '-' && i + 1 < query.size() && query[i + 1] == '-') {
-			// Skip to end of line, preserve the newline so downstream \s+ collapse still works
-			while (i < query.size() && query[i] != '\n') {
-				++i;
-			}
-			if (i < query.size()) {
-				out += '\n';
-			}
-		} else {
-			out += c;
-		}
+class SQLDialectTokenizer : public Tokenizer {
+public:
+	explicit SQLDialectTokenizer(SqlDialect dialect) : Tokenizer(DuckDBKeywordHelper::Instance()), dialect(dialect) {
 	}
-	query = std::move(out);
+
+protected:
+	bool BackslashEscapesStringLiterals() const override {
+		return DialectUsesBackslashStringEscapes(dialect);
+	}
+
+private:
+	SqlDialect dialect;
+};
+
+} // namespace
+
+vector<MatcherToken> SqlUtils::TokenizeSQL(const string &sql, SqlDialect dialect) {
+	HighlightTokenizerBehavior behavior(sql);
+	SQLDialectTokenizer(dialect).TokenizeInput(behavior);
+	behavior.tokens.pop_back(); // End of input.
+	return std::move(behavior.tokens);
 }
 
-vector<string> SqlUtils::SplitSQLStatements(const string &sql) {
+vector<string> SqlUtils::SplitSQLStatements(const string &sql, SqlDialect dialect) {
 	vector<string> statements;
 	idx_t start = 0;
-	bool in_single_quote = false;
-	bool in_double_quote = false;
-	bool in_line_comment = false;
-	bool in_block_comment = false;
-
-	for (idx_t i = 0; i < sql.size(); i++) {
-		auto c = sql[i];
-		auto next = i + 1 < sql.size() ? sql[i + 1] : '\0';
-
-		if (in_line_comment) {
-			if (c == '\n') {
-				in_line_comment = false;
-			}
+	for (auto &token : TokenizeSQL(sql, dialect)) {
+		if (token.type != TokenType::TERMINATOR) {
 			continue;
 		}
-		if (in_block_comment) {
-			if (c == '*' && next == '/') {
-				in_block_comment = false;
-				i++;
-			}
-			continue;
+		auto statement = TrimSQLFragment(sql.substr(start, token.offset - start));
+		if (!statement.empty()) {
+			statements.push_back(std::move(statement));
 		}
-		if (in_single_quote) {
-			if (c == '\'' && next == '\'') {
-				i++;
-			} else if (c == '\'') {
-				in_single_quote = false;
-			}
-			continue;
-		}
-		if (in_double_quote) {
-			if (c == '"' && next == '"') {
-				i++;
-			} else if (c == '"') {
-				in_double_quote = false;
-			}
-			continue;
-		}
-
-		if (c == '-' && next == '-') {
-			in_line_comment = true;
-			i++;
-			continue;
-		}
-		if (c == '/' && next == '*') {
-			in_block_comment = true;
-			i++;
-			continue;
-		}
-		if (c == '\'') {
-			in_single_quote = true;
-			continue;
-		}
-		if (c == '"') {
-			in_double_quote = true;
-			continue;
-		}
-		if (c == ';') {
-			auto statement = TrimSQLFragment(sql.substr(start, i - start));
-			if (!statement.empty()) {
-				statements.push_back(std::move(statement));
-			}
-			start = i + 1;
-		}
+		start = token.offset + 1;
 	}
-
 	auto statement = TrimSQLFragment(sql.substr(start));
 	if (!statement.empty()) {
 		statements.push_back(std::move(statement));
@@ -656,47 +1187,66 @@ string SqlUtils::LastIdentifierPart(string name) {
 	return name;
 }
 
-string SqlUtils::FullName(const string &catalog, const string &schema, const string &table) {
-	return QuoteIdentifier(catalog) + "." + QuoteIdentifier(schema) + "." + QuoteIdentifier(table);
-}
-
-string SqlUtils::FullDeltaName(const string &catalog, const string &schema, const string &table) {
-	static const string data_prefix(openivm::DATA_TABLE_PREFIX);
-	string base = table;
-	if (base.size() > data_prefix.size() && base.rfind(data_prefix, 0) == 0) {
-		base = base.substr(data_prefix.size());
-	}
-	return QuoteIdentifier(catalog) + "." + QuoteIdentifier(schema) + "." + QuoteIdentifier(DeltaName(base));
-}
-
 string SqlUtils::QualifiedPrefix(const string &catalog, const string &schema) {
 	return QuoteIdentifier(catalog) + "." + QuoteIdentifier(schema) + ".";
 }
 
-string SqlUtils::QuoteQualifiedPrefix(const string &prefix) {
-	if (prefix.empty()) {
-		return "";
+vector<string> SqlUtils::ParseColumnList(const string &raw) {
+	vector<string> columns;
+	string input = raw;
+	StringUtil::Trim(input);
+	if (input.empty()) {
+		return columns;
 	}
-	vector<string> parts;
-	string current;
-	for (auto c : prefix) {
-		if (c == '.') {
-			if (!current.empty()) {
-				parts.push_back(current);
-				current.clear();
+	if (input.front() == '[') {
+		size_t pos = 1;
+		while (pos < input.size()) {
+			while (pos < input.size() && (std::isspace(static_cast<unsigned char>(input[pos])) || input[pos] == ',')) {
+				pos++;
 			}
-			continue;
+			if (pos >= input.size() || input[pos] == ']') {
+				break;
+			}
+			if (input[pos] != '"') {
+				return {};
+			}
+			pos++;
+			string value;
+			while (pos < input.size()) {
+				char c = input[pos++];
+				if (c == '\\' && pos < input.size()) {
+					char esc = input[pos++];
+					value += (esc == 'n') ? '\n' : esc;
+					continue;
+				}
+				if (c == '"') {
+					columns.push_back(value);
+					break;
+				}
+				value += c;
+			}
 		}
-		current += c;
+		return columns;
 	}
-	if (!current.empty()) {
-		parts.push_back(current);
+
+	size_t start = 0;
+	while (start <= input.size()) {
+		size_t end = input.find(',', start);
+		string value = input.substr(start, end == string::npos ? string::npos : end - start);
+		StringUtil::Trim(value);
+		if ((value.size() >= 2 && value.front() == '"' && value.back() == '"') ||
+		    (value.size() >= 2 && value.front() == '\'' && value.back() == '\'')) {
+			value = value.substr(1, value.size() - 2);
+		}
+		if (!value.empty()) {
+			columns.push_back(value);
+		}
+		if (end == string::npos) {
+			break;
+		}
+		start = end + 1;
 	}
-	string quoted;
-	for (auto &part : parts) {
-		quoted += QuoteIdentifier(part) + ".";
-	}
-	return quoted;
+	return columns;
 }
 
 string SqlUtils::JsonQuote(const string &value) {
@@ -711,20 +1261,18 @@ string SqlUtils::JsonQuote(const string &value) {
 			result += c;
 		}
 	}
-	result += "\"";
+	result += '"';
 	return result;
 }
 
+// Map each column through fn and join the results with sep.
+template <class FUNC>
+static string JoinEach(const vector<string> &columns, const string &sep, FUNC fn) {
+	return StringUtil::Join(columns, columns.size(), sep, fn);
+}
+
 string SqlUtils::JsonArray(const vector<string> &values) {
-	string result = "[";
-	for (idx_t i = 0; i < values.size(); i++) {
-		if (i > 0) {
-			result += ",";
-		}
-		result += JsonQuote(values[i]);
-	}
-	result += "]";
-	return result;
+	return "[" + JoinEach(values, ",", JsonQuote) + "]";
 }
 
 string SqlUtils::DuckLakeTableFunction(const string &function_name, const string &catalog, const string &schema,
@@ -733,53 +1281,146 @@ string SqlUtils::DuckLakeTableFunction(const string &function_name, const string
 	       "', " + to_string(last_snapshot_id) + ", " + to_string(current_snapshot_id) + ")";
 }
 
+string SqlUtils::DuckLakeChangesSQL(const string &select_list, const string &catalog, const string &schema,
+                                    const string &table, int64_t last_snapshot_id, int64_t current_snapshot_id) {
+	// DuckLake's lower bound is inclusive and the watermark has already been consumed.
+	if (last_snapshot_id >= 0 && last_snapshot_id == current_snapshot_id) {
+		return "SELECT " + select_list + " FROM " + FullName(catalog, schema, table) + " WHERE false";
+	}
+	auto start_snapshot_id = last_snapshot_id < 0 ? last_snapshot_id : last_snapshot_id + 1;
+	auto rows = [&](const char *function_name) {
+		return "SELECT " + select_list + " FROM " +
+		       DuckLakeTableFunction(function_name, catalog, schema, table, start_snapshot_id, current_snapshot_id);
+	};
+	return rows("ducklake_table_insertions") + " UNION ALL " + rows("ducklake_table_deletions");
+}
+
+string SqlUtils::CurrentDatabase(Connection &con) {
+	// current_database() without planning a statement; empty when no database is attached.
+	return DatabaseManager::TryGetDefaultDatabase(*con.context).GetIdentifierName();
+}
+
+string SqlUtils::RequireCurrentDatabase(Connection &con, const string &format) {
+	try {
+		return DatabaseManager::GetDefaultDatabase(*con.context).GetIdentifierName();
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		throw CatalogException(format, error.RawMessage());
+	}
+}
+
+SessionLocation SqlUtils::SessionDefaultLocation(ClientContext &context) {
+	auto &entry = ClientData::Get(context).catalog_search_path->GetDefault();
+	return {entry.GetCatalog().empty() ? DatabaseManager::GetDefaultDatabase(context).GetIdentifierName()
+	                                   : entry.GetCatalog().GetIdentifierName(),
+	        entry.GetSchema().empty() ? string(DEFAULT_SCHEMA) : entry.GetSchema().GetIdentifierName()};
+}
+
+optional_idx SqlUtils::StorageRowCount(TableCatalogEntry &table) {
+	if (!table.IsDuckTable()) {
+		return optional_idx();
+	}
+	return table.Cast<DuckTableEntry>().GetStorage().GetTotalRows();
+}
+
+string SqlUtils::DeleteViewRowsSQL(const string &table, const string &view_name, const string &column) {
+	return "DELETE FROM " + table + " WHERE " + column + " = '" + EscapeValue(view_name) + "'";
+}
+
 bool SqlUtils::IsDelta(const string &name) {
-	static const string prefix(openivm::DELTA_PREFIX);
-	return name.size() >= prefix.size() && name.rfind(prefix, 0) == 0;
+	return StringUtil::StartsWith(name, openivm::DELTA_PREFIX);
+}
+
+vector<string> SqlUtils::WithoutMultiplicity(const vector<string> &columns) {
+	vector<string> result;
+	for (auto &column : columns) {
+		if (column != openivm::MULTIPLICITY_COL) {
+			result.push_back(column);
+		}
+	}
+	return result;
+}
+
+string SqlUtils::QuoteIdentifier(const string &name, SqlDialect dialect) {
+	auto quoted = QuoteIdentifier(name);
+	return dialect == SqlDialect::SPARK && quoted != name ? DialectQuoteIdent(name, dialect) : quoted;
 }
 
 string SqlUtils::JoinQuotedColumns(const vector<string> &columns) {
-	string result;
-	for (idx_t i = 0; i < columns.size(); i++) {
-		if (i > 0) {
-			result += ", ";
-		}
-		result += QuoteIdentifier(columns[i]);
-	}
-	return result;
+	return JoinQuotedColumns(columns, SqlDialect::DUCKDB);
+}
+
+string SqlUtils::JoinQuotedColumns(const vector<string> &columns, SqlDialect dialect) {
+	return JoinEach(columns, ", ", [&](const string &column) { return QuoteIdentifier(column, dialect); });
 }
 
 string SqlUtils::JoinQualifiedQuotedColumns(const vector<string> &columns, const string &alias) {
-	string result;
-	for (idx_t i = 0; i < columns.size(); i++) {
-		if (i > 0) {
-			result += ", ";
-		}
-		result += alias + "." + QuoteIdentifier(columns[i]);
-	}
-	return result;
+	return JoinQualifiedQuotedColumns(columns, alias, SqlDialect::DUCKDB);
+}
+
+string SqlUtils::JoinQualifiedQuotedColumns(const vector<string> &columns, const string &alias, SqlDialect dialect) {
+	return JoinEach(columns, ", ", [&](const string &c) { return alias + "." + QuoteIdentifier(c, dialect); });
+}
+
+string SqlUtils::JoinQualifiedAliasedColumns(const vector<string> &columns, const string &alias) {
+	return JoinQualifiedAliasedColumns(columns, alias, SqlDialect::DUCKDB);
+}
+
+string SqlUtils::JoinQualifiedAliasedColumns(const vector<string> &columns, const string &alias, SqlDialect dialect) {
+	return JoinEach(columns, ", ", [&](const string &c) {
+		auto column = QuoteIdentifier(c, dialect);
+		return alias + "." + column + " AS " + column;
+	});
 }
 
 string SqlUtils::BuildAllNullPredicate(const vector<string> &columns) {
-	string result;
-	for (idx_t i = 0; i < columns.size(); i++) {
-		if (i > 0) {
-			result += " AND ";
-		}
-		result += QuoteIdentifier(columns[i]) + " IS NULL";
-	}
-	return result;
+	return JoinEach(columns, " AND ", [](const string &c) { return QuoteIdentifier(c) + " IS NULL"; });
 }
 
 string SqlUtils::BuildAnyNullPredicate(const vector<string> &columns, const string &prefix) {
-	string result;
-	for (idx_t i = 0; i < columns.size(); i++) {
-		if (i > 0) {
-			result += " OR ";
-		}
-		result += prefix + QuoteIdentifier(columns[i]) + " IS NULL";
+	return BuildAnyNullPredicate(columns, prefix, SqlDialect::DUCKDB);
+}
+
+string SqlUtils::BuildAnyNullPredicate(const vector<string> &columns, const string &prefix, SqlDialect dialect) {
+	return JoinEach(columns, " OR ",
+	                [&](const string &c) { return prefix + QuoteIdentifier(c, dialect) + " IS NULL"; });
+}
+
+string SqlUtils::BuildRowRepetitionSQL(const string &count, const string &alias, SqlDialect dialect) {
+	auto quoted_alias = DialectQuoteIdent(alias, dialect);
+	if (dialect == SqlDialect::SPARK) {
+		return " LATERAL VIEW explode(" + SparkRepetitionArraySQL(count) + ") " + quoted_alias + " AS `range`";
 	}
-	return result;
+	return " CROSS JOIN range(CAST(" + count + " AS BIGINT)) " + quoted_alias;
+}
+
+string SqlUtils::SparkRepetitionArraySQL(const string &count) {
+	auto bound = "CAST(" + count + " AS BIGINT)";
+	// sequence(1, 0) descends instead of returning an empty array.
+	return "CASE WHEN " + bound + " > 0 THEN sequence(CAST(1 AS BIGINT), " + bound + ") ELSE array() END";
+}
+
+string SqlUtils::BuildPreviousSourceRowsSQL(const string &current, const string &delta, const string &delta_ts_filter,
+                                            const vector<string> &columns, const string &candidate_join) {
+	const string alias = "openivm_scope_source";
+	const string weight = alias + "." + openivm::MULTIPLICITY_COL;
+	const string projection = columns.empty() ? alias + ".*" : JoinQualifiedQuotedColumns(columns, alias);
+	auto delta_projection = projection;
+	if (columns.empty()) {
+		delta_projection += " EXCLUDE (" + string(openivm::MULTIPLICITY_COL) + ", " + openivm::TIMESTAMP_COL + ")";
+	}
+	auto weighted_delta = [&](const string &comparison) {
+		return "SELECT " + delta_projection + " FROM " + delta + " " + alias + candidate_join +
+		       BuildRowRepetitionSQL("abs(" + weight + ")", "openivm_scope_weights", SqlDialect::DUCKDB) + " WHERE " +
+		       (delta_ts_filter.empty() ? "" : "(" + delta_ts_filter + ") AND ") + weight + comparison;
+	};
+	// Add deletions before subtracting insertions, including rows inserted and deleted in the same batch.
+	return "((SELECT " + projection + " FROM " + current + " " + alias + candidate_join + " UNION ALL " +
+	       weighted_delta(" < 0") + ") EXCEPT ALL " + weighted_delta(" > 0") + ")";
+}
+
+string SqlUtils::DeltaSinceWatermarkSQL(const string &last_update, const string &column_prefix) {
+	return column_prefix + openivm::TIMESTAMP_COL + " >= '" + EscapeValue(last_update) + "'::TIMESTAMP";
 }
 
 string SqlUtils::BuildNullSafeMatch(const vector<string> &columns, const string &lhs_alias, const string &rhs_alias) {
@@ -788,48 +1429,127 @@ string SqlUtils::BuildNullSafeMatch(const vector<string> &columns, const string 
 
 string SqlUtils::BuildNullSafeKeyPredicate(const vector<string> &columns, const string &left_prefix,
                                            const string &right_prefix) {
-	string result;
-	for (idx_t i = 0; i < columns.size(); i++) {
-		if (i > 0) {
-			result += " AND ";
-		}
-		auto column = QuoteIdentifier(columns[i]);
-		result += left_prefix + column + " IS NOT DISTINCT FROM " + right_prefix + column;
+	return BuildNullSafeKeyPredicate(columns, left_prefix, right_prefix, SqlDialect::DUCKDB);
+}
+
+string SqlUtils::BuildNullSafeKeyPredicate(const vector<string> &columns, const string &left_prefix,
+                                           const string &right_prefix, SqlDialect dialect) {
+	return JoinEach(columns, " AND ", [&](const string &c) {
+		auto column = QuoteIdentifier(c, dialect);
+		return left_prefix + column + " IS NOT DISTINCT FROM " + right_prefix + column;
+	});
+}
+
+string SqlUtils::BuildKeyedUpsertSQL(const string &data_table, const string &source, const vector<string> &keys,
+                                     const vector<string> &columns, SqlDialect dialect) {
+	if (keys.empty() || columns.empty()) {
+		throw InternalException("Keyed upsert into %s needs its key and column names", data_table);
 	}
-	return result;
+	// Only non-key columns are assigned: an indexed key assignment turns every update into
+	// delete+insert.
+	const string rowid_column = "openivm_target_rowid";
+	vector<string> updates;
+	// Only DuckDB tables expose `rowid`, and an output column named like it or the helper alias
+	// would shadow it in the row-id form.
+	bool key_match_only = dialect != SqlDialect::DUCKDB;
+	for (auto &column : columns) {
+		key_match_only |= StringUtil::CIEquals(column, "rowid") || StringUtil::CIEquals(column, rowid_column);
+		if (std::find(keys.begin(), keys.end(), column) == keys.end()) {
+			auto quoted = QuoteIdentifier(column, dialect);
+			updates.push_back(quoted + " = d." + quoted);
+		}
+	}
+	auto not_matched = "\nWHEN NOT MATCHED THEN INSERT (" + JoinQuotedColumns(columns, dialect) + ") VALUES (" +
+	                   JoinQualifiedQuotedColumns(columns, "d", dialect) + ");\n";
+	if (updates.empty() || key_match_only) {
+		// Nothing is updated, or the row-id form is unavailable: match on the key directly.
+		auto matched = updates.empty() ? "" : "\nWHEN MATCHED THEN UPDATE SET " + StringUtil::Join(updates, ", ");
+		return "MERGE INTO " + data_table + " v USING " + source + " d ON " +
+		       BuildNullSafeKeyPredicate(keys, "v.", "d.", dialect) + matched + not_matched;
+	}
+	// DuckDB applies matched updates in the order the join emits them. INSERT OR REPLACE and a key
+	// MERGE each pick the probe side by cardinality estimate, and when the source probes, an order
+	// uncorrelated with the target's storage makes every update chunk touch many row groups (~100x
+	// slower). Resolve each source row's target row id and sort by it first: matching on the row id
+	// then follows storage order whichever side probes. Unmatched rows get a NULL row id and insert.
+	auto ordered_source = "(SELECT openivm_src.*, openivm_old.rowid AS " + rowid_column + " FROM " + source +
+	                      " openivm_src LEFT JOIN " + data_table + " openivm_old ON " +
+	                      BuildNullSafeKeyPredicate(keys, "openivm_old.", "openivm_src.") + " ORDER BY " +
+	                      rowid_column + ")";
+	return "MERGE INTO " + data_table + " v USING " + ordered_source + " d ON v.rowid = d." + rowid_column +
+	       "\nWHEN MATCHED THEN UPDATE SET " + StringUtil::Join(updates, ", ") + not_matched;
 }
 
 string SqlUtils::BuildFullRecomputeSQL(const string &data_table, const string &view_query_sql,
-                                       const vector<string> &unique_keys, const string &temp_table) {
+                                       const vector<string> &unique_keys, const string &temp_table,
+                                       const vector<string> &columns, const vector<LogicalType> &column_types,
+                                       bool use_insert_columns) {
 	if (unique_keys.empty() || temp_table.empty()) {
-		return "DELETE FROM " + data_table + ";\n" + "INSERT INTO " + data_table + " " + view_query_sql + ";\n";
+		// Shared publication defaults its ordinal. The explicit target list preserves
+		// the stored column names even when a source rename changes a query alias.
+		auto target_columns = use_insert_columns ? " (" + JoinQuotedColumns(columns) + ")" : "";
+		return "DELETE FROM " + data_table + ";\nINSERT INTO " + data_table + target_columns + " " + view_query_sql +
+		       ";\n";
 	}
 	// Safe form for data tables carrying a UNIQUE index. `DELETE FROM t; INSERT INTO t ...` re-inserts
 	// keys deleted earlier in the same transaction, and DuckDB's on-disk unique index still reports
 	// those keys as present -- raising a spurious "Duplicate key ... violates unique constraint".
 	// Materialize the new contents once, delete only the keys that are gone, then upsert the rest, so
 	// no non-NULL key is deleted and re-inserted in the same transaction. NULL-containing keys do not
-	// conflict in a UNIQUE index, so remove them explicitly before INSERT OR REPLACE to avoid duplicates.
+	// conflict in a UNIQUE index, so remove them explicitly before the upsert to avoid duplicates.
 	string keep_match = BuildNullSafeKeyPredicate(unique_keys, "openivm_new.", "openivm_old.");
 	string nullable_key = BuildAnyNullPredicate(unique_keys, "openivm_old.");
 	string sql = "CREATE OR REPLACE TEMP TABLE " + temp_table + " AS " + view_query_sql + ";\n";
 	sql += "DELETE FROM " + data_table + " AS openivm_old\nWHERE (" + nullable_key +
 	       ")\n   OR NOT EXISTS (\n  SELECT 1 FROM " + temp_table + " AS openivm_new WHERE " + keep_match + "\n);\n";
-	sql += "INSERT OR REPLACE INTO " + data_table + " SELECT * FROM " + temp_table + ";\n";
+	sql += BuildKeyedUpsertSQL(data_table, temp_table, unique_keys, columns);
+	sql += BuildRecomputedKeySignFixupSQL(data_table, temp_table, unique_keys, columns, column_types);
 	sql += "DROP TABLE IF EXISTS " + temp_table + ";\n";
 	return sql;
 }
 
+string SqlUtils::BuildRecomputedKeySignFixupSQL(const string &data_table, const string &source,
+                                                const vector<string> &keys, const vector<string> &columns,
+                                                const vector<LogicalType> &column_types) {
+	// The upsert never rewrites a matched key, so a floating zero key would keep a sign that
+	// the recomputed group no longer has. Replace the whole staged row because derived outputs can
+	// also change sign while comparing equal. The indexed key makes this update a delete+insert.
+	vector<string> zero_keys;
+	vector<string> sign_changes;
+	for (idx_t index = 0; index < columns.size() && index < column_types.size(); index++) {
+		auto id = column_types[index].id();
+		if ((id != LogicalTypeId::FLOAT && id != LogicalTypeId::DOUBLE) ||
+		    std::find(keys.begin(), keys.end(), columns[index]) == keys.end()) {
+			continue;
+		}
+		auto key = QuoteIdentifier(columns[index]);
+		zero_keys.push_back("v." + key + " = 0");
+		sign_changes.push_back(NegativeZeroSQL("v." + key, SqlDialect::DUCKDB) + " <> " +
+		                       NegativeZeroSQL("openivm_new." + key, SqlDialect::DUCKDB));
+	}
+	if (sign_changes.empty()) {
+		return "";
+	}
+	auto assignments = JoinEach(columns, ", ", [](const string &column) {
+		auto name = QuoteIdentifier(column);
+		return name + " = openivm_new." + name;
+	});
+	return "UPDATE " + data_table + " AS v SET " + assignments + " FROM " + source + " AS openivm_new WHERE " +
+	       BuildNullSafeKeyPredicate(keys, "v.", "openivm_new.") + " AND (" + StringUtil::Join(zero_keys, " OR ") +
+	       ") AND (" + StringUtil::Join(sign_changes, " OR ") + ");\n";
+}
+
+string SqlUtils::StripTrailingSemicolon(string sql) {
+	StringUtil::Trim(sql);
+	if (!sql.empty() && sql.back() == ';') {
+		sql.pop_back();
+		StringUtil::Trim(sql);
+	}
+	return sql;
+}
+
 string SqlUtils::ReplaceAllOccurrences(string haystack, const string &needle, const string &replacement) {
-	if (needle.empty()) {
-		return haystack;
-	}
-	size_t pos = 0;
-	while ((pos = haystack.find(needle, pos)) != string::npos) {
-		haystack.replace(pos, needle.size(), replacement);
-		pos += replacement.size();
-	}
-	return haystack;
+	return needle.empty() ? haystack : StringUtil::Replace(std::move(haystack), needle, replacement);
 }
 
 vector<string> SqlUtils::ReplaceEachPlainOccurrence(const string &haystack, const string &needle,
@@ -848,33 +1568,17 @@ vector<string> SqlUtils::ReplaceEachPlainOccurrence(const string &haystack, cons
 	return variants;
 }
 
-bool SqlUtils::IdentifierMatchesTable(const string &identifier, const string &table_name) {
-	if (StringUtil::CIEquals(identifier, table_name)) {
-		return true;
-	}
-	if (identifier.size() <= table_name.size()) {
-		return false;
-	}
-	auto suffix = identifier.substr(identifier.size() - table_name.size());
-	return identifier[identifier.size() - table_name.size() - 1] == '.' && StringUtil::CIEquals(suffix, table_name);
-}
-
 bool SqlUtils::RewriteColumnReferences(string &sql, const string &old_name, const string &new_name,
                                        const unordered_set<string> &qualifiers, bool allow_unqualified) {
 	string rewritten;
 	rewritten.reserve(sql.size());
 	bool changed = false;
 	for (idx_t i = 0; i < sql.size();) {
-		if (sql[i] == '\'') {
-			i = CopySingleQuotedLiteral(sql, i, rewritten);
-			continue;
-		}
-		if (sql[i] == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
-			i = CopyLineComment(sql, i, rewritten);
-			continue;
-		}
-		if (sql[i] == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
-			i = CopyBlockComment(sql, i, rewritten);
+		// Literals and comments are copied; quoted identifiers are column references.
+		idx_t skipped_end;
+		if (sql[i] != '"' && TryReadSkippableSqlSpan(sql, i, skipped_end)) {
+			rewritten.append(sql, i, skipped_end - i);
+			i = skipped_end;
 			continue;
 		}
 		if (sql[i] != '"' && !(std::isalpha(static_cast<unsigned char>(sql[i])) || sql[i] == '_')) {
@@ -911,6 +1615,8 @@ bool SqlUtils::RewriteColumnReferences(string &sql, const string &old_name, cons
 struct TableReferenceMatch {
 	idx_t start;
 	idx_t end;
+	//! Last name part: the implicit alias of an unaliased reference.
+	string name;
 };
 
 static bool IsIdentifierTokenStart(char c) {
@@ -946,11 +1652,25 @@ static idx_t ExtendPastTimeTravelClause(const string &sql, idx_t end) {
 }
 
 static vector<TableReferenceMatch> CollectTableReferenceMatches(const string &sql, const string &table_name,
-                                                                bool include_time_travel_clause) {
+                                                                bool include_time_travel_clause,
+                                                                bool match_all = false) {
 	vector<TableReferenceMatch> matches;
-	if (table_name.empty()) {
+	if (table_name.empty() && !match_all) {
 		return matches;
 	}
+	// Keep component boundaries: a quoted dot is part of a name, not qualification.
+	auto target_parts = match_all ? vector<string>() : SqlUtils::ParseQualifiedIdentifier(table_name);
+	auto matches_table = [&](const vector<IdentifierSegmentSpan> &parts) {
+		if (parts.size() < target_parts.size()) {
+			return false;
+		}
+		for (idx_t part = 0; part < target_parts.size(); part++) {
+			if (!StringUtil::CIEquals(parts[parts.size() - target_parts.size() + part].value, target_parts[part])) {
+				return false;
+			}
+		}
+		return true;
+	};
 	bool in_single_quote = false;
 	bool expect_table = false;
 	for (idx_t i = 0; i < sql.size();) {
@@ -967,20 +1687,26 @@ static vector<TableReferenceMatch> CollectTableReferenceMatches(const string &sq
 		if (!in_single_quote && IsIdentifierTokenStart(c)) {
 			idx_t start = i;
 			idx_t end = i;
-			string qualified_identifier;
-			if (ReadQualifiedIdentifier(sql, start, end, qualified_identifier)) {
-				if (expect_table && SqlUtils::IdentifierMatchesTable(qualified_identifier, table_name)) {
-					matches.push_back({start, include_time_travel_clause ? ExtendPastTimeTravelClause(sql, end) : end});
+			vector<IdentifierSegmentSpan> parts;
+			if (ReadQualifiedIdentifierSpans(sql, start, end, parts)) {
+				// `FROM (SELECT ...` / `FROM (WITH ...`: an unquoted reserved word is never a table name.
+				bool reserved_word =
+				    parts.size() == 1 && sql[start] != '"' &&
+				    KeywordHelper::KeywordCategoryType(parts[0].value) == KeywordCategory::KEYWORD_RESERVED;
+				if (expect_table && !reserved_word && matches_table(parts)) {
+					matches.push_back({start, include_time_travel_clause ? ExtendPastTimeTravelClause(sql, end) : end,
+					                   parts.back().value});
 					i = matches.back().end;
 					expect_table = false;
 					continue;
 				}
 				i = end;
-				expect_table = IsTableReferenceKeyword(qualified_identifier);
+				expect_table = parts.size() == 1 && sql[start] != '"' && IsTableReferenceKeyword(parts[0].value);
 				continue;
 			}
 		}
-		if (!std::isspace(static_cast<unsigned char>(c))) {
+		// A parenthesized join tree (`FROM (t AS a LEFT JOIN ...`) still starts with a table reference.
+		if (!std::isspace(static_cast<unsigned char>(c)) && c != '(') {
 			expect_table = false;
 		}
 		i++;
@@ -988,13 +1714,27 @@ static vector<TableReferenceMatch> CollectTableReferenceMatches(const string &sq
 	return matches;
 }
 
-string SqlUtils::FindTableReference(const string &sql, const string &table_name) {
-	auto matches = CollectTableReferenceMatches(sql, table_name, false);
-	if (matches.empty()) {
-		return "";
+string SqlUtils::RewriteTableReferences(const string &sql,
+                                        const std::function<string(const vector<string> &)> &rewrite) {
+	string result;
+	idx_t previous = 0;
+	for (auto &match : CollectTableReferenceMatches(sql, "", false, true)) {
+		auto replacement = rewrite(ParseQualifiedIdentifier(sql.substr(match.start, match.end - match.start)));
+		if (!replacement.empty()) {
+			result.append(sql, previous, match.start - previous);
+			result += replacement;
+			previous = match.end;
+		}
 	}
-	auto &match = matches[0];
-	return sql.substr(match.start, match.end - match.start);
+	if (previous == 0) {
+		return sql;
+	}
+	result.append(sql, previous, sql.size() - previous);
+	return result;
+}
+
+string SqlUtils::FindTableReference(const string &sql, const string &table_name) {
+	return FindTableReferenceOccurrence(sql, table_name, 0);
 }
 
 string SqlUtils::FindTableReferenceOccurrence(const string &sql, const string &table_name, idx_t occurrence) {
@@ -1006,42 +1746,62 @@ string SqlUtils::FindTableReferenceOccurrence(const string &sql, const string &t
 	return sql.substr(match.start, match.end - match.start);
 }
 
-idx_t SqlUtils::CountTableReferences(const string &sql, const string &table_name) {
-	return CollectTableReferenceMatches(sql, table_name, false).size();
+// `t AS a`, `t a` and `t "a"` carry an alias; `t ON`, `t LEFT JOIN` and `t WHERE` do not.
+static bool HasTableAlias(const string &sql, idx_t pos) {
+	while (pos < sql.size() && std::isspace(static_cast<unsigned char>(sql[pos]))) {
+		pos++;
+	}
+	if (pos >= sql.size()) {
+		return false;
+	}
+	if (sql[pos] == '"') {
+		return true;
+	}
+	if (!std::isalpha(static_cast<unsigned char>(sql[pos])) && sql[pos] != '_') {
+		return false;
+	}
+	idx_t end = pos;
+	while (end < sql.size() && (std::isalnum(static_cast<unsigned char>(sql[end])) || sql[end] == '_')) {
+		end++;
+	}
+	auto word = sql.substr(pos, end - pos);
+	if (StringUtil::CIEquals(word, "as")) {
+		return true;
+	}
+	auto category = KeywordHelper::KeywordCategoryType(word);
+	return category != KeywordCategory::KEYWORD_RESERVED && category != KeywordCategory::KEYWORD_TYPE_FUNC;
+}
+
+// A subquery in place of an unaliased table must keep the table's implicit alias,
+// or qualified references such as `t.col` no longer bind.
+static string ReplacementFor(const string &sql, const TableReferenceMatch &match, const string &replacement) {
+	if (replacement.empty() || replacement.front() != '(' || replacement.back() != ')' ||
+	    ExtendPastTimeTravelClause(sql, match.end) != match.end || HasTableAlias(sql, match.end)) {
+		return replacement;
+	}
+	return replacement + " AS " + SqlUtils::QuoteIdentifier(match.name);
+}
+
+static string ReplaceMatches(const string &sql, const vector<TableReferenceMatch> &matches, const string &replacement) {
+	string result;
+	idx_t last = 0;
+	for (auto &match : matches) {
+		result.append(sql, last, match.start - last);
+		result += ReplacementFor(sql, match, replacement);
+		last = match.end;
+	}
+	return result.append(sql, last, string::npos);
 }
 
 string SqlUtils::ReplaceTableReferences(const string &sql, const string &table_name, const string &replacement) {
-	auto matches = CollectTableReferenceMatches(sql, table_name, true);
-	if (matches.empty()) {
-		return sql;
-	}
-	string result;
-	result.reserve(sql.size());
-	idx_t last = 0;
-	for (auto &match : matches) {
-		result += sql.substr(last, match.start - last);
-		result += replacement;
-		last = match.end;
-	}
-	result += sql.substr(last);
-	return result;
+	return ReplaceMatches(sql, CollectTableReferenceMatches(sql, table_name, true), replacement);
 }
 
 string SqlUtils::ReplaceTableReferenceOccurrence(const string &sql, const string &table_name, idx_t occurrence,
                                                  const string &replacement, bool &replaced) {
-	replaced = false;
 	auto matches = CollectTableReferenceMatches(sql, table_name, true);
-	if (occurrence >= matches.size()) {
-		return sql;
-	}
-	auto &match = matches[occurrence];
-	string result;
-	result.reserve(sql.size());
-	result += sql.substr(0, match.start);
-	result += replacement;
-	result += sql.substr(match.end);
-	replaced = true;
-	return result;
+	replaced = occurrence < matches.size();
+	return replaced ? ReplaceMatches(sql, {matches[occurrence]}, replacement) : sql;
 }
 
 vector<string> SqlUtils::ReplaceEachTableReference(const string &sql, const string &table_name,
@@ -1049,10 +1809,18 @@ vector<string> SqlUtils::ReplaceEachTableReference(const string &sql, const stri
 	vector<string> variants;
 	for (auto &match : CollectTableReferenceMatches(sql, table_name, false)) {
 		string variant = sql;
-		variant.replace(match.start, match.end - match.start, replacement);
+		variant.replace(match.start, match.end - match.start, ReplacementFor(sql, match, replacement));
 		variants.push_back(std::move(variant));
 	}
 	return variants;
+}
+
+void SqlUtils::RequireNonNullArguments(const vector<Value> &values, const string &pragma_name) {
+	for (auto &value : values) {
+		if (value.IsNull()) {
+			throw InvalidInputException("PRAGMA %s does not accept NULL arguments", pragma_name);
+		}
+	}
 }
 
 int64_t SqlUtils::ParseRefreshInterval(const string &interval_str) {
@@ -1062,35 +1830,25 @@ int64_t SqlUtils::ParseRefreshInterval(const string &interval_str) {
 		throw ParserException("Invalid REFRESH EVERY interval: '" + interval_str +
 		                      "'. Expected format: '<N> <minutes|hours|days>'");
 	}
-	int64_t value = std::stoll(match[1].str());
+	// The regex admits only minute, hour and day units.
+	string unit = StringUtil::Lower(match[2].str());
+	const int64_t unit_seconds = StringUtil::StartsWith(unit, "min")    ? 60
+	                             : StringUtil::StartsWith(unit, "hour") ? 3600
+	                                                                    : 86400;
+	// Bound the interval so the daemon and refresh_status can add it to a timestamp. Compare the digit string
+	// before converting: the number may not fit an int64.
+	auto digits = match[1].str();
+	digits.erase(0, MinValue<idx_t>(digits.find_first_not_of('0'), digits.size()));
+	const int64_t max_value = MAX_REFRESH_INTERVAL_SECONDS / unit_seconds;
+	if (digits.size() > to_string(max_value).size() || (!digits.empty() && std::stoll(digits) > max_value)) {
+		throw ParserException("REFRESH EVERY interval is too large: '" + interval_str + "' (maximum " +
+		                      to_string(MAX_REFRESH_INTERVAL_SECONDS / 86400) + " days)");
+	}
+	int64_t value = digits.empty() ? 0 : std::stoll(digits);
 	if (value <= 0) {
 		throw ParserException("REFRESH EVERY interval must be a positive number (got " + to_string(value) + ")");
 	}
-	string unit = StringUtil::Lower(match[2].str());
-	int64_t seconds;
-	if (unit == "minute" || unit == "minutes" || unit == "min") {
-		seconds = value * 60;
-	} else if (unit == "hour" || unit == "hours") {
-		seconds = value * 3600;
-	} else if (unit == "day" || unit == "days") {
-		seconds = value * 86400;
-	} else {
-		throw ParserException("Unknown time unit: '" + unit + "'");
-	}
-	return seconds;
-}
-
-int64_t SqlUtils::ExtractRefreshInterval(string &query) {
-	std::regex refresh_re(R"(refresh\s+every\s+'([^']+)')", std::regex::icase);
-	std::smatch match;
-	if (!std::regex_search(query, match, refresh_re)) {
-		return -1;
-	}
-	string interval_str = match[1].str();
-	// Strip the REFRESH EVERY clause from the query
-	query = std::regex_replace(query, refresh_re, "");
-	SqlUtils::RemoveRedundantWhitespaces(query);
-	return ParseRefreshInterval(interval_str);
+	return value * unit_seconds;
 }
 
 } // namespace duckdb

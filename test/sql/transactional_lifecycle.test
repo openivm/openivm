@@ -7,7 +7,7 @@ require openivm
 require parquet
 
 statement ok
-INSTALL ducklake;
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
 
 statement ok
 LOAD ducklake;
@@ -124,6 +124,16 @@ BEGIN TRANSACTION;
 
 statement ok
 DROP VIEW lifecycle_drop_mv;
+
+statement ok
+ROLLBACK;
+
+# The materialized spelling uses the same transactional cleanup path.
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+DROP MATERIALIZED VIEW lifecycle_drop_mv;
 
 statement ok
 ROLLBACK;
@@ -1087,84 +1097,8 @@ SELECT count(*) FROM (
 statement ok
 COMMIT;
 
-# A refresh keeps its OpenIVM locks until the surrounding transaction ends.
-# The second connection starts while the first transaction is sleeping after
-# refresh and must wait for rollback before it can consume the restored delta.
-statement ok
-CREATE TABLE lifecycle_lock_src (id INTEGER, v INTEGER);
-
-statement ok
-INSERT INTO lifecycle_lock_src VALUES (1, 10);
-
-statement ok
-CREATE MATERIALIZED VIEW lifecycle_lock_mv AS
-SELECT id, v FROM lifecycle_lock_src;
-
-statement ok
-INSERT INTO lifecycle_lock_src VALUES (2, 20);
-
-statement ok
-CREATE TABLE lifecycle_lock_timing (phase VARCHAR, observed_at TIMESTAMP);
-
-concurrentloop threadid 0 2
-
-onlyif threadid=0
-statement ok
-BEGIN TRANSACTION;
-
-onlyif threadid=0
-statement ok
-PRAGMA refresh('lifecycle_lock_mv');
-
-onlyif threadid=0
-statement ok
-SELECT sleep_ms(1200);
-
-onlyif threadid=0
-statement ok
-ROLLBACK;
-
-onlyif threadid=1
-statement ok
-SELECT sleep_ms(200);
-
-onlyif threadid=1
-statement ok
-INSERT INTO lifecycle_lock_timing VALUES ('before', now()::TIMESTAMP);
-
-onlyif threadid=1
-statement ok
-PRAGMA refresh('lifecycle_lock_mv');
-
-onlyif threadid=1
-statement ok
-INSERT INTO lifecycle_lock_timing VALUES ('after', now()::TIMESTAMP);
-
-endloop
-
-query I
-SELECT epoch_ms(max(observed_at)) - epoch_ms(min(observed_at)) >= 700
-FROM lifecycle_lock_timing;
-----
-true
-
-query I
-SELECT count(*) FROM (
-    SELECT * FROM lifecycle_lock_mv
-    EXCEPT ALL
-    SELECT * FROM lifecycle_lock_src
-);
-----
-0
-
-query I
-SELECT count(*) FROM (
-    SELECT * FROM lifecycle_lock_src
-    EXCEPT ALL
-    SELECT * FROM lifecycle_lock_mv
-);
-----
-0
+# The retained-refresh-lock rollback interleaving runs with lock-wait synchronization
+# in test/integration/concurrency_test.cpp, including bidirectional bag checks.
 
 # DROP TABLE CASCADE companion cleanup must roll back with the base-table drop
 # and must remove the complete downstream MV closure when committed.
@@ -1441,6 +1375,10 @@ SELECT count(*) FROM (
 # Native attachments own their metadata and survive a new DatabaseInstance.
 # Use a different persistent host so refresh cannot accidentally find the state there.
 load __TEST_DIR__/openivm_attachment_host.db
+
+# Replay CREATE and its defaults from the WAL rather than a shutdown checkpoint.
+statement ok
+PRAGMA disable_checkpoint_on_shutdown;
 
 # Keep an identically named view in the host to catch accidental metadata fallback.
 statement ok
@@ -1885,6 +1823,64 @@ SELECT count(*) FROM ((SELECT * FROM résumé$final EXCEPT ALL SELECT id,SUM(v) 
 ----
 0
 
+# Metadata lookups pre-filter identifiers with lower(), which also folds non-ASCII case (#336).
+# Names that differ only in non-ASCII case stay distinct: each refresh must touch only its own view.
+statement ok
+CREATE TABLE "Äsrc"(id INTEGER, v INTEGER);
+
+statement ok
+CREATE TABLE "äsrc"(id INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO "Äsrc" VALUES (1,10),(2,20);
+
+statement ok
+INSERT INTO "äsrc" VALUES (1,100),(3,300);
+
+statement ok
+CREATE MATERIALIZED VIEW "Äsum" AS SELECT id, SUM(v) total FROM "Äsrc" GROUP BY id;
+
+statement ok
+CREATE MATERIALIZED VIEW "äsum" AS SELECT id, SUM(v) total FROM "äsrc" GROUP BY id;
+
+statement ok
+INSERT INTO "Äsrc" VALUES (1,5),(4,40);
+
+statement ok
+DELETE FROM "Äsrc" WHERE id=2;
+
+statement ok
+UPDATE "Äsrc" SET v=v+1 WHERE id=1;
+
+statement ok
+INSERT INTO "äsrc" VALUES (3,7),(5,50);
+
+statement ok
+DELETE FROM "äsrc" WHERE id=1;
+
+statement ok
+PRAGMA refresh('Äsum');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM "Äsum" EXCEPT ALL SELECT id, SUM(v) total FROM "Äsrc" GROUP BY id) UNION ALL (SELECT id, SUM(v) total FROM "Äsrc" GROUP BY id EXCEPT ALL SELECT * FROM "Äsum"));
+----
+0
+
+# "äsum" still holds its pre-DML rows.
+query II rowsort
+SELECT id, total FROM "äsum";
+----
+1	100
+3	300
+
+statement ok
+PRAGMA refresh('äsum');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM "äsum" EXCEPT ALL SELECT id, SUM(v) total FROM "äsrc" GROUP BY id) UNION ALL (SELECT id, SUM(v) total FROM "äsrc" GROUP BY id EXCEPT ALL SELECT * FROM "äsum"));
+----
+0
+
 
 # CREATE profiles follow the metadata owner even after the caller search path is restored.
 load __TEST_DIR__/profile_creation_host.db
@@ -1929,6 +1925,9 @@ statement ok
 CREATE MATERIALIZED VIEW host_mv AS SELECT * FROM source;
 
 statement ok
+CREATE TEMP TABLE replaced_mv_profiles AS SELECT refresh_id FROM "profile.target".main.openivm_refresh_profile WHERE step_name='create_mv_total';
+
+statement ok
 CREATE OR REPLACE MATERIALIZED VIEW "profile.target"."observation.data".mv AS SELECT i FROM "profile.target"."observation.data".source WHERE i>0;
 
 query I
@@ -1936,10 +1935,13 @@ SELECT count(*) FROM main.openivm_refresh_profile p WHERE NOT EXISTS (SELECT 1 F
 ----
 0
 
-query I
-SELECT count(*) FROM "profile.target".main.openivm_refresh_profile WHERE step_name='create_mv_total';
+# REPLACE removes the replaced view's profiles (#29); the remaining create profile is the replacement's,
+# written to the target catalog rather than the caller's profile table.
+query II
+SELECT count(*), count(*) FILTER (WHERE refresh_id NOT IN (SELECT refresh_id FROM replaced_mv_profiles))
+FROM "profile.target".main.openivm_refresh_profile WHERE step_name='create_mv_total';
 ----
-2
+1	1
 
 statement ok
 BEGIN;
@@ -1950,7 +1952,7 @@ CREATE MATERIALIZED VIEW "profile.target"."observation.data".rolled_back AS SELE
 query I
 SELECT count(*) FROM "profile.target".main.openivm_refresh_profile WHERE step_name='create_mv_total';
 ----
-3
+2
 
 statement ok
 ROLLBACK;
@@ -1958,7 +1960,7 @@ ROLLBACK;
 query I
 SELECT count(*) FROM "profile.target".main.openivm_refresh_profile WHERE step_name='create_mv_total';
 ----
-2
+1
 
 query I
 SELECT count(*) FROM "profile.target".main.openivm_views WHERE view_sql_name='rolled_back';
@@ -1981,3 +1983,272 @@ query I
 SELECT count(*) FROM ((SELECT * FROM "profile.target"."observation.data".mv EXCEPT ALL SELECT i FROM "profile.target"."observation.data".source WHERE i>0) UNION ALL (SELECT i FROM "profile.target"."observation.data".source WHERE i>0 EXCEPT ALL SELECT * FROM "profile.target"."observation.data".mv));
 ----
 0
+
+# ==========================================
+# Cached source-delta ownership lookups
+# ==========================================
+# Tracked-DML admission caches ownership per source and catalog snapshot until
+# an ownership change: lifecycle work under the mutation gate (also later in a
+# transaction that already wrote tracked rows), or a direct registry write.
+# Statements run on fresh connections in this file's default catalog.
+
+# Untracked lookups cached on one connection; another connection then creates
+# the first consumer. Later writes on the first connection must be captured.
+statement ok con1
+CREATE TABLE oc_src (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER);
+
+statement ok con1
+INSERT INTO oc_src SELECT i, i % 5, i FROM range(20) r(i);
+
+statement ok con1
+UPDATE oc_src SET v = v + 1 WHERE k = 1;
+
+statement ok con2
+CREATE MATERIALIZED VIEW oc_mv AS SELECT k, SUM(v) AS sv, COUNT(*) AS c FROM oc_src GROUP BY k;
+
+statement ok con1
+INSERT INTO oc_src VALUES (100, 1, 1000), (101, 2, 1010);
+
+statement ok con1
+UPDATE oc_src SET v = v * 2 WHERE k = 2;
+
+statement ok con1
+DELETE FROM oc_src WHERE id = 100;
+
+query I con1
+SELECT count(*) > 0 FROM openivm_delta_oc_src;
+----
+true
+
+statement ok con2
+PRAGMA refresh('oc_mv');
+
+query I con1
+SELECT count(*) FROM (SELECT * FROM oc_mv EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM oc_src GROUP BY k);
+----
+0
+
+query I con1
+SELECT count(*) FROM (SELECT k, SUM(v), COUNT(*) FROM oc_src GROUP BY k EXCEPT ALL SELECT * FROM oc_mv);
+----
+0
+
+# One transaction drops the final consumer after tracked writes, writes
+# untracked, then creates a new consumer and writes tracked again.
+statement ok con1
+BEGIN TRANSACTION;
+
+statement ok con1
+INSERT INTO oc_src VALUES (200, 3, 3);
+
+statement ok con1
+DROP MATERIALIZED VIEW oc_mv;
+
+statement ok con1
+INSERT INTO oc_src VALUES (201, 3, 4);
+
+statement ok con1
+UPDATE oc_src SET v = v + 5 WHERE id = 200;
+
+statement ok con1
+CREATE MATERIALIZED VIEW oc_mv2 AS SELECT k, SUM(v) AS sv, COUNT(*) AS c FROM oc_src GROUP BY k;
+
+statement ok con1
+INSERT INTO oc_src VALUES (202, 4, 5), (203, 4, 6);
+
+statement ok con1
+UPDATE oc_src SET v = v - 1 WHERE k = 4;
+
+statement ok con1
+DELETE FROM oc_src WHERE id = 201;
+
+statement ok con1
+COMMIT;
+
+statement ok con2
+INSERT INTO oc_src VALUES (204, 0, 7);
+
+statement ok con2
+PRAGMA refresh('oc_mv2');
+
+query I con1
+SELECT count(*) FROM (SELECT * FROM oc_mv2 EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM oc_src GROUP BY k);
+----
+0
+
+query I con1
+SELECT count(*) FROM (SELECT k, SUM(v), COUNT(*) FROM oc_src GROUP BY k EXCEPT ALL SELECT * FROM oc_mv2);
+----
+0
+
+# A rolled-back CREATE leaves the source untracked; its in-transaction writes were
+# captured, later ones are not, and a committed CREATE tracks it again.
+statement ok con1
+CREATE TABLE oc_plain (id INTEGER, v INTEGER);
+
+statement ok con1
+INSERT INTO oc_plain VALUES (1, 1);
+
+statement ok con1
+BEGIN TRANSACTION;
+
+statement ok con1
+INSERT INTO oc_plain VALUES (2, 2);
+
+statement ok con1
+CREATE MATERIALIZED VIEW oc_plain_mv AS SELECT id, v FROM oc_plain;
+
+statement ok con1
+INSERT INTO oc_plain VALUES (3, 3);
+
+query I con1
+SELECT count(*) FROM openivm_delta_oc_plain;
+----
+1
+
+statement ok con1
+ROLLBACK;
+
+statement ok con1
+INSERT INTO oc_plain VALUES (4, 4);
+
+statement ok con2
+UPDATE oc_plain SET v = v + 1;
+
+query I con1
+SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_delta_oc_plain';
+----
+0
+
+statement ok con2
+CREATE MATERIALIZED VIEW oc_plain_mv AS SELECT id, v FROM oc_plain;
+
+statement ok con1
+INSERT INTO oc_plain VALUES (5, 5);
+
+statement ok con1
+DELETE FROM oc_plain WHERE id = 1;
+
+statement ok con2
+PRAGMA refresh('oc_plain_mv');
+
+query I con1
+SELECT count(*) FROM (SELECT * FROM oc_plain_mv EXCEPT ALL SELECT id, v FROM oc_plain);
+----
+0
+
+query I con1
+SELECT count(*) FROM (SELECT id, v FROM oc_plain EXCEPT ALL SELECT * FROM oc_plain_mv);
+----
+0
+
+# A cached untracked lookup must not hide a consumer created after this
+# transaction's snapshot.
+statement ok con1
+CREATE TABLE oc_late (id INTEGER, v INTEGER);
+
+statement ok con1
+INSERT INTO oc_late VALUES (1, 1);
+
+statement ok con1
+BEGIN TRANSACTION;
+
+query I con1
+SELECT count(*) FROM oc_late;
+----
+1
+
+statement ok con2
+CREATE MATERIALIZED VIEW oc_late_mv AS SELECT id, v FROM oc_late;
+
+statement error con1
+INSERT INTO oc_late VALUES (2, 2);
+----
+is not visible; retry the transaction
+
+statement ok con1
+ROLLBACK;
+
+# Direct ownership-registry edits (no DDL, no gate) invalidate cached lookups.
+# This must stay last: it leaves oc_reg_mv without ownership rows.
+statement ok con1
+CREATE TABLE oc_reg (id INTEGER, v INTEGER);
+
+statement ok con1
+CREATE MATERIALIZED VIEW oc_reg_mv AS SELECT id, v FROM oc_reg;
+
+statement ok con1
+INSERT INTO oc_reg VALUES (1, 1);
+
+statement ok con1
+INSERT INTO oc_reg VALUES (2, 2);
+
+query I con1
+SELECT count(*) FROM openivm_delta_oc_reg;
+----
+2
+
+statement ok con2
+CREATE TABLE oc_reg_saved AS SELECT * FROM openivm_source_deltas WHERE table_name = 'openivm_delta_oc_reg';
+
+# Restores the mapping later from a cached plan (a batch insert): the optimizer
+# rule does not see it, but the write must still invalidate cached lookups.
+statement ok con2
+PREPARE oc_reg_restore AS INSERT INTO openivm_source_deltas SELECT * FROM oc_reg_saved;
+
+statement ok con2
+DELETE FROM openivm_source_deltas WHERE table_name = 'openivm_delta_oc_reg';
+
+statement ok con2
+DELETE FROM openivm_delta_tables WHERE table_name = 'openivm_delta_oc_reg';
+
+statement ok con1
+INSERT INTO oc_reg VALUES (3, 3);
+
+query I con1
+SELECT count(*) FROM openivm_delta_oc_reg;
+----
+2
+
+statement ok con2
+EXECUTE oc_reg_restore;
+
+statement ok con1
+INSERT INTO oc_reg VALUES (4, 4);
+
+query I con1
+SELECT count(*) FROM openivm_delta_oc_reg;
+----
+3
+
+query IIII con2
+SELECT source_schema, table_name, delta_schema, delta_table_name FROM oc_reg_saved;
+----
+main	openivm_delta_oc_reg	main	openivm_delta_oc_reg
+
+# A cached VALUES insert runs without rebinding, so only plan admission sees it.
+statement ok con2
+PREPARE oc_reg_restore_values AS INSERT INTO openivm_source_deltas
+VALUES ('main', 'openivm_delta_oc_reg', 'main', 'openivm_delta_oc_reg');
+
+statement ok con2
+DELETE FROM openivm_source_deltas WHERE table_name = 'openivm_delta_oc_reg';
+
+statement ok con1
+INSERT INTO oc_reg VALUES (5, 5);
+
+query I con1
+SELECT count(*) FROM openivm_delta_oc_reg;
+----
+3
+
+statement ok con2
+EXECUTE oc_reg_restore_values;
+
+statement ok con1
+INSERT INTO oc_reg VALUES (6, 6);
+
+query I con1
+SELECT count(*) FROM openivm_delta_oc_reg;
+----
+4

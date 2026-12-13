@@ -61,6 +61,42 @@ SELECT COUNT(*) FROM (
 ----
 0
 
+# An empty list leaves one NULL-extended row on the left. A single batch
+# crosses the empty-list boundary in both directions and changes duplicates.
+statement ok
+CREATE TABLE lat_empty_list(id INT, k INT);
+INSERT INTO lat_empty_list VALUES (1,10),(2,NULL),(3,30);
+CREATE VIEW expected_empty_list AS
+SELECT l.id, u.v FROM lat_empty_list l LEFT JOIN LATERAL UNNEST(
+    CASE WHEN l.k IS NULL THEN CAST([] AS INT[]) ELSE [l.k,l.k] END
+) AS u(v) ON TRUE;
+CREATE MATERIALIZED VIEW mv_empty_list AS
+SELECT l.id, u.v FROM lat_empty_list l LEFT JOIN LATERAL UNNEST(
+    CASE WHEN l.k IS NULL THEN CAST([] AS INT[]) ELSE [l.k,l.k] END
+) AS u(v) ON TRUE;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_empty_list';
+----
+2
+
+statement ok
+BEGIN;
+UPDATE lat_empty_list SET k = NULL WHERE id = 1;
+UPDATE lat_empty_list SET k = 20 WHERE id = 2;
+DELETE FROM lat_empty_list WHERE id = 3;
+INSERT INTO lat_empty_list VALUES (4,40);
+COMMIT;
+
+statement ok
+PRAGMA refresh('mv_empty_list');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_empty_list EXCEPT ALL FROM expected_empty_list)),
+       (SELECT count(*) FROM (FROM expected_empty_list EXCEPT ALL FROM mv_empty_list));
+----
+0	0
+
 # Correlated aggregate with an inner join can wrap the delta leaf before the
 # join projection map sees the multiplicity binding.
 statement ok

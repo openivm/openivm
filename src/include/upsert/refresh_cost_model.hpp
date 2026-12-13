@@ -95,7 +95,8 @@ struct RefreshCostEstimate {
 	// +1 forces recompute, -1 forces incremental. A model that learns only from what it runs cannot
 	// observe the road not taken, so a strategy it stops choosing stops accumulating the samples that
 	// would show it was right. See the exploration block in EstimateRefreshCost.
-	int8_t exploration;
+	int8_t exploration = 0;
+	bool dispatched_full = false;
 
 	bool ShouldRecompute() const {
 		if (exploration != 0) {
@@ -105,19 +106,15 @@ struct RefreshCostEstimate {
 	}
 };
 
-/// Estimate costs of incremental refresh vs full recompute for the given view query plan.
-/// Walks the plan tree, collects base table and delta table cardinalities,
-/// and computes a cost estimate for both strategies. If sufficient execution
-/// history exists, applies learned regression to calibrate predictions.
-///
-/// `incremental_plan`, when supplied, is the rewritten delta plan that the refresh will actually
-/// execute. Its estimated output cardinality comes from DuckDB's own estimator, which sees the real
-/// delta tables, join selectivities and pushed-down filters, so it replaces this model's fanout
-/// proxy. Pass nullptr when no such plan exists (adaptive refresh off, or a strategy that produces
-/// no delta), and the proxy is used instead.
-RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator &plan, const string &view_name,
-                                        const DeltaActivityResult *delta_activity = nullptr,
-                                        LogicalOperator *incremental_plan = nullptr);
+/// Estimate costs of incremental refresh vs full recompute for the stored view query.
+/// Plans the query, walks the plan tree to collect base table and pending delta
+/// cardinalities, and computes a cost estimate for both strategies. If sufficient
+/// execution history exists, applies learned regression to calibrate predictions.
+/// Runs inside the caller's transaction on `context`.
+RefreshCostEstimate EstimateViewRefreshCost(ClientContext &context, const string &view_query_sql,
+                                            const string &view_name, const DeltaActivityResult &delta_activity,
+                                            optional_ptr<LogicalOperator> incremental_plan = nullptr,
+                                            bool allow_exploration = false);
 
 /// Pragma function: returns the refresh cost estimate for a view as a string.
 string RefreshCostQuery(ClientContext &context, const FunctionParameters &parameters);

@@ -270,3 +270,431 @@ query III
 SELECT region, ARG_MIN(name, priority) AS top_name, SUM(amount) AS total FROM events GROUP BY region
   EXCEPT ALL SELECT * FROM mv_mixed;
 ----
+
+# Native FILTER serialization must preserve the hidden group and sort columns
+# injected into the storage query. Reusing the original SQL loses these columns.
+statement ok
+CREATE TABLE hidden_filter_source(grp INT, id INT, v INT, p BOOLEAN);
+
+statement ok
+INSERT INTO hidden_filter_source VALUES
+    (1, 1, 5, true), (1, 2, 9, false), (2, 3, 5, true),
+    (3, 4, NULL, true), (4, 5, 8, false);
+
+statement ok
+CREATE MATERIALIZED VIEW hidden_arg_filter AS
+SELECT ARG_MIN(v, id) FILTER (WHERE p) AS a FROM hidden_filter_source GROUP BY grp + 10;
+
+statement ok
+CREATE VIEW expected_hidden_arg_filter AS
+SELECT ARG_MIN(v, id) FILTER (WHERE p) AS a FROM hidden_filter_source GROUP BY grp + 10;
+
+statement ok
+CREATE MATERIALIZED VIEW hidden_list_filter AS
+SELECT LIST(v ORDER BY id) FILTER (WHERE p) AS a FROM hidden_filter_source GROUP BY grp;
+
+statement ok
+CREATE VIEW expected_hidden_list_filter AS
+SELECT LIST(v ORDER BY id) FILTER (WHERE p) AS a FROM hidden_filter_source GROUP BY grp;
+
+statement ok
+CREATE MATERIALIZED VIEW hidden_sort_filter AS
+SELECT grp, ARG_MIN(v, id) FILTER (WHERE p) AS a
+FROM hidden_filter_source GROUP BY grp ORDER BY MAX(v), grp LIMIT 2 OFFSET 1;
+
+statement ok
+CREATE VIEW expected_hidden_sort_filter AS
+SELECT grp, ARG_MIN(v, id) FILTER (WHERE p) AS a
+FROM hidden_filter_source GROUP BY grp ORDER BY MAX(v), grp LIMIT 2 OFFSET 1;
+
+# ARG_MAX without FILTER also needs the normalized plan's hidden grouping key.
+statement ok
+CREATE MATERIALIZED VIEW hidden_arg_max AS
+SELECT ARG_MAX(v, id) AS a FROM hidden_filter_source GROUP BY grp + 10;
+
+statement ok
+CREATE VIEW expected_hidden_arg_max AS
+SELECT ARG_MAX(v, id) AS a FROM hidden_filter_source GROUP BY grp + 10;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'hidden_arg_max';
+----
+0
+
+foreach mv hidden_arg_filter hidden_list_filter hidden_sort_filter
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = '{mv}';
+----
+6
+
+endloop
+
+foreach mv hidden_arg_filter hidden_list_filter hidden_sort_filter hidden_arg_max
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Conflicting writes change group membership, FILTER truth, and top-k ordering
+# before a single refresh. Group 5 is created and removed within the batch.
+statement ok
+INSERT INTO hidden_filter_source VALUES
+    (1, 6, 1, true), (2, 7, -4, true), (4, 8, 8, true), (5, 9, 9, true);
+
+statement ok
+UPDATE hidden_filter_source SET p = false WHERE id = 1;
+
+statement ok
+UPDATE hidden_filter_source SET v = -8, grp = 6 WHERE id = 8;
+
+statement ok
+DELETE FROM hidden_filter_source WHERE grp = 5 OR id = 3;
+
+foreach mv hidden_arg_filter hidden_list_filter hidden_sort_filter hidden_arg_max
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Retain excluded rows after deleting every qualifying row.
+statement ok
+DELETE FROM hidden_filter_source WHERE p;
+
+foreach mv hidden_arg_filter hidden_list_filter hidden_sort_filter hidden_arg_max
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM hidden_filter_source;
+
+foreach mv hidden_arg_filter hidden_list_filter hidden_sort_filter hidden_arg_max
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# ==========================================
+# Aliases (min_by, max_by, argmin, argmax) and ANY_VALUE (#337)
+# ==========================================
+# Aliases take exactly the ARG_MIN/ARG_MAX path. ANY_VALUE returns the first
+# non-NULL value in scan order, so it is never patched from a delta: affected
+# groups are recomputed from the base table, also for insert-only deltas.
+
+statement ok
+CREATE TABLE av (g INT, id INT, v INT, s VARCHAR);
+
+statement ok
+INSERT INTO av VALUES
+    (1, 1, 1, 'a'), (1, 2, 2, 'b'),
+    (2, 3, NULL, NULL), (2, 4, 7, 'c'),
+    (3, 5, NULL, NULL),
+    (4, 6, 4, 'd'), (4, 7, 5, 'e');
+
+statement ok
+CREATE MATERIALIZED VIEW av_any AS SELECT g, any_value(v) AS l FROM av GROUP BY g;
+
+statement ok
+CREATE VIEW expected_av_any AS SELECT g, any_value(v) AS l FROM av GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW av_mixed AS
+SELECT g, any_value(s) AS s, MIN(v) AS lo, any_value(v) AS l, SUM(v) AS total, COUNT(*) AS n FROM av GROUP BY g;
+
+statement ok
+CREATE VIEW expected_av_mixed AS
+SELECT g, any_value(s) AS s, MIN(v) AS lo, any_value(v) AS l, SUM(v) AS total, COUNT(*) AS n FROM av GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW av_having AS SELECT g, any_value(v) AS l FROM av GROUP BY g HAVING COUNT(*) > 1;
+
+statement ok
+CREATE VIEW expected_av_having AS SELECT g, any_value(v) AS l FROM av GROUP BY g HAVING COUNT(*) > 1;
+
+statement ok
+CREATE MATERIALIZED VIEW av_scalar AS SELECT any_value(v) AS l, COUNT(*) AS n FROM av;
+
+statement ok
+CREATE VIEW expected_av_scalar AS SELECT any_value(v) AS l, COUNT(*) AS n FROM av;
+
+statement ok
+CREATE MATERIALIZED VIEW av_min_by AS SELECT g, min_by(s, id) AS a, max_by(s, id) AS b FROM av GROUP BY g;
+
+statement ok
+CREATE VIEW expected_av_min_by AS SELECT g, min_by(s, id) AS a, max_by(s, id) AS b FROM av GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW av_argmax AS SELECT g, argmax(s, id) AS a, argmin(s, id) AS b FROM av GROUP BY g;
+
+statement ok
+CREATE VIEW expected_av_argmax AS SELECT g, argmax(s, id) AS a, argmin(s, id) AS b FROM av GROUP BY g;
+
+# Incremental, not full refresh (3).
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'av\_%' ESCAPE '\' ORDER BY view_sql_name;
+----
+av_any	0
+av_argmax	0
+av_having	6
+av_min_by	0
+av_mixed	0
+av_scalar	1
+
+foreach mv av_any av_mixed av_having av_scalar av_min_by av_argmax
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv});
+----
+0
+
+endloop
+
+# Insert-only batch: group 3 stores NULL and receives a non-NULL value; group 1
+# already has a value that must stay the first one in scan order.
+statement ok
+INSERT INTO av VALUES (3, 8, NULL, NULL), (3, 9, 6, 'f'), (3, 10, 3, 'g'), (1, 11, 0, 'h'), (5, 12, NULL, NULL);
+
+foreach mv av_any av_mixed av_having av_scalar av_min_by av_argmax
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv});
+----
+0
+
+endloop
+
+# Stress: batch conflicting DML before one refresh. Delete each group's current
+# ANY_VALUE, update values to and from NULL, re-insert, and empty a group.
+statement ok
+DELETE FROM av WHERE (g, id) IN (SELECT g, arg_min(id, id) FILTER (WHERE v IS NOT NULL) FROM av GROUP BY g);
+
+statement ok
+UPDATE av SET v = NULL, s = NULL WHERE g = 4;
+
+statement ok
+UPDATE av SET v = 42, s = 'z' WHERE g = 2 AND v IS NULL;
+
+statement ok
+INSERT INTO av VALUES (1, 13, 99, 'i'), (4, 14, NULL, NULL), (6, 15, 8, 'j'), (6, 16, NULL, NULL);
+
+statement ok
+UPDATE av SET v = v + 100 WHERE g = 1;
+
+statement ok
+DELETE FROM av WHERE g = 5;
+
+statement ok
+DELETE FROM av WHERE g = 6 AND v = 8;
+
+statement ok
+INSERT INTO av VALUES (5, 17, 1, 'k'), (3, 18, NULL, NULL);
+
+foreach mv av_any av_mixed av_having av_scalar av_min_by av_argmax
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv});
+----
+0
+
+endloop
+
+# Delete every row, then refill.
+statement ok
+DELETE FROM av;
+
+statement ok
+INSERT INTO av VALUES (1, 20, NULL, NULL), (1, 21, 5, 'x'), (2, 22, 6, 'y');
+
+foreach mv av_any av_mixed av_having av_scalar av_min_by av_argmax
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv});
+----
+0
+
+endloop
+
+# A floating group key keeps the hidden group count even when every aggregate is recompute-only: the refresh anchors
+# a stored zero key's sign (-0.0 vs 0.0) against it. Keys are compared as text so the sign counts.
+statement ok
+CREATE TABLE fk (g DOUBLE, v INTEGER, w INTEGER);
+
+statement ok
+INSERT INTO fk VALUES (1.5, 1, 1), (2.5, 2, 2), ('-0.0'::DOUBLE, 4, 4), (0.0, 5, 5);
+
+query II
+SELECT count(*) FILTER (WHERE signbit(g)), count(*) FILTER (WHERE NOT signbit(g))
+FROM fk WHERE g = 0;
+----
+1	1
+
+statement ok
+CREATE MATERIALIZED VIEW fk_any AS SELECT g, any_value(v) AS a FROM fk GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW fk_amin AS SELECT g, arg_min(v, v) AS a FROM fk GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW fk_amax AS SELECT g, arg_max(v, w) AS a FROM fk GROUP BY g;
+
+query T
+SELECT list(type ORDER BY view_sql_name) FROM openivm_views WHERE view_sql_name LIKE 'fk\_%' ESCAPE '\';
+----
+[0, 0, 0]
+
+statement ok
+INSERT INTO fk VALUES (3.5, 3, 3);
+
+statement ok
+PRAGMA refresh('fk_any');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM fk_any EXCEPT ALL SELECT g::VARCHAR, a FROM (SELECT g, any_value(v) AS a FROM fk GROUP BY g))),
+       (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM (SELECT g, any_value(v) AS a FROM fk GROUP BY g) EXCEPT ALL SELECT g::VARCHAR, a FROM fk_any));
+----
+0	0
+
+statement ok
+PRAGMA refresh('fk_amin');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM fk_amin EXCEPT ALL SELECT g::VARCHAR, a FROM (SELECT g, arg_min(v, v) AS a FROM fk GROUP BY g))),
+       (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM (SELECT g, arg_min(v, v) AS a FROM fk GROUP BY g) EXCEPT ALL SELECT g::VARCHAR, a FROM fk_amin));
+----
+0	0
+
+statement ok
+PRAGMA refresh('fk_amax');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM fk_amax EXCEPT ALL SELECT g::VARCHAR, a FROM (SELECT g, arg_max(v, w) AS a FROM fk GROUP BY g))),
+       (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM (SELECT g, arg_max(v, w) AS a FROM fk GROUP BY g) EXCEPT ALL SELECT g::VARCHAR, a FROM fk_amax));
+----
+0	0
+
+# Spark receives a rendered recompute query and persistent stages for a forced cascade.
+foreach mv fk_any av_having av_scalar
+
+foreach cascade false true
+
+query II
+SELECT count(*) FILTER (WHERE contains(lower(sql), '"system".main.')
+                            OR contains(lower(sql), 'count_star(')
+                            OR contains(lower(sql), 'temp table')),
+       CAST(count(*) FILTER (WHERE contains(lower(sql), 'any_value(')) > 0 AS INTEGER)
+FROM openivm_compile_with_facts('{mv}', '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":{cascade}}');
+----
+0	1
+
+endloop
+
+endloop
+
+statement ok
+INSERT INTO fk VALUES (1.5, 7, 0), ('-0.0'::DOUBLE, 9, 9), (4.5, 6, 6);
+DELETE FROM fk WHERE v IN (2, 5);
+UPDATE fk SET v = 8 WHERE v = 1;
+DELETE FROM fk WHERE v = 4;
+INSERT INTO fk VALUES ('0.0'::DOUBLE, 4, 4);
+DELETE FROM fk WHERE v = 6;
+
+query II
+SELECT count(*) FILTER (WHERE signbit(g)), count(*) FILTER (WHERE NOT signbit(g))
+FROM fk WHERE g = 0;
+----
+1	1
+
+statement ok
+PRAGMA refresh('fk_any');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM fk_any EXCEPT ALL SELECT g::VARCHAR, a FROM (SELECT g, any_value(v) AS a FROM fk GROUP BY g))),
+       (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM (SELECT g, any_value(v) AS a FROM fk GROUP BY g) EXCEPT ALL SELECT g::VARCHAR, a FROM fk_any));
+----
+0	0
+
+statement ok
+PRAGMA refresh('fk_amin');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM fk_amin EXCEPT ALL SELECT g::VARCHAR, a FROM (SELECT g, arg_min(v, v) AS a FROM fk GROUP BY g))),
+       (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM (SELECT g, arg_min(v, v) AS a FROM fk GROUP BY g) EXCEPT ALL SELECT g::VARCHAR, a FROM fk_amin));
+----
+0	0
+
+statement ok
+PRAGMA refresh('fk_amax');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM fk_amax EXCEPT ALL SELECT g::VARCHAR, a FROM (SELECT g, arg_max(v, w) AS a FROM fk GROUP BY g))),
+       (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM (SELECT g, arg_max(v, w) AS a FROM fk GROUP BY g) EXCEPT ALL SELECT g::VARCHAR, a FROM fk_amax));
+----
+0	0

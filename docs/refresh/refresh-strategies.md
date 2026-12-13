@@ -9,13 +9,16 @@ The `openivm_refresh_mode` setting controls which strategy is used at refresh ti
 | Mode            | Behavior |
 |-----------------|---|
 | `auto`          | Same as `incremental`. |
-| `incremental`  (default)  | Uses the strategy selected at view creation. Views classified as `FULL_REFRESH` are recomputed in full; this is not an error. |
+| `incremental`  (default)  | Uses incremental maintenance when the view supports it. A view classified as `FULL_REFRESH` still recomputes until it can be reclassified. |
 | `full`          | Forces a complete recomputation, regardless of whether the view supports IVM. |
 
 Only `full` changes the refresh path; any other value behaves like `incremental`. Choosing between
 incremental maintenance and recompute per refresh is controlled separately by
 `openivm_adaptive_refresh` (see below). OpenIVM also recomputes in full when it recovers from an
 interrupted refresh or when a DuckLake source's table identity or schema changed since the last refresh.
+
+Explicit `full` refresh also runs when the delta tables are empty. Use it to rebuild a view after
+writes made by a DuckDB process without OpenIVM loaded.
 
 ```sql
 -- Use incremental refresh (default)
@@ -30,6 +33,32 @@ PRAGMA refresh('monthly_totals');
 SET openivm_refresh_mode = 'full';
 PRAGMA refresh('monthly_totals');
 ```
+
+## Upgrading a full-refresh view
+
+Changing `openivm_refresh_mode` affects the next refresh. It does not rebuild a view when
+`SET` runs. An incremental view keeps its classification and maintenance state when
+you force a full refresh, so switching back to `incremental` resumes incremental maintenance.
+
+After an OpenIVM version change, an autocommit refresh in `incremental` or `auto` mode
+rechecks views that were classified as `FULL_REFRESH` and have a saved definition for
+reclassification. If the new compiler supports incremental maintenance and preserves the
+visible schema, the refresh rebuilds the view automatically, including its initial
+maintenance state. A view that still requires full refresh is checked once per version.
+
+An eligible single-source native projection keeps its backing table and pending deltas
+when its query and layout already match the new plan. Other eligible views use the same
+rebuild as `CREATE OR REPLACE MATERIALIZED VIEW`. In a chain, the normal downstream
+cascade applies the rebuilt parent's output changes to its descendants.
+
+If an upgrade fails and the original view is intact, OpenIVM emits a warning, records the
+attempt for the current version, and runs a full refresh. An error after DuckLake replacement
+publication starts reaches the caller because the old backing state may have changed.
+
+Automatic reclassification covers native MVs with metadata in the same database and
+DuckLake MVs with native metadata. It applies to views without refresh hooks.
+DuckLake snapshot-published views keep their existing refresh strategy. Views created before
+OpenIVM saved reclassification definitions need an explicit `CREATE OR REPLACE`.
 
 ## Upsert compilation by view type
 
@@ -105,7 +134,11 @@ Use `PRAGMA refresh_history('view_name')` to inspect the 20 most recent refresh 
 
 ### Explicit catalog arguments
 
-`PRAGMA refresh` also accepts a view located by catalog. `PRAGMA refresh_options(catalog, schema, view)` takes three VARCHAR arguments. `PRAGMA refresh_cross_system(view_catalog, view_schema, attached_catalog, attached_schema, view)` takes five VARCHAR arguments and refreshes the view as a cross-system view, using the attached catalog and schema given in the third and fourth arguments. For cross-system views the refresh is split into data statements in the view's catalog and metadata statements on a separate connection, because DuckDB does not allow writing two catalogs in one transaction. A native refresh runs in one transaction. A full cross-system guide (PostgreSQL setup, supported view shapes, limitations) is not yet written.
+`PRAGMA refresh` accepts a catalog-qualified view name.
+`PRAGMA refresh_options(catalog, schema, view)` also accepts the view location as
+three VARCHAR arguments. For an attached data catalog and separate control metadata,
+see the [cross-system refresh guide](cross-system-refresh.md) for PostgreSQL setup,
+explicit catalog arguments, supported view shapes, and limitations.
 
 For implementation details and preliminary validation results, see
 [Cost Model](../internals/cost_model.md).
@@ -126,7 +159,9 @@ CREATE MATERIALIZED VIEW sampled AS
 
 ### Unsupported operators
 
-Views that use operators not yet supported for IVM are classified as `FULL_REFRESH` with a warning printed at creation time. Unsupported constructs include window functions over joins, unsupported semi/anti shapes, and aggregate functions outside the supported set.
+Views that use operators outside the supported IVM shapes are classified as `FULL_REFRESH` with a warning at
+creation. Some semi/anti joins and aggregates require full refresh. Supported windows, including some windows
+over joins, use [partition recompute](../operators/window-functions.md).
 
 `INNER JOIN`, `CROSS JOIN`, arbitrary-predicate joins, `LEFT JOIN`, `RIGHT JOIN`, and `FULL OUTER JOIN` are supported for incremental maintenance. Supported `SEMI JOIN`, `ANTI JOIN`, `EXISTS`, and `NOT EXISTS` projection shapes use an aux-state path.
 

@@ -50,7 +50,7 @@ deltas are tiny) OpenIVM probes whether a term's delta join keys can match the o
 skips terms whose key domain is empty. [FK-aware pruning](../optimizations/fk-aware-pruning.md) can
 remove further terms.
 
-The maximum supported join width is 16 tables.
+The maximum supported join width is 16 tables; `CREATE MATERIALIZED VIEW` rejects a wider join unless the view uses group or partition recompute.
 
 ## Compiled SQL (2-table join, 3 terms)
 

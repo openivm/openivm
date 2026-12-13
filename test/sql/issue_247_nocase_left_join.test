@@ -1,0 +1,70 @@
+# name: test/sql/issue_247_nocase_left_join.test
+# description: Case-only join key updates preserve the exact output strings of a LEFT JOIN
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+CREATE TABLE t(id INT, g VARCHAR);
+CREATE TABLE d(k VARCHAR, w INT);
+INSERT INTO t VALUES (1, 'A'), (2, 'a'), (3, 'b'), (4, 'B'), (5, 'c');
+INSERT INTO d VALUES ('A', 10), ('b', 30);
+SET default_collation = 'nocase';
+CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.g, d.k, d.w FROM t LEFT JOIN d ON t.g = d.k;
+CREATE VIEW expected AS SELECT t.id, t.g, d.k, d.w FROM t LEFT JOIN d ON t.g = d.k;
+CREATE VIEW actual_bytes AS SELECT id, hex(g) AS g, hex(k) AS k, w FROM mv;
+CREATE VIEW expected_bytes AS SELECT id, hex(g) AS g, hex(k) AS k, w FROM expected;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv';
+----
+2
+
+statement ok
+UPDATE t SET g = 'a' WHERE id = 1;
+UPDATE t SET g = 'A' WHERE id = 2;
+UPDATE t SET g = 'b' WHERE id = 4;
+UPDATE t SET g = 'C' WHERE id = 5;
+PRAGMA refresh('mv');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM mv EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM mv)),
+       (SELECT count(*) FROM (FROM actual_bytes EXCEPT ALL FROM expected_bytes)),
+       (SELECT count(*) FROM (FROM expected_bytes EXCEPT ALL FROM actual_bytes));
+----
+0	0	0	0
+
+statement ok
+UPDATE t SET g = 'A' WHERE id = 1;
+UPDATE d SET k = 'a' WHERE w = 10;
+UPDATE t SET g = 'B' WHERE id = 3;
+INSERT INTO d VALUES ('C', 5);
+PRAGMA refresh('mv');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM mv EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM mv)),
+       (SELECT count(*) FROM (FROM actual_bytes EXCEPT ALL FROM expected_bytes)),
+       (SELECT count(*) FROM (FROM expected_bytes EXCEPT ALL FROM actual_bytes));
+----
+0	0	0	0
+
+statement ok
+INSERT INTO t VALUES (6, NULL);
+INSERT INTO d VALUES ('c', 6), (NULL, 7);
+UPDATE d SET k = 'C' WHERE w = 6;
+DELETE FROM d WHERE w IN (5, 6);
+PRAGMA refresh('mv');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM mv EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM mv)),
+       (SELECT count(*) FROM (FROM actual_bytes EXCEPT ALL FROM expected_bytes)),
+       (SELECT count(*) FROM (FROM expected_bytes EXCEPT ALL FROM actual_bytes));
+----
+0	0	0	0
+
+statement ok
+SET default_collation = '';

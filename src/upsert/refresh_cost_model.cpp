@@ -1,6 +1,6 @@
 #include "upsert/refresh_cost_model.hpp"
+#include "core/scoped_optimizer_settings.hpp"
 #include <cmath>
-#include <unordered_set>
 #include "core/ivm_delta_model.hpp"
 #include "core/ivm_view_classifier.hpp"
 #include "core/openivm_constants.hpp"
@@ -14,8 +14,6 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/connection.hpp"
-#include "duckdb/main/client_data.hpp"
-#include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/constraint.hpp"
@@ -30,22 +28,30 @@
 namespace duckdb {
 
 /// Get the row count of a table by name, returns 0 if table doesn't exist.
-static double GetTableRowCount(Connection &con, const string &table_name) {
-	auto result = con.Query("SELECT COUNT(*) FROM " + SqlUtils::QuoteIdentifier(table_name) + ";");
-	if (result->HasError() || result->RowCount() == 0 || result->GetValue(0, 0).IsNull()) {
+static double GetTableRowCount(Connection &con, const string &table_sql) {
+	auto result = con.Query("SELECT COUNT(*) FROM " + table_sql + ";");
+	if (result->HasError() || result->RowCount() == 0 || result->Collection().GetValue(0, 0).IsNull()) {
 		return 0;
 	}
-	return result->GetValue(0, 0).GetValue<double>();
+	return result->Collection().GetValue(0, 0).GetValue<double>();
 }
 
-static const DeltaActivityResult::Source *FindDeltaActivitySource(const DeltaActivityResult *activity,
-                                                                  const string &delta_table_name,
-                                                                  const string &source_table_name) {
-	if (!activity) {
-		return nullptr;
-	}
+static const DeltaActivityResult::Source *
+FindDeltaActivitySource(const DeltaActivityResult &activity, const string &delta_table_name,
+                        const string &source_table_name, const string &catalog_name, const string &schema_name) {
 	string source_from_delta = BaseTableNameFromDeltaKey(delta_table_name);
-	for (auto &source : activity->sources) {
+	for (auto &source : activity.sources) {
+		if (!source.ducklake) {
+			// A native source is identified by its metadata key.
+			if (StringUtil::CIEquals(source.delta_table_name, delta_table_name)) {
+				return &source;
+			}
+			continue;
+		}
+		if (!StringUtil::CIEquals(source.catalog_name, catalog_name) ||
+		    !StringUtil::CIEquals(source.schema_name, schema_name)) {
+			continue;
+		}
 		if (StringUtil::CIEquals(source.delta_table_name, delta_table_name) ||
 		    StringUtil::CIEquals(source.source_table_name, source_table_name) ||
 		    (!source_from_delta.empty() && StringUtil::CIEquals(source.source_table_name, source_from_delta))) {
@@ -55,52 +61,42 @@ static const DeltaActivityResult::Source *FindDeltaActivitySource(const DeltaAct
 	return nullptr;
 }
 
-/// Get the number of pending delta rows for a given base delta table and view.
-static double GetDeltaRowCount(Connection &con, const string &delta_table_name, const string &view_name,
-                               const DeltaActivityResult *activity) {
-	auto source = FindDeltaActivitySource(activity, delta_table_name, BaseTableNameFromDeltaKey(delta_table_name));
-	if (source && source->pending_rows >= 0) {
-		return static_cast<double>(source->pending_rows);
-	}
-	if (source && source->ok && !source->has_changes) {
+/// Pending delta rows of a source. Native activity always counts its rows; a DuckLake source whose
+/// snapshot manifest reported changes is counted over the same snapshot range the refresh consumes.
+static double GetDeltaRowCount(Connection &con, const DeltaActivityResult::Source *source) {
+	if (!source || (source->ok && !source->has_changes) || (source->ducklake && source->current_snapshot_id < 0)) {
 		return 0;
 	}
-	auto ts_string = RefreshMetadata(con).GetLastUpdate(view_name, delta_table_name);
-	if (ts_string.empty()) {
-		return 0;
+	if (source->pending_rows >= 0 || !source->ducklake) {
+		return static_cast<double>(std::max<int64_t>(source->pending_rows, 0));
 	}
-	auto count_result = con.Query("SELECT COUNT(*) FROM " + SqlUtils::QuoteIdentifier(delta_table_name) + " WHERE " +
-	                              string(openivm::TIMESTAMP_COL) + " >= '" + ts_string + "';");
-	if (count_result->HasError() || count_result->RowCount() == 0 || count_result->GetValue(0, 0).IsNull()) {
-		return 0;
-	}
-	return count_result->GetValue(0, 0).GetValue<double>();
+	RefreshMetadata metadata(con);
+	auto stats =
+	    GetDuckLakeDeltaChangeStats(metadata, {source->catalog_name, source->schema_name, source->source_table_name},
+	                                source->last_snapshot_id, source->current_snapshot_id);
+	return static_cast<double>(stats.total);
 }
 
 struct TableStats {
+	optional_ptr<TableCatalogEntry> table;
 	string table_name;
 	string delta_table_name;
-	double base_card;    // |T| (may reflect pushed-down filter selectivity)
-	double actual_card;  // actual unfiltered table row count
-	double delta_card;   // |ΔT|
-	bool has_fk = false; // table has FK referencing another table in the join
+	double base_card;   // |T| (may reflect pushed-down filter selectivity)
+	double actual_card; // actual unfiltered table row count
+	double delta_card;  // |ΔT|
 	bool has_deletes = false;
 };
 
 /// Aggregated plan statistics collected in a single tree walk.
 struct PlanStats {
 	vector<TableStats> table_stats;
-	idx_t join_leaf_count = 0;
 	idx_t aggregate_expr_count = 0; // total aggregate functions across all GROUP BY nodes (per-column MERGE cost)
 	bool has_join = false;
 	bool has_aggregate = false;
 	bool has_full_outer = false;
 	bool all_ducklake = true;        // true until a non-DuckLake leaf is found
 	double filter_selectivity = 1.0; // cumulative selectivity from non-pushed-down LOGICAL_FILTER nodes
-	idx_t linear_nodes = 0;
-	idx_t product_nodes = 0;
-	idx_t stateful_nodes = 0;
-	idx_t full_recompute_nodes = 0;
+	idx_t product_nodes = 0;         // join-like operators; each multiplies the full recompute cost
 };
 
 static const char *StrategyLabelForRefreshType(RefreshType view_type) {
@@ -151,20 +147,6 @@ static const char *StrategyLabelForRefreshType(RefreshType view_type) {
 // incremental's per-statement floor beats nothing; incremental wins once recompute is genuinely
 // expensive (large joins that re-materialize a big result, or a big MV whose full replace dwarfs a
 // small delta apply).
-// TODO: replace these seven constants with weights learned per operator class. Each candidate plan
-// would contribute a feature vector of estimated rows bucketed by operator (scan, join build, join
-// probe, aggregate input, aggregate output, window, sort, write), read from the same DuckDB
-// estimator that already prices both sides, and predicted time would be that vector against weights
-// fit over recorded refreshes. A `DOUBLE[]` column on `openivm_refresh_history` alongside a small
-// integer naming the feature layout stores it without a JSON parser and without schema churn when
-// the layout changes; DuckDB's per-operator profiler output (operator_type, operator_cardinality,
-// operator_timing) supplies the per-operator actuals that say which class is mispriced.
-//
-// The motivating measurement, from the cost-model benchmark at TPC-C spec scale with calibration
-// active: the incremental side predicts within about 30% while full recompute is under-predicted by
-// a factor of two to three (4.0ms predicted against 12.0ms measured for a simple grouped aggregate,
-// 10.8ms against 21.3ms for a join). Both sides being wrong in the same direction is why decisions
-// still came out right there, and is exactly what stops holding near the crossover.
 static constexpr double RECOMPUTE_SETUP_MS = 10.0;        // fixed query setup + MV replace overhead
 static constexpr double RECOMPUTE_MS_PER_UNIT = 0.000004; // vectorized scan: nearly free per row
 static constexpr double RECOMPUTE_JOIN_FACTOR = 1.5;      // each join multiplies full-output scan cost
@@ -174,29 +156,6 @@ static constexpr double PROJECTION_APPLY_MS_PER_UNIT =
     0.00002; // bulk insert/delete (projections): vectorized, far cheaper than a per-group MERGE
 static constexpr double AGG_EXPR_MS = 4.0; // per-aggregate-column MERGE penalty (incremental)
 
-static bool IsLinearCostNode(DeltaModelNodeKind kind) {
-	return kind == DeltaModelNodeKind::SCAN || kind == DeltaModelNodeKind::FILTER ||
-	       kind == DeltaModelNodeKind::PROJECT || kind == DeltaModelNodeKind::UNION ||
-	       kind == DeltaModelNodeKind::CONSTANT;
-}
-
-static void AddOperatorCostClass(LogicalOperator &op, PlanStats &stats) {
-	auto kind = NodeKindForOperator(op);
-	if (IsLinearCostNode(kind)) {
-		stats.linear_nodes++;
-	} else if (kind == DeltaModelNodeKind::JOIN || kind == DeltaModelNodeKind::ASOF_JOIN ||
-	           kind == DeltaModelNodeKind::POSITIONAL_JOIN) {
-		stats.product_nodes++;
-	} else if (kind == DeltaModelNodeKind::AGGREGATE || kind == DeltaModelNodeKind::DISTINCT ||
-	           kind == DeltaModelNodeKind::WINDOW || kind == DeltaModelNodeKind::SEMI_ANTI) {
-		stats.stateful_nodes++;
-	} else if (kind == DeltaModelNodeKind::TOP_K || kind == DeltaModelNodeKind::UNNEST ||
-	           kind == DeltaModelNodeKind::SAMPLE || kind == DeltaModelNodeKind::CTE ||
-	           kind == DeltaModelNodeKind::OTHER) {
-		stats.full_recompute_nodes++;
-	}
-}
-
 struct JoinTermEstimate {
 	idx_t active_sources = 0; // tables with a non-empty delta
 	idx_t priced_sources = 0; // tables whose single-source terms execute a base scan (= active_sources
@@ -205,41 +164,33 @@ struct JoinTermEstimate {
 	idx_t term_count = 0;
 };
 
-static bool ActiveSourceIsInsertOnlyPK(Connection &con, const PlanStats &stats, idx_t active_idx) {
+// Whether an insert-only active source is the primary-key side of a foreign key from another join input.
+static bool ActiveSourceIsInsertOnlyPK(const PlanStats &stats, idx_t active_idx) {
 	if (active_idx >= stats.table_stats.size() || stats.table_stats[active_idx].has_deletes) {
 		return false;
 	}
-	string active_table = stats.table_stats[active_idx].table_name;
-	string in_list;
+	auto &active = *stats.table_stats[active_idx].table;
 	for (idx_t i = 0; i < stats.table_stats.size(); i++) {
 		if (i == active_idx) {
 			continue;
 		}
-		if (!in_list.empty()) {
-			in_list += ", ";
-		}
-		in_list += "'" + SqlUtils::EscapeValue(stats.table_stats[i].table_name) + "'";
-	}
-	if (in_list.empty()) {
-		return false;
-	}
-	auto result = con.Query("SELECT constraint_text FROM duckdb_constraints() WHERE constraint_type = 'FOREIGN KEY' "
-	                        "AND table_name IN (" +
-	                        in_list + ")");
-	if (result->HasError()) {
-		return false;
-	}
-	string ref_pattern = "REFERENCES " + active_table;
-	for (idx_t row = 0; row < result->RowCount(); row++) {
-		if (!result->GetValue(0, row).IsNull() &&
-		    result->GetValue(0, row).ToString().find(ref_pattern) != string::npos) {
-			return true;
+		for (auto &constraint : stats.table_stats[i].table->GetConstraints()) {
+			if (constraint->type != ConstraintType::FOREIGN_KEY) {
+				continue;
+			}
+			auto &fk = constraint->Cast<ForeignKeyConstraint>().info;
+			if (fk.type == ForeignKeyType::FK_TYPE_FOREIGN_KEY_TABLE &&
+			    StringUtil::CIEquals(fk.table.GetIdentifierName(), active.name.GetIdentifierName()) &&
+			    (fk.schema.empty() ||
+			     StringUtil::CIEquals(fk.schema.GetIdentifierName(), active.schema.name.GetIdentifierName()))) {
+				return true;
+			}
 		}
 	}
 	return false;
 }
 
-static JoinTermEstimate EstimateJoinTerms(Connection &con, const PlanStats &stats, bool nterm_enabled, bool fk_enabled,
+static JoinTermEstimate EstimateJoinTerms(const PlanStats &stats, bool nterm_enabled, bool fk_enabled,
                                           bool skip_empty_enabled) {
 	JoinTermEstimate result;
 	idx_t active_idx = DConstants::INVALID_INDEX;
@@ -252,81 +203,19 @@ static JoinTermEstimate EstimateJoinTerms(Connection &con, const PlanStats &stat
 	if (!stats.has_join || (result.active_sources == 0 && skip_empty_enabled)) {
 		return result;
 	}
-	idx_t priced_sources = skip_empty_enabled ? result.active_sources : stats.table_stats.size();
-	result.priced_sources = priced_sources;
+	result.priced_sources = skip_empty_enabled ? result.active_sources : stats.table_stats.size();
 	if (fk_enabled && skip_empty_enabled && !stats.all_ducklake && result.active_sources == 1 &&
-	    ActiveSourceIsInsertOnlyPK(con, stats, active_idx)) {
+	    ActiveSourceIsInsertOnlyPK(stats, active_idx)) {
 		return result;
 	}
 	if (nterm_enabled && stats.all_ducklake) {
-		result.term_count = priced_sources;
+		result.term_count = result.priced_sources;
 		return result;
 	}
-	result.term_count = (static_cast<idx_t>(1) << priced_sources) - 1;
+	result.term_count = (static_cast<idx_t>(1) << result.priced_sources) - 1;
 	return result;
 }
 
-/// Get delta cardinality for a DuckLake table by counting changes between snapshots.
-static double GetDuckLakeDeltaRowCount(Connection &con, const string &catalog_name, const string &schema_name,
-                                       const string &table_name, const string &view_name,
-                                       const DeltaActivityResult *activity) {
-	auto source = FindDeltaActivitySource(activity, table_name, table_name);
-	if (source && source->pending_rows >= 0) {
-		return static_cast<double>(source->pending_rows);
-	}
-	if (source && source->ok && !source->has_changes) {
-		return 0;
-	}
-	RefreshMetadata metadata(con);
-	auto last_snap = metadata.GetLastSnapshotId(view_name, table_name);
-	auto cur_snap = metadata.GetCurrentDuckLakeSnapshot(catalog_name);
-	if (cur_snap < 0) {
-		return 0;
-	}
-	if (last_snap == cur_snap) {
-		return 0;
-	}
-
-	double count = 0;
-	auto insertions = SqlUtils::DuckLakeTableFunction("ducklake_table_insertions", catalog_name, schema_name,
-	                                                  table_name, last_snap, cur_snap);
-	auto deletions = SqlUtils::DuckLakeTableFunction("ducklake_table_deletions", catalog_name, schema_name, table_name,
-	                                                 last_snap, cur_snap);
-	auto ins_result = con.Query("SELECT COUNT(*) FROM " + insertions);
-	if (!ins_result->HasError() && ins_result->RowCount() > 0) {
-		count += ins_result->GetValue(0, 0).GetValue<double>();
-	}
-	auto del_result = con.Query("SELECT COUNT(*) FROM " + deletions);
-	if (!del_result->HasError() && del_result->RowCount() > 0) {
-		count += del_result->GetValue(0, 0).GetValue<double>();
-	}
-	return count;
-}
-
-/// Estimated number of rows the incremental delta plan will produce, read from DuckDB's own
-/// cardinality estimator on the plan the refresh is about to run. Returns -1 when no usable node is
-/// found, which tells the caller to keep its own estimate.
-///
-/// Two kinds of node are skipped on the way down, both for correctness rather than convenience:
-///
-///   INSERT reports the cardinality of the *statement result* — a single row carrying the number of
-///   rows written — not the number of rows it writes, so its own estimate is always 1.
-///
-///   PROJECTION cannot change cardinality, so its true estimate is its child's. This matters
-///   because `LogicalOperator::EstimateCardinality` caches into `estimated_cardinality` and returns
-///   the cached value on every later call. When an IVM rewrite rule replaces the subtree beneath a
-///   projection that the original plan already costed, the projection keeps the pre-rewrite number:
-///   the cardinality of a full base scan rather than of a delta scan. Reading it directly estimated
-///   a one-row delta over a 100-row table at 101 rows and flipped the decision to full recompute.
-///   Descending to the child reads a value computed after the rewrite.
-///
-/// Clearing the cached values instead would be worse: for joins the optimizer's estimator has
-/// already stored a statistics-derived cardinality that a recomputation would replace with the
-/// cruder default of the maximum over children.
-///
-/// The number this returns is an *output* estimate, to be read together with the delta *input*
-/// estimate below; see the fanout comment in EstimateRefreshCost for why the pair is used rather
-/// than this value alone.
 struct IncrementalDeltaEstimate {
 	double rows = -1; // estimated delta output rows; negative when the plan yielded nothing usable
 	// True when `rows` counts groups rather than rows, i.e. the delta output is produced by a
@@ -364,34 +253,24 @@ static IncrementalDeltaEstimate EstimateIncrementalDeltaRows(ClientContext &cont
 	return result;
 }
 
-/// Total rows DuckDB expects to read out of delta tables in the incremental plan. Summed over every
-/// scan of an `openivm_delta_*` table, which are the plan's delta inputs.
-static double EstimateIncrementalDeltaInput(ClientContext &context, LogicalOperator &op) {
-	double total = 0;
+// Match each physical source once, even when inclusion-exclusion scans it in several terms.
+static double DeltaInputRows(ClientContext &context, LogicalOperator &op, unordered_set<TableCatalogEntry *> &seen) {
+	double rows = 0;
 	if (op.type == LogicalOperatorType::LOGICAL_GET) {
-		auto &get = op.Cast<LogicalGet>();
-		auto table = get.GetTable();
-		if (table && StringUtil::StartsWith(StringUtil::Lower(table->name), openivm::DELTA_PREFIX)) {
-			total += static_cast<double>(op.EstimateCardinality(context));
+		auto table = op.Cast<LogicalGet>().GetTable();
+		if (table && SqlUtils::IsDelta(table->name.GetIdentifierName()) && seen.insert(table.get()).second) {
+			rows = static_cast<double>(op.EstimateCardinality(context));
 		}
 	}
 	for (auto &child : op.children) {
-		total += EstimateIncrementalDeltaInput(context, *child);
+		rows += DeltaInputRows(context, *child, seen);
 	}
-	return total;
+	return rows;
 }
 
-/// Estimated rows per operator class for `plan`. See PlanFeature for why both strategies are
-/// described this way rather than by separately tuned scalar terms.
-///
-/// Every number comes from DuckDB's own estimator on the plan in hand, so the two strategies are
-/// measured by one instrument. Joins contribute three separate features because their costs differ
-/// in kind: the build side is materialized, the probe side is streamed, and the output is whatever
-/// fan-out produces. Collapsing them was why join-heavy views carried nearly all of the tail regret
-/// in the sweep, with the large join projection averaging 6.6x and peaking at 14.5x.
 static void CollectPlanFeatures(ClientContext &context, LogicalOperator &op, PlanFeatureVector &out) {
 	auto rows = [&context](LogicalOperator &node) {
-		return static_cast<double>(node.EstimateCardinality(context));
+		return EstimateIncrementalDeltaRows(context, node).rows;
 	};
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_GET:
@@ -425,7 +304,7 @@ static void CollectPlanFeatures(ClientContext &context, LogicalOperator &op, Pla
 		break;
 	case LogicalOperatorType::LOGICAL_ORDER_BY:
 	case LogicalOperatorType::LOGICAL_TOP_N:
-		Feature(out, PlanFeature::ORDER_ROWS) += rows(op);
+		Feature(out, PlanFeature::ORDER_ROWS) += op.children.empty() ? rows(op) : rows(*op.children[0]);
 		break;
 	case LogicalOperatorType::LOGICAL_WINDOW:
 		Feature(out, PlanFeature::WINDOW_ROWS) += rows(op);
@@ -452,46 +331,49 @@ PlanFeatureVector ExtractPlanFeatures(ClientContext &context, LogicalOperator &p
 
 /// Walk the plan tree once, collecting table stats, join info, and aggregate presence.
 static void CollectPlanStatsRecursive(ClientContext &context, Connection &con, LogicalOperator &op,
-                                      const string &view_name, const DeltaActivityResult *delta_activity,
+                                      const string &view_name, const DeltaActivityResult &delta_activity,
                                       PlanStats &stats) {
-	AddOperatorCostClass(op, stats);
+	auto kind = NodeKindForOperator(op);
+	if (kind == DeltaModelNodeKind::JOIN || kind == DeltaModelNodeKind::ASOF_JOIN ||
+	    kind == DeltaModelNodeKind::POSITIONAL_JOIN) {
+		stats.product_nodes++;
+	}
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_GET: {
 		auto &get = op.Cast<LogicalGet>();
 		if (get.GetTable().get() != nullptr) {
 			TableStats ts;
-			ts.table_name = get.GetTable()->name;
-			ts.base_card = static_cast<double>(get.EstimateCardinality(context));
-			if (ts.base_card == 0) {
-				ts.base_card = 1;
-			}
+			ts.table = get.GetTable();
+			ts.table_name = get.GetTable()->name.GetIdentifierName();
+			ts.base_card = std::max(1.0, static_cast<double>(get.EstimateCardinality(context)));
 
 			// Actual (unfiltered) table row count — for filter selectivity estimation.
 			// base_card from EstimateCardinality may reflect pushed-down filters, so
 			// actual_card / base_card gives us the filter selectivity ratio.
-			ts.actual_card = GetTableRowCount(con, ts.table_name);
-			if (ts.actual_card == 0) {
-				ts.actual_card = 1;
-			}
+			auto catalog_name = get.GetTable()->ParentCatalog().GetName().GetIdentifierName();
+			auto schema_name = get.GetTable()->schema.name.GetIdentifierName();
+			ts.actual_card =
+			    std::max(1.0, GetTableRowCount(con, SqlUtils::FullName(catalog_name, schema_name, ts.table_name)));
 
-			// DuckLake vs standard delta cardinality
-			if (get.function.name == "ducklake_scan" && get.function.function_info) {
-				string cat_name = get.GetTable()->ParentCatalog().GetName();
-				string schema_name = get.GetTable()->schema.name;
-				ts.delta_table_name = ts.table_name; // DuckLake stores bare name
-				ts.delta_card =
-				    GetDuckLakeDeltaRowCount(con, cat_name, schema_name, ts.table_name, view_name, delta_activity);
-			} else {
-				stats.all_ducklake = false;
-				ts.delta_table_name = SqlUtils::DeltaName(ts.table_name);
-				ts.delta_card = GetDeltaRowCount(con, ts.delta_table_name, view_name, delta_activity);
+			bool ducklake_source =
+			    get.function.GetName().GetIdentifierName() == "ducklake_scan" && get.function.function_info;
+			ts.delta_table_name = ducklake_source ? ts.table_name : SqlUtils::DeltaName(ts.table_name);
+			// Repeated source names have qualified metadata keys. Resolve the key by
+			// physical identity before looking up its watermark or cached activity.
+			auto key = con.Query("SELECT table_name FROM " + string(openivm::DELTA_TABLES_TABLE) +
+			                     " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' AND " +
+			                     RefreshMetadata::SourcePredicate(ts.delta_table_name, catalog_name, schema_name));
+			if (!key->HasError() && key->RowCount() == 1) {
+				ts.delta_table_name = key->Collection().GetValue(0, 0).ToString();
 			}
-			auto source = FindDeltaActivitySource(delta_activity, ts.delta_table_name, ts.table_name);
+			stats.all_ducklake = stats.all_ducklake && ducklake_source;
+			auto source =
+			    FindDeltaActivitySource(delta_activity, ts.delta_table_name, ts.table_name, catalog_name, schema_name);
+			ts.delta_card = GetDeltaRowCount(con, source);
 			ts.has_deletes = source && source->has_deletes;
 
 			stats.table_stats.push_back(ts);
 		}
-		stats.join_leaf_count++;
 		break;
 	}
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
@@ -499,11 +381,9 @@ static void CollectPlanStatsRecursive(ClientContext &context, Connection &con, L
 	case LogicalOperatorType::LOGICAL_POSITIONAL_JOIN:
 	case LogicalOperatorType::LOGICAL_JOIN: {
 		stats.has_join = true;
-		if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
-			auto *join = dynamic_cast<LogicalComparisonJoin *>(&op);
-			if (join && join->join_type == JoinType::OUTER) {
-				stats.has_full_outer = true;
-			}
+		if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		    op.Cast<LogicalComparisonJoin>().join_type == JoinType::OUTER) {
+			stats.has_full_outer = true;
 		}
 		break;
 	}
@@ -534,175 +414,6 @@ static void CollectPlanStatsRecursive(ClientContext &context, Connection &con, L
 	for (auto &child : op.children) {
 		CollectPlanStatsRecursive(context, con, *child, view_name, delta_activity, stats);
 	}
-}
-
-// ============================================================================
-// Learned per-operator cost model
-// ============================================================================
-
-/// Weights turning a PlanFeatureVector into milliseconds: one per feature, plus a free intercept
-/// carrying the fixed per-refresh overhead that belongs to no operator.
-struct PlanCostWeights {
-	std::array<double, PLAN_FEATURE_COUNT + 1> w {};
-	bool calibrated = false;
-};
-
-/// Solve A x = b by Gaussian elimination with partial pivoting. A is destroyed.
-static bool SolveDense(vector<vector<double>> &A, vector<double> &b, vector<double> &x) {
-	idx_t n = b.size();
-	for (idx_t col = 0; col < n; col++) {
-		idx_t pivot = col;
-		for (idx_t row = col + 1; row < n; row++) {
-			if (std::abs(A[row][col]) > std::abs(A[pivot][col])) {
-				pivot = row;
-			}
-		}
-		if (std::abs(A[pivot][col]) < 1e-12) {
-			return false;
-		}
-		if (pivot != col) {
-			std::swap(A[pivot], A[col]);
-			std::swap(b[pivot], b[col]);
-		}
-		for (idx_t row = col + 1; row < n; row++) {
-			double factor = A[row][col] / A[col][col];
-			if (factor == 0.0) {
-				continue;
-			}
-			for (idx_t j = col; j < n; j++) {
-				A[row][j] -= factor * A[col][j];
-			}
-			b[row] -= factor * b[col];
-		}
-	}
-	x.assign(n, 0.0);
-	for (idx_t i = n; i-- > 0;) {
-		double acc = b[i];
-		for (idx_t j = i + 1; j < n; j++) {
-			acc -= A[i][j] * x[j];
-		}
-		x[i] = acc / A[i][i];
-		if (!std::isfinite(x[i])) {
-			return false;
-		}
-	}
-	return true;
-}
-
-/// Fit ms ≈ Σ wᵢ·featureᵢ + intercept by weighted ridge least squares over `active` columns.
-static bool FitActiveSet(const vector<vector<double>> &rows, const vector<double> &targets,
-                         const vector<double> &sample_weights, const vector<idx_t> &active, double ridge,
-                         vector<double> &out) {
-	idx_t k = active.size();
-	vector<vector<double>> ata(k, vector<double>(k, 0.0));
-	vector<double> atb(k, 0.0);
-	for (idx_t s = 0; s < rows.size(); s++) {
-		double sw = sample_weights[s];
-		for (idx_t a = 0; a < k; a++) {
-			double xa = rows[s][active[a]];
-			for (idx_t b = 0; b < k; b++) {
-				ata[a][b] += sw * xa * rows[s][active[b]];
-			}
-			atb[a] += sw * xa * targets[s];
-		}
-	}
-	for (idx_t a = 0; a < k; a++) {
-		ata[a][a] += ridge;
-	}
-	return SolveDense(ata, atb, out);
-}
-
-/// Fit per-operator weights from pooled refresh history.
-///
-/// Feature weights are constrained non-negative: an operator cannot make a refresh finish sooner,
-/// and unconstrained fitting on correlated features (scans and joins move together) happily produces
-/// negative coefficients that predict nonsense on plan shapes absent from the training data. The
-/// intercept stays free so it can absorb fixed overhead. Recent samples weigh more, so the model
-/// tracks a machine whose behaviour changes rather than averaging over its whole history.
-static PlanCostWeights FitPlanCostWeights(const vector<RefreshMetadata::RefreshHistoryEntry> &history, double decay,
-                                          double ridge, idx_t samples_per_parameter, idx_t min_samples_floor) {
-	PlanCostWeights result;
-	vector<vector<double>> rows;
-	vector<double> targets;
-	vector<double> sample_weights;
-	idx_t n = history.size();
-	for (idx_t i = 0; i < n; i++) {
-		auto &entry = history[i];
-		if (entry.plan_features.size() != PLAN_FEATURE_COUNT || entry.actual_ms < 0) {
-			continue;
-		}
-		vector<double> row(PLAN_FEATURE_COUNT + 1, 0.0);
-		for (idx_t f = 0; f < PLAN_FEATURE_COUNT; f++) {
-			row[f] = entry.plan_features[f];
-		}
-		row[PLAN_FEATURE_COUNT] = 1.0; // intercept
-		rows.push_back(std::move(row));
-		targets.push_back(entry.actual_ms);
-		sample_weights.push_back(std::pow(decay, static_cast<double>(n - 1 - i)));
-	}
-	if (rows.empty()) {
-		return result;
-	}
-
-	// Fit only the features this history actually exercises, and size the sample requirement to
-	// them. Most plans leave most features at zero — a grouped aggregate over a single table has no
-	// join, window or set-operation rows — and a column that never varies contributes nothing but
-	// dimensionality, so ridge would drive it to zero anyway.
-	//
-	// The alternative, a flat threshold covering all thirteen parameters, is the worst case applied
-	// unconditionally: it would hold a workload of simple aggregates on the uncalibrated prior long
-	// after five or six varying features were well determined, and that prior was measured
-	// under-predicting by roughly a factor of two.
-	vector<idx_t> active;
-	for (idx_t f = 0; f < PLAN_FEATURE_COUNT; f++) {
-		double first = rows[0][f];
-		bool varies = false;
-		for (idx_t s = 1; s < rows.size() && !varies; s++) {
-			varies = rows[s][f] != first;
-		}
-		// A feature that is constant and non-zero is still worth fitting: it is indistinguishable
-		// from the intercept here, but ridge splits them harmlessly and it starts varying as soon as
-		// the workload does.
-		if (varies || first != 0.0) {
-			active.push_back(f);
-		}
-	}
-	active.push_back(PLAN_FEATURE_COUNT); // intercept, always fitted
-
-	idx_t required = MaxValue<idx_t>(min_samples_floor, samples_per_parameter * active.size());
-	if (rows.size() < required) {
-		return result;
-	}
-	vector<double> solved;
-	for (idx_t pass = 0; pass <= PLAN_FEATURE_COUNT; pass++) {
-		if (active.empty() || !FitActiveSet(rows, targets, sample_weights, active, ridge, solved)) {
-			return result;
-		}
-		vector<idx_t> keep;
-		for (idx_t a = 0; a < active.size(); a++) {
-			// The intercept is the last column and is allowed to be negative.
-			if (active[a] == PLAN_FEATURE_COUNT || solved[a] >= 0.0) {
-				keep.push_back(active[a]);
-			}
-		}
-		if (keep.size() == active.size()) {
-			for (idx_t a = 0; a < active.size(); a++) {
-				result.w[active[a]] = solved[a];
-			}
-			result.calibrated = true;
-			return result;
-		}
-		active = std::move(keep);
-	}
-	return result;
-}
-
-static double PredictPlanCostMs(const PlanCostWeights &weights, const PlanFeatureVector &features) {
-	double ms = weights.w[PLAN_FEATURE_COUNT];
-	for (idx_t f = 0; f < PLAN_FEATURE_COUNT; f++) {
-		ms += weights.w[f] * features[f];
-	}
-	return MaxValue(0.0, ms);
 }
 
 // ============================================================================
@@ -772,33 +483,98 @@ static bool Solve3x3(const double A[3][3], const double b[3], double x[3]) {
 	return std::isfinite(x[0]) && std::isfinite(x[1]) && std::isfinite(x[2]);
 }
 
+// Coordinate descent on weighted ridge loss. The intercept is free. Revisit every
+// slope after each update so a coefficient at zero can re-enter the fit.
+static bool PredictPooledCost(const vector<RefreshMetadata::RefreshHistoryEntry> &history,
+                              const PlanFeatureVector &candidate, double decay, double &prediction) {
+	vector<const RefreshMetadata::RefreshHistoryEntry *> samples;
+	for (const auto &row : history) {
+		if (row.plan_features.size() == PLAN_FEATURE_COUNT && row.actual_ms >= 0 &&
+		    std::all_of(row.plan_features.begin(), row.plan_features.end(),
+		                [](double x) { return x >= 0 && std::isfinite(x); })) {
+			samples.push_back(&row);
+		}
+	}
+	if (samples.size() < 8) {
+		return false;
+	}
+	vector<idx_t> varying;
+	for (idx_t f = 0; f < PLAN_FEATURE_COUNT; ++f) {
+		const double first = samples.front()->plan_features[f];
+		if (std::any_of(samples.begin(), samples.end(),
+		                [&](const auto *row) { return row->plan_features[f] != first; })) {
+			varying.push_back(f);
+		} else if (candidate[f] != first) {
+			// A constant feature is absorbed into the intercept. Its slope is unknown.
+			return false;
+		}
+	}
+	if (samples.size() < 3 * (varying.size() + 1)) {
+		return false;
+	}
+	double total_weight = 0;
+	double mean = 0;
+	PlanFeatureVector centers {};
+	vector<double> weights;
+	for (idx_t i = 0; i < samples.size(); ++i) {
+		double weight = std::pow(decay, static_cast<double>(samples.size() - i - 1));
+		weights.push_back(weight);
+		total_weight += weight;
+		mean += weight * samples[i]->actual_ms;
+		for (auto f : varying) {
+			centers[f] += weight * samples[i]->plan_features[f];
+		}
+	}
+	mean /= total_weight;
+	for (auto f : varying) {
+		centers[f] /= total_weight;
+	}
+	vector<double> residuals;
+	for (auto sample : samples) {
+		residuals.push_back(sample->actual_ms - mean);
+	}
+	PlanFeatureVector slopes {};
+	for (idx_t pass = 0; pass < 256; ++pass) {
+		double change = 0;
+		for (auto f : varying) {
+			double numerator = 0;
+			double denominator = 1.0; // ridge penalty on slopes
+			for (idx_t i = 0; i < samples.size(); ++i) {
+				double x = samples[i]->plan_features[f] - centers[f];
+				numerator += weights[i] * x * (residuals[i] + x * slopes[f]);
+				denominator += weights[i] * x * x;
+			}
+			double next = std::max(0.0, numerator / denominator);
+			double step = next - slopes[f];
+			slopes[f] = next;
+			for (idx_t i = 0; i < samples.size(); ++i) {
+				double shift = step * (samples[i]->plan_features[f] - centers[f]);
+				residuals[i] -= shift;
+				change = std::max(change, std::abs(shift));
+			}
+		}
+		if (change < 1e-6) {
+			double ms = mean;
+			for (auto f : varying) {
+				ms += slopes[f] * (candidate[f] - centers[f]);
+			}
+			if (!std::isfinite(ms)) {
+				return false;
+			}
+			prediction = std::max(0.0, ms);
+			return true;
+		}
+	}
+	return false;
+}
+
 /// Fit weighted NNLS ridge regression from execution history.
 /// Returns calibrated weights or uncalibrated fallback.
 static RegressionWeights FitRegression(const vector<RefreshMetadata::RefreshHistoryEntry> &history, double decay,
                                        double ridge_lambda, idx_t min_samples) {
-	RegressionWeights result = {1.0, 1.0, 0.0, false};
 	idx_t n = history.size();
-	if (n < min_samples) {
-		// Before there is evidence for three independent coefficients, fit only the intercept.
-		// Keep three samples per parameter: fitting all three after three
-		// executions overfits, but ignoring those executions leaves the less-used strategy
-		// on an optimistic prior while its competitor has already calibrated.
-		// A rate through the origin would misprice the fixed refresh overhead as per-row work.
-		constexpr idx_t INTERCEPT_MIN_SAMPLES = 3;
-		if (n < INTERCEPT_MIN_SAMPLES) {
-			return result;
-		}
-		double weighted_ms = 0.0;
-		double weight_sum = 0.0;
-		for (idx_t i = 0; i < n; i++) {
-			double weight = std::pow(decay, static_cast<double>(n - 1 - i));
-			weighted_ms += weight * history[i].actual_ms;
-			weight_sum += weight;
-		}
-		result = {0.0, 0.0, weighted_ms / weight_sum, true};
-		OPENIVM_DEBUG_PRINT("[COST MODEL] Early calibration: samples=%llu, mean_ms=%.3f\n", (unsigned long long)n,
-		                    result.w_intercept);
-		return result;
+	if (n < 3) {
+		return {1.0, 1.0, 0.0, false}; // cold start — use static model
 	}
 
 	// Build weighted normal equations: (X'WX + λI) w = X'Wy
@@ -828,23 +604,11 @@ static RegressionWeights FitRegression(const vector<RefreshMetadata::RefreshHist
 		XtWX[i][i] += ridge_lambda;
 	}
 
+	// The weighted mean is the fallback for a singular system or negative slopes.
+	RegressionWeights result = {0.0, 0.0, (weight_sum > 0) ? weighted_sum_y / weight_sum : 0.0, true};
 	double w_vec[3];
-	if (!Solve3x3(XtWX, XtWy, w_vec)) {
-		// Singular — fall back to weighted mean
-		result.w_compute = 0.0;
-		result.w_upsert = 0.0;
-		result.w_intercept = (weight_sum > 0) ? weighted_sum_y / weight_sum : 0.0;
-		result.calibrated = true;
-		return result;
-	}
-
-	// NNLS: clamp negative slope coefficients, re-fit with reduced features
-	if (w_vec[0] < 0 && w_vec[1] < 0) {
-		// Both slopes negative — use weighted mean
-		result.w_compute = 0.0;
-		result.w_upsert = 0.0;
-		result.w_intercept = (weight_sum > 0) ? weighted_sum_y / weight_sum : 0.0;
-		result.calibrated = true;
+	// NNLS: with both slopes negative, use the weighted mean.
+	if (n < min_samples || !Solve3x3(XtWX, XtWy, w_vec) || (w_vec[0] < 0 && w_vec[1] < 0)) {
 		return result;
 	}
 
@@ -852,7 +616,6 @@ static RegressionWeights FitRegression(const vector<RefreshMetadata::RefreshHist
 		// Dropping one feature selects a principal submatrix of the already regularized normal equations.
 		int retained = w_vec[0] < 0 ? 1 : 0;
 		double slope, intercept;
-		result = {0.0, 0.0, (weight_sum > 0) ? weighted_sum_y / weight_sum : 0.0, true};
 		if (Solve2x2(XtWX[retained][retained], XtWX[retained][2], XtWX[2][retained], XtWX[2][2], XtWy[retained],
 		             XtWy[2], slope, intercept) &&
 		    slope >= 0) {
@@ -863,16 +626,17 @@ static RegressionWeights FitRegression(const vector<RefreshMetadata::RefreshHist
 		return result;
 	}
 
-	result = {w_vec[0], w_vec[1], w_vec[2], true};
-	return result;
+	return {w_vec[0], w_vec[1], w_vec[2], true};
 }
 
 // ============================================================================
 
-RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator &plan, const string &view_name,
-                                        const DeltaActivityResult *delta_activity, LogicalOperator *incremental_plan) {
-	// Single connection for all cardinality queries
+static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator &plan, const string &view_name,
+                                               const DeltaActivityResult &delta_activity,
+                                               optional_ptr<LogicalOperator> incremental_plan, bool allow_exploration) {
+	// Single connection for all cardinality queries, reading the caller's metadata schema
 	Connection con(*context.db);
+	RefreshMetadata::UseSameLocation(context, con);
 
 	// Read operational flags — cost model reflects what actually happens at refresh time.
 	bool nterm_enabled = SqlUtils::GetBoolSetting(context, "openivm_ducklake_nterm", true);
@@ -883,13 +647,13 @@ RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator 
 	// actually run at refresh time. Defaults to AGGREGATE_GROUP if the view isn't
 	// in metadata yet (e.g. test harnesses that call EstimateRefreshCost on a raw plan).
 	RefreshType view_type = RefreshType::AGGREGATE_GROUP;
-	{
-		RefreshMetadata vt_meta(con);
-		try {
-			view_type = vt_meta.GetViewType(view_name);
-		} catch (...) {
-			// view_name not in openivm_views — keep default
-		}
+	// A refresh already read the view's metadata; the PRAGMA refresh_cost path reads it here.
+	RefreshMetadata view_meta(con);
+	view_meta.UseView(RefreshMetadata::PlanningView(context, view_name));
+	try {
+		view_type = view_meta.GetViewType(view_name);
+	} catch (...) {
+		// view_name not in openivm_views — keep default
 	}
 
 	// 1. Collect all plan statistics in one tree walk
@@ -900,50 +664,35 @@ RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator 
 	size_t N = table_stats.size();
 	if (N == 0) {
 		// No base tables found — shouldn't happen, but default to IVM
-		RefreshCostEstimate empty;
-		empty.incremental_compute = 0.0;
-		empty.incremental_upsert = 0.0;
-		empty.recompute_compute = 0.0;
-		empty.recompute_replace = 1.0;
-		empty.incremental_cost = 0.0;
-		empty.recompute_cost = 1.0;
-		empty.incremental_predicted_ms = 0.0;
-		empty.recompute_predicted_ms = 1.0;
-		empty.calibrated = false;
-		empty.incremental_features.fill(0.0);
-		empty.recompute_features.fill(0.0);
-		empty.has_features = false;
-		empty.exploration = 0;
+		RefreshCostEstimate empty {};
+		empty.recompute_compute = empty.recompute_cost = empty.recompute_predicted_ms = 1;
 		empty.strategy_label = "incremental";
 		return empty;
 	}
 
 	// 2. Compute basic metrics
 	double total_base_scan = 0;
-	double delta_fraction_sum = 0;
+	double total_delta = 0;
 	bool has_active_delta = false;
 	for (auto &ts : table_stats) {
 		total_base_scan += ts.base_card;
-		delta_fraction_sum += ts.delta_card / ts.base_card;
+		total_delta += ts.delta_card;
 		has_active_delta = has_active_delta || ts.delta_card > 0;
 	}
 
-	double mv_card = GetTableRowCount(con, IncrementalTableNames::DataTableName(view_name));
-	if (mv_card == 0) {
-		mv_card = 1;
-	}
-
-	bool has_join = plan_stats.has_join;
-	bool has_aggregate = plan_stats.has_aggregate;
+	auto internal_location = view_meta.GetInternalLocation(view_name);
+	double mv_card = std::max(
+	    1.0, GetTableRowCount(con, SqlUtils::FullName(internal_location.catalog_name, internal_location.schema_name,
+	                                                  IncrementalTableNames::DataTableName(view_name))));
 
 	// 3. Estimate IVM cost from the query's operator classes. Linear plans scan
 	// pending deltas; product plans pay for active join terms; stateful operators
 	// add an upsert/recompute component tied to the affected output domain.
-	auto join_terms = EstimateJoinTerms(con, plan_stats, nterm_enabled, fk_enabled, skip_empty_enabled);
+	auto join_terms = EstimateJoinTerms(plan_stats, nterm_enabled, fk_enabled, skip_empty_enabled);
 	double incremental_compute;
 	double estimated_delta_result;
 
-	if (has_join) {
+	if (plan_stats.has_join) {
 		// Estimate delta result: each delta row fans out by MV/actual_card.
 		// Use actual_card (unfiltered) instead of base_card to avoid inflated fanout
 		// when filters are pushed into the scan (base_card reflects post-filter estimate).
@@ -975,10 +724,8 @@ RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator 
 		}
 	} else {
 		// Unary operators: scan cost is the full delta (filter doesn't reduce scan cost)
-		double total_delta = 0;
 		double filtered_delta = 0;
 		for (auto &ts : table_stats) {
-			total_delta += ts.delta_card;
 			// Selectivity from pushed-down filters: base_card / actual_card
 			double selectivity = std::min(1.0, ts.base_card / ts.actual_card);
 			filtered_delta += ts.delta_card * selectivity;
@@ -988,70 +735,39 @@ RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator 
 		estimated_delta_result = filtered_delta * plan_stats.filter_selectivity;
 	}
 
-	// Take the *shape* of the computation from DuckDB and the *size* of the input from our own
-	// metadata, rather than either alone.
-	//
-	// DuckDB has been through the optimizer with the real delta tables in place, so it knows how much
-	// a delta expands or contracts on its way through joins, filters and aggregation. That ratio is
-	// exactly what the fanout proxy above was trying to guess from mv_card/actual_card.
-	//
-	// What DuckDB does not know is how much of each delta table is actually pending. A delta table
-	// retains rows that earlier refreshes already consumed, and the refresh reads only those newer
-	// than the view's last refresh timestamp; the optimizer has no selectivity for that predicate and
-	// estimates the scan from the table's full size. Taken as an absolute, its output estimate is
-	// therefore too high by the accumulated consumed rows, and the error grows over a view's
-	// lifetime rather than staying put. Our pending counts come from the delta-activity metadata and
-	// are exact.
-	//
-	// TODO: measure the delta instead of estimating it, where the delta is small enough that a probe
-	// costs less than the error. The exact answers are one query each over a table that is normally
-	// tiny: the rows satisfying the view's predicates, the distinct group keys, and the keys that
-	// already exist in the materialized data table.
-	//
-	// This is the remaining source of error here, and it is DuckDB's statistics rather than its
-	// estimator that is missing. On an ordinary table the optimizer prunes `val > 9900` over a
-	// column of zeros to an empty result from the zone map; delta rows written by the statement under
-	// test carry no usable statistics yet, so the same predicate is estimated at full pass-through.
-	// Two cases in test/sql/auto_refresh.test record the consequence: 200 inserted rows that satisfy
-	// none of the view's filter are estimated at 200 against a true 0, and an inserted join key that
-	// matches nothing is estimated at 3.7 rows against a true 0. Both are over-estimates, so they
-	// bias toward full recompute rather than toward an incorrect result.
-	//
-	// So: fanout comes from the plan, input size comes from metadata.
-	if (incremental_plan) {
-		auto plan_estimate = EstimateIncrementalDeltaRows(context, *incremental_plan);
-		double plan_delta_input = EstimateIncrementalDeltaInput(context, *incremental_plan);
-		double pending_delta_rows = 0;
-		for (auto &ts : table_stats) {
-			pending_delta_rows += ts.delta_card;
-		}
-		if (plan_estimate.rows >= 0 && plan_estimate.group_count) {
-			// A group count is sublinear in its input: 300 delta rows spread over 5 groups still
-			// produce 5. Scaling it by an input ratio would be meaningless, so take the plan's count
-			// directly, bounded by the delta rows, since no more groups can be touched than there are
-			// rows to touch them.
-			double bounded = MinValue(plan_estimate.rows, pending_delta_rows);
-			OPENIVM_DEBUG_PRINT("[COST MODEL] Delta result: proxy=%.0f, plan groups=%.0f, pending=%.0f -> %.0f\n",
-			                    estimated_delta_result, plan_estimate.rows, pending_delta_rows, bounded);
-			estimated_delta_result = bounded;
-		} else if (plan_estimate.rows >= 0 && plan_delta_input > 0) {
-			double fanout = plan_estimate.rows / plan_delta_input;
-			double plan_based_result = fanout * pending_delta_rows;
-			OPENIVM_DEBUG_PRINT("[COST MODEL] Delta result: proxy=%.0f, plan fanout=%.4f (%.0f/%.0f) x pending=%.0f "
-			                    "-> %.0f\n",
-			                    estimated_delta_result, fanout, plan_estimate.rows, plan_delta_input,
-			                    pending_delta_rows, plan_based_result);
-			estimated_delta_result = plan_based_result;
-		} else if (plan_estimate.rows >= 0) {
-			// No delta scan in the plan to scale against — use the plan's own output estimate.
-			OPENIVM_DEBUG_PRINT("[COST MODEL] Delta result: proxy=%.0f, plan estimate=%.0f (no delta input found)\n",
-			                    estimated_delta_result, plan_estimate.rows);
-			estimated_delta_result = plan_estimate.rows;
+	// An unpruned union may estimate rows for empty terms. Keep the per-source fan-out in that case.
+	const bool price_join_output = join_terms.term_count > 0 && (skip_empty_enabled || join_terms.active_sources == N);
+	if (incremental_plan && (!plan_stats.has_join || price_join_output)) {
+		auto output = EstimateIncrementalDeltaRows(context, *incremental_plan);
+		if (output.rows >= 0) {
+			estimated_delta_result = output.rows;
+			if (output.group_count) {
+				if (!plan_stats.has_join && plan_stats.product_nodes == 0 && table_stats.size() == 1) {
+					estimated_delta_result = std::min(output.rows, total_delta);
+				}
+			} else {
+				unordered_set<TableCatalogEntry *> seen;
+				double input = DeltaInputRows(context, *incremental_plan, seen);
+				if (input > 0) {
+					// Both sides count each physical source once, even in a self join.
+					unordered_set<TableCatalogEntry *> sources;
+					double pending = 0;
+					for (auto &ts : table_stats) {
+						if (!ts.table || sources.insert(ts.table.get()).second) {
+							pending += ts.delta_card;
+						}
+					}
+					estimated_delta_result *= pending / input;
+				}
+			}
+			if (plan_stats.has_join && join_terms.term_count > 0) {
+				incremental_compute = std::max(1.0, static_cast<double>(join_terms.priced_sources)) * total_base_scan +
+				                      estimated_delta_result;
+			}
 		}
 	}
-
 	double incremental_upsert;
-	if (has_aggregate) {
+	if (plan_stats.has_aggregate) {
 		// Aggregate merge: affected groups ≈ min(delta_result, MV groups)
 		// Merge cost is proportional to affected groups, not full MV
 		double affected_groups = std::min(estimated_delta_result, mv_card);
@@ -1096,17 +812,13 @@ RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator 
 		// Each source contributes a per-table view-query variant (substitute T_i
 		// with delta_T_i in view_query_sql), so compute scales with N_active sources.
 		double affected_keys = 0;
-		idx_t active_sources = 0;
 		for (auto &ts : table_stats) {
-			if (ts.delta_card <= 0) {
-				continue;
+			if (ts.delta_card > 0) {
+				affected_keys += ts.delta_card * (mv_card / ts.actual_card);
 			}
-			affected_keys += ts.delta_card * (mv_card / ts.actual_card);
-			active_sources++;
 		}
-		if (active_sources == 0) {
-			active_sources = 1; // empty deltas → one trivial scan
-		}
+		// Empty deltas → one trivial scan.
+		auto active_sources = std::max<idx_t>(join_terms.active_sources, 1);
 		// Each variant runs the view body restricted to that source's delta. The
 		// restricted scan dominates; approximate as one average source scan per
 		// variant. Upper-bounded by full base scan
@@ -1120,10 +832,6 @@ RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator 
 		// Partition recompute: scan delta to identify affected partitions, then
 		// re-evaluate the view query for those partitions. Cost ≈ delta scan +
 		// affected-partitions fraction of full scan.
-		double total_delta = 0;
-		for (auto &ts : table_stats) {
-			total_delta += ts.delta_card;
-		}
 		double affected_fraction = std::min(1.0, total_delta / std::max(mv_card, 1.0));
 		strategy_compute = total_delta + total_base_scan * affected_fraction;
 		strategy_upsert = std::min(total_delta * (mv_card / std::max(total_base_scan, 1.0)), mv_card) * 2.0;
@@ -1143,25 +851,21 @@ RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator 
 	double recompute_predicted_ms = recompute_total;
 	bool calibrated = false;
 
+	PlanFeatureVector incremental_features {};
+	PlanFeatureVector recompute_features {};
+	bool has_features = incremental_plan != nullptr;
+	bool strategy_learned = false;
+	bool full_learned = false;
+	if (has_features) {
+		incremental_features = ExtractPlanFeatures(context, *incremental_plan);
+		recompute_features = ExtractPlanFeatures(context, plan);
+		Feature(incremental_features, PlanFeature::WRITE_ROWS) = estimated_delta_result;
+		Feature(recompute_features, PlanFeature::WRITE_ROWS) = static_cast<double>(plan.EstimateCardinality(context));
+	}
+
 	// 6. Learned cost model: calibrate predictions using execution history
 	//    Gated by openivm_adaptive_refresh (same gate as the cost model decision).
 	bool adaptive_on = SqlUtils::GetBoolSetting(context, "openivm_adaptive_refresh", false);
-
-	// Describe both candidates in the same terms, from the same estimator. WRITE_ROWS is added here
-	// rather than read from a plan: the delta plan computes rows, it does not carry the MERGE or the
-	// delete-and-insert that writes them.
-	PlanFeatureVector incremental_features {};
-	PlanFeatureVector recompute_features {};
-	incremental_features.fill(0.0);
-	recompute_features.fill(0.0);
-	recompute_features = ExtractPlanFeatures(context, plan);
-	Feature(recompute_features, PlanFeature::WRITE_ROWS) = recompute_replace;
-	bool has_features = false;
-	if (incremental_plan) {
-		incremental_features = ExtractPlanFeatures(context, *incremental_plan);
-		Feature(incremental_features, PlanFeature::WRITE_ROWS) = strategy_upsert;
-		has_features = true;
-	}
 
 	if (adaptive_on) {
 		// Uncalibrated ms-grounded prior (see constants above). The learned regression below
@@ -1209,7 +913,7 @@ RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator 
 
 		double decay = 0.9;
 		Value decay_val;
-		if (context.TryGetCurrentSetting("openivm_cost_decay", decay_val) && !decay_val.IsNull()) {
+		if (context.TryGetCurrentSetting(Identifier("openivm_cost_decay"), decay_val) && !decay_val.IsNull()) {
 			decay = decay_val.GetValue<double>();
 			if (decay < 0.0 || decay > 1.0) {
 				decay = 0.9;
@@ -1217,136 +921,64 @@ RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator 
 		}
 
 		RefreshMetadata metadata(con);
-		constexpr double RIDGE_LAMBDA = 1e-4;
-		// Three parameters (compute, upsert, intercept), so three samples was one per parameter and
-		// fitted noise. Measured on one database refreshed repeatedly, it engaged at the fourth
-		// refresh and predicted 4ms against 13ms measured, worse than the uncalibrated prior it
-		// replaced. Three samples per parameter, matching the rule the per-operator fit uses.
-		constexpr idx_t MIN_SAMPLES = 9;
-
-		// Preferred: per-operator weights fitted over every view's history. Tried before the two-term
-		// per-view regression because it is the model that describes both strategies in the same
-		// terms, and because it transfers — a view refreshing for the first time is priced by weights
-		// the machine has already demonstrated. Needs more samples than a two-parameter fit, so the
-		// older model remains the fallback rather than being replaced outright.
-		constexpr double FEATURE_RIDGE = 1.0;
-		// Sized against the parameters the data actually exercises rather than all thirteen: see
-		// FitPlanCostWeights. Three samples per fitted parameter, never fewer than eight, so a
-		// workload touching five features calibrates at sixteen while one touching everything still
-		// waits for around forty.
-		constexpr idx_t FEATURE_SAMPLES_PER_PARAM = 3;
-		constexpr idx_t FEATURE_MIN_SAMPLES_FLOOR = 8;
-		bool strategy_from_features = false;
-		bool recompute_from_features = false;
-		if (has_features) {
-			auto strategy_weights =
-			    FitPlanCostWeights(metadata.GetPlanCostHistory(strategy_label, PLAN_FEATURE_SCHEMA), decay,
-			                       FEATURE_RIDGE, FEATURE_SAMPLES_PER_PARAM, FEATURE_MIN_SAMPLES_FLOOR);
-			if (strategy_weights.calibrated) {
-				strategy_predicted_ms = PredictPlanCostMs(strategy_weights, incremental_features);
-				strategy_from_features = true;
-				calibrated = true;
+		// Replace the prior with the regression learned from this method's history, once calibrated.
+		auto apply_regression = [&](const string &method, double compute, double upsert, double &predicted_ms) {
+			constexpr double RIDGE_LAMBDA = 1e-4;
+			constexpr idx_t MIN_SAMPLES = 9;
+			auto reg = FitRegression(metadata.GetRefreshHistory(view_name, method), decay, RIDGE_LAMBDA, MIN_SAMPLES);
+			if (!reg.calibrated) {
+				return;
 			}
-			auto recompute_weights =
-			    FitPlanCostWeights(metadata.GetPlanCostHistory("full", PLAN_FEATURE_SCHEMA), decay, FEATURE_RIDGE,
-			                       FEATURE_SAMPLES_PER_PARAM, FEATURE_MIN_SAMPLES_FLOOR);
-			if (recompute_weights.calibrated) {
-				recompute_predicted_ms = PredictPlanCostMs(recompute_weights, recompute_features);
-				recompute_from_features = true;
-				calibrated = true;
-			}
-			OPENIVM_DEBUG_PRINT("[COST MODEL] Feature model: %s=%s, full=%s\n", strategy_label,
-			                    strategy_from_features ? "fitted" : "insufficient history",
-			                    recompute_from_features ? "fitted" : "insufficient history");
-		}
-
-		auto strategy_history = metadata.GetRefreshHistory(view_name, strategy_label);
-		auto strategy_reg = FitRegression(strategy_history, decay, RIDGE_LAMBDA, MIN_SAMPLES);
-		if (strategy_reg.calibrated && !strategy_from_features) {
-			strategy_predicted_ms =
-			    std::max(0.0, strategy_reg.w_compute * strategy_compute + strategy_reg.w_upsert * strategy_upsert +
-			                      strategy_reg.w_intercept);
+			predicted_ms = std::max(0.0, reg.w_compute * compute + reg.w_upsert * upsert + reg.w_intercept);
 			calibrated = true;
 			OPENIVM_DEBUG_PRINT("[COST MODEL] %s regression: w_compute=%.4f, w_upsert=%.4f, intercept=%.1f\n",
-			                    strategy_label, strategy_reg.w_compute, strategy_reg.w_upsert,
-			                    strategy_reg.w_intercept);
+			                    method.c_str(), reg.w_compute, reg.w_upsert, reg.w_intercept);
+		};
+		if (has_features) {
+			strategy_learned = PredictPooledCost(metadata.GetPlanCostHistory(strategy_label, PLAN_FEATURE_SCHEMA),
+			                                     incremental_features, decay, strategy_predicted_ms);
+			full_learned = PredictPooledCost(metadata.GetPlanCostHistory("full", PLAN_FEATURE_SCHEMA),
+			                                 recompute_features, decay, recompute_predicted_ms);
+			calibrated = strategy_learned || full_learned;
 		}
-
-		auto rc_history = metadata.GetRefreshHistory(view_name, "full");
-		auto rc_reg = FitRegression(rc_history, decay, RIDGE_LAMBDA, MIN_SAMPLES);
-		if (rc_reg.calibrated && !recompute_from_features) {
-			recompute_predicted_ms = std::max(0.0, rc_reg.w_compute * recompute_compute +
-			                                           rc_reg.w_upsert * recompute_replace + rc_reg.w_intercept);
-			calibrated = true;
-			OPENIVM_DEBUG_PRINT("[COST MODEL] Recompute regression: w_compute=%.4f, w_replace=%.4f, intercept=%.1f\n",
-			                    rc_reg.w_compute, rc_reg.w_upsert, rc_reg.w_intercept);
+		if (!strategy_learned) {
+			apply_regression(strategy_label, strategy_compute, strategy_upsert, strategy_predicted_ms);
+		}
+		if (!full_learned) {
+			apply_regression("full", recompute_compute, recompute_replace, recompute_predicted_ms);
 		}
 	}
 	OPENIVM_DEBUG_PRINT("[COST MODEL] Tables: %zu, Join: %s, Aggregate: %s, FullOuter: %s, DuckLake: %s, FK: %s\n", N,
-	                    has_join ? "yes" : "no", has_aggregate ? "yes" : "no", plan_stats.has_full_outer ? "yes" : "no",
-	                    plan_stats.all_ducklake ? "yes" : "no", fk_enabled ? "on" : "off");
-	OPENIVM_DEBUG_PRINT("[COST MODEL] Operator classes: linear=%lu, product=%lu, stateful=%lu, full=%lu\n",
-	                    (unsigned long)plan_stats.linear_nodes, (unsigned long)plan_stats.product_nodes,
-	                    (unsigned long)plan_stats.stateful_nodes, (unsigned long)plan_stats.full_recompute_nodes);
-	OPENIVM_DEBUG_PRINT("[COST MODEL] Base scan total: %.0f, Delta fraction sum: %.4f, Filter selectivity: %.4f\n",
-	                    total_base_scan, delta_fraction_sum, plan_stats.filter_selectivity);
+	                    plan_stats.has_join ? "yes" : "no", plan_stats.has_aggregate ? "yes" : "no",
+	                    plan_stats.has_full_outer ? "yes" : "no", plan_stats.all_ducklake ? "yes" : "no",
+	                    fk_enabled ? "on" : "off");
+	OPENIVM_DEBUG_PRINT("[COST MODEL] Join operators: %lu, Base scan total: %.0f, Filter selectivity: %.4f\n",
+	                    (unsigned long)plan_stats.product_nodes, total_base_scan, plan_stats.filter_selectivity);
 	OPENIVM_DEBUG_PRINT("[COST MODEL] Active sources: %lu, Join terms: %lu, MV cardinality: %.0f, Est. delta result: "
 	                    "%.0f\n",
 	                    (unsigned long)join_terms.active_sources, (unsigned long)join_terms.term_count, mv_card,
 	                    estimated_delta_result);
-	OPENIVM_DEBUG_PRINT("[COST MODEL] %s cost: %.0f (compute: %.0f, upsert: %.0f)\n", strategy_label, strategy_total,
-	                    strategy_compute, strategy_upsert);
+	OPENIVM_DEBUG_PRINT("[COST MODEL] %s cost: %.0f (compute: %.0f, upsert: %.0f)\n", strategy_label.c_str(),
+	                    strategy_total, strategy_compute, strategy_upsert);
 	OPENIVM_DEBUG_PRINT("[COST MODEL] Recompute cost: %.0f (compute: %.0f, replace: %.0f)\n", recompute_total,
 	                    recompute_compute, recompute_replace);
 	if (calibrated) {
-		OPENIVM_DEBUG_PRINT("[COST MODEL] Calibrated: %s=%.0fms, Recompute=%.0fms\n", strategy_label,
+		OPENIVM_DEBUG_PRINT("[COST MODEL] Calibrated: %s=%.0fms, Recompute=%.0fms\n", strategy_label.c_str(),
 		                    strategy_predicted_ms, recompute_predicted_ms);
 	}
-	// Exploration: occasionally run the strategy the model expects to lose, when the model has too
-	// little evidence about it to be trusted.
-	//
-	// Weights are learned from executions, so a strategy the model stops choosing stops producing
-	// samples, and the estimate that caused it to lose is never corrected. A view that full recompute
-	// wins once can therefore keep winning on stale evidence. The escape is to spend a small,
-	// bounded amount of runtime measuring the alternative.
-	//
-	// Deliberately deterministic rather than random, so a run is reproducible and testable: every
-	// EXPLORE_PERIOD-th refresh of a view explores. Self-limiting, since it stops as soon as the
-	// neglected strategy has enough samples to fit. Cost is bounded at one refresh in
-	// EXPLORE_PERIOD, and only while that strategy is under-measured.
+	OPENIVM_DEBUG_PRINT("[COST MODEL] Decision: %s\n",
+	                    recompute_predicted_ms < strategy_predicted_ms ? "FULL_RECOMPUTE" : strategy_label.c_str());
+
 	int8_t exploration = 0;
-	if (adaptive_on && SqlUtils::GetBoolSetting(context, "openivm_adaptive_explore", true)) {
-		constexpr idx_t EXPLORE_PERIOD = 10;
-		// Enough that the neglected strategy can be fitted under the loosest case above; exploring
-		// past that buys nothing, since the model can then price it from evidence.
-		constexpr idx_t EXPLORE_MIN_SAMPLES = 24;
-		bool would_recompute = recompute_predicted_ms < strategy_predicted_ms;
-		// Exploring towards incremental is only legal when the view can be maintained incrementally
-		// at all; full recompute is always a legal answer.
-		bool loser_is_legal =
-		    would_recompute ? (view_type != RefreshType::FULL_REFRESH && view_type != RefreshType::TOP_K) : true;
-		if (loser_is_legal) {
-			RefreshMetadata explore_meta(con);
-			string loser_method = would_recompute ? strategy_label : string("full");
-			idx_t loser_samples = explore_meta.CountPlanCostSamples(loser_method, PLAN_FEATURE_SCHEMA);
-			if (loser_samples < EXPLORE_MIN_SAMPLES) {
-				idx_t refreshes = explore_meta.CountRefreshHistory(view_name);
-				if (refreshes > 0 && refreshes % EXPLORE_PERIOD == 0) {
-					exploration = would_recompute ? -1 : 1;
-					OPENIVM_DEBUG_PRINT("[COST MODEL] Exploring: running %s despite predicting %s, "
-					                    "because %s has only %llu samples\n",
-					                    would_recompute ? strategy_label : "full",
-					                    would_recompute ? "full" : strategy_label, loser_method.c_str(),
-					                    (unsigned long long)loser_samples);
-				}
-			}
+	if (adaptive_on && allow_exploration && has_features &&
+	    SqlUtils::GetBoolSetting(context, "openivm_adaptive_explore", true)) {
+		const bool prefer_full = recompute_predicted_ms < strategy_predicted_ms;
+		const bool alternative_learned = prefer_full ? strategy_learned : full_learned;
+		if (!alternative_learned && view_meta.RefreshesSinceExploration(view_name) >= 10) {
+			exploration = prefer_full ? -1 : 1;
 		}
 	}
-
-	OPENIVM_DEBUG_PRINT("[COST MODEL] Decision: %s\n",
-	                    recompute_predicted_ms < strategy_predicted_ms ? "FULL_RECOMPUTE" : strategy_label);
-
-	RefreshCostEstimate estimate;
+	RefreshCostEstimate estimate {};
 	estimate.incremental_compute = strategy_compute;
 	estimate.incremental_upsert = strategy_upsert;
 	estimate.recompute_compute = recompute_compute;
@@ -1364,97 +996,64 @@ RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator 
 	return estimate;
 }
 
+RefreshCostEstimate EstimateViewRefreshCost(ClientContext &context, const string &view_query_sql,
+                                            const string &view_name, const DeltaActivityResult &delta_activity,
+                                            optional_ptr<LogicalOperator> incremental_plan, bool allow_exploration) {
+	Parser parser(SqlUtils::BuiltinParserOptions(context));
+	parser.ParseQuery(view_query_sql);
+	if (parser.statements.empty()) {
+		throw ParserException("View '" + view_name + "' has an empty IVM metadata query");
+	}
+	// The stored view query is generated SQL; plan it as refresh does.
+	ScopedDisabledOptimizers refresh_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
+	Planner planner(context);
+	openivm::TimeTravelPins::Peel(context, *parser.statements[0]);
+	planner.CreatePlan(std::move(parser.statements[0]));
+	Optimizer optimizer(*planner.binder, context);
+	auto plan = optimizer.Optimize(std::move(planner.plan));
+	return EstimateRefreshCost(context, *plan, view_name, delta_activity, incremental_plan, allow_exploration);
+}
+
 string RefreshCostQuery(ClientContext &context, const FunctionParameters &parameters) {
+	SqlUtils::RequireNonNullArguments(parameters.values, "refresh_cost");
 	auto view_name = StringValue::Get(parameters.values[0]);
 
 	auto &db = DatabaseInstance::GetDatabase(context);
 	Connection con(db);
-	view_name = ResolveViewCatalogFromContext(context, con, view_name).view_name;
-
-	// Propagate user session settings to the cost estimation connection.
-	// The new connection has defaults, so settings like openivm_adaptive_refresh
-	// must be copied from the calling context for calibration to activate.
-	for (auto &setting_name :
-	     {"openivm_adaptive_refresh", "openivm_cost_decay", "openivm_ducklake_nterm", "openivm_fk_pruning",
-	      "openivm_skip_empty_deltas", "openivm_having_merge", "openivm_left_join_merge", "openivm_full_outer_merge",
-	      "openivm_distinct_aux_state", "openivm_adaptive_explore"}) {
-		Value v;
-		if (context.TryGetCurrentSetting(setting_name, v) && !v.IsNull()) {
-			con.Query("SET " + string(setting_name) + " = " + v.ToString());
-		}
-	}
-
-	// Cost the plan the refresh would actually run, the same way GenerateRefreshSQL now does, so a
-	// user inspecting the estimate sees the number the decision will be made on. Building it needs
-	// its own transaction, hence before the view-query planning below opens one.
-	//
-	// Any failure degrades to the analytic estimate instead of failing the pragma. This is a
-	// diagnostic, and a view whose delta plan cannot be built is exactly the kind someone is likely
-	// to be inspecting.
-	IncrementalDeltaPlan delta_plan;
-	{
-		string default_db;
-		string default_schema = "main";
-		auto db_res = con.Query("SELECT current_database()");
-		if (!db_res->HasError() && db_res->RowCount() > 0 && !db_res->GetValue(0, 0).IsNull()) {
-			default_db = db_res->GetValue(0, 0).ToString();
-		}
-		auto schema_res = con.Query("SELECT current_schema()");
-		if (!schema_res->HasError() && schema_res->RowCount() > 0 && !schema_res->GetValue(0, 0).IsNull()) {
-			default_schema = schema_res->GetValue(0, 0).ToString();
-		}
-		try {
-			delta_plan = BuildIncrementalDeltaPlan(*con.context, con, default_db, default_schema, view_name,
-			                                       /*cross_system=*/false);
-		} catch (const std::exception &e) {
-			// The builder opens a transaction before it can throw, so close it or the view-query
-			// planning below cannot begin its own.
-			try {
-				con.Rollback();
-			} catch (...) {
-			}
-			delta_plan = IncrementalDeltaPlan();
-			OPENIVM_DEBUG_PRINT("[COST MODEL] refresh_cost could not build a delta plan for '%s' (%s); "
-			                    "falling back to the analytic estimate\n",
-			                    view_name.c_str(), e.what());
-		}
-	}
-
-	con.BeginTransaction();
+	auto resolved = ResolveViewCatalogFromContext(context, con, view_name);
+	view_name = resolved.view_name;
+	// The fresh connection starts from defaults; calibration and pruning follow the caller's session.
+	PropagateRefreshPlanningSettings(context, *con.context);
+	SqlUtils::CopyDefaultCollation(context, *con.context);
 
 	RefreshMetadata metadata(con);
 	auto view_query = metadata.GetViewQuery(view_name);
 	if (view_query.empty()) {
-		con.Rollback();
 		throw ParserException("View '" + view_name + "' not found in IVM metadata");
 	}
-
-	auto &con_ctx = *con.context;
-
-	Parser p;
-	p.ParseQuery(view_query);
-	if (p.statements.empty()) {
-		con.Rollback();
-		throw ParserException("View '" + view_name + "' has an empty IVM metadata query");
+	auto delta_activity =
+	    BuildDeltaActivityResult(metadata, con, view_name, metadata.GetDeltaTables(view_name),
+	                             resolved.view_catalog_name, resolved.view_schema_name, string(), string());
+	unique_ptr<LogicalOperator> delta;
+	auto type = metadata.GetViewType(view_name);
+	if (!delta_activity.requires_full_refresh && !resolved.cross_system &&
+	    (type == RefreshType::SIMPLE_PROJECTION || type == RefreshType::AGGREGATE_GROUP ||
+	     type == RefreshType::SIMPLE_AGGREGATE)) {
+		auto location = metadata.GetInternalLocation(view_name, resolved.view_catalog_name, resolved.view_schema_name);
+		delta = PlanRefreshDelta(*con.context, con, location.catalog_name, location.schema_name, view_name,
+		                         resolved.cross_system, SqlDialect::DUCKDB, "");
 	}
-	Planner planner(con_ctx);
-	openivm::TimeTravelPins::Peel(con_ctx, *p.statements[0]);
-	planner.CreatePlan(std::move(p.statements[0]));
-	Optimizer optimizer(*planner.binder, con_ctx);
-	auto plan = optimizer.Optimize(std::move(planner.plan));
-
-	auto estimate = EstimateRefreshCost(con_ctx, *plan, view_name, nullptr, delta_plan.plan.get());
-	con.Rollback();
+	RefreshCostEstimate estimate;
+	con.context->RunFunctionInTransaction([&]() {
+		estimate = EstimateViewRefreshCost(*con.context, view_query, view_name, delta_activity, delta.get());
+	});
 
 	// `decision`: which strategy actually runs at refresh time.
 	//   - For fixed-strategy views (group_recompute, window_partition), this is the
 	//     view's classification — the IVM-vs-full check never overrides it.
 	//   - For "incremental" views, the cost model may pick "full" when adaptive
 	//     refresh decides full recompute is cheaper.
-	string decision = estimate.strategy_label.empty() ? "incremental" : estimate.strategy_label;
-	if (estimate.ShouldRecompute()) {
-		decision = "full";
-	}
+	string decision = estimate.ShouldRecompute() ? "full" : estimate.strategy_label;
 	return "SELECT '" + decision + "' AS decision, " + to_string(estimate.incremental_cost) + " AS incremental_cost, " +
 	       to_string(estimate.recompute_cost) + " AS recompute_cost, " + to_string(estimate.incremental_predicted_ms) +
 	       " AS incremental_predicted_ms, " + to_string(estimate.recompute_predicted_ms) +
@@ -1462,6 +1061,7 @@ string RefreshCostQuery(ClientContext &context, const FunctionParameters &parame
 }
 
 string RefreshCostHistoryQuery(ClientContext &context, const FunctionParameters &parameters) {
+	SqlUtils::RequireNonNullArguments(parameters.values, "refresh_history");
 	auto view_name = StringValue::Get(parameters.values[0]);
 	Connection con(*context.db);
 	view_name = ResolveViewCatalogFromContext(context, con, view_name).view_name;
@@ -1469,9 +1069,8 @@ string RefreshCostHistoryQuery(ClientContext &context, const FunctionParameters 
 	       " AS view_name, refresh_timestamp, method, incremental_compute_est, incremental_upsert_est,"
 	       " recompute_compute_est, recompute_replace_est, actual_duration_ms"
 	       " FROM " +
-	       SqlUtils::FullName(ClientData::Get(*con.context).catalog_search_path->GetDefault().catalog, DEFAULT_SCHEMA,
-	                          openivm::HISTORY_TABLE) +
-	       " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' ORDER BY refresh_timestamp DESC LIMIT 20";
+	       RefreshMetadata::MetadataTable(con, openivm::HISTORY_TABLE) + " WHERE view_name = '" +
+	       SqlUtils::EscapeValue(view_name) + "' ORDER BY refresh_timestamp DESC LIMIT 20";
 }
 
 vector<StrategyCostEstimate> EstimatePerQuery(ClientContext &context, const string &view_name,
@@ -1479,7 +1078,7 @@ vector<StrategyCostEstimate> EstimatePerQuery(ClientContext &context, const stri
 	(void)view_name;
 	(void)query_plan;
 	Value flag;
-	if (!context.TryGetCurrentSetting("openivm_enable_view_matching", flag) || flag.IsNull() ||
+	if (!context.TryGetCurrentSetting(Identifier("openivm_enable_view_matching"), flag) || flag.IsNull() ||
 	    !BooleanValue::Get(flag)) {
 		return {};
 	}

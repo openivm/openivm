@@ -20,9 +20,13 @@ static string BuildDuckLakeSnapshotActivitySQL(const string &catalog_name, int64
 	    DuckLakeChangeContains("tables_deleted_from", id) + " OR " + DuckLakeChangeContains("inlined_delete", id);
 	string structural_expr =
 	    DuckLakeChangeContains("tables_altered", id) + " OR " + DuckLakeChangeContains("tables_dropped", id);
-	return "SELECT COALESCE(bool_or(" + insert_expr + "), false), COALESCE(bool_or(" + delete_expr +
-	       "), false), COALESCE(bool_or(" + structural_expr + "), false) FROM ducklake_snapshots('" +
-	       SqlUtils::EscapeValue(catalog_name) + "') WHERE snapshot_id > " + to_string(last_snapshot_id) +
+	// Expiring a snapshot removes its activity record. Joins can also need the watermark as their old input.
+	auto watermark = to_string(last_snapshot_id);
+	auto pending = " FILTER (WHERE snapshot_id > " + watermark + "), false)";
+	return "SELECT COALESCE(bool_or(" + insert_expr + ")" + pending + ", COALESCE(bool_or(" + delete_expr + ")" +
+	       pending + ", COALESCE(bool_or(" + structural_expr + ")" + pending +
+	       ", COUNT(*) - 1 = " + to_string(current_snapshot_id - last_snapshot_id) + " FROM ducklake_snapshots('" +
+	       SqlUtils::EscapeValue(catalog_name) + "') WHERE snapshot_id >= " + watermark +
 	       " AND snapshot_id <= " + to_string(current_snapshot_id);
 }
 
@@ -34,12 +38,8 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, C
 	if (current_snapshot_id < 0 || last_snapshot_id < 0) {
 		return activity;
 	}
-	if (last_snapshot_id == current_snapshot_id) {
-		activity.ok = true;
-		return activity;
-	}
-
-	auto identity = metadata.ResolveDuckLakeSourceIdentity(view_name, table_name, catalog_name, schema_name);
+	auto identity = metadata.ResolveDuckLakeSourceIdentity(view_name, table_name, catalog_name, schema_name,
+	                                                       last_snapshot_id, current_snapshot_id);
 	if (!identity.resolved || identity.current_table_id < 0) {
 		return activity;
 	}
@@ -51,6 +51,16 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, C
 		return activity;
 	}
 
+	// Older transactional refreshes could advance the watermark and leave the old ID.
+	// Equal snapshots prove there are no deltas only after verifying the identity.
+	if (last_snapshot_id == current_snapshot_id) {
+		activity.ok = true;
+		return activity;
+	}
+	if (identity.stored_table_id < 0) {
+		activity.source_table_id_to_backfill = identity.current_table_id;
+	}
+
 	// `ducklake_snapshots().changes` is a cheap catalog-level manifest keyed by DuckLake table id.
 	// It lets us skip unrelated catalog snapshots without opening table_insertions/deletions.
 	// Structural changes invalidate row-level deltas, so they force a full recompute.
@@ -60,14 +70,75 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, C
 		return activity;
 	}
 
-	auto has_inserts = !result->GetValue(0, 0).IsNull() && result->GetValue(0, 0).GetValue<bool>();
-	auto has_deletes = !result->GetValue(1, 0).IsNull() && result->GetValue(1, 0).GetValue<bool>();
-	auto has_structural = !result->GetValue(2, 0).IsNull() && result->GetValue(2, 0).GetValue<bool>();
+	auto flag = [&](idx_t col) {
+		auto value = result->Collection().GetValue(col, 0);
+		return !value.IsNull() && value.GetValue<bool>();
+	};
+	auto has_inserts = flag(0);
+	auto has_deletes = flag(1);
+	auto snapshot_range_complete = flag(3);
+	auto requires_full_refresh = flag(2) || !snapshot_range_complete;
+	OPENIVM_DEBUG_PRINT("[REFRESH] DuckLake snapshot range complete: %d\n", snapshot_range_complete);
 	activity.ok = true;
-	activity.has_changes = has_inserts || has_deletes || has_structural;
-	activity.has_deletes = has_deletes || has_structural;
-	activity.requires_full_refresh = has_structural;
+	activity.has_changes = has_inserts || has_deletes || requires_full_refresh;
+	activity.has_deletes = has_deletes || requires_full_refresh;
+	activity.requires_full_refresh = requires_full_refresh;
 	return activity;
+}
+
+DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeSourceLocation &loc, int64_t table_id,
+                                                int64_t after_snapshot_id, int64_t through_snapshot_id) {
+	DuckLakeTableActivity activity;
+	if (after_snapshot_id < 0 || through_snapshot_id < after_snapshot_id) {
+		return activity;
+	}
+	if (after_snapshot_id == through_snapshot_id) {
+		activity.ok = true;
+		return activity;
+	}
+	if (table_id >= 0) {
+		// The manifest also reports ALTER and DROP, and a recreated table drops the old id.
+		auto sql = BuildDuckLakeSnapshotActivitySQL(loc.catalog_name, table_id, after_snapshot_id, through_snapshot_id);
+		auto result = con.Query(sql);
+		if (!result->HasError() && result->RowCount() == 1) {
+			activity.ok = result->Collection().GetValue(3, 0).GetValue<bool>();
+			for (idx_t col = 0; col < 3; col++) {
+				auto changed = result->Collection().GetValue(col, 0);
+				activity.has_changes = activity.has_changes || (!changed.IsNull() && changed.GetValue<bool>());
+			}
+			return activity;
+		}
+	}
+	RefreshMetadata metadata(con);
+	auto stats = GetDuckLakeDeltaChangeStats(metadata, loc, after_snapshot_id, through_snapshot_id);
+	activity.ok = stats.ok;
+	activity.has_changes = stats.total > 0;
+	return activity;
+}
+
+// Records a source. One whose changes could not be verified (`!ok`) counts as changed with deletes.
+static void AddDeltaSource(DeltaActivityResult &summary, DeltaActivityResult::Source source) {
+	if (!source.ok) {
+		source.has_changes = true;
+		source.has_deletes = true;
+	}
+	if (source.has_changes) {
+		summary.tables_with_changes++;
+		summary.active_delta_table_names.push_back(source.delta_table_name);
+		summary.any_has_deletes = summary.any_has_deletes || source.has_deletes;
+		summary.requires_full_refresh = summary.requires_full_refresh || source.requires_full_refresh;
+	}
+	summary.sources.push_back(std::move(source));
+}
+
+static void ApplyChangeStats(DeltaActivityResult::Source &source, const RefreshMetadata::DeltaChangeStats &stats) {
+	source.ok = stats.ok;
+	if (stats.ok) {
+		source.pending_rows = stats.total;
+		source.delete_rows = stats.deletes;
+		source.has_changes = stats.total > 0;
+		source.has_deletes = stats.deletes > 0;
+	}
 }
 
 static void AccumulateDuckLakeDeltaSummary(DeltaActivityResult &summary, RefreshMetadata &metadata, Connection &con,
@@ -88,231 +159,134 @@ static void AccumulateDuckLakeDeltaSummary(DeltaActivityResult &summary, Refresh
 	source.last_snapshot_id = last_snap;
 	source.current_snapshot_id = cur_snap;
 	if (cur_snap < 0 || last_snap < 0) {
-		source.has_changes = true;
-		source.has_deletes = true;
-		summary.any_has_deletes = true; // conservative
-		summary.tables_with_changes++;
-		summary.active_delta_table_names.push_back(delta_table);
-		summary.sources.push_back(std::move(source));
-		return;
-	}
-	if (last_snap == cur_snap) {
-		source.ok = true;
-		summary.sources.push_back(std::move(source));
+		AddDeltaSource(summary, std::move(source));
 		return;
 	}
 	auto metadata_activity = ProbeDuckLakeSnapshotActivity(metadata, con, view_name, delta_table, loc.catalog_name,
 	                                                       loc.schema_name, last_snap, cur_snap);
+	source.backfill_source_table_id = metadata_activity.source_table_id_to_backfill >= 0;
 	if (metadata_activity.ok) {
 		source.ok = true;
 		source.has_changes = metadata_activity.has_changes;
 		source.has_deletes = metadata_activity.has_deletes;
 		source.requires_full_refresh = metadata_activity.requires_full_refresh;
-		if (!metadata_activity.has_changes) {
-			summary.ducklake_snapshot_advances.push_back({delta_table, cur_snap});
-			summary.sources.push_back(std::move(source));
-			return;
-		}
-		if (metadata_activity.requires_full_refresh) {
-			summary.requires_full_refresh = true;
-		}
-		summary.tables_with_changes++;
-		summary.active_delta_table_names.push_back(delta_table);
-		if (metadata_activity.has_deletes) {
-			summary.any_has_deletes = true;
-		}
-		summary.sources.push_back(std::move(source));
-		return;
+	} else {
+		ApplyChangeStats(source, GetDuckLakeDeltaChangeStats(metadata, loc, last_snap, cur_snap));
 	}
-
-	string insertions = SqlUtils::DuckLakeTableFunction("ducklake_table_insertions", loc.catalog_name, loc.schema_name,
-	                                                    loc.table_name, last_snap, cur_snap);
-	string deletions = SqlUtils::DuckLakeTableFunction("ducklake_table_deletions", loc.catalog_name, loc.schema_name,
-	                                                   loc.table_name, last_snap, cur_snap);
-	auto count_result =
-	    con.Query("SELECT (SELECT COUNT(*) FROM " + insertions + "), (SELECT COUNT(*) FROM " + deletions + ")");
-	if (count_result->HasError()) {
-		source.has_changes = true;
-		source.has_deletes = true;
-		summary.any_has_deletes = true;
-		summary.tables_with_changes++;
-		summary.active_delta_table_names.push_back(delta_table);
-		summary.sources.push_back(std::move(source));
-		return;
+	if (source.ok && !source.has_changes && last_snap != cur_snap) {
+		// Nothing in the range touched this table; consume the unrelated snapshots.
+		summary.ducklake_snapshot_advances.emplace_back(delta_table, cur_snap,
+		                                                metadata_activity.source_table_id_to_backfill);
 	}
-	auto insert_count = count_result->GetValue(0, 0).GetValue<int64_t>();
-	auto delete_count = count_result->GetValue(1, 0).GetValue<int64_t>();
-	source.ok = true;
-	source.pending_rows = insert_count + delete_count;
-	source.pending_deletes = delete_count;
-	source.has_changes = source.pending_rows > 0;
-	source.has_deletes = delete_count > 0;
-	if (insert_count == 0 && delete_count == 0) {
-		summary.ducklake_snapshot_advances.push_back({delta_table, cur_snap});
-		summary.sources.push_back(std::move(source));
-		return;
-	}
-	summary.tables_with_changes++;
-	summary.active_delta_table_names.push_back(delta_table);
-	if (delete_count > 0) {
-		summary.any_has_deletes = true;
-	}
-	summary.sources.push_back(std::move(source));
+	AddDeltaSource(summary, std::move(source));
 }
 
-static void AccumulateStandardDeltaSummary(DeltaActivityResult &summary, RefreshMetadata &metadata,
-                                           const string &view_name, const string &delta_table,
-                                           const string &view_catalog_name, const string &view_schema_name) {
-	summary.all_ducklake = false;
+// A native source, with the physical delta and watermark its change stats are read from.
+static DeltaActivityResult::Source DescribeStandardDeltaSource(RefreshMetadata &metadata, const string &view_name,
+                                                               const string &delta_table,
+                                                               const string &view_catalog_name,
+                                                               const string &view_schema_name) {
 	DeltaActivityResult::Source source;
 	source.delta_table_name = delta_table;
-	source.source_table_name = BaseTableNameFromDeltaKey(delta_table);
-	source.ducklake = false;
-	auto ts_string = metadata.GetLastUpdate(view_name, delta_table);
-	if (ts_string.empty()) {
-		source.has_changes = true;
-		source.has_deletes = true;
-		summary.any_has_deletes = true; // conservative
-		summary.tables_with_changes++;
-		summary.active_delta_table_names.push_back(delta_table);
-		summary.sources.push_back(std::move(source));
-		return;
-	}
-	string delta_table_sql =
+	auto loc = metadata.GetSourceLocation(view_name, delta_table, view_catalog_name, view_schema_name);
+	// A qualified key (sources with colliding names) still names the unqualified base table.
+	source.source_table_name = BaseTableNameFromDeltaKey(loc.table_name);
+	source.catalog_name = loc.catalog_name;
+	source.schema_name = loc.schema_name;
+	source.delta_table_sql =
 	    metadata.ResolveDeltaQualifiedName(view_name, delta_table, view_catalog_name, view_schema_name);
-	auto stats = metadata.GetStandardDeltaChangeStats(delta_table_sql, ts_string);
-	if (!stats.ok) {
-		source.has_changes = true;
-		source.has_deletes = true;
-		summary.any_has_deletes = true; // conservative
-		summary.tables_with_changes++;
-		summary.active_delta_table_names.push_back(delta_table);
-		summary.sources.push_back(std::move(source));
-		return;
-	}
-	source.ok = true;
-	source.pending_rows = stats.total;
-	source.pending_deletes = stats.deletes;
-	source.has_changes = stats.total > 0;
-	source.has_deletes = stats.deletes > 0;
-	if (stats.total == 0) {
-		summary.sources.push_back(std::move(source));
-		return;
-	}
-	summary.tables_with_changes++;
-	summary.active_delta_table_names.push_back(delta_table);
-	if (stats.deletes > 0) {
-		summary.any_has_deletes = true;
-	}
-	summary.sources.push_back(std::move(source));
+	source.last_update = metadata.GetLastUpdateValue(view_name, delta_table);
+	return source;
 }
 
 static bool IsInsertOnlyDeltaSummary(const DeltaActivityResult &summary, const vector<string> &delta_table_names) {
-	if (summary.requires_full_refresh) {
+	if (summary.requires_full_refresh || summary.any_has_deletes) {
 		return false;
 	}
-	if (summary.any_has_deletes) {
-		return false;
-	}
-	if (!summary.has_join) {
-		return true;
-	}
-	if (summary.all_ducklake) {
-		return true;
-	}
-	if (summary.tables_with_changes <= 1 && delta_table_names.size() > 1) {
-		return true;
-	}
-	return false;
+	return (!summary.has_join && delta_table_names.size() <= 1) || summary.all_ducklake ||
+	       (summary.tables_with_changes <= 1 && delta_table_names.size() > 1);
 }
 
-DeltaActivityProvider DeltaActivityProvider::Build(RefreshMetadata &metadata, Connection &con, const string &view_name,
-                                                   const string &view_query_sql,
-                                                   const vector<string> &delta_table_names,
-                                                   const string &view_catalog_name, const string &view_schema_name,
-                                                   const string &attached_db_catalog_name,
-                                                   const string &attached_db_schema_name) {
-	DeltaActivityProvider provider;
-	auto &summary = provider.summary;
-	(void)view_query_sql;
-	summary.has_join = metadata.HasJoin(view_name) || delta_table_names.size() > 1;
+DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connection &con, const string &view_name,
+                                             const vector<string> &delta_table_names, const string &view_catalog_name,
+                                             const string &view_schema_name, const string &attached_db_catalog_name,
+                                             const string &attached_db_schema_name) {
+	DeltaActivityResult summary;
+	summary.has_join = metadata.HasJoin(view_name);
+	// Native deltas are counted together, in one statement; DuckLake sources are probed per snapshot range.
+	vector<DeltaActivityResult::Source> standard_sources;
+	vector<pair<string, string>> standard_deltas;
+	for (auto &dt : delta_table_names) {
+		if (!metadata.IsDuckLakeTable(view_name, dt)) {
+			standard_sources.push_back(
+			    DescribeStandardDeltaSource(metadata, view_name, dt, view_catalog_name, view_schema_name));
+			auto &last_update = standard_sources.back().last_update;
+			// An empty watermark yields unverified stats.
+			standard_deltas.emplace_back(standard_sources.back().delta_table_sql,
+			                             last_update.IsNull() ? "" : last_update.ToString());
+		}
+	}
+	auto standard_stats = metadata.GetStandardDeltaChangeStats(standard_deltas);
+	idx_t standard_index = 0;
 	for (auto &dt : delta_table_names) {
 		if (metadata.IsDuckLakeTable(view_name, dt)) {
 			AccumulateDuckLakeDeltaSummary(summary, metadata, con, view_name, dt, view_catalog_name, view_schema_name,
 			                               attached_db_catalog_name, attached_db_schema_name);
-		} else {
-			AccumulateStandardDeltaSummary(summary, metadata, view_name, dt, view_catalog_name, view_schema_name);
+			continue;
 		}
+		summary.all_ducklake = false;
+		auto &source = standard_sources[standard_index];
+		ApplyChangeStats(source, standard_stats[standard_index++]);
+		AddDeltaSource(summary, std::move(source));
 	}
-	return provider;
-}
-
-DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connection &con, const string &view_name,
-                                             const string &view_query_sql, const vector<string> &delta_table_names,
-                                             const string &view_catalog_name, const string &view_schema_name,
-                                             const string &attached_db_catalog_name,
-                                             const string &attached_db_schema_name) {
-	auto provider =
-	    DeltaActivityProvider::Build(metadata, con, view_name, view_query_sql, delta_table_names, view_catalog_name,
-	                                 view_schema_name, attached_db_catalog_name, attached_db_schema_name);
-	return provider.Summary();
+	OPENIVM_DEBUG_PRINT("[UPSERT] Delta activity of %s: %zu of %zu sources changed\n", view_name.c_str(),
+	                    summary.active_delta_table_names.size(), delta_table_names.size());
+	return summary;
 }
 
 DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMetadata &metadata, Connection &con,
-                                             const string &view_name, const string &view_query_sql,
+                                             const string &view_name, RefreshType view_type,
                                              const vector<string> &delta_table_names, const string &view_catalog_name,
                                              const string &view_schema_name, const string &attached_db_catalog_name,
-                                             const string &attached_db_schema_name, bool cross_system,
+                                             const string &attached_db_schema_name,
                                              const DeltaActivityResult *precomputed_delta_activity,
                                              const openivm::CompileFacts *facts) {
-	(void)cross_system;
-	if (facts && facts->compile_only) {
-		DeltaFastPathFlags flags;
-		flags.active_delta_table_names = delta_table_names;
-		// When an external classifier has PROVEN this batch is append-only,
-		// re-enable the insert-only fast paths even under compile_only (they are
-		// otherwise disabled because compile_only sees empty tables and cannot
-		// detect insert-only itself). Honor the same per-setting kill switches as
-		// the normal path. Without the flag we keep the conservative all-delta SQL.
-		if (facts->assume_insert_only) {
-			flags.insert_only = true;
-			flags.skip_agg_delete = SqlUtils::GetBoolSetting(context, "openivm_skip_aggregate_delete", true);
-			flags.skip_proj_delete = SqlUtils::GetBoolSetting(context, "openivm_skip_projection_delete", true);
-			flags.minmax_incremental = SqlUtils::GetBoolSetting(context, "openivm_minmax_incremental", true);
-		}
-		OPENIVM_DEBUG_PRINT("[UPSERT] compile_only=true: assume_insert_only=%d insert_only=%d skip_agg_delete=%d "
-		                    "skip_proj_delete=%d minmax_incremental=%d active_sources=%zu\n",
-		                    facts->assume_insert_only, flags.insert_only, flags.skip_agg_delete, flags.skip_proj_delete,
-		                    flags.minmax_incremental, flags.active_delta_table_names.size());
-		return flags;
-	}
-	DeltaActivityResult summary;
-	if (precomputed_delta_activity) {
-		summary = *precomputed_delta_activity;
-	} else {
-		auto provider =
-		    DeltaActivityProvider::Build(metadata, con, view_name, view_query_sql, delta_table_names, view_catalog_name,
-		                                 view_schema_name, attached_db_catalog_name, attached_db_schema_name);
-		summary = provider.Summary();
-	}
 	DeltaFastPathFlags flags;
-	flags.insert_only = IsInsertOnlyDeltaSummary(summary, delta_table_names);
-	flags.skip_agg_delete = flags.insert_only;
-	flags.skip_proj_delete = flags.insert_only;
-	flags.minmax_incremental = flags.insert_only;
-	flags.active_delta_table_names = summary.active_delta_table_names;
-
-	if (!SqlUtils::GetBoolSetting(context, "openivm_skip_aggregate_delete", true)) {
-		flags.skip_agg_delete = false;
+	if (facts && facts->compile_only) {
+		// compile_only sees empty tables and cannot detect insert-only itself, so the insert-only fast paths
+		// run only when an external classifier has PROVEN this batch is append-only. Without that flag we keep
+		// the conservative all-delta SQL.
+		flags.active_delta_table_names = delta_table_names;
+		flags.insert_only = facts->assume_insert_only;
+	} else {
+		auto summary =
+		    precomputed_delta_activity
+		        ? *precomputed_delta_activity
+		        : BuildDeltaActivityResult(metadata, con, view_name, delta_table_names, view_catalog_name,
+		                                   view_schema_name, attached_db_catalog_name, attached_db_schema_name);
+		flags.insert_only = IsInsertOnlyDeltaSummary(summary, delta_table_names);
+		flags.active_delta_table_names = summary.active_delta_table_names;
 	}
-	if (!SqlUtils::GetBoolSetting(context, "openivm_skip_projection_delete", true)) {
-		flags.skip_proj_delete = false;
+	if (flags.insert_only || (facts && facts->assume_insert_only)) {
+		flags.retracts_on_insert =
+		    SqlUtils::CanRetractOnInsert(metadata.GetViewQuery(view_name), view_type == RefreshType::SIMPLE_PROJECTION);
+		if (flags.retracts_on_insert) {
+			OPENIVM_DEBUG_PRINT("[UPSERT] Stored query of %s can retract on insert: insert-only fast paths disabled\n",
+			                    view_name.c_str());
+			flags.insert_only = false;
+		}
 	}
-	if (!SqlUtils::GetBoolSetting(context, "openivm_minmax_incremental", true)) {
-		flags.minmax_incremental = false;
-	}
-	OPENIVM_DEBUG_PRINT("[UPSERT] insert_only=%d, skip_agg_delete=%d, skip_proj_delete=%d, minmax_incremental=%d\n",
-	                    flags.insert_only, flags.skip_agg_delete, flags.skip_proj_delete, flags.minmax_incremental);
+	// Each insert-only fast path has its own kill switch.
+	flags.skip_agg_delete =
+	    flags.insert_only && SqlUtils::GetBoolSetting(context, "openivm_skip_aggregate_delete", true);
+	flags.skip_proj_delete =
+	    flags.insert_only && SqlUtils::GetBoolSetting(context, "openivm_skip_projection_delete", true);
+	flags.minmax_incremental =
+	    flags.insert_only && SqlUtils::GetBoolSetting(context, "openivm_minmax_incremental", true);
+	OPENIVM_DEBUG_PRINT("[UPSERT] insert_only=%d, skip_agg_delete=%d, skip_proj_delete=%d, minmax_incremental=%d "
+	                    "active_sources=%zu\n",
+	                    flags.insert_only, flags.skip_agg_delete, flags.skip_proj_delete, flags.minmax_incremental,
+	                    flags.active_delta_table_names.size());
 	return flags;
 }
 

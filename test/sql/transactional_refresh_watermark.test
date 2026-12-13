@@ -1,0 +1,183 @@
+# name: test/sql/transactional_refresh_watermark.test
+# description: Native transactional refresh advances only past visible source deltas
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+CREATE TABLE watermark_p(id INT, k INT, v INT);
+CREATE TABLE watermark_q(id INT, k INT, v INT);
+CREATE TABLE watermark_r(id INT, k INT, v INT);
+INSERT INTO watermark_p SELECT i, i % 5, (i * 7) % 11 FROM range(40) r(i);
+INSERT INTO watermark_q SELECT i, i % 5, (i * 7) % 11 FROM range(40) r(i);
+INSERT INTO watermark_r SELECT i, i % 5, (i * 7) % 11 FROM range(40) r(i);
+
+statement ok
+CREATE VIEW watermark_expected AS
+SELECT r.k, SUM(p.v) AS s, COUNT(*) AS n
+FROM watermark_p p
+JOIN watermark_q q ON p.k = q.id
+JOIN watermark_r r ON p.v = r.id
+GROUP BY r.k;
+
+statement ok
+CREATE MATERIALIZED VIEW watermark_mv AS
+SELECT r.k, SUM(p.v) AS s, COUNT(*) AS n
+FROM watermark_p p
+JOIN watermark_q q ON p.k = q.id
+JOIN watermark_r r ON p.v = r.id
+GROUP BY r.k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'watermark_mv';
+----
+0
+
+# pin the native source snapshot before another connection commits on two inputs
+statement ok con1
+BEGIN;
+SELECT COUNT(*) FROM watermark_p;
+
+statement ok con2
+INSERT INTO watermark_q VALUES (1, 4, 4), (2, 0, 0);
+DELETE FROM watermark_r WHERE id = 3;
+
+statement ok con1
+INSERT INTO watermark_p VALUES (100, 1, 2), (101, NULL, 3);
+UPDATE watermark_p SET v = 5 WHERE id = 100;
+DELETE FROM watermark_p WHERE id = 101;
+
+statement ok con1
+PRAGMA refresh('watermark_mv');
+
+query II con1
+SELECT (SELECT count(*) FROM (FROM watermark_mv EXCEPT ALL FROM watermark_expected)),
+       (SELECT count(*) FROM (FROM watermark_expected EXCEPT ALL FROM watermark_mv));
+----
+0	0
+
+statement ok con1
+COMMIT;
+
+statement ok con2
+PRAGMA refresh('watermark_mv');
+
+query II con2
+SELECT (SELECT count(*) FROM (FROM watermark_mv EXCEPT ALL FROM watermark_expected)),
+       (SELECT count(*) FROM (FROM watermark_expected EXCEPT ALL FROM watermark_mv));
+----
+0	0
+
+# DuckDB executes each statement of a client query string in order. Even when
+# INSERT and PRAGMA are in one call, refresh must see the write and reject the
+# overlapping snapshot before it can consume past the unseen commit.
+statement ok
+CREATE TABLE batch_src(id INT, g INT, v INT);
+INSERT INTO batch_src VALUES (1, 1, 10);
+CREATE VIEW batch_expected AS SELECT g, SUM(v) AS s, COUNT(*) AS n FROM batch_src GROUP BY g;
+CREATE MATERIALIZED VIEW batch_mv AS SELECT g, SUM(v) AS s, COUNT(*) AS n FROM batch_src GROUP BY g;
+INSERT INTO batch_src VALUES (2, 1, 20);
+PRAGMA refresh('batch_mv');
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'batch_mv';
+----
+0
+
+query II
+SELECT (SELECT count(*) FROM (FROM batch_mv EXCEPT ALL FROM batch_expected)),
+       (SELECT count(*) FROM (FROM batch_expected EXCEPT ALL FROM batch_mv));
+----
+0	0
+
+statement ok con1
+BEGIN;
+SELECT COUNT(*) FROM batch_src;
+
+statement ok con2
+INSERT INTO batch_src VALUES (3, 1, 30);
+
+statement error con1
+INSERT INTO batch_src VALUES (4, 1, 40); PRAGMA refresh('batch_mv');
+----
+retry the transaction
+
+statement ok con1
+ROLLBACK;
+
+statement ok con2
+PRAGMA refresh('batch_mv');
+
+query II con2
+SELECT (SELECT count(*) FROM (FROM batch_mv EXCEPT ALL FROM batch_expected)),
+       (SELECT count(*) FROM (FROM batch_expected EXCEPT ALL FROM batch_mv));
+----
+0	0
+
+# A scalar watermark cannot skip over an invisible same-source commit even if
+# this transaction can see its own later deltas on that source.
+statement ok con1
+BEGIN;
+SELECT COUNT(*) FROM watermark_p;
+
+statement ok con2
+INSERT INTO watermark_p VALUES (200, 1, 2), (201, 2, 4);
+UPDATE watermark_p SET v = 7 WHERE id = 200;
+DELETE FROM watermark_p WHERE id = 201;
+
+statement ok con1
+INSERT INTO watermark_p VALUES (300, 3, 6);
+
+statement error con1
+PRAGMA refresh('watermark_mv');
+----
+retry the transaction
+
+statement ok con1
+ROLLBACK;
+
+statement ok con2
+PRAGMA refresh('watermark_mv');
+
+query II con2
+SELECT (SELECT count(*) FROM (FROM watermark_mv EXCEPT ALL FROM watermark_expected)),
+       (SELECT count(*) FROM (FROM watermark_expected EXCEPT ALL FROM watermark_mv));
+----
+0	0
+
+# A full refresh in the old snapshot must also retain the unseen source delta
+# for the next incremental refresh.
+statement ok con1
+SET openivm_refresh_mode = 'full';
+BEGIN;
+SELECT COUNT(*) FROM watermark_p;
+
+statement ok con2
+INSERT INTO watermark_p VALUES (301, 1, 6), (302, 2, 5);
+UPDATE watermark_p SET v = 8 WHERE id = 301;
+DELETE FROM watermark_p WHERE id = 302;
+
+statement ok con1
+PRAGMA refresh('watermark_mv');
+
+query II con1
+SELECT (SELECT count(*) FROM (FROM watermark_mv EXCEPT ALL FROM watermark_expected)),
+       (SELECT count(*) FROM (FROM watermark_expected EXCEPT ALL FROM watermark_mv));
+----
+0	0
+
+statement ok con1
+COMMIT;
+RESET openivm_refresh_mode;
+
+statement ok con2
+PRAGMA refresh('watermark_mv');
+
+query II con2
+SELECT (SELECT count(*) FROM (FROM watermark_mv EXCEPT ALL FROM watermark_expected)),
+       (SELECT count(*) FROM (FROM watermark_expected EXCEPT ALL FROM watermark_mv));
+----
+0	0

@@ -17,15 +17,17 @@ waits behind an active mutation and refreshes once it acquires the gate.
 
 ## Snapshot isolation
 
-Autocommit refresh executes through a locked helper connection. Refresh inside an
-explicit transaction compiles metadata through a helper but executes the generated
-program in the caller transaction, so transaction-local DML and MV lifecycle changes
-remain visible and atomic. The mutation gate prevents another tracked writer or
-refresh from changing OpenIVM state while the refresh is active. DuckDB snapshot
-isolation additionally ensures:
+Autocommit refresh executes through a locked helper connection. A native refresh
+with metadata in the view's own catalog can execute its generated program in the
+caller's explicit transaction. Its planning helper reads a copy of the metadata
+visible to the caller, so transaction-local DML and MV lifecycle changes remain
+visible and atomic. Cross-system refreshes that execute on helper connections read
+committed changes. The mutation gate prevents another tracked writer or refresh
+from changing OpenIVM state while the refresh is active. When refresh runs in the
+caller's transaction, DuckDB snapshot isolation ensures:
 
 - The refresh reads a consistent snapshot of base tables and delta tables
-- The refresh sees transaction-local changes made before it acquired its snapshot
+- The refresh sees transaction-local changes made before it runs
 - Non-OpenIVM activity cannot change the refresh's visible snapshot
 
 Autocommit refresh uses the locked helper connection because DuckDB's query-pragma preprocessing ends the caller's
@@ -42,7 +44,7 @@ Each `(view, base_table)` pair tracks two timestamps in `openivm_delta_tables`:
 
 | Column | Set to | Used by |
 |---|---|---|
-| `last_update` | `MAX(openivm_timestamp) + 1µs` over rows visible in *this transaction's snapshot*. Falls back to the current UTC time (`make_timestamp(epoch_us(now()))`) if the snapshot saw zero delta rows. | The base-delta scan filter on the *next* refresh: `openivm_timestamp >= last_update`. |
+| `last_update` | `MAX(openivm_timestamp) + 1µs` over rows visible in the refresh snapshot. An explicit transaction keeps the previous cursor if it sees no newer rows. An autocommit refresh with an empty delta table uses the current UTC time (`make_timestamp(epoch_us(now()))`). | The base-delta scan filter on the *next* refresh: `openivm_timestamp >= last_update`. |
 | `last_refresh_ts` | Current UTC time at refresh-transaction start. | Filtering `openivm_delta_<view>` companion rows from chained refreshes (companion rows carry refresh-time timestamps, not base-row timestamps, so they need a separate cursor). |
 
 `last_update` is anchored to `MAX(base_ts)+1µs` rather than `now()` to make the cursor race-safe. The naive `now()` approach has a subtle bug:
@@ -53,7 +55,10 @@ Each `(view, base_table)` pair tracks two timestamps in `openivm_delta_tables`:
 4. We set `last_update = now()` (which is *less than* this row's ts).
 5. The next refresh's filter `ts >= last_update` includes this row again → double-application → MV drift.
 
-Anchoring `last_update` to the maximum timestamp we *actually* processed eliminates the gap: the next refresh's filter excludes everything we've seen and includes everything we haven't. See `GenerateRefreshSQL()` in `src/upsert/refresh_sql.cpp` for the implementation.
+Keeping the cursor when an explicit snapshot sees no newer rows leaves any invisible
+commits pending. If the caller also writes to that source after an invisible commit,
+the visible deltas can have a gap that a single timestamp cannot represent. In that case
+the refresh reports a transaction conflict and the caller can retry in a fresh transaction.
 
 All watermark and captured delta timestamps are UTC: transactional delta capture stamps
 rows with `Timestamp::GetCurrentTimestamp()`, and generated SQL uses
@@ -68,8 +73,13 @@ rows with `Timestamp::GetCurrentTimestamp()`, and generated SQL uses
 
 The gate (`MutationGate` in `src/core/refresh_locks.cpp`) is stored in the database
 instance's object cache, so its lifetime is tied to that database and it is never
-evicted. Delta capture acquires it when a DML statement writes its first delta row.
-`TransactionalMVLockState` retains the guard through commit or rollback.
+evicted. A DML statement on a tracked table acquires it before execution: when
+`RefreshInsertRule` plans the delta capture, or, for a cached prepared plan, in
+`TransactionalMVLockState::OnExecutePrepared` or on `EXECUTE`. DuckDB's `DELETE` and
+`UPDATE` take a table lock against checkpoints when their pipeline starts. Had the
+statement waited for the gate while holding that lock, a gate holder whose commit
+triggers an automatic checkpoint would wait for the table forever. `TransactionalMVLockState`
+retains the guard through commit or rollback.
 
 First-time creation of the shared metadata tables and native source delta tables runs
 in its own short transaction under the gate; view planning and initial materialization
@@ -81,3 +91,16 @@ database, their cleanup is deferred until the caller transaction commits
 (`TransactionalMVLockState::DeferDeltaCleanup`). Rollback discards it. If the deferred
 cleanup fails, the refresh still reports success and prints that cleanup was deferred;
 the committed watermark prevents the retained rows from being applied twice.
+
+## Metadata in another database
+
+With `openivm_metadata_catalog` naming another database than the view, the MV data and
+its watermarks cannot commit in one DuckDB transaction. Autocommit refresh then commits
+an interruption marker, the data and the watermarks in three transactions, and deletes
+consumed source deltas only after the watermarks commit. Any interruption leaves the
+marker set, so the next refresh recomputes. Explicit transactions that would need both
+databases are rejected. Clients sharing a PostgreSQL metadata schema also take a renewed
+per-view lease (`openivm_refresh_leases`) whose times come from the PostgreSQL server
+clock, stop writing data once a local deadline a third of the lease before its expiry
+passes, and fence the watermark commit with a write to their lease row. See
+[metadata placement](metadata-placement.md) for the full protocol and its failure table.

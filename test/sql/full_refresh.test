@@ -363,3 +363,218 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+# ============================================================
+# Issue #335: every FULL_REFRESH view records why it is not incremental
+# ============================================================
+
+statement ok
+CREATE TABLE why_a (a INT, b INT);
+
+statement ok
+CREATE TABLE why_b (a INT, c INT);
+
+statement ok
+INSERT INTO why_a VALUES (1, 10), (2, 20);
+
+statement ok
+INSERT INTO why_b VALUES (2, 200), (3, 300);
+
+statement ok
+CREATE MATERIALIZED VIEW why_random AS SELECT a, random() AS r FROM why_a;
+
+statement ok
+CREATE MATERIALIZED VIEW why_intersect AS SELECT a FROM why_a INTERSECT SELECT a FROM why_b;
+
+statement ok
+CREATE MATERIALIZED VIEW why_limit AS SELECT a FROM why_a LIMIT 3;
+
+statement ok
+CREATE MATERIALIZED VIEW why_semi_union AS
+SELECT a FROM why_a UNION ALL SELECT a FROM why_b WHERE EXISTS (SELECT 1 FROM why_a WHERE why_a.a = why_b.a);
+
+statement ok
+CREATE MATERIALIZED VIEW why_incremental AS SELECT a, b FROM why_a;
+
+query IIT
+SELECT view_sql_name, type, full_refresh_reason FROM openivm_views WHERE view_sql_name LIKE 'why_%' ORDER BY 1;
+----
+why_incremental	2	NULL
+why_intersect	3	INTERSECT or EXCEPT
+why_limit	3	LIMIT without ORDER BY
+why_random	3	non-deterministic expression random()
+why_semi_union	3	a semi/anti join (EXISTS, IN, NOT EXISTS) in a shape semi/anti maintenance does not cover
+
+statement ok
+INSERT INTO why_a VALUES (3, 30);
+
+statement ok
+DELETE FROM why_b WHERE a = 2;
+
+statement ok
+PRAGMA refresh('why_intersect');
+
+statement ok
+PRAGMA refresh('why_semi_union');
+
+query II
+SELECT (SELECT count(*) FROM (FROM why_intersect EXCEPT ALL (SELECT a FROM why_a INTERSECT SELECT a FROM why_b))),
+       (SELECT count(*) FROM ((SELECT a FROM why_a INTERSECT SELECT a FROM why_b) EXCEPT ALL FROM why_intersect));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM why_semi_union EXCEPT ALL (SELECT a FROM why_a UNION ALL SELECT a FROM why_b WHERE EXISTS (SELECT 1 FROM why_a WHERE why_a.a = why_b.a)))),
+       (SELECT count(*) FROM ((SELECT a FROM why_a UNION ALL SELECT a FROM why_b WHERE EXISTS (SELECT 1 FROM why_a WHERE why_a.a = why_b.a)) EXCEPT ALL FROM why_semi_union));
+----
+0	0
+
+# A view from before full_refresh_reason existed gets its reason when reclassification keeps it on full refresh,
+# and records the version so later refreshes do not retry.
+statement ok
+UPDATE openivm_views SET full_refresh_reason = NULL, classification_version = 'previous'
+WHERE view_sql_name = 'why_random';
+
+statement ok
+INSERT INTO why_a VALUES (4, 40);
+DELETE FROM why_a WHERE a = 1;
+UPDATE why_a SET b = 21 WHERE a = 2;
+
+statement ok
+PRAGMA refresh('why_random');
+
+query IIT
+SELECT type, classification_version IN ('previous') OR classification_version IS NULL, full_refresh_reason
+FROM openivm_views WHERE view_sql_name = 'why_random';
+----
+3	false	non-deterministic expression random()
+
+# random() differs per evaluation; every deterministic column matches the base query.
+query II
+SELECT (SELECT count(*) FROM (SELECT a FROM why_random EXCEPT ALL SELECT a FROM why_a)),
+       (SELECT count(*) FROM (SELECT a FROM why_a EXCEPT ALL SELECT a FROM why_random));
+----
+0	0
+
+# A catalog attached after LOAD can still have the prior metadata schema.
+statement ok
+ATTACH '{TEST_DIR}/full_refresh_reason_old.db' AS reason_old;
+
+statement ok
+CREATE TABLE reason_old.src(a INT);
+INSERT INTO reason_old.src VALUES (1);
+
+statement ok
+CREATE MATERIALIZED VIEW reason_old.mv AS SELECT a, random() AS r FROM reason_old.src;
+
+statement ok
+UPDATE reason_old.openivm_views SET classification_version = 'previous';
+ALTER TABLE reason_old.openivm_views DROP COLUMN full_refresh_reason;
+DETACH reason_old;
+
+statement ok
+ATTACH '{TEST_DIR}/full_refresh_reason_old.db' AS reason_old;
+
+statement ok
+INSERT INTO reason_old.src VALUES (2);
+
+statement ok
+PRAGMA refresh('reason_old.mv');
+
+query IIT
+SELECT type, classification_version != 'previous', full_refresh_reason FROM reason_old.openivm_views;
+----
+3	true	non-deterministic expression random()
+
+query II
+SELECT (SELECT count(*) FROM (SELECT a FROM reason_old.mv EXCEPT ALL SELECT a FROM reason_old.src)),
+       (SELECT count(*) FROM (SELECT a FROM reason_old.src EXCEPT ALL SELECT a FROM reason_old.mv));
+----
+0	0
+
+statement ok
+DETACH reason_old;
+
+# A direct refresh knows the publication has consumers. They can still advance
+# independently, so the first consumer must leave the delta for the second.
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+SET openivm_archive_compiled_sql = true;
+
+statement ok
+CREATE TABLE fr_source(id INT, seq INT, label VARCHAR, val DOUBLE);
+
+statement ok
+INSERT INTO fr_source VALUES (1, 1, 'Alpha', '-0.0'::DOUBLE), (2, 1, NULL, 4), (3, 1, NULL, 4);
+
+statement ok
+CREATE VIEW fr_expected AS SELECT label, any_value(val) AS val, median(seq)::BIGINT AS n FROM fr_source GROUP BY id, label;
+
+statement ok
+CREATE MATERIALIZED VIEW fr_parent AS SELECT * FROM fr_expected;
+
+statement ok
+CREATE MATERIALIZED VIEW fr_first AS SELECT * FROM fr_parent;
+
+statement ok
+CREATE MATERIALIZED VIEW fr_second AS SELECT * FROM fr_parent;
+
+query TI
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('fr_parent', 'fr_first', 'fr_second') ORDER BY view_sql_name;
+----
+fr_first	2
+fr_parent	3
+fr_second	2
+
+statement ok
+INSERT INTO fr_source VALUES (4, 1, NULL, 4), (5, 1, NULL, 4), (6, 1, NULL, 4), (7, 1, 'temporary', 12);
+
+statement ok
+UPDATE fr_source SET label = 'ALPHA', val = '0.0'::DOUBLE WHERE id = 1;
+
+statement ok
+UPDATE fr_source SET val = 13 WHERE id = 7;
+
+statement ok
+DELETE FROM fr_source WHERE id IN (2, 7);
+
+foreach view fr_parent fr_first fr_second
+
+statement ok
+PRAGMA refresh('{view}');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM fr_expected)),
+       (SELECT count(*) FROM (FROM fr_expected EXCEPT ALL FROM {view})),
+       (SELECT count(*) FROM (SELECT hex(label), signbit(val), val, n FROM {view} EXCEPT ALL SELECT hex(label), signbit(val), val, n FROM fr_expected)),
+       (SELECT count(*) FROM (SELECT hex(label), signbit(val), val, n FROM fr_expected EXCEPT ALL SELECT hex(label), signbit(val), val, n FROM {view}));
+----
+0	0	0	0
+
+endloop
+
+query I
+SELECT count(*) FROM openivm_delta_fr_source;
+----
+0
+
+# The executed native program omits the redundant consumer lookup. A reusable
+# Spark program still reads live metadata when it is executed.
+query II
+SELECT count(*) FILTER (WHERE sql LIKE 'INSERT INTO %openivm_delta_openivm_visible_%'
+                         AND NOT contains(sql, 'WHERE EXISTS (SELECT last_update')),
+       count(*) FILTER (WHERE sql LIKE 'DELETE FROM %openivm_delta_fr_source% USING (SELECT COUNT(*) AS n, MIN(last_update)%')
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'fr_parent');
+----
+1	1
+
+query I
+SELECT count(*) FROM openivm_compile_with_facts('fr_parent', '{"target_dialect":"spark","compile_only":true}')
+WHERE sql LIKE 'INSERT INTO %openivm_delta_openivm_visible_%'
+  AND contains(sql, 'WHERE EXISTS (SELECT last_update');
+----
+1

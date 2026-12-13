@@ -1453,3 +1453,149 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+
+# One changed source contributes two independently changed join inputs (#275).
+statement ok
+CREATE TABLE customers_275(customer_id INTEGER);
+CREATE TABLE orders_275(order_id INTEGER, customer_id INTEGER);
+INSERT INTO customers_275 VALUES (1);
+CREATE VIEW expected_275 AS
+    SELECT a.order_id AS first_order, b.order_id AS second_order
+    FROM orders_275 a JOIN orders_275 b ON a.customer_id = b.customer_id
+    JOIN customers_275 c ON a.customer_id = c.customer_id;
+CREATE MATERIALIZED VIEW mv_275 AS SELECT * FROM expected_275;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_275';
+----
+2
+
+statement ok
+INSERT INTO orders_275 VALUES (20, 2);
+PRAGMA refresh('mv_275');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_275 EXCEPT ALL FROM expected_275)),
+       (SELECT count(*) FROM (FROM expected_275 EXCEPT ALL FROM mv_275));
+----
+0	0
+
+statement ok
+INSERT INTO orders_275 VALUES (10, 1);
+PRAGMA refresh('mv_275');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_275 EXCEPT ALL FROM expected_275)),
+       (SELECT count(*) FROM (FROM expected_275 EXCEPT ALL FROM mv_275));
+----
+0	0
+
+statement ok
+INSERT INTO orders_275 VALUES (30, 1), (40, NULL), (50, 1);
+UPDATE orders_275 SET customer_id = 1 WHERE order_id = 20;
+DELETE FROM orders_275 WHERE order_id IN (10, 50);
+PRAGMA refresh('mv_275');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_275 EXCEPT ALL FROM expected_275)),
+       (SELECT count(*) FROM (FROM expected_275 EXCEPT ALL FROM mv_275));
+----
+0	0
+
+statement ok
+DELETE FROM orders_275;
+PRAGMA refresh('mv_275');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_275 EXCEPT ALL FROM expected_275)),
+       (SELECT count(*) FROM (FROM expected_275 EXCEPT ALL FROM mv_275));
+----
+0	0
+
+statement ok
+INSERT INTO orders_275 VALUES (10, 1), (11, 1);
+PRAGMA refresh('mv_275');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_275 EXCEPT ALL FROM expected_275)),
+       (SELECT count(*) FROM (FROM expected_275 EXCEPT ALL FROM mv_275));
+----
+0	0
+
+
+# A newly joined group has NULL SUM when no row matches the aggregate filter (#289).
+statement ok
+SET openivm_archive_compiled_sql=true;
+CREATE TABLE steps_289(position INTEGER, amount INTEGER);
+INSERT INTO steps_289 VALUES (1,0),(1,2);
+CREATE MATERIALIZED VIEW adjacent_positive_289 AS SELECT a.position, SUM(a.amount+b.amount) FILTER (WHERE a.amount+b.amount>0) AS total FROM steps_289 a JOIN steps_289 b ON a.position+1=b.position GROUP BY a.position;
+CREATE VIEW expected_289 AS SELECT a.position, SUM(a.amount+b.amount) FILTER (WHERE a.amount+b.amount>0) AS total FROM steps_289 a JOIN steps_289 b ON a.position+1=b.position GROUP BY a.position;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'adjacent_positive_289';
+----
+0
+
+statement ok
+UPDATE steps_289 SET position=2,amount=-1 WHERE amount=2;
+PRAGMA refresh('adjacent_positive_289');
+
+query II
+SELECT (SELECT count(*) FROM (FROM adjacent_positive_289 EXCEPT ALL FROM expected_289)),
+       (SELECT count(*) FROM (FROM expected_289 EXCEPT ALL FROM adjacent_positive_289));
+----
+0	0
+
+statement ok
+INSERT INTO steps_289 VALUES (2,3),(2,8),(NULL,10);
+UPDATE steps_289 SET amount=4 WHERE amount=3;
+DELETE FROM steps_289 WHERE amount=8;
+PRAGMA refresh('adjacent_positive_289');
+
+query II
+SELECT (SELECT count(*) FROM (FROM adjacent_positive_289 EXCEPT ALL FROM expected_289)),
+       (SELECT count(*) FROM (FROM expected_289 EXCEPT ALL FROM adjacent_positive_289));
+----
+0	0
+
+statement ok
+DELETE FROM steps_289 WHERE amount=4;
+PRAGMA refresh('adjacent_positive_289');
+
+query II
+SELECT (SELECT count(*) FROM (FROM adjacent_positive_289 EXCEPT ALL FROM expected_289)),
+       (SELECT count(*) FROM (FROM expected_289 EXCEPT ALL FROM adjacent_positive_289));
+----
+0	0
+
+statement ok
+DELETE FROM steps_289;
+PRAGMA refresh('adjacent_positive_289');
+
+query II
+SELECT (SELECT count(*) FROM (FROM adjacent_positive_289 EXCEPT ALL FROM expected_289)),
+       (SELECT count(*) FROM (FROM expected_289 EXCEPT ALL FROM adjacent_positive_289));
+----
+0	0
+
+statement ok
+INSERT INTO steps_289 VALUES (1,0),(2,-2),(NULL,3);
+PRAGMA refresh('adjacent_positive_289');
+
+query II
+SELECT (SELECT count(*) FROM (FROM adjacent_positive_289 EXCEPT ALL FROM expected_289)),
+       (SELECT count(*) FROM (FROM expected_289 EXCEPT ALL FROM adjacent_positive_289));
+----
+0	0
+
+query II
+SELECT bool_or(contains(sql, 'MERGE INTO')), bool_or(contains(sql, 'openivm_current_'))
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'adjacent_positive_289');
+----
+true	false
+
+statement ok
+RESET openivm_archive_compiled_sql;

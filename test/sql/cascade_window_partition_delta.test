@@ -55,8 +55,7 @@ WHERE stmt_kind = 'data';
 1
 
 # ==========================================
-# Compile-only: force_view_delta_cascade=true must emit old/new temp
-# tables and a signed INSERT INTO openivm_delta_cw_mv with both legs.
+# Compile-only: force_view_delta_cascade=true must materialize old/new CTEs and a signed INSERT INTO openivm_delta_cw_mv with both legs.
 # ==========================================
 
 query IT
@@ -71,14 +70,16 @@ LIMIT 1;
 
 query I
 SELECT CASE WHEN
-       string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE OR REPLACE TEMP TABLE openivm_old___openivm_mv_6d656d6f7279_6d61696e_63775f6d76_ AS%'
-   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE OR REPLACE TEMP TABLE openivm_new___openivm_mv_6d656d6f7279_6d61696e_63775f6d76_ AS%'
+       string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%openivm_old___openivm_mv_6d656d6f7279_6d61696e_63775f6d76_ AS MATERIALIZED (SELECT%'
+   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%openivm_new___openivm_mv_6d656d6f7279_6d61696e_63775f6d76_ AS MATERIALIZED (SELECT%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%INSERT INTO memory.main.openivm_delta___openivm_mv_6d656d6f7279_6d61696e_63775f6d76_%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CAST%-1%INTEGER%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%UNION ALL%'
+   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%AS MATERIALIZED (DELETE FROM%'
+   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%AS MATERIALIZED (INSERT INTO%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CAST%1%INTEGER%'
-   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%DROP TABLE IF EXISTS openivm_old___openivm_mv_6d656d6f7279_6d61696e_63775f6d76_%'
-   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%DROP TABLE IF EXISTS openivm_new___openivm_mv_6d656d6f7279_6d61696e_63775f6d76_%'
+   AND string_agg(sql, ' ' ORDER BY stmt_order) NOT LIKE '%DROP TABLE IF EXISTS openivm_old___openivm_mv_6d656d6f7279_6d61696e_63775f6d76_%'
+   AND string_agg(sql, ' ' ORDER BY stmt_order) NOT LIKE '%DROP TABLE IF EXISTS openivm_new___openivm_mv_6d656d6f7279_6d61696e_63775f6d76_%'
    THEN 1 ELSE 0 END
 FROM openivm_compile_with_facts(
     'cw_mv',
@@ -94,7 +95,7 @@ WHERE stmt_kind = 'data';
 # openivm_data_cw_mv and the user-visible MV stays bidirectionally
 # consistent with the base ROW_NUMBER query. Signed-delta emission into
 # openivm_delta_cw_mv requires facts.force_view_delta_cascade=true and is
-# covered by spark-ext integration tests.
+# covered by the chained window regression in window.test.
 # ==========================================
 
 statement ok
@@ -168,3 +169,47 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+# A pass-through child still needs both signed rows when the values compare equal.
+statement ok
+SET openivm_cascade_refresh = 'downstream';
+CREATE TABLE cw_identity_source (id INT, k INT, duration INTERVAL, reading DOUBLE);
+INSERT INTO cw_identity_source VALUES
+    (1,1,INTERVAL '1 month',1),(2,2,INTERVAL '1 day','-0.0'::DOUBLE),(3,3,INTERVAL '2 days',3);
+CREATE VIEW cw_identity_expected AS
+    SELECT id,k,duration,list_value(reading) AS readings,
+           row_number() OVER (PARTITION BY k ORDER BY id) AS rn
+    FROM (SELECT * FROM cw_identity_source ORDER BY id LIMIT 10) input;
+CREATE MATERIALIZED VIEW cw_identity_parent AS
+    SELECT id,k,duration,list_value(reading) AS readings,
+           row_number() OVER (PARTITION BY k ORDER BY id) AS rn
+    FROM (SELECT * FROM cw_identity_source ORDER BY id LIMIT 10) input;
+CREATE MATERIALIZED VIEW cw_identity_child AS
+    SELECT * FROM cw_identity_parent WHERE id > 0;
+
+statement ok
+DELETE FROM cw_identity_source WHERE id IN (1,2);
+INSERT INTO cw_identity_source VALUES
+    (1,1,INTERVAL '30 days',1),(2,2,INTERVAL '1 day','0.0'::DOUBLE),(4,3,INTERVAL '2 days',4);
+UPDATE cw_identity_source SET reading=5 WHERE id=4;
+DELETE FROM cw_identity_source WHERE id=4;
+
+statement ok
+PRAGMA refresh('cw_identity_parent');
+
+foreach mv cw_identity_parent cw_identity_child
+
+query I
+SELECT count(*) FROM (
+    (SELECT *,date_part('month',duration),signbit(readings[1]) FROM {mv}
+     EXCEPT ALL
+     SELECT *,date_part('month',duration),signbit(readings[1]) FROM cw_identity_expected)
+    UNION ALL
+    (SELECT *,date_part('month',duration),signbit(readings[1]) FROM cw_identity_expected
+     EXCEPT ALL
+     SELECT *,date_part('month',duration),signbit(readings[1]) FROM {mv})
+);
+----
+0
+
+endloop

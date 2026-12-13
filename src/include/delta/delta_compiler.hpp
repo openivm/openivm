@@ -10,44 +10,35 @@
 
 namespace duckdb {
 
-struct DeltaCompileAssumptions {
-	bool all_sources_are_ducklake = false;
-	bool keep_window_join_partitions = true;
-	bool has_unsupported_incremental_construct = false;
-};
-
 struct DeltaCompileContext {
-	DeltaCompileContext(OptimizerExtensionInput &input, Connection &metadata_con, const string &view,
-	                    const DeltaViewModel &model, DeltaCompileAssumptions assumptions);
-
 	OptimizerExtensionInput &input;
 	Connection &metadata_con;
 	const string &view;
 	const DeltaViewModel &model;
-	DeltaCompileAssumptions assumptions;
+	// The persisted type decides if DISTINCT and aggregates emit result rows or aggregate state.
+	RefreshType storage_type;
+	//! Set once a filter keeps rejected outer-join keys as weight-0 rows (#334). Every operator compiled after it
+	//! (its ancestors among them) evaluates expressions only on weighted rows: the original query never sees a marker.
+	//! Delta rows otherwise always weigh +-1 or a product of those, so the guard changes nothing for them.
+	bool zero_weight_markers = false;
 };
 
 class DeltaCompiler {
 public:
 	DeltaCompiler(OptimizerExtensionInput &input, Connection &metadata_con, const string &view,
-	              const DeltaViewModel &model, DeltaCompileAssumptions assumptions = {});
-	explicit DeltaCompiler(DeltaCompileContext context);
+	              const DeltaViewModel &model, RefreshType storage_type);
 
-	DeltaPlanFragment Compile(unique_ptr<LogicalOperator> &plan, LogicalOperator *&root);
-	DeltaPlanFragment CompileCopiedSubtree(unique_ptr<LogicalOperator> &plan, LogicalOperator *&root);
+	// A copied subtree has no model nodes: it is compiled by operator kind.
+	DeltaPlanFragment Compile(unique_ptr<LogicalOperator> &plan, LogicalOperator *&root, bool copied_subtree = false);
 
 private:
-	const DeltaModelNode *FindNode(LogicalOperator *op) const;
-	DeltaPlanFragment CompileInternal(unique_ptr<LogicalOperator> &plan, LogicalOperator *&root, bool copied_subtree);
-
 	DeltaCompileContext context;
 	unordered_map<const LogicalOperator *, idx_t> node_by_plan;
 };
 
-DeltaViewModel BuildRefreshDeltaViewModel(OptimizerExtensionInput &input, Connection &metadata_con,
-                                          const string &view_name, LogicalOperator *optimized_plan,
-                                          const vector<string> &output_names,
-                                          DeltaCompileAssumptions *out_assumptions = nullptr);
+// Refresh-time model for dispatch and join planning. The persisted storage type lives in DeltaCompileContext.
+DeltaViewModel BuildRefreshDeltaViewModel(OptimizerExtensionInput &input, LogicalOperator *optimized_plan,
+                                          const vector<string> &output_names);
 
 void LogDeltaModelSummary(const DeltaViewModel &model);
 

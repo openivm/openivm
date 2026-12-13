@@ -1,11 +1,17 @@
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "rules/transactional_delta_capture.hpp"
 
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/refresh_locks.hpp"
+#include "duckdb/planner/operator/logical_create_table.hpp"
+#include "duckdb/planner/operator/logical_alter.hpp"
+#include "duckdb/execution/operator/schema/physical_create_table.hpp"
+#include "core/sql_utils.hpp"
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/execution/operator/persistent/physical_batch_insert.hpp"
 #include "duckdb/execution/operator/persistent/physical_delete.hpp"
 #include "duckdb/execution/operator/persistent/physical_insert.hpp"
 #include "duckdb/execution/operator/persistent/physical_merge_into.hpp"
@@ -28,25 +34,94 @@ namespace duckdb {
 
 namespace {
 
-static void EnterDeltaWritePhase(ClientContext &context) {
-	TransactionalMVLockState::Get(context).AcquireMutationLock();
+static void PrepareSourceLifecycle(ClientContext &context, const string &catalog, const string &schema,
+                                   const string &table, const string &planned_delta) {
+	auto &state = TransactionalMVLockState::Get(context);
+	state.MarkSourceWriteExecuted(catalog, schema, table, planned_delta);
+	if (!planned_delta.empty()) {
+		state.AcquireMutationLock();
+	}
+}
+
+class PhysicalSourceWriteExecution : public PhysicalOperator {
+public:
+	PhysicalSourceWriteExecution(PhysicalPlan &physical_plan, PhysicalOperator &child, TableCatalogEntry &base_table,
+	                             optional_ptr<TableCatalogEntry> delta_table, idx_t estimated_cardinality)
+	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, child.GetTypes(), estimated_cardinality),
+	      catalog(base_table.catalog.GetName()), schema(base_table.schema.name), table(base_table.name),
+	      planned_delta(delta_table ? SqlUtils::FullName(delta_table->catalog.GetName(), delta_table->schema.name,
+	                                                     delta_table->name)
+	                                : string()) {
+		children.push_back(child);
+	}
+
+	PhysicalSourceWriteExecution(PhysicalPlan &physical_plan, PhysicalOperator &child, string catalog, string schema,
+	                             string table)
+	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, child.GetTypes(),
+	                       child.estimated_cardinality),
+	      catalog(std::move(catalog)), schema(std::move(schema)), table(std::move(table)), lifecycle(true) {
+		children.push_back(child);
+	}
+	bool IsLifecycle() const {
+		return lifecycle;
+	}
+	void Admit(ClientContext &context) const {
+		if (TransactionalMVLockState::Get(context).FindSourceDeltaForWrite(catalog, schema, table)) {
+			throw TransactionException("OpenIVM source capture changed since preparation; retry the statement");
+		}
+	}
+	unique_ptr<GlobalOperatorState> GetGlobalOperatorState(ClientContext &context) const override {
+		if (lifecycle) {
+			PrepareSourceLifecycle(context, catalog, schema, table, planned_delta);
+		} else {
+			TransactionalMVLockState::Get(context).MarkSourceWriteExecuted(catalog, schema, table, planned_delta);
+		}
+		return make_uniq<GlobalOperatorState>();
+	}
+
+	OperatorResultType Execute(ExecutionContext &context, DataChunk &input, DataChunk &chunk,
+	                           GlobalOperatorState &global_state, OperatorState &state) const override {
+		chunk.Reference(input);
+		return OperatorResultType::NEED_MORE_INPUT;
+	}
+
+	bool ParallelOperator() const override {
+		return true;
+	}
+
+	string GetName() const override {
+		return "OPENIVM_SOURCE_WRITE_EXECUTION";
+	}
+
+private:
+	const string catalog;
+	const string schema;
+	const string table;
+	const string planned_delta;
+	const bool lifecycle = false;
+};
+
+static vector<LogicalType> ExpressionTypes(const vector<unique_ptr<Expression>> &expressions) {
+	vector<LogicalType> types;
+	types.reserve(expressions.size());
+	for (auto &expression : expressions) {
+		types.push_back(expression->GetReturnType());
+	}
+	return types;
 }
 
 class TransactionalDeltaAppendState {
 public:
 	TransactionalDeltaAppendState(ClientContext &context, const vector<unique_ptr<Expression>> &generated_expressions,
-	                              const vector<LogicalType> &delta_types)
-	    : generated_executor(context, generated_expressions) {
-		vector<LogicalType> generated_types;
-		generated_types.reserve(generated_expressions.size());
-		for (auto &expression : generated_expressions) {
-			generated_types.push_back(expression->return_type);
+	                              const vector<LogicalType> &delta_types) {
+		if (!generated_expressions.empty()) {
+			generated_executor = make_uniq<ExpressionExecutor>(context, generated_expressions);
 		}
-		generated_values.Initialize(Allocator::Get(context), generated_types);
+		generated_values.Initialize(Allocator::Get(context), ExpressionTypes(generated_expressions));
 		delta_rows.Initialize(Allocator::Get(context), delta_types);
 	}
 
-	ExpressionExecutor generated_executor;
+	unique_ptr<ExpressionExecutor> generated_executor;
 	DataChunk generated_values;
 	DataChunk delta_rows;
 	TableAppendState local_append_state;
@@ -58,18 +133,20 @@ public:
 
 class TransactionalDeltaAppender {
 public:
-	TransactionalDeltaAppender(TableCatalogEntry &base_table_p, TableCatalogEntry &delta_table_p,
+	TransactionalDeltaAppender(const ColumnList &columns, TableCatalogEntry &delta_table_p,
 	                           vector<unique_ptr<Expression>> generated_expressions_p)
 	    : delta_table(delta_table_p), delta_types(delta_table.GetTypes()),
 	      generated_expressions(std::move(generated_expressions_p)) {
-		BuildDeltaColumnMap(base_table_p);
+		BuildDeltaColumnMap(columns);
 	}
 
 	void EnterWritePhase(ClientContext &context, TransactionalDeltaAppendState &state) const {
 		if (state.entered_write_phase) {
 			return;
 		}
-		EnterDeltaWritePhase(context);
+		// Normally a no-op: the statement already took the gate before execution (see
+		// RefreshInsertRule and TransactionalMVLockState::OnRebindPreparedStatement).
+		TransactionalMVLockState::Get(context).AcquireMutationLock(true);
 		state.entered_write_phase = true;
 	}
 
@@ -82,13 +159,14 @@ public:
 		delta_rows.Reset();
 		if (!generated_expressions.empty()) {
 			state.generated_values.Reset();
-			state.generated_executor.Execute(base_rows, state.generated_values);
+			state.generated_executor->Execute(base_rows, state.generated_values);
 		}
 		for (idx_t delta_index = 0; delta_index < delta_column_map.size(); delta_index++) {
 			if (delta_index == multiplicity_index.GetIndex()) {
-				delta_rows.data[delta_index].Reference(Value::INTEGER(multiplicity));
+				delta_rows.data[delta_index].Reference(Value::INTEGER(multiplicity), count_t(base_rows.size()));
 			} else if (delta_index == timestamp_index.GetIndex()) {
-				delta_rows.data[delta_index].Reference(Value::TIMESTAMP(Timestamp::GetCurrentTimestamp()));
+				delta_rows.data[delta_index].Reference(Value::TIMESTAMP(Timestamp::GetCurrentTimestamp()),
+				                                       count_t(base_rows.size()));
 			} else {
 				auto generated_index = generated_column_map[delta_index];
 				if (generated_index != DConstants::INVALID_INDEX) {
@@ -100,7 +178,7 @@ public:
 				}
 			}
 		}
-		delta_rows.SetCardinality(base_rows);
+		delta_rows.SetCardinalityUnsafe(base_rows.size());
 		auto &storage = delta_table.GetStorage();
 		if (!state.collection_index.IsValid()) {
 			lock_guard<mutex> guard(append_lock);
@@ -113,8 +191,9 @@ public:
 		}
 		auto &optimistic_collection = storage.GetOptimisticCollection(context, state.collection_index);
 		auto &collection = *optimistic_collection.collection;
-		if (collection.Append(delta_rows, state.local_append_state)) {
-			state.optimistic_writer->WriteNewRowGroup(optimistic_collection);
+		auto flushed = collection.Append(delta_rows, state.local_append_state);
+		if (flushed.IsValid()) {
+			state.optimistic_writer->WriteNewRowGroup(optimistic_collection, flushed.GetIndex());
 		}
 	}
 
@@ -126,24 +205,24 @@ public:
 		auto &storage = delta_table.GetStorage();
 		auto &optimistic_collection = storage.GetOptimisticCollection(context, state.collection_index);
 		auto &collection = *optimistic_collection.collection;
-		TransactionData transaction_data(0, 0);
+		auto transaction_data = TransactionData::Unversioned();
 		collection.FinalizeAppend(transaction_data, state.local_append_state);
 
 		lock_guard<mutex> guard(append_lock);
 		if (collection.GetTotalRows() < storage.GetRowGroupSize()) {
 			vector<unique_ptr<BoundConstraint>> no_constraints;
 			LocalAppendState append_state;
-			storage.InitializeLocalAppend(append_state, delta_table, context, no_constraints);
+			storage.InitializeLocalAppend(append_state, delta_table.Cast<DuckTableEntry>(), context, no_constraints);
 			auto &transaction = DuckTransaction::Get(context, delta_table.catalog);
 			for (auto &chunk : collection.Chunks(transaction)) {
-				storage.LocalAppend(append_state, context, chunk, false);
+				storage.LocalAppend(append_state, delta_table.Cast<DuckTableEntry>(), context, chunk, false);
 			}
 			storage.FinalizeLocalAppend(append_state);
 			return;
 		}
 		state.optimistic_writer->WriteUnflushedRowGroups(optimistic_collection);
 		state.optimistic_writer->FinalFlush();
-		storage.LocalMerge(context, optimistic_collection);
+		storage.LocalMerge(context, delta_table.Cast<DuckTableEntry>(), optimistic_collection);
 		storage.GetOptimisticWriter(context).Merge(*state.optimistic_writer);
 	}
 
@@ -156,11 +235,11 @@ public:
 	}
 
 private:
-	void BuildDeltaColumnMap(TableCatalogEntry &base_table) {
+	void BuildDeltaColumnMap(const ColumnList &base_columns) {
 		case_insensitive_map_t<idx_t> base_column_index;
 		idx_t base_index = 0;
-		for (auto &column : base_table.GetColumns().Physical()) {
-			base_column_index[column.Name()] = base_index++;
+		for (auto &column : base_columns.Physical()) {
+			base_column_index[column.Name().GetIdentifierName()] = base_index++;
 		}
 
 		idx_t generated_index = 0;
@@ -176,7 +255,7 @@ private:
 				timestamp_index = column.Physical().index;
 				continue;
 			}
-			auto entry = base_column_index.find(column.Name());
+			auto entry = base_column_index.find(column.Name().GetIdentifierName());
 			if (entry == base_column_index.end()) {
 				if (generated_index >= generated_expressions.size()) {
 					throw InternalException("OpenIVM could not bind generated delta column '%s'", column.Name());
@@ -184,6 +263,13 @@ private:
 				delta_column_map.push_back(DConstants::INVALID_INDEX);
 				generated_column_map.back() = generated_index++;
 				continue;
+			}
+			if (base_columns.GetColumn(column.Name()).Type() != column.Type()) {
+				throw BinderException("OpenIVM source column '%s' has type %s, but its retained delta has type %s. "
+				                      "Drop dependent materialized views before changing the source schema, then "
+				                      "recreate them.",
+				                      column.Name(), base_columns.GetColumn(column.Name()).Type().ToString(),
+				                      column.Type().ToString());
 			}
 			delta_column_map.push_back(entry->second);
 		}
@@ -252,8 +338,8 @@ static idx_t SelectUnseenRows(DataChunk &input, idx_t row_id_index, array<RowIdD
                               array<vector<idx_t>, ROW_ID_DEDUP_SHARDS> &candidates, SelectionVector &selection,
                               DataChunk &selected_input) {
 	auto &row_ids = input.data[row_id_index];
-	row_ids.Flatten(input.size());
-	auto row_id_data = FlatVector::GetData<row_t>(row_ids);
+	row_ids.Flatten();
+	auto row_id_data = FlatVector::GetDataMutable<row_t>(row_ids);
 	for (auto &candidate_rows : candidates) {
 		candidate_rows.clear();
 	}
@@ -278,7 +364,7 @@ static idx_t SelectUnseenRows(DataChunk &input, idx_t row_id_index, array<RowIdD
 	if (selected_count != input.size()) {
 		selected_input.Slice(selection, selected_count);
 	}
-	selected_input.data[row_id_index].Flatten(selected_count);
+	selected_input.data[row_id_index].Flatten();
 	return selected_count;
 }
 
@@ -294,14 +380,11 @@ public:
 	                                    const vector<unique_ptr<Expression>> &generated_expressions,
 	                                    const vector<LogicalType> &delta_types, const vector<LogicalType> &base_types,
 	                                    const vector<LogicalType> &input_types, bool capture_existing_rows)
-	    : append_state(context.client, generated_expressions, delta_types),
-	      update_executor(context.client, update_expressions), selection(STANDARD_VECTOR_SIZE) {
-		vector<LogicalType> update_types;
-		update_types.reserve(update_expressions.size());
-		for (auto &expression : update_expressions) {
-			update_types.push_back(expression->return_type);
+	    : append_state(context.client, generated_expressions, delta_types), selection(STANDARD_VECTOR_SIZE) {
+		if (!update_expressions.empty()) {
+			update_executor = make_uniq<ExpressionExecutor>(context.client, update_expressions);
 		}
-		update_values.Initialize(Allocator::Get(context.client), update_types);
+		update_values.Initialize(Allocator::Get(context.client), ExpressionTypes(update_expressions));
 		if (!capture_existing_rows) {
 			return;
 		}
@@ -311,7 +394,7 @@ public:
 	}
 
 	TransactionalDeltaAppendState append_state;
-	ExpressionExecutor update_executor;
+	unique_ptr<ExpressionExecutor> update_executor;
 	DataChunk update_values;
 	DataChunk selected_input;
 	DataChunk old_rows;
@@ -321,20 +404,39 @@ public:
 	array<vector<idx_t>, ROW_ID_DEDUP_SHARDS> dedup_candidates;
 };
 
+// Makes `postimage` reference the first `width` preimage columns, with each updated column replaced by its new value.
+static void ReferenceUpdatePostimage(DataChunk &postimage, DataChunk &preimage, idx_t width,
+                                     const vector<PhysicalIndex> &update_columns, DataChunk &update_values) {
+	for (idx_t column = 0; column < width; column++) {
+		postimage.data[column].Reference(preimage.data[column]);
+	}
+	for (idx_t update_index = 0; update_index < update_columns.size(); update_index++) {
+		postimage.data[update_columns[update_index].index].Reference(update_values.data[update_index]);
+	}
+	postimage.SetCardinalityUnsafe(preimage.size());
+}
+
 class PhysicalTransactionalDeltaCapture : public PhysicalOperator {
 public:
 	PhysicalTransactionalDeltaCapture(PhysicalPlan &physical_plan, PhysicalOperator &child,
-	                                  TableCatalogEntry &base_table_p, TableCatalogEntry &delta_table_p,
-	                                  DeltaCaptureMode mode_p, vector<unique_ptr<Expression>> update_expressions_p,
+	                                  vector<LogicalType> output_types, TableCatalogEntry &base_table_p,
+	                                  TableCatalogEntry &delta_table_p, DeltaCaptureMode mode_p,
+	                                  vector<unique_ptr<Expression>> update_expressions_p,
 	                                  vector<unique_ptr<Expression>> generated_expressions_p,
 	                                  vector<PhysicalIndex> update_columns_p, optional_idx row_id_index_p,
-	                                  idx_t estimated_cardinality)
-	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, child.GetTypes(), estimated_cardinality),
+	                                  vector<idx_t> old_row_columns_p, idx_t estimated_cardinality)
+	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, std::move(output_types),
+	                       estimated_cardinality),
 	      mode(mode_p), update_expressions(std::move(update_expressions_p)),
 	      update_columns(std::move(update_columns_p)), row_id_index(row_id_index_p),
-	      appender(make_shared_ptr<TransactionalDeltaAppender>(base_table_p, delta_table_p,
+	      old_row_columns(std::move(old_row_columns_p)),
+	      appender(make_shared_ptr<TransactionalDeltaAppender>(base_table_p.GetColumns(), delta_table_p,
 	                                                           std::move(generated_expressions_p))),
 	      row_fetcher(base_table_p) {
+		D_ASSERT(old_row_columns.empty() || old_row_columns.size() == row_fetcher.Types().size());
+		for (idx_t column = 0; column < types.size(); column++) {
+			output_columns.push_back(column);
+		}
 		children.push_back(child);
 	}
 
@@ -359,7 +461,12 @@ public:
 		} else {
 			CaptureDeleteOrUpdate(context, input, gstate, state);
 		}
-		chunk.Reference(input);
+		if (chunk.ColumnCount() == input.ColumnCount()) {
+			chunk.Reference(input);
+		} else {
+			// Drop the preimage columns appended for capture; the DML expects its original input.
+			chunk.ReferenceColumns(input, output_columns);
+		}
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
 
@@ -388,33 +495,36 @@ private:
 	                           TransactionalDeltaCaptureLocalState &state) const {
 		D_ASSERT(row_id_index.IsValid());
 		state.selected_input.Reset();
-		idx_t selected_count;
-		// Only row-id deduplication is shared. Sharding keeps disjoint chunks from
-		// serializing behind one global mutex; preimage fetch and expression work
-		// remain parallel.
-		selected_count = SelectUnseenRows(input, row_id_index.GetIndex(), gstate.shards, state.dedup_candidates,
-		                                  state.selection, state.selected_input);
-		if (selected_count == 0) {
-			return;
+		if (old_row_columns.empty()) {
+			// Only row-id deduplication is shared. Sharding keeps disjoint chunks from
+			// serializing behind one global mutex; preimage fetch and expression work
+			// remain parallel.
+			auto selected_count = SelectUnseenRows(input, row_id_index.GetIndex(), gstate.shards,
+			                                       state.dedup_candidates, state.selection, state.selected_input);
+			if (selected_count == 0) {
+				return;
+			}
+			row_fetcher.Fetch(context.client, state.selected_input.data[row_id_index.GetIndex()], selected_count,
+			                  state.old_rows, state.fetch_state);
+		} else {
+			// The child is a single scan of the target table: each row arrives once,
+			// carrying its preimage, so neither deduplication nor a row-id fetch is needed.
+			if (input.size() == 0) {
+				return;
+			}
+			state.selected_input.Reference(input);
+			state.old_rows.ReferenceColumns(input, old_row_columns);
 		}
-
-		row_fetcher.Fetch(context.client, state.selected_input.data[row_id_index.GetIndex()], selected_count,
-		                  state.old_rows, state.fetch_state);
 		appender->Append(context.client, state.old_rows, -1, state.append_state);
 
 		if (mode != DeltaCaptureMode::UPDATE) {
 			return;
 		}
 		state.update_values.Reset();
-		state.update_executor.Execute(state.selected_input, state.update_values);
+		state.update_executor->Execute(state.selected_input, state.update_values);
 		state.new_rows.Reset();
-		for (idx_t column = 0; column < row_fetcher.Types().size(); column++) {
-			state.new_rows.data[column].Reference(state.old_rows.data[column]);
-		}
-		for (idx_t update_index = 0; update_index < update_columns.size(); update_index++) {
-			state.new_rows.data[update_columns[update_index].index].Reference(state.update_values.data[update_index]);
-		}
-		state.new_rows.SetCardinality(state.old_rows);
+		ReferenceUpdatePostimage(state.new_rows, state.old_rows, row_fetcher.Types().size(), update_columns,
+		                         state.update_values);
 		appender->Append(context.client, state.new_rows, 1, state.append_state);
 	}
 
@@ -422,11 +532,13 @@ private:
 	vector<unique_ptr<Expression>> update_expressions;
 	vector<PhysicalIndex> update_columns;
 	optional_idx row_id_index;
+	vector<column_t> old_row_columns;
+	vector<column_t> output_columns;
 	shared_ptr<TransactionalDeltaAppender> appender;
 	TransactionalBaseRowFetcher row_fetcher;
 };
 
-class MergeDeltaCaptureExecutionState {
+class ActionDeltaCaptureExecutionState {
 public:
 	mutex lock;
 	std::condition_variable preimage_ready;
@@ -435,15 +547,14 @@ public:
 	idx_t finalized_actions = 0;
 };
 
-class MergeDeltaCaptureCoordinator {
+class ActionDeltaCaptureCoordinator {
 public:
-	MergeDeltaCaptureCoordinator(TableCatalogEntry &base_table, shared_ptr<TransactionalDeltaAppender> appender_p,
-	                             const vector<LogicalType> &action_input_types_p, idx_t action_count_p)
-	    : row_fetcher(base_table), appender(std::move(appender_p)), action_input_types(action_input_types_p),
-	      action_count(action_count_p) {
+	ActionDeltaCaptureCoordinator(TableCatalogEntry &base_table, shared_ptr<TransactionalDeltaAppender> appender_p,
+	                              idx_t action_count_p)
+	    : row_fetcher(base_table), appender(std::move(appender_p)), action_count(action_count_p) {
 	}
 
-	shared_ptr<MergeDeltaCaptureExecutionState> GetExecutionState(ClientContext &context) {
+	shared_ptr<ActionDeltaCaptureExecutionState> GetExecutionState(ClientContext &context) {
 		// Action sinks are separate physical operators, but their preimages form one statement-level delta.
 		const auto query_id = context.transaction.GetActiveQuery();
 		lock_guard<mutex> guard(lock);
@@ -460,18 +571,19 @@ public:
 				return state;
 			}
 		}
-		auto state = make_shared_ptr<MergeDeltaCaptureExecutionState>();
+		auto state = make_shared_ptr<ActionDeltaCaptureExecutionState>();
 		states[query_id] = state;
 		return state;
 	}
 
-	void CapturePreimages(ClientContext &context, MergeDeltaCaptureExecutionState &state, Vector &input_row_ids,
-	                      idx_t count, vector<row_t> &reserved_row_ids, Vector &fetch_row_ids, DataChunk &rows,
-	                      ColumnFetchState &fetch_state, TransactionalDeltaAppendState &append_state) const {
+	void CapturePreimages(ClientContext &context, ActionDeltaCaptureExecutionState &state, Vector &input_row_ids,
+	                      idx_t count, Vector &fetch_row_ids, DataChunk &rows, ColumnFetchState &fetch_state,
+	                      TransactionalDeltaAppendState &append_state) const {
 		UnifiedVectorFormat row_id_data;
-		input_row_ids.ToUnifiedFormat(count, row_id_data);
+		input_row_ids.ToUnifiedFormat(row_id_data);
 		auto row_ids = UnifiedVectorFormat::GetData<row_t>(row_id_data);
-		reserved_row_ids.clear();
+		auto reserved_row_ids = FlatVector::GetDataMutable<row_t>(fetch_row_ids);
+		idx_t reserved = 0;
 		{
 			// Reserve before fetching so actions touching the same row wait, while disjoint rows remain parallel.
 			lock_guard<mutex> guard(state.lock);
@@ -483,30 +595,26 @@ public:
 				    !state.capturing_row_ids.insert(row_id).second) {
 					continue;
 				}
-				reserved_row_ids.push_back(row_id);
+				reserved_row_ids[reserved++] = row_id;
 			}
 		}
 
-		if (!reserved_row_ids.empty()) {
-			auto fetch_data = FlatVector::GetData<row_t>(fetch_row_ids);
-			for (idx_t index = 0; index < reserved_row_ids.size(); index++) {
-				fetch_data[index] = reserved_row_ids[index];
-			}
+		if (reserved > 0) {
 			try {
-				row_fetcher.Fetch(context, fetch_row_ids, reserved_row_ids.size(), rows, fetch_state);
-				D_ASSERT(rows.size() == reserved_row_ids.size());
+				row_fetcher.Fetch(context, fetch_row_ids, reserved, rows, fetch_state);
+				D_ASSERT(rows.size() == reserved);
 				appender->EnterWritePhase(context, append_state);
 				appender->Append(context, rows, -1, append_state);
 				lock_guard<mutex> guard(state.lock);
-				for (auto row_id : reserved_row_ids) {
-					state.capturing_row_ids.erase(row_id);
-					state.captured_row_ids.insert(row_id);
+				for (idx_t index = 0; index < reserved; index++) {
+					state.capturing_row_ids.erase(reserved_row_ids[index]);
+					state.captured_row_ids.insert(reserved_row_ids[index]);
 				}
 				state.preimage_ready.notify_all();
 			} catch (std::exception &) {
 				lock_guard<mutex> guard(state.lock);
-				for (auto row_id : reserved_row_ids) {
-					state.capturing_row_ids.erase(row_id);
+				for (idx_t index = 0; index < reserved; index++) {
+					state.capturing_row_ids.erase(reserved_row_ids[index]);
 				}
 				state.preimage_ready.notify_all();
 				throw;
@@ -525,7 +633,7 @@ public:
 		});
 	}
 
-	void FinalizeAction(ClientContext &context, MergeDeltaCaptureExecutionState &state) const {
+	void FinalizeAction(ClientContext &context, ActionDeltaCaptureExecutionState &state) const {
 		{
 			lock_guard<mutex> guard(state.lock);
 			state.finalized_actions++;
@@ -534,7 +642,7 @@ public:
 			}
 			D_ASSERT(state.capturing_row_ids.empty());
 		}
-		OPENIVM_DEBUG_PRINT("[INSERT RULE] finalizing MERGE deltas for %zu target rows\n",
+		OPENIVM_DEBUG_PRINT("[INSERT RULE] finalizing action deltas for %zu target rows\n",
 		                    state.captured_row_ids.size());
 		TransactionalDeltaAppendState append_state(context, appender->GeneratedExpressions(), appender->DeltaTypes());
 		appender->EnterWritePhase(context, append_state);
@@ -542,12 +650,13 @@ public:
 		DataChunk rows;
 		rows.Initialize(Allocator::Get(context), row_fetcher.Types());
 		ColumnFetchState fetch_state;
-		auto row_id_data = FlatVector::GetData<row_t>(row_ids);
+		auto row_id_data = FlatVector::GetDataMutable<row_t>(row_ids);
 		idx_t count = 0;
-		idx_t invisible_count = 0;
-		for (auto row_id : state.captured_row_ids) {
+		// Fetch in storage order: hash-set order pins and unpins a segment for nearly every row.
+		vector<row_t> captured_row_ids(state.captured_row_ids.begin(), state.captured_row_ids.end());
+		std::sort(captured_row_ids.begin(), captured_row_ids.end());
+		for (auto row_id : captured_row_ids) {
 			if (!row_fetcher.CanFetch(context, row_id)) {
-				invisible_count++;
 				continue;
 			}
 			row_id_data[count++] = row_id;
@@ -563,7 +672,6 @@ public:
 			appender->Append(context, rows, 1, append_state);
 		}
 		appender->Finalize(context, append_state);
-		OPENIVM_DEBUG_PRINT("[INSERT RULE] skipped %zu invisible MERGE target postimages\n", invisible_count);
 	}
 
 	const TransactionalBaseRowFetcher &RowFetcher() const {
@@ -574,38 +682,33 @@ public:
 		return appender;
 	}
 
-	const vector<LogicalType> &ActionInputTypes() const {
-		return action_input_types;
-	}
-
 private:
 	TransactionalBaseRowFetcher row_fetcher;
 	shared_ptr<TransactionalDeltaAppender> appender;
-	vector<LogicalType> action_input_types;
 	idx_t action_count;
 	mutex lock;
-	unordered_map<idx_t, weak_ptr<MergeDeltaCaptureExecutionState>> states;
+	unordered_map<idx_t, weak_ptr<ActionDeltaCaptureExecutionState>> states;
 };
 
-class MergeActionDeltaCaptureGlobalState : public GlobalSinkState {
+class ActionDeltaCaptureGlobalState : public GlobalSinkState {
 public:
-	MergeActionDeltaCaptureGlobalState(unique_ptr<GlobalSinkState> child_state_p,
-	                                   shared_ptr<MergeDeltaCaptureExecutionState> execution_state_p)
+	ActionDeltaCaptureGlobalState(unique_ptr<GlobalSinkState> child_state_p,
+	                              shared_ptr<ActionDeltaCaptureExecutionState> execution_state_p)
 	    : child_state(std::move(child_state_p)), execution_state(std::move(execution_state_p)) {
 	}
 
 	unique_ptr<GlobalSinkState> child_state;
-	shared_ptr<MergeDeltaCaptureExecutionState> execution_state;
+	shared_ptr<ActionDeltaCaptureExecutionState> execution_state;
 	array<RowIdDedupShard, ROW_ID_DEDUP_SHARDS> delete_insert_shards;
 };
 
-class MergeActionDeltaCaptureLocalState : public LocalSinkState {
+class ActionDeltaCaptureLocalState : public LocalSinkState {
 public:
-	MergeActionDeltaCaptureLocalState(ExecutionContext &context, PhysicalOperator &action_op,
-	                                  const TransactionalDeltaAppender &appender, const vector<LogicalType> &base_types,
-	                                  const vector<LogicalType> &action_input_types,
-	                                  const vector<LogicalType> &delegated_types, bool capture_delete_insert_update,
-	                                  bool has_update_defaults)
+	ActionDeltaCaptureLocalState(ExecutionContext &context, PhysicalOperator &action_op,
+	                             const TransactionalDeltaAppender &appender, const vector<LogicalType> &base_types,
+	                             const vector<LogicalType> &action_input_types,
+	                             const vector<LogicalType> &delegated_types, bool capture_delete_insert_update,
+	                             bool has_update_defaults)
 	    : child_state(action_op.GetLocalSinkState(context)),
 	      append_state(context.client, appender.GeneratedExpressions(), appender.DeltaTypes()),
 	      selection(STANDARD_VECTOR_SIZE), fetch_row_ids(LogicalType::ROW_TYPE, STANDARD_VECTOR_SIZE) {
@@ -618,12 +721,7 @@ public:
 		}
 		selected_input.InitializeEmpty(action_input_types);
 		auto &update = action_op.Cast<PhysicalUpdate>();
-		vector<LogicalType> update_types;
-		update_types.reserve(update.expressions.size());
-		for (auto &expression : update.expressions) {
-			update_types.push_back(expression->return_type);
-		}
-		update_values.Initialize(Allocator::Get(context.client), update_types);
+		update_values.Initialize(Allocator::Get(context.client), ExpressionTypes(update.expressions));
 		pending_new_rows.Initialize(Allocator::Get(context.client), base_types);
 		if (has_update_defaults) {
 			default_executor = make_uniq<ExpressionExecutor>(context.client, update.bound_defaults);
@@ -642,15 +740,14 @@ public:
 	SelectionVector selection;
 	Vector fetch_row_ids;
 	ColumnFetchState fetch_state;
-	vector<row_t> reserved_row_ids;
 	array<vector<idx_t>, ROW_ID_DEDUP_SHARDS> dedup_candidates;
 	bool prepared_for_input = false;
 };
 
-class PhysicalMergeActionDeltaCapture : public PhysicalOperator {
+class PhysicalActionDeltaCapture : public PhysicalOperator {
 public:
-	PhysicalMergeActionDeltaCapture(PhysicalPlan &physical_plan, PhysicalOperator &action_op_p,
-	                                shared_ptr<MergeDeltaCaptureCoordinator> coordinator_p, idx_t estimated_cardinality)
+	PhysicalActionDeltaCapture(PhysicalPlan &physical_plan, PhysicalOperator &action_op_p,
+	                           shared_ptr<ActionDeltaCaptureCoordinator> coordinator_p, idx_t estimated_cardinality)
 	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, action_op_p.GetTypes(),
 	                       estimated_cardinality),
 	      action_op(action_op_p), coordinator(std::move(coordinator_p)),
@@ -660,34 +757,58 @@ public:
 		    action_op.type != PhysicalOperatorType::DELETE_OPERATOR) {
 			throw InternalException("OpenIVM cannot capture unsupported MERGE action operator %s", action_op.GetName());
 		}
+		// DuckDB 2.0 constructs each action's input pipeline before this wrapper
+		// is installed. Preserve that input, including the action projection.
+		for (auto &child : action_op.children) {
+			children.push_back(child);
+		}
 		if (capture_delete_insert_update) {
-			NormalizeUpdateDefaults(coordinator->ActionInputTypes());
+			NormalizeUpdateDefaults(children[0].get().types);
 		}
 	}
 
+	bool IsSink() const override {
+		return action_op.IsSink();
+	}
+	bool ParallelSink() const override {
+		return action_op.ParallelSink();
+	}
+	bool SinkOrderDependent() const override {
+		return action_op.SinkOrderDependent();
+	}
+	bool IsSource() const override {
+		return action_op.IsSource();
+	}
+	bool ParallelSource() const override {
+		return action_op.ParallelSource();
+	}
+	OrderPreservationType SourceOrder() const override {
+		return action_op.SourceOrder();
+	}
+
 	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override {
-		return make_uniq<MergeActionDeltaCaptureGlobalState>(action_op.GetGlobalSinkState(context),
-		                                                     coordinator->GetExecutionState(context));
+		return make_uniq<ActionDeltaCaptureGlobalState>(action_op.GetGlobalSinkState(context),
+		                                                coordinator->GetExecutionState(context));
 	}
 
 	unique_ptr<LocalSinkState> GetLocalSinkState(ExecutionContext &context) const override {
-		auto &capture_input_types = delegated_types.empty() ? coordinator->ActionInputTypes() : delegated_types;
-		return make_uniq<MergeActionDeltaCaptureLocalState>(
+		auto &capture_input_types = delegated_types.empty() ? children[0].get().types : delegated_types;
+		return make_uniq<ActionDeltaCaptureLocalState>(
 		    context, action_op, *coordinator->Appender(), coordinator->RowFetcher().Types(), capture_input_types,
 		    delegated_types, capture_delete_insert_update, !default_update_indexes.empty());
 	}
 
 	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override {
-		auto &gstate = input.global_state.Cast<MergeActionDeltaCaptureGlobalState>();
-		auto &lstate = input.local_state.Cast<MergeActionDeltaCaptureLocalState>();
+		auto &gstate = input.global_state.Cast<ActionDeltaCaptureGlobalState>();
+		auto &lstate = input.local_state.Cast<ActionDeltaCaptureLocalState>();
 		auto &action_input = PrepareActionInput(chunk, lstate);
 		if (action_op.type != PhysicalOperatorType::INSERT) {
 			const auto row_id_index = action_op.type == PhysicalOperatorType::DELETE_OPERATOR
 			                              ? action_op.Cast<PhysicalDelete>().row_id_index
 			                              : action_input.ColumnCount() - 1;
 			coordinator->CapturePreimages(context.client, *gstate.execution_state, action_input.data[row_id_index],
-			                              action_input.size(), lstate.reserved_row_ids, lstate.fetch_row_ids,
-			                              lstate.preimage_rows, lstate.fetch_state, lstate.append_state);
+			                              action_input.size(), lstate.fetch_row_ids, lstate.preimage_rows,
+			                              lstate.fetch_state, lstate.append_state);
 			if (capture_delete_insert_update && !lstate.prepared_for_input) {
 				PrepareDeleteInsertRows(context, action_input, row_id_index, gstate, lstate);
 				lstate.prepared_for_input = true;
@@ -710,8 +831,8 @@ public:
 	}
 
 	SinkCombineResultType Combine(ExecutionContext &context, OperatorSinkCombineInput &input) const override {
-		auto &gstate = input.global_state.Cast<MergeActionDeltaCaptureGlobalState>();
-		auto &lstate = input.local_state.Cast<MergeActionDeltaCaptureLocalState>();
+		auto &gstate = input.global_state.Cast<ActionDeltaCaptureGlobalState>();
+		auto &lstate = input.local_state.Cast<ActionDeltaCaptureLocalState>();
 		OperatorSinkCombineInput child_input {*gstate.child_state, *lstate.child_state, input.interrupt_state};
 		auto result = action_op.Combine(context, child_input);
 		if (result == SinkCombineResultType::FINISHED) {
@@ -722,7 +843,7 @@ public:
 
 	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
 	                          OperatorSinkFinalizeInput &input) const override {
-		auto &gstate = input.global_state.Cast<MergeActionDeltaCaptureGlobalState>();
+		auto &gstate = input.global_state.Cast<ActionDeltaCaptureGlobalState>();
 		OperatorSinkFinalizeInput child_input {*gstate.child_state, input.interrupt_state};
 		auto result = action_op.Finalize(pipeline, event, context, child_input);
 		if (result != SinkFinalizeType::BLOCKED) {
@@ -732,7 +853,7 @@ public:
 	}
 
 	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &context) const override {
-		auto &gstate = sink_state->Cast<MergeActionDeltaCaptureGlobalState>();
+		auto &gstate = sink_state->Cast<ActionDeltaCaptureGlobalState>();
 		action_op.sink_state = std::move(gstate.child_state);
 		return action_op.GetGlobalSourceState(context);
 	}
@@ -748,7 +869,7 @@ public:
 	}
 
 	string GetName() const override {
-		return "OPENIVM_MERGE_ACTION_DELTA_CAPTURE";
+		return "OPENIVM_ACTION_DELTA_CAPTURE";
 	}
 
 private:
@@ -772,13 +893,13 @@ private:
 		for (auto update_index : default_update_indexes) {
 			auto &expression = update.expressions[update_index];
 			const auto reference_index = delegated_types.size();
-			delegated_types.push_back(expression->return_type);
-			expression = make_uniq<BoundReferenceExpression>(expression->return_type, reference_index);
+			delegated_types.push_back(expression->GetReturnType());
+			expression = make_uniq<BoundReferenceExpression>(expression->GetReturnType(), reference_index);
 		}
 		delegated_types.push_back(input_types.back());
 	}
 
-	DataChunk &PrepareActionInput(DataChunk &input, MergeActionDeltaCaptureLocalState &state) const {
+	DataChunk &PrepareActionInput(DataChunk &input, ActionDeltaCaptureLocalState &state) const {
 		if (default_update_indexes.empty()) {
 			return input;
 		}
@@ -798,13 +919,12 @@ private:
 			                                          state.delegated_input.data[delegated_index++]);
 		}
 		state.delegated_input.data[delegated_index].Reference(input.data.back());
-		state.delegated_input.SetCardinality(input);
+		state.delegated_input.SetCardinalityUnsafe(input.size());
 		return state.delegated_input;
 	}
 
 	void PrepareDeleteInsertRows(ExecutionContext &context, DataChunk &input, idx_t row_id_index,
-	                             MergeActionDeltaCaptureGlobalState &gstate,
-	                             MergeActionDeltaCaptureLocalState &lstate) const {
+	                             ActionDeltaCaptureGlobalState &gstate, ActionDeltaCaptureLocalState &lstate) const {
 		lstate.selected_input.Reset();
 		auto selected_count = SelectUnseenRows(input, row_id_index, gstate.delete_insert_shards,
 		                                       lstate.dedup_candidates, lstate.selection, lstate.selected_input);
@@ -817,24 +937,19 @@ private:
 		D_ASSERT(lstate.preimage_rows.size() == selected_count);
 		auto &update = action_op.Cast<PhysicalUpdate>();
 		lstate.update_values.Reset();
-		lstate.update_values.SetCardinality(lstate.selected_input);
+		lstate.update_values.SetCardinalityUnsafe(lstate.selected_input.size());
 		for (idx_t index = 0; index < update.expressions.size(); index++) {
 			auto &expression = *update.expressions[index];
 			D_ASSERT(expression.GetExpressionType() == ExpressionType::BOUND_REF);
 			auto &reference = expression.Cast<BoundReferenceExpression>();
-			lstate.update_values.data[index].Reference(lstate.selected_input.data[reference.index]);
+			lstate.update_values.data[index].Reference(lstate.selected_input.data[reference.Index()]);
 		}
-		for (idx_t column = 0; column < coordinator->RowFetcher().Types().size(); column++) {
-			lstate.pending_new_rows.data[column].Reference(lstate.preimage_rows.data[column]);
-		}
-		for (idx_t index = 0; index < update.columns.size(); index++) {
-			lstate.pending_new_rows.data[update.columns[index].index].Reference(lstate.update_values.data[index]);
-		}
-		lstate.pending_new_rows.SetCardinality(lstate.preimage_rows);
+		ReferenceUpdatePostimage(lstate.pending_new_rows, lstate.preimage_rows,
+		                         coordinator->RowFetcher().Types().size(), update.columns, lstate.update_values);
 	}
 
 	PhysicalOperator &action_op;
-	shared_ptr<MergeDeltaCaptureCoordinator> coordinator;
+	shared_ptr<ActionDeltaCaptureCoordinator> coordinator;
 	bool capture_delete_insert_update;
 	vector<idx_t> default_update_indexes;
 	vector<LogicalType> delegated_types;
@@ -844,7 +959,7 @@ static vector<unique_ptr<Expression>> BindGeneratedExpressions(ClientContext &co
                                                                TableCatalogEntry &delta_table) {
 	case_insensitive_set_t physical_columns;
 	for (auto &column : base_table.GetColumns().Physical()) {
-		physical_columns.insert(column.Name());
+		physical_columns.insert(column.Name().GetIdentifierName());
 	}
 	vector<unique_ptr<Expression>> generated_expressions;
 	auto binder = Binder::CreateBinder(context);
@@ -852,7 +967,7 @@ static vector<unique_ptr<Expression>> BindGeneratedExpressions(ClientContext &co
 	CheckBinder generated_binder(*binder, context, base_table.name, base_table.GetColumns(), bound_columns);
 	for (auto &column : delta_table.GetColumns().Physical()) {
 		if (column.Name() == openivm::MULTIPLICITY_COL || column.Name() == openivm::TIMESTAMP_COL ||
-		    physical_columns.find(column.Name()) != physical_columns.end()) {
+		    physical_columns.find(column.Name().GetIdentifierName()) != physical_columns.end()) {
 			continue;
 		}
 		auto &base_column = base_table.GetColumns().GetColumn(column.Name());
@@ -866,7 +981,254 @@ static vector<unique_ptr<Expression>> BindGeneratedExpressions(ClientContext &co
 	return generated_expressions;
 }
 
+struct CreateCaptureGlobalState : GlobalSinkState {
+	unique_ptr<GlobalSinkState> delegated;
+};
+struct CreateCaptureLocalState : LocalSinkState {
+	CreateCaptureLocalState(ExecutionContext &context, PhysicalOperator &create,
+	                        const TransactionalDeltaAppender *appender)
+	    : delegated(create.GetLocalSinkState(context)) {
+		if (appender) {
+			append = make_uniq<TransactionalDeltaAppendState>(context.client, appender->GeneratedExpressions(),
+			                                                  appender->DeltaTypes());
+		}
+	}
+	unique_ptr<LocalSinkState> delegated;
+	unique_ptr<TransactionalDeltaAppendState> append;
+};
+
+// Native CREATE retains its own catalog replacement and SELECT snapshot. Capture
+// preimages before creating the new allocation and stream its postimages into
+// the same caller transaction, including empty and self-reading replacements.
+class PhysicalSourceLifecycle : public PhysicalOperator {
+public:
+	PhysicalSourceLifecycle(PhysicalPlan &plan, ClientContext &context, PhysicalOperator &create,
+	                        optional_ptr<TableCatalogEntry> old_table, optional_ptr<TableCatalogEntry> delta,
+	                        const ColumnList &columns, string catalog, string schema, string table)
+	    : PhysicalOperator(plan, PhysicalOperatorType::EXTENSION, create.GetTypes(), 1), create(create),
+	      old_table(old_table), delta(delta), catalog(std::move(catalog)), schema(std::move(schema)),
+	      table(std::move(table)) {
+		for (auto &child : create.children) {
+			children.push_back(child);
+		}
+		if (delta && create.IsSink()) {
+			appender = make_uniq<TransactionalDeltaAppender>(columns, *delta, vector<unique_ptr<Expression>>());
+		}
+		if (old_table && delta) {
+			retractions = make_uniq<TransactionalDeltaAppender>(old_table->GetColumns(), *delta,
+			                                                    BindGeneratedExpressions(context, *old_table, *delta));
+		}
+	}
+	void Admit(ClientContext &context) const {
+		PrepareSourceLifecycle(context, catalog, schema, table,
+		                       delta ? SqlUtils::FullName(catalog, delta->schema.name, delta->name) : string());
+	}
+	void Prepare(ClientContext &context) const {
+		Admit(context);
+		if (!old_table || !delta) {
+			return;
+		}
+		auto &retract = *retractions;
+		TransactionalDeltaAppendState append(context, retract.GeneratedExpressions(), retract.DeltaTypes());
+		retract.EnterWritePhase(context, append);
+		auto &transaction = DuckTransaction::Get(context, old_table->catalog);
+		auto &storage = old_table.get_mutable()->GetStorage();
+		vector<StorageIndex> columns;
+		for (auto &column : old_table->GetColumns().Physical()) {
+			columns.emplace_back(column.StorageOid());
+		}
+		TableScanState scan;
+		storage.InitializeScan(context, transaction, scan, columns);
+		DataChunk rows;
+		rows.Initialize(Allocator::Get(context), old_table->GetTypes());
+		while (true) {
+			rows.Reset();
+			storage.Scan(transaction, rows, scan);
+			if (!rows.size()) {
+				break;
+			}
+			retract.Append(context, rows, -1, append);
+		}
+		retract.Finalize(context, append);
+		OPENIVM_DEBUG_PRINT("[CTAS] Captured replacement preimages for %s.%s.%s\n", catalog.c_str(), schema.c_str(),
+		                    table.c_str());
+	}
+	bool IsSink() const override {
+		return create.IsSink();
+	}
+	bool IsSource() const override {
+		return true;
+	}
+	bool ParallelSink() const override {
+		return create.ParallelSink();
+	}
+	bool SinkOrderDependent() const override {
+		return create.SinkOrderDependent();
+	}
+	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override {
+		Prepare(context);
+		auto state = make_uniq<CreateCaptureGlobalState>();
+		state->delegated = create.GetGlobalSinkState(context);
+		return std::move(state);
+	}
+	unique_ptr<LocalSinkState> GetLocalSinkState(ExecutionContext &context) const override {
+		return make_uniq<CreateCaptureLocalState>(context, create, appender.get());
+	}
+	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override {
+		auto &global = input.global_state.Cast<CreateCaptureGlobalState>();
+		auto &local = input.local_state.Cast<CreateCaptureLocalState>();
+		OperatorSinkInput delegated {*global.delegated, *local.delegated, input.interrupt_state};
+		auto result = create.Sink(context, chunk, delegated);
+		if (result != SinkResultType::BLOCKED && appender) {
+			appender->EnterWritePhase(context.client, *local.append);
+			appender->Append(context.client, chunk, 1, *local.append);
+		}
+		return result;
+	}
+	SinkCombineResultType Combine(ExecutionContext &context, OperatorSinkCombineInput &input) const override {
+		auto &global = input.global_state.Cast<CreateCaptureGlobalState>();
+		auto &local = input.local_state.Cast<CreateCaptureLocalState>();
+		OperatorSinkCombineInput delegated {*global.delegated, *local.delegated, input.interrupt_state};
+		auto result = create.Combine(context, delegated);
+		if (result == SinkCombineResultType::FINISHED && appender) {
+			appender->Finalize(context.client, *local.append);
+		}
+		return result;
+	}
+	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
+	                          OperatorSinkFinalizeInput &input) const override {
+		auto &global = input.global_state.Cast<CreateCaptureGlobalState>();
+		OperatorSinkFinalizeInput delegated {*global.delegated, input.interrupt_state};
+		return create.Finalize(pipeline, event, context, delegated);
+	}
+	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &context) const override {
+		if (create.IsSink()) {
+			create.sink_state = std::move(sink_state->Cast<CreateCaptureGlobalState>().delegated);
+		} else {
+			Prepare(context);
+		}
+		return create.GetGlobalSourceState(context);
+	}
+	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
+	                                 OperatorSourceInput &input) const override {
+		return create.GetData(context, chunk, input);
+	}
+	string GetName() const override {
+		return "OPENIVM_SOURCE_LIFECYCLE";
+	}
+
+private:
+	PhysicalOperator &create;
+	optional_ptr<TableCatalogEntry> old_table;
+	optional_ptr<TableCatalogEntry> delta;
+	unique_ptr<TransactionalDeltaAppender> appender;
+	unique_ptr<TransactionalDeltaAppender> retractions;
+	const string catalog, schema, table;
+};
+
 } // namespace
+
+void AdmitPlanMutations(ClientContext &context, PhysicalOperator &op) {
+	if (auto source = dynamic_cast<PhysicalSourceWriteExecution *>(&op)) {
+		if (source->IsLifecycle()) {
+			// Cached untracked CTAS must reserve its source before the native sink
+			// runs. Shared admission avoids serializing independent creations.
+			source->Admit(context);
+			return;
+		}
+	}
+	if (auto source = dynamic_cast<PhysicalSourceLifecycle *>(&op)) {
+		// Untracked lifecycle DDL needs only source admission. Tracked sources and
+		// durable incarnation changes acquire the mutation gate conditionally.
+		source->Admit(context);
+		return;
+	}
+	if (dynamic_cast<PhysicalTransactionalDeltaCapture *>(&op) || dynamic_cast<PhysicalActionDeltaCapture *>(&op)) {
+		TransactionalMVLockState::Get(context).AcquireMutationLock(true);
+		return;
+	}
+	optional_ptr<TableCatalogEntry> target;
+	if (op.type == PhysicalOperatorType::INSERT) {
+		target = op.Cast<PhysicalInsert>().insert_table.get();
+	} else if (op.type == PhysicalOperatorType::BATCH_INSERT) {
+		target = op.Cast<PhysicalBatchInsert>().insert_table.get();
+	} else if (op.type == PhysicalOperatorType::UPDATE) {
+		target = op.Cast<PhysicalUpdate>().tableref;
+	} else if (op.type == PhysicalOperatorType::DELETE_OPERATOR) {
+		target = op.Cast<PhysicalDelete>().tableref;
+	}
+	if (target && TransactionalMVLockState::IsOwnershipRegistry(target->name.GetIdentifierName())) {
+		// A cached plan writing an ownership registry runs without the optimizer rule.
+		TransactionalMVLockState::Get(context).MarkOwnershipMetadataWrite();
+	}
+	if (op.type == PhysicalOperatorType::MERGE_INTO) {
+		for (auto &action : op.Cast<PhysicalMergeInto>().actions) {
+			if (action->op) {
+				AdmitPlanMutations(context, *action->op);
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		AdmitPlanMutations(context, child.get());
+	}
+}
+
+LogicalSourceLifecycle::LogicalSourceLifecycle(optional_ptr<TableCatalogEntry> old_table,
+                                               optional_ptr<TableCatalogEntry> delta)
+    : LogicalOpenIVMPassThrough("OPENIVM_SOURCE_LIFECYCLE", "openivm_source_lifecycle"), old_table(old_table),
+      delta(delta) {
+}
+PhysicalOperator &LogicalSourceLifecycle::CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) {
+	if (children[0]->type == LogicalOperatorType::LOGICAL_ALTER) {
+		auto &source = *old_table;
+		auto &alter = planner.CreatePlan(*children[0]);
+		return planner.Make<PhysicalSourceLifecycle>(
+		    context, alter, nullptr, delta, ColumnList(), source.catalog.GetName().GetIdentifierName(),
+		    source.schema.name.GetIdentifierName(), source.name.GetIdentifierName());
+	}
+	auto &op = children[0]->Cast<LogicalCreateTable>();
+	auto &base = op.info->Base();
+	auto catalog = op.schema.catalog.GetName().GetIdentifierName();
+	auto schema = op.schema.name.GetIdentifierName();
+	auto table = base.GetQualifiedName().Name().GetIdentifierName();
+	if (!delta) {
+		// Untracked CTAS retains DuckDB's native ordering/batch strategy. Its
+		// output marker only records admission and retires any FK incarnation.
+		auto &native = planner.CreatePlan(static_cast<LogicalOperator &>(op));
+		return planner.Make<PhysicalSourceWriteExecution>(native, catalog, schema, table);
+	}
+	auto columns = base.columns.Copy();
+	planner.dependencies.AddDependency(*delta);
+	if (old_table) {
+		planner.dependencies.AddDependency(*old_table);
+	}
+	PhysicalOperator *create;
+	if (op.children.empty()) {
+		create = &planner.Make<PhysicalCreateTable>(op, op.schema, std::move(op.info), op.estimated_cardinality);
+	} else {
+		auto &input = planner.CreatePlan(*op.children[0]);
+		// Capture streams through native INSERT while respecting the caller's
+		// requested insertion ordering, without a second batch-buffering layer.
+		auto &insert = planner.Make<PhysicalInsert>(op, op.schema, std::move(op.info), op.estimated_cardinality,
+		                                            !PhysicalPlanGenerator::PreserveInsertionOrder(context, input));
+		insert.children.push_back(input);
+		create = &insert;
+	}
+	return planner.Make<PhysicalSourceLifecycle>(context, *create, old_table, delta, columns, catalog, schema, table);
+}
+
+LogicalSourceWriteExecution::LogicalSourceWriteExecution(TableCatalogEntry &base_table_p,
+                                                         optional_ptr<TableCatalogEntry> delta_table_p)
+    : LogicalOpenIVMPassThrough("OPENIVM_SOURCE_WRITE_EXECUTION", "openivm_source_write_execution"),
+      base_table(base_table_p), delta_table(delta_table_p) {
+}
+
+PhysicalOperator &LogicalSourceWriteExecution::CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) {
+	D_ASSERT(children.size() == 1);
+	auto &child = planner.CreatePlan(*children[0]);
+	planner.dependencies.AddDependency(base_table);
+	return planner.Make<PhysicalSourceWriteExecution>(child, base_table, delta_table, estimated_cardinality);
+}
 
 LogicalTransactionalDeltaCapture::LogicalTransactionalDeltaCapture(TableCatalogEntry &base_table_p,
                                                                    TableCatalogEntry &delta_table_p,
@@ -874,8 +1236,10 @@ LogicalTransactionalDeltaCapture::LogicalTransactionalDeltaCapture(TableCatalogE
                                                                    vector<unique_ptr<Expression>> update_expressions,
                                                                    vector<PhysicalIndex> update_columns_p,
                                                                    optional_idx row_id_index_p)
-    : LogicalExtensionOperator(std::move(update_expressions)), base_table(base_table_p), delta_table(delta_table_p),
-      mode(mode_p), update_columns(std::move(update_columns_p)), row_id_index(row_id_index_p) {
+    : LogicalOpenIVMPassThrough("OPENIVM_TRANSACTIONAL_DELTA_CAPTURE", "openivm_transactional_delta_capture",
+                                std::move(update_expressions)),
+      base_table(base_table_p), delta_table(delta_table_p), mode(mode_p), update_columns(std::move(update_columns_p)),
+      row_id_index(row_id_index_p) {
 	if (mode == DeltaCaptureMode::INSERT) {
 		if (!expressions.empty() || !update_columns.empty() || row_id_index.IsValid()) {
 			throw InternalException("OpenIVM INSERT delta capture received UPDATE/DELETE state");
@@ -896,46 +1260,49 @@ PhysicalOperator &LogicalTransactionalDeltaCapture::CreatePlan(ClientContext &co
 	planner.dependencies.AddDependency(delta_table);
 
 	auto generated_expressions = BindGeneratedExpressions(context, base_table, delta_table);
-	return planner.Make<PhysicalTransactionalDeltaCapture>(child, base_table, delta_table, mode, std::move(expressions),
-	                                                       std::move(generated_expressions), std::move(update_columns),
-	                                                       row_id_index, estimated_cardinality);
+	return planner.Make<PhysicalTransactionalDeltaCapture>(
+	    child, types, base_table, delta_table, mode, std::move(expressions), std::move(generated_expressions),
+	    std::move(update_columns), row_id_index, std::move(old_row_columns), estimated_cardinality);
 }
 
 vector<ColumnBinding> LogicalTransactionalDeltaCapture::GetColumnBindings() {
 	D_ASSERT(children.size() == 1);
-	return children[0]->GetColumnBindings();
-}
-
-string LogicalTransactionalDeltaCapture::GetName() const {
-	return "OPENIVM_TRANSACTIONAL_DELTA_CAPTURE";
-}
-
-string LogicalTransactionalDeltaCapture::GetExtensionName() const {
-	return "openivm_transactional_delta_capture";
+	auto bindings = children[0]->GetColumnBindings();
+	if (output_column_count.IsValid()) {
+		bindings.resize(output_column_count.GetIndex());
+	}
+	return bindings;
 }
 
 void LogicalTransactionalDeltaCapture::ResolveTypes() {
 	D_ASSERT(children.size() == 1);
 	types = children[0]->types;
+	if (output_column_count.IsValid()) {
+		types.resize(output_column_count.GetIndex());
+	}
 }
 
-LogicalTransactionalMergeDeltaCapture::LogicalTransactionalMergeDeltaCapture(TableCatalogEntry &base_table_p,
-                                                                             TableCatalogEntry &delta_table_p)
-    : base_table(base_table_p), delta_table(delta_table_p) {
+LogicalTransactionalActionDeltaCapture::LogicalTransactionalActionDeltaCapture(TableCatalogEntry &base_table_p,
+                                                                               TableCatalogEntry &delta_table_p)
+    : LogicalOpenIVMPassThrough("OPENIVM_TRANSACTIONAL_ACTION_DELTA_CAPTURE",
+                                "openivm_transactional_action_delta_capture"),
+      base_table(base_table_p), delta_table(delta_table_p) {
 }
 
-PhysicalOperator &LogicalTransactionalMergeDeltaCapture::CreatePlan(ClientContext &context,
-                                                                    PhysicalPlanGenerator &planner) {
+PhysicalOperator &LogicalTransactionalActionDeltaCapture::CreatePlan(ClientContext &context,
+                                                                     PhysicalPlanGenerator &planner) {
 	D_ASSERT(children.size() == 1);
 	auto &child = planner.CreatePlan(*children[0]);
-	if (child.type != PhysicalOperatorType::MERGE_INTO) {
-		throw InternalException("OpenIVM MERGE delta capture expected a physical MERGE operator");
-	}
 	planner.dependencies.AddDependency(base_table);
 	planner.dependencies.AddDependency(delta_table);
 	auto generated_expressions = BindGeneratedExpressions(context, base_table, delta_table);
-	auto appender =
-	    make_shared_ptr<TransactionalDeltaAppender>(base_table, delta_table, std::move(generated_expressions));
+	auto appender = make_shared_ptr<TransactionalDeltaAppender>(base_table.GetColumns(), delta_table,
+	                                                            std::move(generated_expressions));
+	if (child.type == PhysicalOperatorType::UPDATE) {
+		auto coordinator = make_shared_ptr<ActionDeltaCaptureCoordinator>(base_table, appender, 1);
+		return planner.Make<PhysicalActionDeltaCapture>(child, coordinator, estimated_cardinality);
+	}
+	D_ASSERT(child.type == PhysicalOperatorType::MERGE_INTO);
 	auto &merge = child.Cast<PhysicalMergeInto>();
 	idx_t action_count = 0;
 	bool requires_serial_execution = false;
@@ -949,37 +1316,18 @@ PhysicalOperator &LogicalTransactionalMergeDeltaCapture::CreatePlan(ClientContex
 			requires_serial_execution = true;
 		}
 	}
-	auto coordinator = make_shared_ptr<MergeDeltaCaptureCoordinator>(base_table, appender,
-	                                                                 merge.children[0].get().types, action_count);
+	auto coordinator = make_shared_ptr<ActionDeltaCaptureCoordinator>(base_table, appender, action_count);
 	for (auto &action : merge.actions) {
 		if (!action->op) {
 			continue;
 		}
-		action->op = planner.Make<PhysicalMergeActionDeltaCapture>(*action->op, coordinator, estimated_cardinality);
+		action->op = planner.Make<PhysicalActionDeltaCapture>(*action->op, coordinator, estimated_cardinality);
 	}
 	if (requires_serial_execution) {
 		// DuckDB and capture must choose the same first match for delete-and-insert updates.
 		merge.parallel = false;
 	}
 	return child;
-}
-
-vector<ColumnBinding> LogicalTransactionalMergeDeltaCapture::GetColumnBindings() {
-	D_ASSERT(children.size() == 1);
-	return children[0]->GetColumnBindings();
-}
-
-string LogicalTransactionalMergeDeltaCapture::GetName() const {
-	return "OPENIVM_TRANSACTIONAL_MERGE_DELTA_CAPTURE";
-}
-
-string LogicalTransactionalMergeDeltaCapture::GetExtensionName() const {
-	return "openivm_transactional_merge_delta_capture";
-}
-
-void LogicalTransactionalMergeDeltaCapture::ResolveTypes() {
-	D_ASSERT(children.size() == 1);
-	types = children[0]->types;
 }
 
 } // namespace duckdb

@@ -1,0 +1,95 @@
+# name: test/sql/manual_fk_declaration_removed.test
+# description: Manual FK declarations are absent while catalog and compile-only FK paths still work
+# group: [sql]
+
+require openivm
+
+query I
+SELECT count(*) FROM duckdb_functions()
+WHERE function_name IN ('openivm_declare_rely_fk', 'openivm_register_rely_fk');
+----
+0
+
+statement ok
+SET openivm_skip_empty_deltas = false;
+
+query I
+SELECT count(*) FROM duckdb_tables()
+WHERE table_name IN ('openivm_constraints_cache', 'openivm_source_generations');
+----
+0
+
+statement ok
+CREATE TABLE rely_dim(product_id INTEGER PRIMARY KEY, name VARCHAR);
+
+statement ok
+CREATE TABLE rely_fact(sale_id INTEGER, product_id INTEGER REFERENCES rely_dim(product_id), amount INTEGER);
+
+statement ok
+INSERT INTO rely_dim VALUES (1, 'widget'), (2, 'gadget');
+
+statement ok
+INSERT INTO rely_fact VALUES (10, 1, 100), (11, 2, 200);
+
+statement ok
+CREATE MATERIALIZED VIEW rely_mv AS
+    SELECT d.name, SUM(f.amount) AS total
+    FROM rely_fact f JOIN rely_dim d ON f.product_id = d.product_id
+    GROUP BY d.name;
+
+statement ok
+INSERT INTO rely_dim VALUES (3, 'thing');
+
+# Without a promised insert-only delta, compile-only SQL keeps the parent term.
+query I
+SELECT EXISTS (
+    SELECT 1
+    FROM openivm_compile_with_facts('rely_mv', '{"target_dialect":"duckdb","compile_only":true}')
+    WHERE stmt_kind = 'data' AND starts_with(sql, 'WITH') AND contains(sql, 'openivm_delta_rely_dim')
+);
+----
+true
+
+# A per-call FK still prunes the insert-only parent without creating metadata.
+query II
+SELECT min(refresh_type),
+       count(*) FILTER (WHERE stmt_kind = 'data' AND starts_with(sql, 'WITH') AND contains(sql, 'openivm_delta_rely_dim'))
+FROM openivm_compile_with_facts('rely_mv',
+    '{"target_dialect":"duckdb","compile_only":true,"delta_shape":{"rely_fact":"GENERAL","rely_dim":"INSERT_ONLY"},
+      "fk_relations":[{"child_table":"rely_fact","child_columns":["product_id"],
+                       "parent_table":"rely_dim","parent_columns":["product_id"]}]}');
+----
+0	0
+
+statement ok
+PRAGMA refresh('rely_mv');
+
+query II
+WITH expected AS (SELECT d.name, SUM(f.amount) AS total
+                  FROM rely_fact f JOIN rely_dim d USING (product_id) GROUP BY d.name)
+SELECT (SELECT count(*) FROM (FROM rely_mv EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM rely_mv));
+----
+0	0
+
+statement ok
+INSERT INTO rely_fact VALUES (12, 3, 300);
+
+statement ok
+PRAGMA refresh('rely_mv');
+
+query II
+WITH expected AS (SELECT d.name, SUM(f.amount) AS total
+                  FROM rely_fact f JOIN rely_dim d USING (product_id) GROUP BY d.name)
+SELECT (SELECT count(*) FROM (FROM rely_mv EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM rely_mv));
+----
+0	0
+
+query II
+SELECT name, total FROM rely_mv WHERE name = 'thing';
+----
+thing	300
+
+statement ok
+SET openivm_skip_empty_deltas = true;

@@ -1,0 +1,576 @@
+# name: test/sql/derived_input_projection_join.test
+# description: Projection joins over deduplicated and null-extended inputs
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+SET openivm_archive_compiled_sql = true;
+
+statement ok
+CREATE TABLE t(a INT, b INT);
+CREATE TABLE r(a INT, x INT);
+INSERT INTO t VALUES (1, 1), (2, 3), (2, 4), (3, 5), (NULL, 10);
+INSERT INTO r VALUES (1, 10), (2, 20), (3, 30), (NULL, 10);
+
+statement ok
+CREATE MATERIALIZED VIEW m_dist AS SELECT d.a, r.x
+FROM (SELECT DISTINCT a FROM t) d JOIN r ON d.a IS NOT DISTINCT FROM r.a;
+
+statement ok
+CREATE MATERIALIZED VIEW m_don AS SELECT d.a, d.b, r.x
+FROM (SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b) d JOIN r ON d.a IS NOT DISTINCT FROM r.a;
+
+statement ok
+CREATE MATERIALIZED VIEW m_nested AS SELECT d.a, d.x, z.b
+FROM (SELECT p.a, r.x FROM t p LEFT JOIN r ON p.a = r.a) d JOIN t z ON d.a IS NOT DISTINCT FROM z.a;
+
+statement ok
+CREATE MATERIALIZED VIEW m_union_mat AS
+WITH u AS MATERIALIZED (SELECT a AS ka FROM t UNION SELECT a FROM r)
+SELECT p.ka AS la, q.ka AS ra FROM u p JOIN u q ON p.ka IS NOT DISTINCT FROM q.ka;
+
+statement ok
+CREATE MATERIALIZED VIEW m_union_inline AS
+WITH u AS NOT MATERIALIZED (SELECT a AS ka FROM t UNION SELECT a FROM r)
+SELECT p.ka AS la, q.ka AS ra FROM u p JOIN u q ON p.ka IS NOT DISTINCT FROM q.ka;
+
+statement ok
+CREATE MATERIALIZED VIEW m_union_join AS
+SELECT u.a, r.x FROM (SELECT a FROM t UNION SELECT a FROM r) u JOIN r ON u.a IS NOT DISTINCT FROM r.a;
+
+statement ok
+CREATE MATERIALIZED VIEW m_dist_repeat AS
+SELECT p.a AS la, p.b AS lb, q.a AS ra, q.b AS rb FROM (SELECT DISTINCT a, b FROM t) p
+JOIN (SELECT DISTINCT a, b FROM t) q ON p.a IS NOT DISTINCT FROM q.a;
+
+statement ok
+CREATE MATERIALIZED VIEW m_union_repeat AS
+SELECT p.a AS la, q.a AS ra FROM (SELECT a FROM t UNION SELECT a FROM r) p
+JOIN (SELECT a FROM t UNION SELECT a FROM r) q ON p.a IS NOT DISTINCT FROM q.a;
+
+statement ok
+CREATE VIEW q_dist AS SELECT d.a, r.x
+FROM (SELECT DISTINCT a FROM t) d JOIN r ON d.a IS NOT DISTINCT FROM r.a;
+CREATE VIEW q_don AS SELECT d.a, d.b, r.x
+FROM (SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b) d JOIN r ON d.a IS NOT DISTINCT FROM r.a;
+CREATE VIEW q_nested AS SELECT d.a, d.x, z.b
+FROM (SELECT p.a, r.x FROM t p LEFT JOIN r ON p.a = r.a) d JOIN t z ON d.a IS NOT DISTINCT FROM z.a;
+CREATE VIEW q_dist_repeat AS
+SELECT p.a AS la, p.b AS lb, q.a AS ra, q.b AS rb FROM (SELECT DISTINCT a, b FROM t) p
+JOIN (SELECT DISTINCT a, b FROM t) q ON p.a IS NOT DISTINCT FROM q.a;
+CREATE VIEW q_union AS SELECT a AS la, a AS ra FROM t UNION SELECT a, a FROM r;
+CREATE VIEW q_union_mat AS FROM q_union;
+CREATE VIEW q_union_inline AS FROM q_union;
+CREATE VIEW q_union_repeat AS FROM q_union;
+CREATE VIEW q_union_join AS
+SELECT u.a, r.x FROM (SELECT a FROM t UNION SELECT a FROM r) u JOIN r ON u.a IS NOT DISTINCT FROM r.a;
+
+query II
+SELECT view_sql_name, type FROM openivm_views ORDER BY view_sql_name;
+----
+m_dist	2
+m_dist_repeat	2
+m_don	2
+m_nested	2
+m_union_inline	6
+m_union_join	6
+m_union_mat	2
+m_union_repeat	6
+
+# Winner replacement, first and last matches, conflicting operations on both tables, and an empty/refilled source.
+loop batch 0 3
+
+statement ok
+DELETE FROM t;
+INSERT INTO t SELECT * FROM (VALUES (1, 2), (1, 5), (2, 3), (NULL, 10), (4, 4)) AS v(a, b) WHERE {batch} <> 1;
+INSERT INTO t VALUES (1, 90), (1, 91), (NULL, 9);
+UPDATE t SET b = 6 WHERE a = 1 AND b = 90;
+DELETE FROM t WHERE a = 1 AND b = 91;
+DELETE FROM r;
+INSERT INTO r SELECT * FROM (VALUES (2, 20), (NULL, 10), (4, 50)) AS v(a, x) WHERE {batch} <> 1;
+INSERT INTO r VALUES (1, 10), (8, 8), (1, 99);
+UPDATE r SET a = 3 WHERE a = 1 AND x = 10;
+DELETE FROM r WHERE a = 1 AND x = 99;
+DELETE FROM t WHERE {batch} = 1;
+DELETE FROM r WHERE {batch} = 1;
+
+foreach view dist dist_repeat don nested union_inline union_join union_mat union_repeat
+
+statement ok
+PRAGMA refresh('m_{view}');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_{view} EXCEPT ALL FROM q_{view})),
+       (SELECT COUNT(*) FROM (FROM q_{view} EXCEPT ALL FROM m_{view}));
+----
+0	0
+
+endloop
+
+endloop
+
+# A shared DISTINCT input feeds both sides. One changed tuple can meet an unchanged tuple
+# of the same key, so replacing that CTE with changed rows alone cannot find all output keys.
+statement ok
+INSERT INTO t VALUES (1, 200);
+
+statement ok
+PRAGMA refresh('m_dist_repeat');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_dist_repeat EXCEPT ALL FROM q_dist_repeat)),
+       (SELECT COUNT(*) FROM (FROM q_dist_repeat EXCEPT ALL FROM m_dist_repeat));
+----
+0	0
+
+# A replacement winner can be absent from the delta. A repeated DISTINCT/UNION can
+# also read the same probe twice after CTE sharing. Independent arms keep a scoped program.
+query TII
+SELECT p.view_sql_name, bool_or(contains(s.sql, 'openivm_current_')),
+       bool_or(contains(s.sql, 'openivm_affected_') AND contains(s.sql, 'openivm_delta_t'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation = 'refresh'
+  AND p.version = (SELECT max(version) FROM openivm_compiled_programs
+                   WHERE view_name = p.view_name AND operation = 'refresh')
+GROUP BY p.view_sql_name ORDER BY p.view_sql_name;
+----
+m_dist	false	true
+m_dist_repeat	true	false
+m_don	true	false
+m_nested	false	true
+m_union_inline	true	false
+m_union_join	false	true
+m_union_mat	true	false
+m_union_repeat	true	false
+
+foreach dialect duckdb spark
+
+query III
+SELECT COUNT(*) FILTER (WHERE contains(lower(sql), 'try(') OR contains(lower(sql), 'openivm_internal_value_key')
+                          OR contains(lower(sql), 'list_transform') OR contains(lower(sql), 'unnest(range')),
+       COUNT(*) FILTER (WHERE contains(lower(sql), 'openivm_current_')) > 0,
+       COUNT(*) FILTER (WHERE starts_with(lower(sql), 'insert into') AND contains(lower(sql), 'openivm_delta___openivm_mv_')) > 0
+FROM openivm_compile_with_facts('m_don',
+    '{"compile_only":true,"target_dialect":"{dialect}","force_view_delta_cascade":true}');
+----
+0	true	true
+
+endloop
+
+# TOP_K supplies the signed replacement to the join, even though the next winner
+# has no source delta. Refresh keeps the projection path.
+statement ok
+CREATE TABLE ranked_source(id INT);
+CREATE TABLE ranked_dim(id INT, label VARCHAR);
+INSERT INTO ranked_source VALUES (1), (2), (3);
+INSERT INTO ranked_dim VALUES (1, 'old'), (2, 'refill'), (3, 'later');
+CREATE VIEW q_ranked AS SELECT p.id, d.label
+FROM (SELECT id FROM ranked_source ORDER BY id LIMIT 1) p JOIN ranked_dim d USING (id);
+CREATE MATERIALIZED VIEW m_ranked AS SELECT p.id, d.label
+FROM (SELECT id FROM ranked_source ORDER BY id LIMIT 1) p JOIN ranked_dim d USING (id);
+
+statement ok
+DELETE FROM ranked_source WHERE id = 1;
+INSERT INTO ranked_source VALUES (20), (21);
+UPDATE ranked_source SET id = 22 WHERE id = 20;
+DELETE FROM ranked_source WHERE id = 21;
+PRAGMA refresh('m_ranked');
+
+query III
+SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'm_ranked'),
+       (SELECT COUNT(*) FROM (FROM m_ranked EXCEPT ALL FROM q_ranked)),
+       (SELECT COUNT(*) FROM (FROM q_ranked EXCEPT ALL FROM m_ranked));
+----
+2	0	0
+
+query II
+SELECT bool_or(contains(s.sql, 'openivm_current_')), bool_or(regexp_matches(s.sql, 'LIMIT\s+1'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation = 'refresh' AND p.view_sql_name = 'm_ranked';
+----
+false	true
+
+# The affected-key query has to discover the new DISTINCT ON winner before the
+# outer filter rejects it, so refresh can retract the previous visible winner.
+statement ok
+CREATE VIEW q_filtered AS SELECT * FROM (
+    SELECT DISTINCT ON (p.id) p.id, p.label, q.label AS match_label
+    FROM (SELECT DISTINCT id, label FROM ranked_dim) p
+    JOIN (SELECT DISTINCT id, label FROM ranked_dim) q USING (id)
+    ORDER BY p.id, p.label, q.label
+) winners WHERE label <> 'filtered';
+CREATE MATERIALIZED VIEW m_filtered AS SELECT * FROM (
+    SELECT DISTINCT ON (p.id) p.id, p.label, q.label AS match_label
+    FROM (SELECT DISTINCT id, label FROM ranked_dim) p
+    JOIN (SELECT DISTINCT id, label FROM ranked_dim) q USING (id)
+    ORDER BY p.id, p.label, q.label
+) winners WHERE label <> 'filtered';
+
+query II
+SELECT type, length(group_recompute_affected_query) > 0 FROM openivm_views WHERE view_sql_name = 'm_filtered';
+----
+6	true
+
+statement ok
+INSERT INTO ranked_dim VALUES (1, 'filtered'), (2, 'z'), (8, 'gone');
+UPDATE ranked_dim SET label = 'new' WHERE id = 2 AND label = 'z';
+DELETE FROM ranked_dim WHERE id = 8;
+PRAGMA refresh('m_filtered');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_filtered EXCEPT ALL FROM q_filtered)),
+       (SELECT COUNT(*) FROM (FROM q_filtered EXCEPT ALL FROM m_filtered));
+----
+0	0
+
+query II
+SELECT bool_or(contains(s.sql, 'openivm_current_')), bool_or(contains(s.sql, 'openivm_affected_'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation = 'refresh' AND p.view_sql_name = 'm_filtered';
+----
+false	true
+
+# TOP_K may contribute a refill key absent from the source delta and from the old winners.
+statement ok
+CREATE TABLE refill_source(id INT);
+CREATE TABLE refill_dim(id INT, label VARCHAR);
+INSERT INTO refill_source VALUES (1), (2), (3);
+INSERT INTO refill_dim VALUES (2, 'keep'), (3, 'refill');
+CREATE VIEW q_refill AS SELECT p.id, d.label
+FROM (SELECT id FROM refill_source ORDER BY id LIMIT 2) p JOIN refill_dim d USING (id);
+CREATE MATERIALIZED VIEW m_refill AS SELECT p.id, d.label
+FROM (SELECT id FROM refill_source ORDER BY id LIMIT 2) p JOIN refill_dim d USING (id);
+
+statement ok
+DELETE FROM refill_source WHERE id = 1;
+PRAGMA refresh('m_refill');
+
+query III
+SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'm_refill'),
+       (SELECT COUNT(*) FROM (FROM m_refill EXCEPT ALL FROM q_refill)),
+       (SELECT COUNT(*) FROM (FROM q_refill EXCEPT ALL FROM m_refill));
+----
+2	0	0
+
+query II
+SELECT bool_or(contains(s.sql, 'openivm_current_')), bool_or(regexp_matches(s.sql, 'LIMIT\s+2'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation = 'refresh' AND p.view_sql_name = 'm_refill';
+----
+false	true
+
+statement ok
+INSERT INTO refill_source VALUES (0), (12), (NULL);
+UPDATE refill_source SET id = 1 WHERE id = 0;
+DELETE FROM refill_source WHERE id = 12;
+INSERT INTO refill_dim VALUES (1, 'new'), (9, 'discard');
+UPDATE refill_dim SET label = 'winner' WHERE id = 1;
+DELETE FROM refill_dim WHERE id = 9;
+PRAGMA refresh('m_refill');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_refill EXCEPT ALL FROM q_refill)),
+       (SELECT COUNT(*) FROM (FROM q_refill EXCEPT ALL FROM m_refill));
+----
+0	0
+
+# DISTINCT can replace a representative even when its SQL-equal support survives unchanged.
+statement ok
+SET threads = 1;
+CREATE TABLE distinct_sign_source(k INT, v DOUBLE);
+CREATE TABLE distinct_sign_dim(k INT);
+CREATE TABLE distinct_sign_other(k INT, v DOUBLE);
+INSERT INTO distinct_sign_source VALUES (1, '-0.0'::DOUBLE), (NULL, '-0.0'::DOUBLE), (NULL, 0.0);
+INSERT INTO distinct_sign_dim VALUES (1), (NULL);
+CREATE VIEW q_distinct_sign AS SELECT d.k, signbit(d.v) AS neg
+FROM (SELECT DISTINCT k, v FROM distinct_sign_source) d
+JOIN distinct_sign_dim r ON d.k IS NOT DISTINCT FROM r.k;
+CREATE MATERIALIZED VIEW m_distinct_sign AS SELECT d.k, signbit(d.v) AS neg
+FROM (SELECT DISTINCT k, v FROM distinct_sign_source) d
+JOIN distinct_sign_dim r ON d.k IS NOT DISTINCT FROM r.k;
+CREATE VIEW q_distinct_union AS SELECT d.k, signbit(d.v) AS neg
+FROM (SELECT k, v FROM distinct_sign_source UNION SELECT k, v FROM distinct_sign_other) d
+JOIN distinct_sign_dim r ON d.k IS NOT DISTINCT FROM r.k;
+CREATE MATERIALIZED VIEW m_distinct_union AS SELECT d.k, signbit(d.v) AS neg
+FROM (SELECT k, v FROM distinct_sign_source UNION SELECT k, v FROM distinct_sign_other) d
+JOIN distinct_sign_dim r ON d.k IS NOT DISTINCT FROM r.k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'm_distinct_sign';
+----
+2
+
+statement ok
+DELETE FROM distinct_sign_source WHERE k = 1 OR signbit(v);
+INSERT INTO distinct_sign_source VALUES (1, 0.0), (4, '-0.0'::DOUBLE), (5, 0.0);
+UPDATE distinct_sign_source SET v = 1.0 WHERE k = 4;
+DELETE FROM distinct_sign_source WHERE k = 5;
+
+foreach shape sign union
+
+statement ok
+PRAGMA refresh('m_distinct_{shape}');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_distinct_{shape} EXCEPT ALL FROM q_distinct_{shape})),
+       (SELECT COUNT(*) FROM (FROM q_distinct_{shape} EXCEPT ALL FROM m_distinct_{shape}));
+----
+0	0
+
+query II
+SELECT k, neg FROM m_distinct_{shape} ORDER BY k NULLS LAST;
+----
+1	false
+NULL	false
+
+query II
+SELECT bool_or(contains(s.sql, 'openivm_current_')), bool_or(contains(s.sql, 'openivm_distinct_changed'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation = 'refresh' AND p.view_sql_name = 'm_distinct_{shape}';
+----
+false	true
+
+endloop
+
+statement ok
+CREATE TABLE distinct_case_source(k INT, v VARCHAR COLLATE NOCASE);
+INSERT INTO distinct_case_source VALUES (1, 'A'), (1, 'a');
+CREATE VIEW q_distinct_case AS SELECT hex(d.v) AS repr
+FROM (SELECT DISTINCT k, v FROM distinct_case_source) d JOIN distinct_sign_dim r USING (k);
+CREATE MATERIALIZED VIEW m_distinct_case AS SELECT hex(d.v) AS repr
+FROM (SELECT DISTINCT k, v FROM distinct_case_source) d JOIN distinct_sign_dim r USING (k);
+
+statement ok
+DELETE FROM distinct_case_source WHERE hex(v) = '41';
+INSERT INTO distinct_case_source VALUES (3, 'Z'), (4, 'Y');
+UPDATE distinct_case_source SET v = 'z' WHERE k = 3;
+DELETE FROM distinct_case_source WHERE k = 4;
+PRAGMA refresh('m_distinct_case');
+
+query III
+SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'm_distinct_case'),
+       (SELECT COUNT(*) FROM (FROM m_distinct_case EXCEPT ALL FROM q_distinct_case)),
+       (SELECT COUNT(*) FROM (FROM q_distinct_case EXCEPT ALL FROM m_distinct_case));
+----
+2	0	0
+
+query T
+SELECT repr FROM m_distinct_case;
+----
+61
+
+# A native consumer of the raw delta must see both signs of a SQL-equal replacement.
+statement ok
+SET openivm_cascade_refresh = 'off';
+CREATE TABLE raw_keys(k INT);
+CREATE TABLE raw_values(k INT, v DOUBLE);
+INSERT INTO raw_keys VALUES (1), (1), (2);
+INSERT INTO raw_values VALUES (1, '-0.0'::DOUBLE);
+CREATE VIEW q_raw_parent AS
+SELECT r.v FROM (SELECT DISTINCT k FROM raw_keys) d JOIN raw_values r USING (k);
+CREATE MATERIALIZED VIEW m_raw_parent AS SELECT * FROM q_raw_parent;
+CREATE MATERIALIZED VIEW m_raw_child AS SELECT signbit(v) AS neg
+FROM openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7261775f706172656e74_;
+
+foreach mode incremental full
+
+statement ok
+INSERT INTO raw_values VALUES (3, '-0.0'::DOUBLE), (4, 2.0);
+UPDATE raw_values SET v=4.0 WHERE k=3;
+DELETE FROM raw_values WHERE k IN (1,3,4);
+INSERT INTO raw_values VALUES (1, (CASE WHEN '{mode}' = 'full' THEN '-0.0' ELSE '0.0' END)::DOUBLE);
+SET openivm_refresh_mode = '{mode}';
+PRAGMA refresh('m_raw_parent');
+RESET openivm_refresh_mode;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT signbit(v) FROM m_raw_parent EXCEPT ALL SELECT signbit(v) FROM q_raw_parent)),
+       (SELECT count(*) FROM (SELECT signbit(v) FROM q_raw_parent EXCEPT ALL SELECT signbit(v) FROM m_raw_parent));
+----
+0	0
+
+query II
+SELECT signbit(v) = ('{mode}' = 'incremental'), openivm_multiplicity
+FROM openivm_delta___openivm_mv_6d656d6f7279_6d61696e_6d5f7261775f706172656e74_
+ORDER BY openivm_multiplicity;
+----
+true	-1
+false	1
+
+statement ok
+PRAGMA refresh('m_raw_child');
+
+query II
+SELECT (SELECT count(*) FROM (FROM m_raw_child EXCEPT ALL SELECT signbit(v) FROM q_raw_parent)),
+       (SELECT count(*) FROM (SELECT signbit(v) FROM q_raw_parent EXCEPT ALL FROM m_raw_child));
+----
+0	0
+
+endloop
+
+statement ok
+RESET openivm_cascade_refresh;
+
+# Derived join maintenance uses its own table even when native publication sharing is enabled.
+statement ok
+SET openivm_shared_native_publication = true;
+CREATE TABLE shared_scope_source(a INT, b INT);
+CREATE TABLE shared_scope_partner(a INT, x INT);
+INSERT INTO shared_scope_source VALUES (1,1),(2,3),(2,4),(3,5),(NULL,8);
+INSERT INTO shared_scope_partner VALUES (1,10),(2,20),(3,30),(NULL,40);
+CREATE VIEW q_shared_scope AS
+SELECT d.a, r.x FROM (SELECT DISTINCT a FROM shared_scope_source) d
+JOIN shared_scope_partner r ON d.a IS NOT DISTINCT FROM r.a;
+CREATE MATERIALIZED VIEW m_shared_scope AS SELECT * FROM q_shared_scope;
+CREATE MATERIALIZED VIEW m_shared_scope_legacy AS SELECT * FROM q_shared_scope;
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name IN (
+    'openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_',
+    'openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f70655f6c6567616379_');
+----
+2
+
+# Recreate the backing relation used before the eligibility check. The public MV and its consumers
+# continue to read the published table while the refresh separates maintenance storage.
+statement ok
+DROP TABLE openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_;
+CREATE VIEW openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_ AS SELECT * EXCLUDE (openivm_ordinal) FROM openivm_visible___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_;
+DROP TABLE openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f70655f6c6567616379_;
+CREATE VIEW openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f70655f6c6567616379_ AS SELECT * EXCLUDE (openivm_ordinal) FROM openivm_visible___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f70655f6c6567616379_;
+UPDATE openivm_views SET sql_string = '
+    SELECT d.a,r.x FROM (
+        SELECT a, count(*) AS openivm_distinct_count FROM memory.main.shared_scope_source GROUP BY a
+    ) d JOIN memory.main.shared_scope_partner r ON d.a IS NOT DISTINCT FROM r.a'
+WHERE view_sql_name='m_shared_scope_legacy';
+CREATE MATERIALIZED VIEW m_shared_scope_down AS SELECT * FROM m_shared_scope_legacy;
+
+query II
+SELECT view_sql_name, type FROM openivm_views
+WHERE view_sql_name IN ('m_shared_scope', 'm_shared_scope_down', 'm_shared_scope_legacy') ORDER BY view_sql_name;
+----
+m_shared_scope	2
+m_shared_scope_down	2
+m_shared_scope_legacy	2
+
+statement ok
+INSERT INTO shared_scope_source VALUES (1,9),(1,10),(3,7),(NULL,14),(7,3);
+UPDATE shared_scope_source SET b=6 WHERE a=1 AND b=9;
+DELETE FROM shared_scope_source WHERE a=7 OR (a=2 AND b=3);
+INSERT INTO shared_scope_partner VALUES (1,99),(4,50),(NULL,80);
+UPDATE shared_scope_partner SET x=25 WHERE a=2;
+DELETE FROM shared_scope_partner WHERE a=4 OR (a=1 AND x=99);
+
+statement ok
+PRAGMA refresh('m_shared_scope');
+PRAGMA refresh('m_shared_scope_legacy');
+
+foreach view m_shared_scope m_shared_scope_legacy m_shared_scope_down
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM q_shared_scope)),
+       (SELECT count(*) FROM (FROM q_shared_scope EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+query III
+SELECT (SELECT count(*) FROM duckdb_tables() WHERE table_name IN (
+            'openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_',
+            'openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f70655f6c6567616379_')),
+       (SELECT count(*) FROM duckdb_views() WHERE view_name IN (
+            'openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_',
+            'openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f70655f6c6567616379_')),
+       (SELECT count(*) FROM openivm_views WHERE view_sql_name IN ('m_shared_scope', 'm_shared_scope_legacy') AND type=2);
+----
+2	0	2
+
+# The counted input retains the older stored-plan shape, so delta rows alone do not prove its affected keys.
+query TIII
+SELECT p.view_sql_name, bool_or(starts_with(lower(s.sql), 'drop view')), bool_or(contains(s.sql,'openivm_affected_')),
+       bool_or(contains(s.sql,'openivm_current_'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation='refresh' AND p.view_sql_name IN ('m_shared_scope', 'm_shared_scope_legacy')
+GROUP BY p.view_sql_name ORDER BY p.view_sql_name;
+----
+m_shared_scope	true	true	false
+m_shared_scope_legacy	true	true	true
+
+statement ok
+INSERT INTO shared_scope_source VALUES (2,3),(4,4),(NULL,9);
+UPDATE shared_scope_source SET b=5 WHERE a=4;
+DELETE FROM shared_scope_source WHERE a=4 OR a=3;
+UPDATE shared_scope_partner SET x=45 WHERE a IS NULL;
+
+statement ok
+PRAGMA refresh('m_shared_scope');
+PRAGMA refresh('m_shared_scope_legacy');
+
+foreach view m_shared_scope m_shared_scope_legacy m_shared_scope_down
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM q_shared_scope)),
+       (SELECT count(*) FROM (FROM q_shared_scope EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+query TI
+SELECT p.view_sql_name, bool_or(starts_with(lower(s.sql), 'drop view'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation='refresh' AND p.view_sql_name IN ('m_shared_scope', 'm_shared_scope_legacy')
+  AND p.version=(SELECT max(version) FROM openivm_compiled_programs WHERE operation='refresh' AND view_sql_name=p.view_sql_name)
+GROUP BY p.view_sql_name ORDER BY p.view_sql_name;
+----
+m_shared_scope	false
+m_shared_scope_legacy	false
+
+# The first refresh of a legacy view can be forced full or can recover an interrupted refresh.
+foreach mode full incremental
+
+statement ok
+DROP TABLE openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_;
+CREATE VIEW openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_ AS SELECT * EXCLUDE (openivm_ordinal) FROM openivm_visible___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_;
+INSERT INTO shared_scope_partner VALUES (1,99),(9,9);
+UPDATE shared_scope_partner SET x=x+1 WHERE a=2;
+DELETE FROM shared_scope_partner WHERE a=9 OR (a=1 AND x=99);
+SET openivm_refresh_mode = '{mode}';
+UPDATE openivm_views SET refresh_in_progress = ('{mode}' = 'incremental') WHERE view_sql_name='m_shared_scope';
+PRAGMA refresh('m_shared_scope');
+
+query II
+SELECT (SELECT count(*) FROM (FROM m_shared_scope EXCEPT ALL FROM q_shared_scope)),
+       (SELECT count(*) FROM (FROM q_shared_scope EXCEPT ALL FROM m_shared_scope));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM duckdb_tables() WHERE table_name =
+           'openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_'),
+       (SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name='m_shared_scope');
+----
+1	false
+
+endloop
+
+# An idle legacy MV can migrate without writing to a source table.
+statement ok
+DROP TABLE openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_;
+CREATE VIEW openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_ AS SELECT * EXCLUDE (openivm_ordinal) FROM openivm_visible___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_;
+SET openivm_skip_empty_deltas = false;
+PRAGMA refresh('m_shared_scope');
+RESET openivm_skip_empty_deltas;
+
+query III
+SELECT (SELECT count(*) FROM (FROM m_shared_scope EXCEPT ALL FROM q_shared_scope)),
+       (SELECT count(*) FROM (FROM q_shared_scope EXCEPT ALL FROM m_shared_scope)),
+       (SELECT count(*) FROM openivm_compile_with_facts('m_shared_scope',
+           '{"target_dialect":"spark","compile_only":true}')) > 0;
+----
+0	0	true

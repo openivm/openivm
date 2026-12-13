@@ -292,13 +292,18 @@ CREATE TABLE ab (id INT, val INT);
 statement ok
 CREATE TABLE openivm_delta_ab AS SELECT *, 1::INTEGER AS openivm_multiplicity, now()::timestamp AS openivm_timestamp FROM ab LIMIT 0;
 
+# A reserved spelling alone does not establish ownership. Native DML must
+# leave an unrelated namesake alone until its source is explicitly registered.
 statement ok
-INSERT INTO ab VALUES (1, 42);
+INSERT INTO ab VALUES (0, 0);
+
+statement ok
+DELETE FROM ab WHERE id = 0;
 
 query I
 SELECT count(*) FROM openivm_delta_ab;
 ----
-1
+0
 
 # ==========================================
 # Test 13: Mixed INSERT + DELETE + UPDATE without PRAGMA between
@@ -965,8 +970,10 @@ SELECT count(*) FROM (SELECT id, name, dept, salary FROM staff EXCEPT ALL SELECT
 statement ok
 CREATE TABLE agg_target (id INT, name VARCHAR, dept VARCHAR, salary INT);
 
+# Register capture through an MV owner; a reserved table name alone does not
+# establish source-delta ownership.
 statement ok
-CREATE TABLE openivm_delta_agg_target AS SELECT *, 1::INTEGER AS openivm_multiplicity, now()::timestamp AS openivm_timestamp FROM agg_target LIMIT 0;
+CREATE MATERIALIZED VIEW mv_agg_target AS SELECT * FROM agg_target;
 
 statement ok
 INSERT INTO agg_target SELECT 999, dept, dept, SUM(salary) FROM staff WHERE dept = 'eng' GROUP BY dept;
@@ -975,6 +982,15 @@ query I
 SELECT count(*) FROM openivm_delta_agg_target;
 ----
 1
+
+statement ok
+PRAGMA refresh('mv_agg_target');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM mv_agg_target EXCEPT ALL SELECT * FROM agg_target)
+UNION ALL (SELECT * FROM agg_target EXCEPT ALL SELECT * FROM mv_agg_target));
+----
+0
 
 # ==========================================
 # Complex 9: DELETE with subquery (WHERE id IN (SELECT ...))
@@ -1261,6 +1277,28 @@ SELECT count(*) FROM openivm_delta_tx_atomic_src;
 ----
 8
 
+# Check failures while all eight committed deltas are still pending. Refreshing
+# first would consume them and would no longer test preservation of pending rows.
+statement error
+INSERT INTO tx_atomic_src VALUES (1, 9, 999);
+----
+Duplicate key
+
+query I
+SELECT count(*) FROM openivm_delta_tx_atomic_src;
+----
+8
+
+statement error
+UPDATE tx_atomic_src SET v = NULL WHERE id = 1;
+----
+NOT NULL
+
+query I
+SELECT count(*) FROM openivm_delta_tx_atomic_src;
+----
+8
+
 statement ok
 PRAGMA refresh('tx_atomic_mv');
 
@@ -1282,12 +1320,22 @@ SELECT count(*) FROM (
 ----
 0
 
-# Constraint failures happen after the capture operator has seen input, so these prove
-# that both writes are part of the same transaction and roll back together.
+# The only consumer has refreshed, so its consumed deltas must be gone.
+query I
+SELECT count(*) FROM openivm_delta_tx_atomic_src;
+----
+0
+
+# Repeat with an empty delta table: constraint failures must leave no captured rows.
 statement error
 INSERT INTO tx_atomic_src VALUES (1, 9, 999);
 ----
 Duplicate key
+
+query I
+SELECT count(*) FROM openivm_delta_tx_atomic_src;
+----
+0
 
 statement error
 UPDATE tx_atomic_src SET v = NULL WHERE id = 1;
@@ -1297,7 +1345,7 @@ NOT NULL
 query I
 SELECT count(*) FROM openivm_delta_tx_atomic_src;
 ----
-8
+0
 
 statement ok
 PRAGMA refresh('tx_atomic_mv');
@@ -1735,7 +1783,7 @@ INSERT INTO merge_src VALUES (1, 10), (2, 20);
 statement ok
 CREATE MATERIALIZED VIEW merge_mv AS SELECT id, v FROM merge_src;
 
-query TII
+query TII rowsort
 MERGE INTO merge_src
 USING (VALUES (1, 5), (2, -1), (3, 30)) changes(id, v)
 ON merge_src.id = changes.id
@@ -1745,8 +1793,8 @@ WHEN NOT MATCHED THEN INSERT VALUES (changes.id, changes.v)
 RETURNING merge_action, id, v;
 ----
 DELETE	2	20
-UPDATE	1	15
 INSERT	3	30
+UPDATE	1	15
 
 query III
 SELECT id, v, openivm_multiplicity
@@ -1779,9 +1827,7 @@ SELECT count(*) FROM (
 ----
 0
 
-# Duplicate source matches can make DuckDB choose a different update row than the
-# input's first occurrence when it sorts and deduplicates target row IDs. Capture
-# the target's actual final value rather than predicting which source row wins.
+# Probe the native MERGE result. Capture must reflect exactly the committed source writes.
 statement ok
 CREATE TABLE merge_duplicate_src (id INTEGER PRIMARY KEY, v INTEGER);
 
@@ -1797,10 +1843,64 @@ SELECT i AS id, x AS v
 FROM range(2500) r(i), (VALUES (1), (2)) values_table(x);
 
 statement ok
+CREATE TABLE merge_duplicate_control (id INTEGER PRIMARY KEY, v INTEGER);
+
+statement ok
+INSERT INTO merge_duplicate_control SELECT * FROM merge_duplicate_src;
+
+statement maybe
+MERGE INTO merge_duplicate_control
+USING merge_duplicate_changes
+ON merge_duplicate_control.id = merge_duplicate_changes.id
+WHEN MATCHED THEN UPDATE SET v = merge_duplicate_changes.v;
+----
+MERGE INTO command cannot affect the same target row more than once.
+
+statement ok
+SET VARIABLE duplicate_merge_applied = (SELECT count(*) FROM merge_duplicate_control WHERE v IN (1, 2));
+
+statement ok
+SET VARIABLE duplicate_merge_behavior =
+  CASE WHEN getvariable('duplicate_merge_applied') = 0 THEN ['reject'] ELSE ['allow'] END;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'merge_duplicate_mv';
+----
+2
+
+foreach behavior <variable:duplicate_merge_behavior>
+
+onlyif behavior=reject
+statement error
 MERGE INTO merge_duplicate_src
 USING merge_duplicate_changes
 ON merge_duplicate_src.id = merge_duplicate_changes.id
 WHEN MATCHED THEN UPDATE SET v = merge_duplicate_changes.v;
+----
+MERGE INTO command cannot affect the same target row more than once.
+
+onlyif behavior=allow
+statement ok
+MERGE INTO merge_duplicate_src
+USING merge_duplicate_changes
+ON merge_duplicate_src.id = merge_duplicate_changes.id
+WHEN MATCHED THEN UPDATE SET v = merge_duplicate_changes.v;
+
+endloop
+
+query I
+SELECT count(*) = 2500
+   AND count(*) FILTER (WHERE v = 0) = 2500 - getvariable('duplicate_merge_applied')
+   AND count(*) FILTER (WHERE v IN (1, 2)) = getvariable('duplicate_merge_applied')
+FROM merge_duplicate_src;
+----
+true
+
+query I
+SELECT count(*) = 2 * getvariable('duplicate_merge_applied')
+FROM openivm_delta_merge_duplicate_src;
+----
+true
 
 statement ok
 PRAGMA refresh('merge_duplicate_mv');
@@ -1819,6 +1919,117 @@ SELECT count(*) FROM (
     SELECT * FROM merge_duplicate_src
     EXCEPT ALL
     SELECT * FROM merge_duplicate_mv
+);
+----
+0
+
+# A complete lookup primary key guarantees at most one update per target row.
+statement ok
+CREATE TABLE unique_update_src (id INTEGER PRIMARY KEY, bucket INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO unique_update_src VALUES (1, 1, 0), (2, NULL, 0), (3, 1, 0);
+
+statement ok
+CREATE TABLE unique_update_lookup (id INTEGER, bucket INTEGER, v INTEGER, PRIMARY KEY (id, bucket));
+
+statement ok
+INSERT INTO unique_update_lookup VALUES (1, 1, 10), (1, 2, 20), (2, 1, 30), (3, 1, 40), (3, 2, 50);
+
+statement ok
+CREATE MATERIALIZED VIEW unique_update_mv AS SELECT * FROM unique_update_src;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'unique_update_mv';
+----
+2
+
+query TT
+EXPLAIN (FORMAT JSON) UPDATE unique_update_src AS t SET v = u.v
+FROM unique_update_lookup AS u WHERE t.id = u.id AND t.bucket = u.bucket AND t.id <= 2;
+----
+physical_plan	<REGEX>:[\s\S]*OPENIVM_TRANSACTIONAL_DELTA_CAPTURE[\s\S]*
+
+query TT
+EXPLAIN (FORMAT JSON) UPDATE unique_update_src AS t SET v = u.v
+FROM unique_update_lookup AS u WHERE t.id = u.id AND t.id = 3;
+----
+physical_plan	<REGEX>:[\s\S]*OPENIVM_ACTION_DELTA_CAPTURE[\s\S]*
+
+statement ok
+UPDATE unique_update_src AS t SET v = u.v
+FROM unique_update_lookup AS u WHERE t.id = u.id AND t.bucket = u.bucket AND t.id <= 2;
+
+statement ok
+UPDATE unique_update_src AS t SET v = u.v
+FROM unique_update_lookup AS u WHERE t.id = u.id AND t.id = 3;
+
+statement ok
+INSERT INTO unique_update_src VALUES (4, 1, 60);
+UPDATE unique_update_src SET v = 70 WHERE id = 4;
+DELETE FROM unique_update_src WHERE id = 4;
+
+statement ok
+PRAGMA refresh('unique_update_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM unique_update_mv EXCEPT ALL SELECT * FROM unique_update_src)
+    UNION ALL
+    (SELECT * FROM unique_update_src EXCEPT ALL SELECT * FROM unique_update_mv)
+);
+----
+0
+
+# Duplicate matches can offer different values for a replacement primary key.
+statement ok
+CREATE TABLE update_duplicate_key_src (id INTEGER PRIMARY KEY, v INTEGER);
+
+statement ok
+INSERT INTO update_duplicate_key_src SELECT i, i * 7 FROM range(2500) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW update_duplicate_key_mv AS SELECT id, v FROM update_duplicate_key_src;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'update_duplicate_key_mv';
+----
+2
+
+statement ok
+UPDATE update_duplicate_key_src AS t SET id = t.id + 10000 * u.v
+FROM merge_duplicate_changes AS u WHERE t.id = u.id;
+
+query I
+SELECT count(*) = 2500 AND bool_and(id = v // 7 + 10000 OR id = v // 7 + 20000)
+FROM update_duplicate_key_src;
+----
+true
+
+query I
+WITH expected AS (
+    SELECT i AS id, i * 7 AS v, -1 AS openivm_multiplicity FROM range(2500) r(i)
+    UNION ALL
+    SELECT id, v, 1 FROM update_duplicate_key_src
+), captured AS (
+    SELECT id, v, openivm_multiplicity FROM openivm_delta_update_duplicate_key_src
+)
+SELECT count(*) FROM (
+    (SELECT * FROM expected EXCEPT ALL SELECT * FROM captured)
+    UNION ALL
+    (SELECT * FROM captured EXCEPT ALL SELECT * FROM expected)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('update_duplicate_key_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM update_duplicate_key_mv EXCEPT ALL SELECT * FROM update_duplicate_key_src)
+    UNION ALL
+    (SELECT * FROM update_duplicate_key_src EXCEPT ALL SELECT * FROM update_duplicate_key_mv)
 );
 ----
 0
@@ -1879,6 +2090,288 @@ SELECT count(*) FROM (
     SELECT * FROM merge_mixed_visibility_src
     EXCEPT ALL
     SELECT * FROM merge_mixed_visibility_mv
+);
+----
+0
+
+# ==========================================
+# UPDATE/DELETE preimages read from the target scan
+# ==========================================
+# Plain UPDATE/DELETE capture reads each row's preimage from the scan feeding
+# the DML; UPDATE ... FROM and other shapes fetch it by row id. Cover both,
+# generated and nested columns, indexed-key updates (DuckDB's delete+insert),
+# transaction-local rows, prepared statements, RETURNING and rollback.
+statement ok
+CREATE TABLE scan_pre_src (
+    id INTEGER PRIMARY KEY,
+    k INTEGER,
+    v INTEGER DEFAULT 7,
+    g INTEGER GENERATED ALWAYS AS (v * 2 + k),
+    s STRUCT(a INTEGER, b VARCHAR),
+    name VARCHAR
+);
+
+statement ok
+INSERT INTO scan_pre_src (id, k, v, s, name)
+SELECT i, i % 10, i, {'a': i % 13, 'b': 'b' || (i % 5)}, 'n' || i FROM range(50000) r(i);
+
+statement ok
+CREATE TABLE scan_pre_lookup (id INTEGER, w INTEGER);
+
+# Duplicate lookup keys: capture the value DuckDB actually writes for each target row.
+statement ok
+INSERT INTO scan_pre_lookup SELECT i % 40, i FROM range(80) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW scan_pre_rows AS
+SELECT id, k, v, g, s, name FROM scan_pre_src WHERE v % 3 <> 1;
+
+statement ok
+CREATE MATERIALIZED VIEW scan_pre_agg AS
+SELECT k, SUM(v) AS sv, SUM(g) AS sg, COUNT(*) AS c, MAX(name) AS mn, SUM(s.a) AS sa
+FROM scan_pre_src GROUP BY k;
+
+# Exact delta rows for a plain UPDATE: full preimage (-1) and postimage (+1).
+statement ok
+UPDATE scan_pre_src SET v = v + 100, name = name || '!' WHERE id = 3;
+
+query IIIIII
+SELECT id, k, v, s, name, openivm_multiplicity
+FROM openivm_delta_scan_pre_src ORDER BY openivm_multiplicity, id;
+----
+3	3	3	{'a': 3, 'b': b3}	n3	-1
+3	3	103	{'a': 3, 'b': b3}	n3!	1
+
+statement ok
+PRAGMA refresh('scan_pre_rows');
+
+statement ok
+PRAGMA refresh('scan_pre_agg');
+
+statement ok
+SET threads = 4;
+
+statement ok
+PREPARE scan_pre_bump AS UPDATE scan_pre_src SET v = v + $1 WHERE k = $2;
+
+# A rolled-back batch must leave no captured rows behind.
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+UPDATE scan_pre_src SET v = 0 WHERE k = 1;
+
+statement ok
+DELETE FROM scan_pre_src WHERE s.a = 4;
+
+statement ok
+EXECUTE scan_pre_bump(5, 2);
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM openivm_delta_scan_pre_src;
+----
+0
+
+# One batch of conflicting DML on overlapping rows before a single refresh.
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+INSERT INTO scan_pre_src (id, k, v, s, name)
+SELECT 100000 + i, i % 10, i * 3, {'a': i % 13, 'b': 'new'}, 'm' || i FROM range(3000) r(i);
+
+statement ok
+UPDATE scan_pre_src SET v = v + 1 WHERE k < 4;
+
+statement ok
+UPDATE scan_pre_src SET v = v * 2 WHERE id >= 100000 AND id % 7 = 0;
+
+statement ok
+DELETE FROM scan_pre_src WHERE id >= 100000 AND id % 11 = 0;
+
+statement ok
+DELETE FROM scan_pre_src WHERE s.a = 5 AND k = 3;
+
+statement ok
+UPDATE scan_pre_src SET v = scan_pre_lookup.w, name = 'from'
+FROM scan_pre_lookup WHERE scan_pre_src.id = scan_pre_lookup.id;
+
+statement ok
+UPDATE scan_pre_src SET id = id + 1000000 WHERE id % 97 = 0;
+
+statement ok
+UPDATE scan_pre_src SET v = DEFAULT, s = {'a': 99, 'b': 'dflt'} WHERE k = 6 AND id % 5 = 0;
+
+statement ok
+UPDATE scan_pre_src SET k = (k + 1) % 10 WHERE id % 13 = 0 RETURNING id, k, g;
+
+statement ok
+DELETE FROM scan_pre_src WHERE k = 8 AND id % 3 = 0 RETURNING id, g;
+
+statement ok
+EXECUTE scan_pre_bump(5, 2);
+
+statement ok
+EXECUTE scan_pre_bump(-2, 2);
+
+statement ok
+UPDATE scan_pre_src SET v = v + 2;
+
+statement ok
+UPDATE scan_pre_src SET name = upper(name) WHERE id IN (SELECT id FROM scan_pre_lookup);
+
+statement ok
+DELETE FROM scan_pre_src WHERE k = 9 AND v > 40000;
+
+statement ok
+COMMIT;
+
+statement ok
+SET threads = 1;
+
+statement ok
+PRAGMA refresh('scan_pre_rows');
+
+statement ok
+PRAGMA refresh('scan_pre_agg');
+
+query I
+SELECT count(*) FROM (
+    SELECT * FROM scan_pre_rows
+    EXCEPT ALL
+    SELECT id, k, v, g, s, name FROM scan_pre_src WHERE v % 3 <> 1
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    SELECT id, k, v, g, s, name FROM scan_pre_src WHERE v % 3 <> 1
+    EXCEPT ALL
+    SELECT * FROM scan_pre_rows
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    SELECT * FROM scan_pre_agg
+    EXCEPT ALL
+    SELECT k, SUM(v), SUM(g), COUNT(*), MAX(name), SUM(s.a) FROM scan_pre_src GROUP BY k
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    SELECT k, SUM(v), SUM(g), COUNT(*), MAX(name), SUM(s.a) FROM scan_pre_src GROUP BY k
+    EXCEPT ALL
+    SELECT * FROM scan_pre_agg
+);
+----
+0
+
+# Filtered DML fetches preimages by row id unless its scan already reads every
+# column (e.g. a primary-key update, which DuckDB runs as delete+insert); DML
+# under a MATERIALIZED CTE is captured like any other statement.
+statement ok
+CREATE TABLE scan_pre_narrow (id INTEGER PRIMARY KEY, k INTEGER, v BIGINT, d DATE);
+
+statement ok
+INSERT INTO scan_pre_narrow SELECT i, i % 10, i * 7, DATE '2020-01-01' + (i % 400)::INTEGER FROM range(30000) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW scan_pre_narrow_agg AS
+SELECT k, SUM(v) AS sv, COUNT(*) AS c, MAX(d) AS md FROM scan_pre_narrow GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW scan_pre_narrow_rows AS
+SELECT id, k, v, d FROM scan_pre_narrow WHERE v % 2 = 0;
+
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+UPDATE scan_pre_narrow SET v = v + 1 WHERE k < 3;
+
+statement ok
+UPDATE scan_pre_narrow SET d = d + 1 WHERE hash(id) % 50 = 7;
+
+statement ok
+DELETE FROM scan_pre_narrow WHERE k = 4;
+
+statement ok
+DELETE FROM scan_pre_narrow WHERE id % 1000 = 1 RETURNING v;
+
+statement ok
+UPDATE scan_pre_narrow SET id = id + 100000 WHERE id % 777 = 0;
+
+statement ok
+INSERT INTO scan_pre_narrow SELECT 200000 + i, i % 10, i, DATE '2021-01-01' FROM range(500) r(i);
+
+statement ok
+UPDATE scan_pre_narrow SET v = v * 3 WHERE id >= 200000 AND k = 5;
+
+statement ok
+WITH picked AS MATERIALIZED (SELECT 300000 + i AS id FROM range(50) r(i))
+INSERT INTO scan_pre_narrow SELECT id, id % 10, id, DATE '2022-02-02' FROM picked;
+
+statement ok
+WITH picked AS MATERIALIZED (SELECT i * 3 AS id FROM range(200) r(i))
+UPDATE scan_pre_narrow SET v = -v WHERE id IN (SELECT id FROM picked);
+
+statement ok
+WITH picked AS MATERIALIZED (SELECT 300000 + i AS id FROM range(0, 50, 2) r(i))
+DELETE FROM scan_pre_narrow WHERE id IN (SELECT id FROM picked);
+
+statement ok
+COMMIT;
+
+statement ok
+WITH picked AS MATERIALIZED (SELECT 6 AS k)
+UPDATE scan_pre_narrow SET v = v + 11 WHERE k IN (SELECT k FROM picked);
+
+statement ok
+PRAGMA refresh('scan_pre_narrow_agg');
+
+statement ok
+PRAGMA refresh('scan_pre_narrow_rows');
+
+query I
+SELECT count(*) FROM (
+    SELECT * FROM scan_pre_narrow_agg
+    EXCEPT ALL
+    SELECT k, SUM(v), COUNT(*), MAX(d) FROM scan_pre_narrow GROUP BY k
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    SELECT k, SUM(v), COUNT(*), MAX(d) FROM scan_pre_narrow GROUP BY k
+    EXCEPT ALL
+    SELECT * FROM scan_pre_narrow_agg
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    SELECT * FROM scan_pre_narrow_rows
+    EXCEPT ALL
+    SELECT id, k, v, d FROM scan_pre_narrow WHERE v % 2 = 0
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    SELECT id, k, v, d FROM scan_pre_narrow WHERE v % 2 = 0
+    EXCEPT ALL
+    SELECT * FROM scan_pre_narrow_rows
 );
 ----
 0

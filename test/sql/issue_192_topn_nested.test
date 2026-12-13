@@ -1,0 +1,1877 @@
+# name: test/sql/issue_192_topn_nested.test
+# description: Issue #192 review: nested ORDER BY ... LIMIT with insert-only batches, outer top-k, aggregate input
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_files_path='{TEST_DIR}';
+
+statement ok
+CREATE TABLE ins_t(id INT, y INT);
+
+statement ok
+INSERT INTO ins_t VALUES (1, 10), (2, 20), (3, 30), (4, 40);
+
+statement ok
+CREATE TABLE grp_t(id INT, y INT, g INT);
+
+statement ok
+INSERT INTO grp_t VALUES (1, 10, 1), (2, 20, 2), (3, 30, 1), (4, 40, 2);
+
+statement ok
+CREATE TABLE tt_t(id INT, x INT);
+
+statement ok
+INSERT INTO tt_t VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50);
+
+statement ok
+CREATE TABLE agg_t(g INT, x INT);
+
+statement ok
+INSERT INTO agg_t VALUES (1, 10), (2, 20), (3, 30), (4, 5);
+
+statement ok
+CREATE TABLE coll_t(k INT, s VARCHAR COLLATE NOCASE, iv INTERVAL);
+
+statement ok
+INSERT INTO coll_t VALUES (1, 'a', INTERVAL '1 month'), (2, 'A', INTERVAL '30 days'), (3, 'b', INTERVAL '1 day'), (4, 'c', INTERVAL '2 days');
+
+# Insert-only sources can still retract rows through a nested top-k: no insert-only fast path may apply.
+statement ok
+CREATE MATERIALIZED VIEW topk_ins_group AS SELECT y, COUNT(*) AS c FROM (SELECT y FROM ins_t ORDER BY id LIMIT 2) q GROUP BY y;
+
+statement ok
+CREATE VIEW expected_topk_ins_group AS SELECT y, COUNT(*) AS c FROM (SELECT y FROM ins_t ORDER BY id LIMIT 2) q GROUP BY y;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_ins_minmax AS SELECT MIN(y) AS mn, MAX(y) AS mx FROM (SELECT y FROM ins_t ORDER BY id LIMIT 2) q;
+
+statement ok
+CREATE VIEW expected_topk_ins_minmax AS SELECT MIN(y) AS mn, MAX(y) AS mx FROM (SELECT y FROM ins_t ORDER BY id LIMIT 2) q;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_ins_group_max AS SELECT y % 20 AS g, MAX(y) AS mx FROM (SELECT y FROM ins_t ORDER BY id LIMIT 2) q GROUP BY 1;
+
+statement ok
+CREATE VIEW expected_topk_ins_group_max AS SELECT y % 20 AS g, MAX(y) AS mx FROM (SELECT y FROM ins_t ORDER BY id LIMIT 2) q GROUP BY 1;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_ins_proj AS SELECT id, y FROM (SELECT id, y FROM ins_t ORDER BY id LIMIT 2) q WHERE y > 0;
+
+statement ok
+CREATE VIEW expected_topk_ins_proj AS SELECT id, y FROM (SELECT id, y FROM ins_t ORDER BY id LIMIT 2) q WHERE y > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_ins_sum AS SELECT SUM(y) AS s, COUNT(*) AS c FROM (SELECT y FROM ins_t ORDER BY id LIMIT 2) q;
+
+statement ok
+CREATE VIEW expected_topk_ins_sum AS SELECT SUM(y) AS s, COUNT(*) AS c FROM (SELECT y FROM ins_t ORDER BY id LIMIT 2) q;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_ins_count_distinct AS SELECT COUNT(DISTINCT y) AS c FROM (SELECT y FROM ins_t ORDER BY id LIMIT 2) q;
+
+statement ok
+CREATE VIEW expected_topk_ins_count_distinct AS SELECT COUNT(DISTINCT y) AS c FROM (SELECT y FROM ins_t ORDER BY id LIMIT 2) q;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_ins_distinct AS SELECT DISTINCT y FROM (SELECT y FROM ins_t ORDER BY id LIMIT 2) q WHERE y > 0;
+
+statement ok
+CREATE VIEW expected_topk_ins_distinct AS SELECT DISTINCT y FROM (SELECT y FROM ins_t ORDER BY id LIMIT 2) q WHERE y > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_ins_having AS SELECT y, SUM(id) AS s FROM (SELECT y, id FROM ins_t ORDER BY id LIMIT 2) q GROUP BY y HAVING SUM(id) > 0;
+
+statement ok
+CREATE VIEW expected_topk_ins_having AS SELECT y, SUM(id) AS s FROM (SELECT y, id FROM ins_t ORDER BY id LIMIT 2) q GROUP BY y HAVING SUM(id) > 0;
+
+# An evicted row's group is named by no source delta row, so affected groups come from the current state.
+statement ok
+CREATE MATERIALIZED VIEW topk_grp_arg_max AS SELECT g, arg_max(id, y) AS a, COUNT(*) AS c FROM (SELECT id, y, g FROM grp_t ORDER BY id LIMIT 3) q GROUP BY g;
+
+statement ok
+CREATE VIEW expected_topk_grp_arg_max AS SELECT g, arg_max(id, y) AS a, COUNT(*) AS c FROM (SELECT id, y, g FROM grp_t ORDER BY id LIMIT 3) q GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_grp_count_distinct AS SELECT g, COUNT(DISTINCT y) AS c FROM (SELECT id, y, g FROM grp_t ORDER BY id LIMIT 3) q GROUP BY g;
+
+statement ok
+CREATE VIEW expected_topk_grp_count_distinct AS SELECT g, COUNT(DISTINCT y) AS c FROM (SELECT id, y, g FROM grp_t ORDER BY id LIMIT 3) q GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_grp_having_max AS SELECT g, MAX(y) AS m FROM (SELECT id, y, g FROM grp_t ORDER BY id LIMIT 3) q GROUP BY g HAVING MAX(y) > 0;
+
+statement ok
+CREATE VIEW expected_topk_grp_having_max AS SELECT g, MAX(y) AS m FROM (SELECT id, y, g FROM grp_t ORDER BY id LIMIT 3) q GROUP BY g HAVING MAX(y) > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_grp_distinct_sum AS SELECT g, SUM(y) AS s FROM (SELECT DISTINCT g, y FROM (SELECT id, y, g FROM grp_t ORDER BY id LIMIT 3) q) z GROUP BY g;
+
+statement ok
+CREATE VIEW expected_topk_grp_distinct_sum AS SELECT g, SUM(y) AS s FROM (SELECT DISTINCT g, y FROM (SELECT id, y, g FROM grp_t ORDER BY id LIMIT 3) q) z GROUP BY g;
+
+# A window or DISTINCT below a top-k is evaluated inside both selections.
+statement ok
+CREATE MATERIALIZED VIEW topk_window_in AS SELECT id, w FROM (SELECT id, SUM(y) OVER (PARTITION BY g) AS w FROM grp_t ORDER BY id LIMIT 3) q WHERE w > 0;
+
+statement ok
+CREATE VIEW expected_topk_window_in AS SELECT id, w FROM (SELECT id, SUM(y) OVER (PARTITION BY g) AS w FROM grp_t ORDER BY id LIMIT 3) q WHERE w > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_window_in_sum AS SELECT COUNT(*) AS n, SUM(w) AS s FROM (SELECT id, SUM(y) OVER (PARTITION BY g) AS w FROM grp_t ORDER BY id LIMIT 3) q;
+
+statement ok
+CREATE VIEW expected_topk_window_in_sum AS SELECT COUNT(*) AS n, SUM(w) AS s FROM (SELECT id, SUM(y) OVER (PARTITION BY g) AS w FROM grp_t ORDER BY id LIMIT 3) q;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_distinct_in AS SELECT v FROM (SELECT DISTINCT y % 20 AS v FROM grp_t ORDER BY v DESC LIMIT 1) q WHERE v >= 0;
+
+statement ok
+CREATE VIEW expected_topk_distinct_in AS SELECT v FROM (SELECT DISTINCT y % 20 AS v FROM grp_t ORDER BY v DESC LIMIT 1) q WHERE v >= 0;
+
+# A top-k directly below the published ORDER BY/LIMIT is still nested and maintained exactly.
+statement ok
+CREATE MATERIALIZED VIEW topk_outer_inner AS SELECT id, x FROM (SELECT id, x FROM tt_t ORDER BY id LIMIT 3) q ORDER BY x DESC LIMIT 2;
+
+statement ok
+CREATE VIEW expected_topk_outer_inner AS SELECT id, x FROM (SELECT id, x FROM tt_t ORDER BY id LIMIT 3) q ORDER BY x DESC LIMIT 2;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_outer_inner_offset AS SELECT id, x FROM (SELECT id, x FROM tt_t ORDER BY x DESC LIMIT 4) q ORDER BY id LIMIT 2 OFFSET 1;
+
+statement ok
+CREATE VIEW expected_topk_outer_inner_offset AS SELECT id, x FROM (SELECT id, x FROM tt_t ORDER BY x DESC LIMIT 4) q ORDER BY id LIMIT 2 OFFSET 1;
+
+# Top-k over an aggregate: the pre-delta selection is evaluated over the pre-delta base table. Ties on s are broken by g, as the view does.
+statement ok
+CREATE MATERIALIZED VIEW topk_agg_filter AS SELECT g, s FROM (SELECT g, SUM(x) AS s FROM agg_t GROUP BY g ORDER BY s DESC LIMIT 2) q WHERE s > 0;
+
+statement ok
+CREATE VIEW expected_topk_agg_filter AS SELECT g, s FROM (SELECT g, SUM(x) AS s FROM agg_t GROUP BY g ORDER BY s DESC, g LIMIT 2) q WHERE s > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_agg_count AS SELECT COUNT(*) AS n, SUM(s) AS ss FROM (SELECT g, SUM(x) AS s FROM agg_t GROUP BY g ORDER BY s DESC LIMIT 2) q;
+
+statement ok
+CREATE VIEW expected_topk_agg_count AS SELECT COUNT(*) AS n, SUM(s) AS ss FROM (SELECT g, SUM(x) AS s FROM agg_t GROUP BY g ORDER BY s DESC, g LIMIT 2) q;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_agg_group AS SELECT s % 2 AS p, COUNT(*) AS n FROM (SELECT g, SUM(x) AS s FROM agg_t GROUP BY g ORDER BY s DESC LIMIT 2) q GROUP BY 1;
+
+statement ok
+CREATE VIEW expected_topk_agg_group AS SELECT s % 2 AS p, COUNT(*) AS n FROM (SELECT g, SUM(x) AS s FROM agg_t GROUP BY g ORDER BY s DESC, g LIMIT 2) q GROUP BY 1;
+
+# Values that compare equal ('a'/'A' under NOCASE, '1 month'/'30 days') stay distinct in pre-delta state.
+statement ok
+CREATE MATERIALIZED VIEW topk_collate AS SELECT k, s::BLOB AS b, iv::VARCHAR AS ivs FROM (SELECT k, s, iv FROM coll_t ORDER BY k LIMIT 3) q WHERE k > 0;
+
+statement ok
+CREATE VIEW expected_topk_collate AS SELECT k, s::BLOB AS b, iv::VARCHAR AS ivs FROM (SELECT k, s, iv FROM coll_t ORDER BY k LIMIT 3) q WHERE k > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW topk_collate_group AS SELECT s::BLOB AS b, COUNT(*) AS c FROM (SELECT k, s, iv FROM coll_t ORDER BY k LIMIT 3) q GROUP BY 1;
+
+statement ok
+CREATE VIEW expected_topk_collate_group AS SELECT s::BLOB AS b, COUNT(*) AS c FROM (SELECT k, s, iv FROM coll_t ORDER BY k LIMIT 3) q GROUP BY 1;
+
+# Delta compaction keeps them distinct too: an update from 'a' to 'A' is not cancelled out.
+statement ok
+CREATE MATERIALIZED VIEW collate_plain AS SELECT k, s::BLOB AS b, iv::VARCHAR AS ivs FROM coll_t WHERE k > 0;
+
+statement ok
+CREATE VIEW expected_collate_plain AS SELECT k, s::BLOB AS b, iv::VARCHAR AS ivs FROM coll_t WHERE k > 0;
+
+# Every shape stays incremental; none is demoted to FULL_REFRESH (3).
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'topk_%' OR view_sql_name = 'collate_plain' ORDER BY view_sql_name;
+----
+collate_plain	2
+topk_agg_count	1
+topk_agg_filter	2
+topk_agg_group	0
+topk_collate	2
+topk_collate_group	0
+topk_distinct_in	6
+topk_grp_arg_max	0
+topk_grp_count_distinct	6
+topk_grp_distinct_sum	6
+topk_grp_having_max	4
+topk_ins_count_distinct	1
+topk_ins_distinct	0
+topk_ins_group	0
+topk_ins_group_max	0
+topk_ins_having	4
+topk_ins_minmax	1
+topk_ins_proj	2
+topk_ins_sum	1
+topk_outer_inner	2
+topk_outer_inner_offset	2
+topk_window_in	2
+topk_window_in_sum	1
+
+query I
+SELECT COUNT(*) FROM openivm_views WHERE type = 3;
+----
+0
+
+foreach mv topk_ins_group topk_ins_minmax topk_ins_group_max topk_ins_proj topk_ins_sum topk_ins_count_distinct topk_ins_distinct topk_ins_having topk_grp_arg_max topk_grp_count_distinct topk_grp_having_max topk_grp_distinct_sum topk_window_in topk_window_in_sum topk_distinct_in topk_outer_inner topk_outer_inner_offset topk_agg_filter topk_agg_count topk_agg_group topk_collate topk_collate_group collate_plain
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 1, insert-only: new rows rank first and evict selected rows (one per group), an aggregate group grows past the boundary, and collated/interval twins enter.
+statement ok
+INSERT INTO ins_t VALUES (0, 5), (-1, 10), (-1, 10);
+
+statement ok
+INSERT INTO grp_t VALUES (0, 5, 3), (-1, 50, 2);
+
+statement ok
+INSERT INTO tt_t VALUES (0, 60), (-1, 5);
+
+statement ok
+INSERT INTO agg_t VALUES (1, 100), (4, 1), (5, 7);
+
+statement ok
+INSERT INTO coll_t VALUES (0, 'B', INTERVAL '2 days'), (6, 'a', INTERVAL '1 month');
+
+foreach mv topk_ins_group topk_ins_minmax topk_ins_group_max topk_ins_proj topk_ins_sum topk_ins_count_distinct topk_ins_distinct topk_ins_having topk_grp_arg_max topk_grp_count_distinct topk_grp_having_max topk_grp_distinct_sum topk_window_in topk_window_in_sum topk_distinct_in topk_outer_inner topk_outer_inner_offset topk_agg_filter topk_agg_count topk_agg_group topk_collate topk_collate_group collate_plain
+
+statement ok
+PRAGMA refresh('{mv}');
+
+endloop
+
+foreach mv topk_ins_group topk_ins_minmax topk_ins_group_max topk_ins_proj topk_ins_sum topk_ins_count_distinct topk_ins_distinct topk_ins_having topk_grp_arg_max topk_grp_count_distinct topk_grp_having_max topk_grp_distinct_sum topk_window_in topk_window_in_sum topk_distinct_in topk_outer_inner topk_outer_inner_offset topk_agg_filter topk_agg_count topk_agg_group topk_collate topk_collate_group collate_plain
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 2: conflicting INSERT, UPDATE and DELETE on the same rows; ORDER BY keys move rows in and out, a transient row is inserted and deleted, and a collated value changes case only.
+statement ok
+INSERT INTO ins_t VALUES (-5, 99);
+
+statement ok
+UPDATE ins_t SET id = 10 WHERE id = -1;
+
+statement ok
+DELETE FROM ins_t WHERE id = -5;
+
+statement ok
+UPDATE ins_t SET y = y + 1 WHERE id IN (0, 1);
+
+statement ok
+DELETE FROM grp_t WHERE id = 0;
+
+statement ok
+UPDATE grp_t SET id = 9 WHERE id = -1;
+
+statement ok
+UPDATE grp_t SET g = 3 WHERE id = 2;
+
+statement ok
+INSERT INTO tt_t VALUES (-2, 70);
+
+statement ok
+UPDATE tt_t SET x = 1 WHERE id = -2;
+
+statement ok
+DELETE FROM tt_t WHERE id = 1;
+
+statement ok
+UPDATE agg_t SET x = x + 200 WHERE g = 2;
+
+statement ok
+DELETE FROM agg_t WHERE g = 1;
+
+statement ok
+INSERT INTO agg_t VALUES (3, -30);
+
+statement ok
+UPDATE coll_t SET s = 'A' WHERE s = 'a' AND k = 1;
+
+statement ok
+DELETE FROM coll_t WHERE k = 2 AND s = 'A';
+
+statement ok
+INSERT INTO coll_t VALUES (2, 'A', INTERVAL '30 days');
+
+statement ok
+UPDATE coll_t SET k = 5 WHERE k = 0;
+
+foreach mv topk_ins_group topk_ins_minmax topk_ins_group_max topk_ins_proj topk_ins_sum topk_ins_count_distinct topk_ins_distinct topk_ins_having topk_grp_arg_max topk_grp_count_distinct topk_grp_having_max topk_grp_distinct_sum topk_window_in topk_window_in_sum topk_distinct_in topk_outer_inner topk_outer_inner_offset topk_agg_filter topk_agg_count topk_agg_group topk_collate topk_collate_group collate_plain
+
+statement ok
+PRAGMA refresh('{mv}');
+
+endloop
+
+foreach mv topk_ins_group topk_ins_minmax topk_ins_group_max topk_ins_proj topk_ins_sum topk_ins_count_distinct topk_ins_distinct topk_ins_having topk_grp_arg_max topk_grp_count_distinct topk_grp_having_max topk_grp_distinct_sum topk_window_in topk_window_in_sum topk_distinct_in topk_outer_inner topk_outer_inner_offset topk_agg_filter topk_agg_count topk_agg_group topk_collate topk_collate_group collate_plain
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 3: the sources are emptied and refilled with duplicates in one batch.
+statement ok
+DELETE FROM ins_t;
+
+statement ok
+INSERT INTO ins_t VALUES (3, 3), (3, 3), (1, 7), (2, NULL);
+
+statement ok
+UPDATE ins_t SET id = 0 WHERE y = 7;
+
+statement ok
+DELETE FROM grp_t;
+
+statement ok
+INSERT INTO grp_t VALUES (1, 1, 1), (2, 1, 1), (3, 2, 2);
+
+statement ok
+DELETE FROM tt_t;
+
+statement ok
+INSERT INTO tt_t VALUES (1, 1), (2, 2);
+
+statement ok
+DELETE FROM agg_t;
+
+statement ok
+INSERT INTO agg_t VALUES (1, 1), (1, 1), (2, 3);
+
+statement ok
+DELETE FROM coll_t WHERE k > 1;
+
+statement ok
+INSERT INTO coll_t VALUES (2, 'b', INTERVAL '1 month'), (3, 'B', INTERVAL '30 days');
+
+foreach mv topk_ins_group topk_ins_minmax topk_ins_group_max topk_ins_proj topk_ins_sum topk_ins_count_distinct topk_ins_distinct topk_ins_having topk_grp_arg_max topk_grp_count_distinct topk_grp_having_max topk_grp_distinct_sum topk_window_in topk_window_in_sum topk_distinct_in topk_outer_inner topk_outer_inner_offset topk_agg_filter topk_agg_count topk_agg_group topk_collate topk_collate_group collate_plain
+
+statement ok
+PRAGMA refresh('{mv}');
+
+endloop
+
+foreach mv topk_ins_group topk_ins_minmax topk_ins_group_max topk_ins_proj topk_ins_sum topk_ins_count_distinct topk_ins_distinct topk_ins_having topk_grp_arg_max topk_grp_count_distinct topk_grp_having_max topk_grp_distinct_sum topk_window_in topk_window_in_sum topk_distinct_in topk_outer_inner topk_outer_inner_offset topk_agg_filter topk_agg_count topk_agg_group topk_collate topk_collate_group collate_plain
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 4, insert-only again: every new row outranks the current selection.
+statement ok
+INSERT INTO ins_t VALUES (-10, 1), (-9, 2);
+
+statement ok
+INSERT INTO grp_t VALUES (-10, 9, 4), (-9, 8, 1);
+
+statement ok
+INSERT INTO tt_t VALUES (-10, 100), (-9, 90), (-8, 80);
+
+statement ok
+INSERT INTO agg_t VALUES (7, 1000), (8, 900);
+
+statement ok
+INSERT INTO coll_t VALUES (-1, 'C', INTERVAL '3 days'), (-2, 'c', INTERVAL '72 hours');
+
+foreach mv topk_ins_group topk_ins_minmax topk_ins_group_max topk_ins_proj topk_ins_sum topk_ins_count_distinct topk_ins_distinct topk_ins_having topk_grp_arg_max topk_grp_count_distinct topk_grp_having_max topk_grp_distinct_sum topk_window_in topk_window_in_sum topk_distinct_in topk_outer_inner topk_outer_inner_offset topk_agg_filter topk_agg_count topk_agg_group topk_collate topk_collate_group collate_plain
+
+statement ok
+PRAGMA refresh('{mv}');
+
+endloop
+
+foreach mv topk_ins_group topk_ins_minmax topk_ins_group_max topk_ins_proj topk_ins_sum topk_ins_count_distinct topk_ins_distinct topk_ins_having topk_grp_arg_max topk_grp_count_distinct topk_grp_having_max topk_grp_distinct_sum topk_window_in topk_window_in_sum topk_distinct_in topk_outer_inner topk_outer_inner_offset topk_agg_filter topk_agg_count topk_agg_group topk_collate topk_collate_group collate_plain
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Finding 6: the pre-delta bag repeats tuples by weight; Spark has no scalar range(), so the program must use
+# sequence() and keep the native value-identity key out.
+statement ok
+CREATE TABLE spark_t(id INT, y INT, iv INTERVAL);
+
+statement ok
+INSERT INTO spark_t VALUES (1, 1, INTERVAL '1 day'), (2, 2, INTERVAL '1 month'), (3, 2, INTERVAL '30 days');
+
+statement ok
+CREATE MATERIALIZED VIEW spark_topk_mv AS SELECT y, COUNT(*) AS c FROM (SELECT y, iv FROM spark_t ORDER BY id LIMIT 2) q GROUP BY y;
+
+statement ok
+INSERT INTO spark_t VALUES (0, 5, INTERVAL '2 days');
+
+query I
+SELECT CASE WHEN string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%explode(CASE WHEN %sequence(CAST(1 AS BIGINT)%'
+             AND string_agg(sql, ' ' ORDER BY stmt_order) NOT LIKE '%range(%'
+             AND string_agg(sql, ' ' ORDER BY stmt_order) NOT LIKE '%openivm_internal_value_key%'
+            THEN 1 ELSE 0 END
+FROM openivm_compile_with_facts('spark_topk_mv', '{"target_dialect":"spark","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+1
+
+statement ok
+PRAGMA refresh('spark_topk_mv');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM spark_topk_mv EXCEPT ALL SELECT y, COUNT(*) FROM (SELECT y, iv FROM spark_t ORDER BY id LIMIT 2) q GROUP BY y)
+    UNION ALL
+    (SELECT y, COUNT(*) FROM (SELECT y, iv FROM spark_t ORDER BY id LIMIT 2) q GROUP BY y EXCEPT ALL SELECT * FROM spark_topk_mv)
+);
+----
+0
+
+# ---------------------------------------------------------------------------------------------------------------------
+# A window over a nested top-k: rows the top-k admits or evicts change their partitions although no source delta row
+# names them. Affected partitions come from the rows that entered or left the top-k, so the views stay partition
+# scoped (WINDOW_PARTITION, 5).
+# ---------------------------------------------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE win_t(id INT, g INT, x INT);
+
+statement ok
+INSERT INTO win_t VALUES (1, 1, 10), (2, 2, 20), (3, 1, 30), (4, 3, 40), (5, 2, 50), (6, 1, 60), (7, 3, 70), (8, 4, 80);
+
+statement ok
+CREATE TABLE win_dim(g INT, label VARCHAR);
+
+statement ok
+INSERT INTO win_dim VALUES (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four');
+
+# Rows tied on k rise in g and x together, so every tie-breaker order picks the same rows.
+statement ok
+CREATE TABLE win_tie_t(k INT, g INT, x INT);
+
+statement ok
+INSERT INTO win_tie_t VALUES (1, 1, 1), (2, 1, 5), (2, 2, 6), (2, 3, 7), (3, 1, 9);
+
+statement ok
+CREATE MATERIALIZED VIEW win_rn AS SELECT id, g, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 5) q;
+
+statement ok
+CREATE VIEW expected_win_rn AS SELECT id, g, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 5) q;
+
+statement ok
+CREATE MATERIALIZED VIEW win_sum AS SELECT id, g, SUM(x) OVER (PARTITION BY g) AS s, COUNT(*) OVER (PARTITION BY g) AS c FROM (SELECT id, g, x FROM win_t ORDER BY x DESC LIMIT 4) q;
+
+statement ok
+CREATE VIEW expected_win_sum AS SELECT id, g, SUM(x) OVER (PARTITION BY g) AS s, COUNT(*) OVER (PARTITION BY g) AS c FROM (SELECT id, g, x FROM win_t ORDER BY x DESC LIMIT 4) q;
+
+statement ok
+CREATE MATERIALIZED VIEW win_offset AS SELECT id, g, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY x DESC, id) AS rn, SUM(x) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run FROM (SELECT id, g, x FROM win_t ORDER BY id DESC LIMIT 4 OFFSET 1) q;
+
+statement ok
+CREATE VIEW expected_win_offset AS SELECT id, g, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY x DESC, id) AS rn, SUM(x) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run FROM (SELECT id, g, x FROM win_t ORDER BY id DESC LIMIT 4 OFFSET 1) q;
+
+# The visible key is a function of the partition key.
+statement ok
+CREATE MATERIALIZED VIEW win_key_expr AS SELECT g + 100 AS gk, id, LAG(x) OVER (PARTITION BY g ORDER BY id) AS prev FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 5) q;
+
+statement ok
+CREATE VIEW expected_win_key_expr AS SELECT g + 100 AS gk, id, LAG(x) OVER (PARTITION BY g ORDER BY id) AS prev FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 5) q;
+
+# The partition key comes from a joined dimension whose labels change.
+statement ok
+CREATE MATERIALIZED VIEW win_join AS SELECT q.id, d.label, ROW_NUMBER() OVER (PARTITION BY d.label ORDER BY q.id) AS rn FROM (SELECT id, g FROM win_t ORDER BY id LIMIT 4) q JOIN win_dim d ON q.g = d.g;
+
+statement ok
+CREATE VIEW expected_win_join AS SELECT q.id, d.label, ROW_NUMBER() OVER (PARTITION BY d.label ORDER BY q.id) AS rn FROM (SELECT id, g FROM win_t ORDER BY id LIMIT 4) q JOIN win_dim d ON q.g = d.g;
+
+statement ok
+CREATE MATERIALIZED VIEW win_tie AS SELECT g, x, RANK() OVER (PARTITION BY g ORDER BY x) AS r FROM (SELECT g, x FROM win_tie_t ORDER BY k LIMIT 3) q;
+
+statement ok
+CREATE VIEW expected_win_tie AS SELECT g, x, RANK() OVER (PARTITION BY g ORDER BY x) AS r FROM (SELECT g, x FROM win_tie_t ORDER BY k, g, x LIMIT 3) q;
+
+# A filter above the window.
+statement ok
+CREATE MATERIALIZED VIEW win_filter AS SELECT id, g, x, rn FROM (SELECT id, g, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY x DESC, id) AS rn FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 6) q) r WHERE rn <= 2;
+
+statement ok
+CREATE VIEW expected_win_filter AS SELECT id, g, x, rn FROM (SELECT id, g, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY x DESC, id) AS rn FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 6) q) r WHERE rn <= 2;
+
+# The partition key is not selected: the data table keeps it as a hidden column, and partitions are scoped by it.
+statement ok
+CREATE MATERIALIZED VIEW win_hidden AS SELECT id, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 5) q;
+
+statement ok
+CREATE VIEW expected_win_hidden AS SELECT id, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 5) q;
+
+# Two windows share only g (the second also partitions by a computed key); g is not selected.
+statement ok
+CREATE MATERIALIZED VIEW win_hidden_multi AS SELECT id, SUM(x) OVER (PARTITION BY g) AS s, COUNT(*) OVER (PARTITION BY g, x > 30) AS c FROM (SELECT id, g, x FROM win_t ORDER BY x DESC LIMIT 5) q;
+
+statement ok
+CREATE VIEW expected_win_hidden_multi AS SELECT id, SUM(x) OVER (PARTITION BY g) AS s, COUNT(*) OVER (PARTITION BY g, x > 30) AS c FROM (SELECT id, g, x FROM win_t ORDER BY x DESC LIMIT 5) q;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'win_%' ORDER BY view_sql_name;
+----
+win_filter	5
+win_hidden	5
+win_hidden_multi	5
+win_join	5
+win_key_expr	5
+win_offset	5
+win_rn	5
+win_sum	5
+win_tie	5
+
+# The hidden key stays out of the user-facing view.
+query I
+SELECT COUNT(*) FROM (DESCRIBE win_hidden) WHERE column_name LIKE 'openivm_%';
+----
+0
+
+foreach mv win_rn win_sum win_offset win_key_expr win_join win_tie win_filter win_hidden win_hidden_multi
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 1: new rows rank first and evict rows into the next partition's boundary, a selected row moves to another
+# partition, a promoted row's payload changes, a transient row comes and goes, and a dimension label changes.
+statement ok
+INSERT INTO win_t VALUES (0, 4, 5), (-1, 2, 99), (9, 1, 95);
+
+statement ok
+UPDATE win_t SET g = 3 WHERE id = 2;
+
+statement ok
+UPDATE win_t SET x = x + 1 WHERE id IN (5, 6);
+
+statement ok
+INSERT INTO win_t VALUES (-7, 1, 1);
+
+statement ok
+DELETE FROM win_t WHERE id = -7;
+
+statement ok
+UPDATE win_dim SET label = 'uno' WHERE g = 1;
+
+statement ok
+INSERT INTO win_tie_t VALUES (0, 2, 2);
+
+statement ok
+DELETE FROM win_tie_t WHERE k = 1;
+
+# Each view recomputes only the affected partitions.
+foreach mv win_rn win_sum win_offset win_key_expr win_join win_tie win_filter win_hidden win_hidden_multi
+
+query I
+SELECT bool_or(sql LIKE '%openivm_affected_%') FROM openivm_compile_with_facts('{mv}', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true
+
+endloop
+
+foreach mv win_rn win_sum win_offset win_key_expr win_join win_tie win_filter win_hidden win_hidden_multi
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 2: ORDER BY key updates move rows below the boundary and back, partition keys change on rows inside and
+# outside the selection, a whole partition is deleted, and ties on k are reshuffled.
+statement ok
+UPDATE win_t SET id = id + 20 WHERE id IN (-1, 1);
+
+statement ok
+UPDATE win_t SET id = -3 WHERE id = 8;
+
+statement ok
+UPDATE win_t SET g = 2 WHERE id IN (3, 7);
+
+statement ok
+DELETE FROM win_t WHERE g = 4;
+
+statement ok
+UPDATE win_t SET x = 200 WHERE id = 21;
+
+statement ok
+INSERT INTO win_dim VALUES (5, 'five');
+
+statement ok
+UPDATE win_dim SET g = 5 WHERE label = 'three';
+
+statement ok
+INSERT INTO win_tie_t VALUES (2, 4, 8), (2, 0, 4);
+
+statement ok
+UPDATE win_tie_t SET k = 5 WHERE g = 1;
+
+foreach mv win_rn win_sum win_offset win_key_expr win_join win_tie win_filter win_hidden win_hidden_multi
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 3: the sources are emptied and refilled with duplicates in one batch.
+statement ok
+DELETE FROM win_t;
+
+statement ok
+INSERT INTO win_t VALUES (1, 1, 10), (1, 1, 10), (2, 2, 20), (3, NULL, 30), (4, NULL, 40), (5, 2, 50);
+
+statement ok
+UPDATE win_t SET g = 3 WHERE id = 5;
+
+statement ok
+DELETE FROM win_tie_t;
+
+statement ok
+INSERT INTO win_tie_t VALUES (1, 1, 1), (1, 1, 1), (2, 2, 2);
+
+foreach mv win_rn win_sum win_offset win_key_expr win_join win_tie win_filter win_hidden win_hidden_multi
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 4, insert-only: new rows outrank the whole selection and evict every row.
+statement ok
+INSERT INTO win_t VALUES (-10, 1, 100), (-9, 2, 90), (-8, 1, 80), (-7, 3, 70), (-6, NULL, 60), (-5, 2, 300);
+
+statement ok
+INSERT INTO win_tie_t VALUES (0, 3, 3), (0, 4, 4), (0, 5, 5);
+
+foreach mv win_rn win_sum win_offset win_key_expr win_join win_tie win_filter win_hidden win_hidden_multi
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Pre-delta state of a top-k input: rows of changed tuples are matched to the delta on comparable columns only. A
+# LIST column is left out of the match (rows sharing an id move to the consolidated side together), and a scan with
+# no comparable column consolidates every row.
+# ---------------------------------------------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE nest_t(id INT, tags INT[]);
+
+statement ok
+INSERT INTO nest_t VALUES (1, [1]), (2, [2, 2]), (2, [2, 3]), (3, []), (4, NULL), (5, [5]);
+
+statement ok
+CREATE TABLE allnest_t(v INT[]);
+
+statement ok
+INSERT INTO allnest_t VALUES ([3]), ([1, 2]), ([1, 2]), ([2]), (NULL);
+
+statement ok
+CREATE MATERIALIZED VIEW nest_topk AS SELECT COUNT(*) AS n, SUM(len(tags)) AS l, COUNT(DISTINCT tags) AS d FROM (SELECT id, tags FROM nest_t ORDER BY id LIMIT 3) q;
+
+statement ok
+CREATE VIEW expected_nest_topk AS SELECT COUNT(*) AS n, SUM(len(tags)) AS l, COUNT(DISTINCT tags) AS d FROM (SELECT id, tags FROM nest_t ORDER BY id, tags LIMIT 3) q;
+
+statement ok
+CREATE MATERIALIZED VIEW allnest_topk AS SELECT COUNT(*) AS c, SUM(len(v)) AS l, MIN(v[1]) AS m FROM (SELECT v FROM allnest_t ORDER BY v LIMIT 3) q;
+
+statement ok
+CREATE VIEW expected_allnest_topk AS SELECT COUNT(*) AS c, SUM(len(v)) AS l, MIN(v[1]) AS m FROM (SELECT v FROM allnest_t ORDER BY v LIMIT 3) q;
+
+query I
+SELECT COUNT(*) FROM openivm_views WHERE view_sql_name IN ('nest_topk', 'allnest_topk') AND type = 3;
+----
+0
+
+foreach mv nest_topk allnest_topk
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Same-id rows change only their LIST, a duplicate tuple loses one copy, a row enters the selection and one is
+# evicted, all in one batch.
+statement ok
+UPDATE nest_t SET tags = [9] WHERE id = 2 AND tags = [2, 2];
+
+statement ok
+INSERT INTO nest_t VALUES (0, [7, 7]), (2, [2, 3]);
+
+statement ok
+DELETE FROM nest_t WHERE id = 1;
+
+statement ok
+UPDATE nest_t SET id = 6 WHERE id = 0;
+
+statement ok
+INSERT INTO allnest_t VALUES ([0]), ([1, 2]);
+
+statement ok
+DELETE FROM allnest_t WHERE v = [2];
+
+statement ok
+UPDATE allnest_t SET v = [1] WHERE v = [3];
+
+foreach mv nest_topk allnest_topk
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# ---------------------------------------------------------------------------------------------------------------------
+# A top-k inside a join input: an insert into the top-k's source evicts a selected row, so the join leaf's delta is
+# not its scan's delta. FK pruning and key-domain probes must not read the leaf's delta off its scan.
+# ---------------------------------------------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE tj_parent(id INTEGER PRIMARY KEY, v INTEGER);
+
+statement ok
+CREATE TABLE tj_child(id INTEGER, parent_id INTEGER REFERENCES tj_parent(id));
+
+statement ok
+INSERT INTO tj_parent VALUES (1, 10);
+
+statement ok
+INSERT INTO tj_child VALUES (100, 1), (101, 1);
+
+statement ok
+CREATE MATERIALIZED VIEW tj_top1 AS SELECT c.id, t.id AS pid FROM tj_child c JOIN (SELECT id FROM tj_parent ORDER BY id DESC LIMIT 1) t ON c.parent_id = t.id;
+
+statement ok
+CREATE VIEW expected_tj_top1 AS SELECT c.id, t.id AS pid FROM tj_child c JOIN (SELECT id FROM tj_parent ORDER BY id DESC LIMIT 1) t ON c.parent_id = t.id;
+
+statement ok
+CREATE MATERIALIZED VIEW tj_top2_agg AS SELECT t.v, COUNT(*) AS n FROM tj_child c JOIN (SELECT id, v FROM tj_parent ORDER BY v DESC LIMIT 2) t ON c.parent_id = t.id GROUP BY t.v;
+
+statement ok
+CREATE VIEW expected_tj_top2_agg AS SELECT t.v, COUNT(*) AS n FROM tj_child c JOIN (SELECT id, v FROM tj_parent ORDER BY v DESC, id LIMIT 2) t ON c.parent_id = t.id GROUP BY t.v;
+
+statement ok
+CREATE MATERIALIZED VIEW tj_left AS SELECT c.id, t.id AS pid FROM tj_child c LEFT JOIN (SELECT id FROM tj_parent ORDER BY id DESC LIMIT 2) t ON c.parent_id = t.id;
+
+statement ok
+CREATE VIEW expected_tj_left AS SELECT c.id, t.id AS pid FROM tj_child c LEFT JOIN (SELECT id FROM tj_parent ORDER BY id DESC LIMIT 2) t ON c.parent_id = t.id;
+
+query I
+SELECT COUNT(*) FROM openivm_views WHERE view_sql_name LIKE 'tj_%' AND type = 3;
+----
+0
+
+foreach mv tj_top1 tj_top2_agg tj_left
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 1, insert-only: a new parent with no child evicts the selected parent.
+statement ok
+INSERT INTO tj_parent VALUES (2, 20);
+
+foreach mv tj_top1 tj_top2_agg tj_left
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 2: new parents enter and leave the selection while children are added and removed, in one batch.
+statement ok
+INSERT INTO tj_parent VALUES (3, 5), (4, 40);
+
+statement ok
+INSERT INTO tj_child VALUES (103, 4), (104, 2), (105, 3);
+
+statement ok
+DELETE FROM tj_child WHERE id = 100;
+
+statement ok
+INSERT INTO tj_parent VALUES (6, 60);
+
+statement ok
+DELETE FROM tj_parent WHERE id = 6;
+
+foreach mv tj_top1 tj_top2_agg tj_left
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 3: the selected parent loses its children and is deleted, so a lower parent is promoted; a new one enters.
+statement ok
+DELETE FROM tj_child WHERE parent_id = 4;
+
+statement ok
+DELETE FROM tj_parent WHERE id = 4;
+
+statement ok
+INSERT INTO tj_parent VALUES (5, 50);
+
+statement ok
+INSERT INTO tj_child VALUES (106, 5), (107, 1);
+
+foreach mv tj_top1 tj_top2_agg tj_left
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 4, insert-only again, with FK pruning disabled.
+statement ok
+SET openivm_fk_pruning = false;
+
+statement ok
+INSERT INTO tj_parent VALUES (7, 70), (8, 1);
+
+statement ok
+INSERT INTO tj_child VALUES (108, 7);
+
+foreach mv tj_top1 tj_top2_agg tj_left
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+statement ok
+SET openivm_fk_pruning = true;
+
+# A LIMIT above a window can select a row from a partition absent from the input delta.
+# A global window over that selection makes the view use the window refresh path.
+statement ok
+CREATE TABLE topk_window_upper(id INT, g VARCHAR);
+
+statement ok
+INSERT INTO topk_window_upper VALUES (1, 'a'), (2, 'b'), (3, 'c');
+
+statement ok
+CREATE VIEW expected_topk_window_upper AS
+SELECT id, g, n, count(*) OVER () AS total FROM (
+    SELECT * FROM (
+        SELECT id, g, count(*) OVER (PARTITION BY g) AS n
+        FROM (SELECT * FROM topk_window_upper ORDER BY id LIMIT 3) bottom
+    ) ranked ORDER BY id DESC LIMIT 1
+) top WHERE n = 1;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_topk_window_upper AS SELECT * FROM expected_topk_window_upper;
+
+query IT
+SELECT type, contains(lineage_json, 'all_partitions')::VARCHAR
+FROM openivm_views WHERE view_sql_name = 'mv_topk_window_upper';
+----
+5	true
+
+statement ok
+INSERT INTO topk_window_upper VALUES (0, 'a'), (9, 'c');
+
+statement ok
+UPDATE topk_window_upper SET g = 'b' WHERE id = 9;
+
+statement ok
+DELETE FROM topk_window_upper WHERE id = 9;
+
+statement ok
+PRAGMA refresh('mv_topk_window_upper');
+
+query II
+SELECT
+    (SELECT count(*) FROM (SELECT * FROM mv_topk_window_upper EXCEPT ALL SELECT * FROM expected_topk_window_upper)),
+    (SELECT count(*) FROM (SELECT * FROM expected_topk_window_upper EXCEPT ALL SELECT * FROM mv_topk_window_upper));
+----
+0	0
+
+# Key discovery uses the raw partition key for computed outputs.
+statement ok
+CREATE TABLE topk_window_sign(id INT, g DOUBLE);
+
+statement ok
+INSERT INTO topk_window_sign VALUES (1, '-0'::DOUBLE), (2, 1);
+
+statement ok
+CREATE VIEW expected_topk_window_sign AS
+SELECT id, signbit(g) AS s, count(*) OVER (PARTITION BY g) AS n
+FROM (SELECT * FROM topk_window_sign ORDER BY id LIMIT 2) q;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_topk_window_sign AS SELECT * FROM expected_topk_window_sign;
+
+statement ok
+INSERT INTO topk_window_sign VALUES (0, 0), (3, 5);
+
+statement ok
+UPDATE topk_window_sign SET g = -3 WHERE id = 3;
+
+statement ok
+DELETE FROM topk_window_sign WHERE id = 3;
+
+statement ok
+PRAGMA refresh('mv_topk_window_sign');
+
+query II
+SELECT
+    (SELECT count(*) FROM (SELECT * FROM mv_topk_window_sign EXCEPT ALL SELECT * FROM expected_topk_window_sign)),
+    (SELECT count(*) FROM (SELECT * FROM expected_topk_window_sign EXCEPT ALL SELECT * FROM mv_topk_window_sign));
+----
+0	0
+
+# Views with older top-k lineage must be recreated before another refresh.
+statement ok
+UPDATE openivm_views SET lineage_json = NULL WHERE view_sql_name = 'mv_topk_window_sign';
+
+statement ok
+INSERT INTO topk_window_sign VALUES (-1, 4), (5, 6);
+
+statement ok
+UPDATE topk_window_sign SET g = 7 WHERE id = 5;
+
+statement ok
+DELETE FROM topk_window_sign WHERE id = 5;
+
+statement error
+PRAGMA refresh('mv_topk_window_sign');
+----
+use CREATE OR REPLACE MATERIALIZED VIEW
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW mv_topk_window_sign AS SELECT * FROM expected_topk_window_sign;
+
+query II
+SELECT
+    (SELECT count(*) FROM (SELECT * FROM mv_topk_window_sign EXCEPT ALL SELECT * FROM expected_topk_window_sign)),
+    (SELECT count(*) FROM (SELECT * FROM expected_topk_window_sign EXCEPT ALL SELECT * FROM mv_topk_window_sign));
+----
+0	0
+
+# Key discovery cannot evaluate a cast on an entering singleton filtered out of the result.
+statement ok
+CREATE TABLE topk_window_cast(id INT, g VARCHAR);
+
+statement ok
+INSERT INTO topk_window_cast VALUES (1, '1'), (2, '1'), (3, '2');
+
+statement ok
+CREATE VIEW expected_topk_window_cast AS
+SELECT id, CAST(g AS INTEGER) AS k, n FROM (
+    SELECT id, g, count(*) OVER (PARTITION BY g) AS n
+    FROM (SELECT * FROM topk_window_cast ORDER BY id LIMIT 3) q
+) w WHERE n > 1;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_topk_window_cast AS SELECT * FROM expected_topk_window_cast;
+
+statement ok
+INSERT INTO topk_window_cast VALUES (0, 'bad'), (5, '5');
+
+statement ok
+UPDATE topk_window_cast SET g = 'worse' WHERE id = 5;
+
+statement ok
+DELETE FROM topk_window_cast WHERE id = 5;
+
+statement ok
+PRAGMA refresh('mv_topk_window_cast');
+
+query II
+SELECT
+    (SELECT count(*) FROM (SELECT * FROM mv_topk_window_cast EXCEPT ALL SELECT * FROM expected_topk_window_cast)),
+    (SELECT count(*) FROM (SELECT * FROM expected_topk_window_cast EXCEPT ALL SELECT * FROM mv_topk_window_cast));
+----
+0	0
+
+# A bare UNCHANGED fact cannot suppress old-state reconstruction of two same-named inputs.
+statement ok
+CREATE SCHEMA topk_facts_other;
+
+statement ok
+CREATE TABLE topk_fact_src(id INT, v INT);
+
+statement ok
+CREATE TABLE topk_facts_other.topk_fact_src(id INT, v INT);
+
+statement ok
+INSERT INTO topk_fact_src VALUES (1, 21), (2, 22);
+
+statement ok
+INSERT INTO topk_facts_other.topk_fact_src VALUES (1, 1), (2, 2);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_topk_fact AS
+SELECT id, v FROM (
+    SELECT a.id, b.v FROM main.topk_fact_src a JOIN topk_facts_other.topk_fact_src b ON a.id = b.id
+    ORDER BY b.v LIMIT 1
+) q WHERE id > 0;
+
+query I
+SELECT count(*) > 0
+FROM openivm_compile_with_facts('mv_topk_fact',
+    '{"target_dialect":"duckdb","compile_only":true,"delta_shape":{"topk_fact_src":"UNCHANGED"}}')
+WHERE stmt_kind = 'data' AND sql LIKE '%topk_facts_other.openivm_delta_topk_fact_src%'
+    AND sql LIKE '%main.openivm_delta_topk_fact_src%';
+----
+true
+
+# A caller's NOCASE setting cannot change a binary window's partition keys or nested top-k.
+statement ok
+SET SESSION default_collation = 'binary';
+
+statement ok
+CREATE TABLE topk_window_binary(id INT, g VARCHAR);
+INSERT INTO topk_window_binary VALUES (1,'A'), (2,'a'), (3,'z'), (4,NULL);
+
+statement ok
+CREATE VIEW expected_topk_window_binary AS
+SELECT id, g, COUNT(*) OVER (PARTITION BY g) AS n
+FROM (SELECT * FROM topk_window_binary ORDER BY id LIMIT 3) q;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_topk_window_binary AS SELECT * FROM expected_topk_window_binary;
+
+query II
+SELECT type, contains(lineage_json, '"k":"delta"')
+FROM openivm_views WHERE view_sql_name = 'mv_topk_window_binary';
+----
+5	true
+
+statement ok
+INSERT INTO topk_window_binary VALUES (0,'A'), (9,NULL);
+UPDATE topk_window_binary SET g = 'discarded' WHERE id = 9;
+DELETE FROM topk_window_binary WHERE id IN (3,9);
+
+statement ok
+SET SESSION default_collation = 'nocase';
+
+statement ok
+PRAGMA refresh('mv_topk_window_binary');
+
+statement ok
+SET SESSION default_collation = 'binary';
+
+query II
+SELECT
+    (SELECT count(*) FROM (FROM mv_topk_window_binary EXCEPT ALL FROM expected_topk_window_binary)),
+    (SELECT count(*) FROM (FROM expected_topk_window_binary EXCEPT ALL FROM mv_topk_window_binary));
+----
+0	0
+
+query II
+SELECT
+    (SELECT count(*) FROM (
+        SELECT id, hex(g), n FROM mv_topk_window_binary
+        EXCEPT ALL SELECT id, hex(g), n FROM expected_topk_window_binary
+    )),
+    (SELECT count(*) FROM (
+        SELECT id, hex(g), n FROM expected_topk_window_binary
+        EXCEPT ALL SELECT id, hex(g), n FROM mv_topk_window_binary
+    ));
+----
+0	0
+
+# A catalog-less UNION arm and a window before the cutoff cannot supply exact input deltas.
+# The false output filter can disappear during optimization without invalidating the input key.
+statement ok
+CREATE TABLE topk_proof_src(g BIGINT);
+INSERT INTO topk_proof_src VALUES (1), (2), (3);
+
+statement ok
+CREATE VIEW topk_proof_range_expected AS
+SELECT g, COUNT(*) OVER (PARTITION BY g) AS n
+FROM ((SELECT g FROM topk_proof_src ORDER BY g LIMIT 2)
+      UNION ALL SELECT range AS g FROM range(10)) q;
+CREATE VIEW topk_proof_false_expected AS
+SELECT g, n
+FROM (SELECT g, COUNT(*) OVER (PARTITION BY g) AS n
+      FROM (SELECT g FROM topk_proof_src ORDER BY g LIMIT 2) q) w
+WHERE false;
+CREATE VIEW topk_proof_order_expected AS
+SELECT g, COUNT(*) OVER (PARTITION BY g) AS n
+FROM (SELECT g FROM (SELECT g, ROW_NUMBER() OVER () AS r FROM topk_proof_src) w ORDER BY r LIMIT 1) q;
+
+foreach shape range false order
+
+statement ok
+CREATE MATERIALIZED VIEW topk_proof_{shape} AS SELECT * FROM topk_proof_{shape}_expected;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'topk_proof_{shape}';
+----
+5
+
+endloop
+
+statement ok
+INSERT INTO topk_proof_src VALUES (4), (5), (NULL);
+UPDATE topk_proof_src SET g = 6 WHERE g = 5;
+DELETE FROM topk_proof_src WHERE g IN (1, 6);
+
+foreach shape range false order
+
+statement ok
+PRAGMA refresh('topk_proof_{shape}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_proof_{shape} EXCEPT ALL FROM topk_proof_{shape}_expected)),
+       (SELECT count(*) FROM (FROM topk_proof_{shape}_expected EXCEPT ALL FROM topk_proof_{shape}));
+----
+0	0
+
+query I
+SELECT bool_or(contains(sql, 'openivm_window_current_')) = ('{shape}' <> 'false')
+FROM openivm_compile_with_facts('topk_proof_{shape}', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true
+
+endloop
+
+statement error
+SELECT * FROM ComputeDelta('memory', 'main', '__openivm_mv_6d656d6f7279_6d61696e_746f706b5f70726f6f665f66616c7365_', 'window_partition_key');
+----
+Unknown ComputeDelta mode: 'window_partition_key'
+
+# The nested order must distinguish zero representations before choosing its winner.
+statement ok
+SET threads = 4;
+CREATE TABLE topk_signed_zero(v DOUBLE);
+INSERT INTO topk_signed_zero VALUES ('-0.0'::DOUBLE), ('0.0'::DOUBLE);
+CREATE VIEW topk_signed_zero_expected AS
+SELECT signbit(v) AS neg FROM (SELECT v FROM topk_signed_zero ORDER BY v LIMIT 1) q WHERE v IS NOT NULL;
+CREATE MATERIALIZED VIEW topk_signed_zero_mv AS SELECT * FROM topk_signed_zero_expected;
+
+query II
+SELECT type, contains(lower(sql_string), 'openivm_neg_sign(v)') FROM openivm_views WHERE view_sql_name = 'topk_signed_zero_mv';
+----
+2	true
+
+statement ok
+DELETE FROM topk_signed_zero WHERE signbit(v) = (SELECT neg FROM topk_signed_zero_mv);
+INSERT INTO topk_signed_zero VALUES (11);
+UPDATE topk_signed_zero SET v = 12 WHERE v = 11;
+DELETE FROM topk_signed_zero WHERE v = 12;
+
+statement ok
+PRAGMA refresh('topk_signed_zero_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_signed_zero_mv EXCEPT ALL FROM topk_signed_zero_expected)),
+       (SELECT count(*) FROM (FROM topk_signed_zero_expected EXCEPT ALL FROM topk_signed_zero_mv));
+----
+0	0
+
+# Older DELTA records must be re-proven before replaying an input. An order-dependent
+# window is rejected, and an exact integer-only selection retains partition deltas.
+statement ok
+UPDATE openivm_views
+SET group_columns = 'g=g',
+    lineage_json = '{"v":1,"items":[{"k":"window_partition","ops":[{"k":"delta","out":"g","source":"","source_col":""}],"proven_columns":["g"]}]}'
+WHERE view_sql_name IN ('topk_proof_order','topk_proof_false');
+INSERT INTO topk_proof_src VALUES (-2), (7);
+UPDATE topk_proof_src SET g = 8 WHERE g = 7;
+DELETE FROM topk_proof_src WHERE g IN (2,8);
+
+foreach shape false order
+
+statement ok
+PRAGMA refresh('topk_proof_{shape}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_proof_{shape} EXCEPT ALL FROM topk_proof_{shape}_expected)),
+       (SELECT count(*) FROM (FROM topk_proof_{shape}_expected EXCEPT ALL FROM topk_proof_{shape}));
+----
+0	0
+
+query I
+SELECT CASE '{shape}' WHEN 'false' THEN contains(lineage_json, '"input_delta_proven":"true"')
+                   ELSE contains(lineage_json, '"all_partitions"') END
+FROM openivm_views WHERE view_sql_name = 'topk_proof_{shape}';
+----
+true
+
+endloop
+
+# A persisted selection may already have chosen the opposite representation without a stable tie-breaker.
+statement ok
+CREATE TABLE topk_legacy_zero_src(v DOUBLE);
+INSERT INTO topk_legacy_zero_src VALUES ('-0.0'::DOUBLE), ('0.0'::DOUBLE);
+CREATE MATERIALIZED VIEW topk_legacy_zero_mv AS
+SELECT signbit(v) AS neg
+FROM (SELECT v FROM topk_legacy_zero_src ORDER BY v, signbit(v) DESC LIMIT 1) q
+WHERE v IS NOT NULL;
+CREATE VIEW topk_legacy_zero_expected AS
+SELECT signbit(v) AS neg
+FROM (SELECT v FROM topk_legacy_zero_src ORDER BY v LIMIT 1) q
+WHERE v IS NOT NULL;
+UPDATE openivm_views
+SET sql_string = 'SELECT signbit(v) AS neg FROM (SELECT v FROM topk_legacy_zero_src ORDER BY v LIMIT 1) q WHERE v IS NOT NULL'
+WHERE view_sql_name = 'topk_legacy_zero_mv';
+
+query II
+SELECT type, (SELECT neg FROM topk_legacy_zero_mv) FROM openivm_views WHERE view_sql_name = 'topk_legacy_zero_mv';
+----
+2	true
+
+statement ok
+SET openivm_archive_compiled_sql = true;
+DELETE FROM topk_legacy_zero_src WHERE signbit(v);
+INSERT INTO topk_legacy_zero_src VALUES (11);
+UPDATE topk_legacy_zero_src SET v = 12 WHERE v = 11;
+DELETE FROM topk_legacy_zero_src WHERE v = 12;
+
+statement ok
+PRAGMA refresh('topk_legacy_zero_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_legacy_zero_mv EXCEPT ALL FROM topk_legacy_zero_expected)),
+       (SELECT count(*) FROM (FROM topk_legacy_zero_expected EXCEPT ALL FROM topk_legacy_zero_mv));
+----
+0	0
+
+query I
+SELECT bool_or(contains(sql, 'topk_legacy_zero_src') AND contains(sql, 'openivm_data_')
+               AND contains(sql, 'UNION ALL') AND NOT contains(sql, 'openivm_delta_topk_legacy_zero_src'))
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'topk_legacy_zero_mv');
+----
+true
+
+# The limit's sort cannot restore row numbers assigned before the sort.
+statement ok
+SET threads = 1;
+CREATE TABLE topk_unordered_number_src(g INT);
+INSERT INTO topk_unordered_number_src VALUES (1), (2);
+CREATE VIEW topk_unordered_number_expected AS
+SELECT g FROM (SELECT g, row_number() OVER () AS rn FROM topk_unordered_number_src ORDER BY rn LIMIT 1) q
+WHERE g IS NOT NULL;
+CREATE MATERIALIZED VIEW topk_unordered_number_mv AS SELECT * FROM topk_unordered_number_expected;
+
+query II
+SELECT type, (SELECT g FROM topk_unordered_number_mv)
+FROM openivm_views WHERE view_sql_name = 'topk_unordered_number_mv';
+----
+2	1
+
+statement ok
+DELETE FROM topk_unordered_number_src WHERE g = 1;
+INSERT INTO topk_unordered_number_src VALUES (21), (NULL);
+UPDATE topk_unordered_number_src SET g = 22 WHERE g = 21;
+DELETE FROM topk_unordered_number_src WHERE g = 22;
+PRAGMA refresh('topk_unordered_number_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_unordered_number_mv EXCEPT ALL FROM topk_unordered_number_expected)),
+       (SELECT count(*) FROM (FROM topk_unordered_number_expected EXCEPT ALL FROM topk_unordered_number_mv));
+----
+0	0
+
+query I
+SELECT bool_or(contains(sql, 'topk_unordered_number_src') AND contains(sql, 'openivm_data_')
+               AND contains(sql, 'UNION ALL') AND NOT contains(sql, 'openivm_delta_topk_unordered_number_src'))
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'topk_unordered_number_mv');
+----
+true
+
+# The window's own order must distinguish peers before replaying the old cutoff.
+statement ok
+CREATE TABLE topk_window_peer_src(g INT, score INT, id INT PRIMARY KEY);
+INSERT INTO topk_window_peer_src VALUES (1, 100, 1), (2, 100, 2);
+CREATE VIEW topk_window_peer_list_expected AS
+SELECT readings FROM (
+    SELECT list(g) OVER (ORDER BY score) AS readings, score
+    FROM topk_window_peer_src ORDER BY score LIMIT 1
+) q WHERE readings IS NOT NULL;
+CREATE VIEW topk_window_peer_running_expected AS
+SELECT readings FROM (
+    SELECT sum(g) OVER (ORDER BY score ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS readings, g
+    FROM topk_window_peer_src ORDER BY g LIMIT 1
+) q WHERE readings IS NOT NULL;
+
+foreach mode list running
+
+statement ok
+CREATE MATERIALIZED VIEW topk_window_peer_{mode}_mv AS SELECT * FROM topk_window_peer_{mode}_expected;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'topk_window_peer_{mode}_mv';
+----
+2
+
+endloop
+
+foreach order_key score id
+
+statement ok
+CREATE VIEW topk_window_peer_{order_key}_expected AS
+SELECT g FROM (
+    SELECT g, row_number() OVER (ORDER BY {order_key}) AS rn
+    FROM topk_window_peer_src ORDER BY rn LIMIT 1
+) q WHERE g IS NOT NULL;
+CREATE MATERIALIZED VIEW topk_window_peer_{order_key}_mv AS SELECT * FROM topk_window_peer_{order_key}_expected;
+
+query II
+SELECT type, (SELECT g FROM topk_window_peer_{order_key}_mv)
+FROM openivm_views WHERE view_sql_name = 'topk_window_peer_{order_key}_mv';
+----
+2	1
+
+endloop
+
+statement ok
+DELETE FROM topk_window_peer_src WHERE id = 1;
+INSERT INTO topk_window_peer_src VALUES (21, 120, 21), (NULL, 120, 22);
+UPDATE topk_window_peer_src SET g = 22 WHERE id = 21;
+DELETE FROM topk_window_peer_src WHERE id = 21;
+
+foreach order_key score id
+
+statement ok
+PRAGMA refresh('topk_window_peer_{order_key}_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_window_peer_{order_key}_mv EXCEPT ALL FROM topk_window_peer_{order_key}_expected)),
+       (SELECT count(*) FROM (FROM topk_window_peer_{order_key}_expected EXCEPT ALL FROM topk_window_peer_{order_key}_mv));
+----
+0	0
+
+query I
+SELECT CASE WHEN '{order_key}' = 'id'
+           THEN bool_or(contains(sql, 'openivm_delta_topk_window_peer_src') AND contains(sql, 'UNION ALL'))
+           ELSE bool_or(contains(sql, 'topk_window_peer_src') AND contains(sql, 'openivm_data_')
+                        AND contains(sql, 'UNION ALL') AND NOT contains(sql, 'openivm_delta_topk_window_peer_src'))
+       END
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'topk_window_peer_{order_key}_mv');
+----
+true
+
+endloop
+
+foreach mode list running
+
+statement ok
+PRAGMA refresh('topk_window_peer_{mode}_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_window_peer_{mode}_mv EXCEPT ALL FROM topk_window_peer_{mode}_expected)),
+       (SELECT count(*) FROM (FROM topk_window_peer_{mode}_expected EXCEPT ALL FROM topk_window_peer_{mode}_mv));
+----
+0	0
+
+endloop
+
+# ARG_MAX may choose a different tied row after reconstruction. Recheck a
+# persisted proof from before the pre-cutoff order check was added.
+statement ok
+CREATE TABLE topk_unordered_arg_src(g INT, v INT, score INT);
+INSERT INTO topk_unordered_arg_src VALUES (1, 1, 100), (1, 2, 100), (2, 9, 100);
+CREATE VIEW topk_unordered_arg_expected AS
+SELECT winner, row_number() OVER (PARTITION BY winner ORDER BY winner) AS rn
+FROM (SELECT arg_max(v, score) AS winner FROM topk_unordered_arg_src GROUP BY g ORDER BY g LIMIT 1) q;
+CREATE MATERIALIZED VIEW topk_unordered_arg_fresh AS SELECT * FROM topk_unordered_arg_expected;
+CREATE MATERIALIZED VIEW topk_unordered_arg_legacy AS SELECT * FROM topk_unordered_arg_expected;
+
+foreach setup fresh legacy
+
+query II
+SELECT type, (SELECT winner FROM topk_unordered_arg_{setup})
+FROM openivm_views WHERE view_sql_name = 'topk_unordered_arg_{setup}';
+----
+5	1
+
+endloop
+
+statement ok
+UPDATE openivm_views
+SET group_columns = 'winner=winner',
+    lineage_json = '{"v":1,"items":[{"k":"window_partition","ops":[{"k":"delta","out":"winner","source":"","source_col":""}],"input_delta_proven":"true","proven_columns":["winner"]}]}'
+WHERE view_sql_name = 'topk_unordered_arg_legacy';
+DELETE FROM topk_unordered_arg_src WHERE g = 1 AND v = 1;
+INSERT INTO topk_unordered_arg_src VALUES (1, 10, 10), (NULL, NULL, 100);
+UPDATE topk_unordered_arg_src SET v = 11 WHERE g = 1 AND v = 10;
+DELETE FROM topk_unordered_arg_src WHERE g = 1 AND v = 11;
+
+foreach setup fresh legacy
+
+statement ok
+PRAGMA refresh('topk_unordered_arg_{setup}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_unordered_arg_{setup} EXCEPT ALL FROM topk_unordered_arg_expected)),
+       (SELECT count(*) FROM (FROM topk_unordered_arg_expected EXCEPT ALL FROM topk_unordered_arg_{setup}));
+----
+0	0
+
+query II
+SELECT type, contains(lineage_json, '"all_partitions"')
+FROM openivm_views WHERE view_sql_name = 'topk_unordered_arg_{setup}';
+----
+5	true
+
+query I
+SELECT bool_or(sql LIKE 'CREATE TEMP TABLE %openivm_window_current_%')
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'topk_unordered_arg_{setup}');
+----
+true
+
+endloop
+
+statement ok
+RESET threads;
+
+# A persisted scalar aggregate can retain a winner that old source rows cannot replay.
+statement ok
+CREATE TABLE topk_legacy_sum_src(v DOUBLE);
+INSERT INTO topk_legacy_sum_src VALUES ('-0.0'::DOUBLE), ('0.0'::DOUBLE);
+CREATE MATERIALIZED VIEW topk_legacy_sum_mv AS
+SELECT SUM(CASE WHEN signbit(v) THEN 1 ELSE 0 END) AS n
+FROM (SELECT v FROM topk_legacy_sum_src ORDER BY v, signbit(v) DESC LIMIT 1) q;
+CREATE VIEW topk_legacy_sum_expected AS
+SELECT SUM(CASE WHEN signbit(v) THEN 1 ELSE 0 END) AS n
+FROM (SELECT v FROM topk_legacy_sum_src ORDER BY v LIMIT 1) q;
+UPDATE openivm_views
+SET sql_string = 'SELECT SUM(CASE WHEN signbit(v) THEN 1 ELSE 0 END) AS n,
+COUNT(CASE WHEN signbit(v) THEN 1 ELSE 0 END) AS openivm_nonnull_sum_count_0
+FROM (SELECT v FROM topk_legacy_sum_src ORDER BY v LIMIT 1) q'
+WHERE view_sql_name = 'topk_legacy_sum_mv';
+
+query II
+SELECT type, (SELECT n FROM topk_legacy_sum_mv)
+FROM openivm_views WHERE view_sql_name = 'topk_legacy_sum_mv';
+----
+1	1
+
+statement ok
+DELETE FROM topk_legacy_sum_src WHERE signbit(v);
+INSERT INTO topk_legacy_sum_src VALUES (11), (NULL);
+UPDATE topk_legacy_sum_src SET v = 12 WHERE v = 11;
+DELETE FROM topk_legacy_sum_src WHERE v = 12;
+PRAGMA refresh('topk_legacy_sum_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_legacy_sum_mv EXCEPT ALL FROM topk_legacy_sum_expected)),
+       (SELECT count(*) FROM (FROM topk_legacy_sum_expected EXCEPT ALL FROM topk_legacy_sum_mv));
+----
+0	0
+
+query II
+SELECT bool_or(contains(sql, 'topk_legacy_sum_src') AND contains(sql, 'openivm_data_')
+               AND contains(sql, 'UNION ALL') AND NOT contains(sql, 'openivm_delta_topk_legacy_sum_src')),
+       bool_or(contains(sql, 'openivm_delete_net'))
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'topk_legacy_sum_mv');
+----
+true	true
+
+
+# Scoping a preserved-side scan before a global Top-K changes the winners (#277).
+statement ok
+SET openivm_archive_compiled_sql = true;
+CREATE TABLE map_277(category INTEGER);
+CREATE TABLE items_277(item_id INTEGER, category INTEGER, score INTEGER);
+INSERT INTO map_277 VALUES (2);
+INSERT INTO items_277 VALUES (101, 2, 9), (102, 2, -5), (103, 0, 2);
+CREATE VIEW expected_277 AS
+    SELECT ranked.item_id
+    FROM (SELECT item_id, category, score FROM items_277
+          ORDER BY score DESC NULLS LAST, item_id LIMIT 2) ranked
+    LEFT JOIN map_277 m ON ranked.category = m.category;
+CREATE MATERIALIZED VIEW mv_277 AS SELECT * FROM expected_277;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_277';
+----
+2
+
+statement ok
+UPDATE map_277 SET category = 3;
+PRAGMA refresh('mv_277');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_277 EXCEPT ALL FROM expected_277)),
+       (SELECT count(*) FROM (FROM expected_277 EXCEPT ALL FROM mv_277));
+----
+0	0
+
+statement ok
+INSERT INTO map_277 VALUES (2), (2), (0), (0), (NULL);
+INSERT INTO items_277 VALUES (104, NULL, 11), (105, 2, 20);
+UPDATE items_277 SET score = -6 WHERE item_id = 101;
+DELETE FROM map_277 WHERE category = 3;
+DELETE FROM items_277 WHERE item_id = 105;
+PRAGMA refresh('mv_277');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_277 EXCEPT ALL FROM expected_277)),
+       (SELECT count(*) FROM (FROM expected_277 EXCEPT ALL FROM mv_277));
+----
+0	0
+
+statement ok
+DELETE FROM map_277;
+PRAGMA refresh('mv_277');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_277 EXCEPT ALL FROM expected_277)),
+       (SELECT count(*) FROM (FROM expected_277 EXCEPT ALL FROM mv_277));
+----
+0	0
+
+statement ok
+INSERT INTO map_277 VALUES (0), (0), (NULL);
+PRAGMA refresh('mv_277');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_277 EXCEPT ALL FROM expected_277)),
+       (SELECT count(*) FROM (FROM expected_277 EXCEPT ALL FROM mv_277));
+----
+0	0
+
+query III
+WITH archived AS (
+    SELECT view_name, operation, version,
+           bool_or(starts_with(sql, 'INSERT INTO ')
+               AND contains(split_part(sql, chr(10), 1), 'openivm_data_')
+               AND contains(sql, 'LIMIT') AND contains(sql, ') openivm_lj' || chr(10) || 'WHERE EXISTS')) AS scoped,
+           bool_or(contains(sql, 'openivm_lj_src')) AS pushed
+    FROM openivm_compiled_statements
+    GROUP BY view_name, operation, version
+)
+SELECT sum(committed_count), sum(committed_count) FILTER (WHERE scoped), count(*) FILTER (WHERE pushed)
+FROM openivm_compiled_programs LEFT JOIN archived USING (view_name, operation, version)
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'mv_277');
+----
+4	4	0
+
+statement ok
+RESET openivm_archive_compiled_sql;
+
+
+# Publish a correct Top-1 across multiple backing row groups (#284).
+statement ok
+ATTACH ':memory:' AS topn_284 (ROW_GROUP_SIZE 2048);
+USE topn_284;
+SET openivm_archive_compiled_sql=true;
+SET openivm_profile_refresh=true;
+CREATE TABLE scores_284(id INTEGER, score INTEGER);
+INSERT INTO scores_284 VALUES (1,2),(2,21);
+INSERT INTO scores_284 SELECT i, CASE WHEN i % 2 = 0 THEN -100 END FROM range(1000, 10000) t(i);
+CREATE MATERIALIZED VIEW top_score_284 AS SELECT id, score FROM scores_284 ORDER BY score DESC, id LIMIT 1;
+-- Rank independently of the LIMIT optimization that caused the publication bug.
+CREATE VIEW expected_284 AS SELECT id, score FROM scores_284
+QUALIFY row_number() OVER (ORDER BY score DESC, id) = 1;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'top_score_284';
+----
+2
+
+statement ok
+UPDATE scores_284 SET score=8 WHERE id=2;
+
+statement ok
+PRAGMA refresh('top_score_284');
+
+query II
+SELECT (SELECT count(*) FROM (FROM top_score_284 EXCEPT ALL FROM expected_284)),
+       (SELECT count(*) FROM (FROM expected_284 EXCEPT ALL FROM top_score_284));
+----
+0	0
+
+statement ok
+INSERT INTO scores_284 VALUES (3,NULL),(4,-1);
+
+statement ok
+PRAGMA refresh('top_score_284');
+
+query II
+SELECT (SELECT count(*) FROM (FROM top_score_284 EXCEPT ALL FROM expected_284)),
+       (SELECT count(*) FROM (FROM expected_284 EXCEPT ALL FROM top_score_284));
+----
+0	0
+
+statement ok
+UPDATE scores_284 SET score=20 WHERE id IN (1,4);
+
+statement ok
+PRAGMA refresh('top_score_284');
+
+query II
+SELECT (SELECT count(*) FROM (FROM top_score_284 EXCEPT ALL FROM expected_284)),
+       (SELECT count(*) FROM (FROM expected_284 EXCEPT ALL FROM top_score_284));
+----
+0	0
+
+statement ok
+UPDATE scores_284 SET score=8 WHERE id=1;
+
+statement ok
+PRAGMA refresh('top_score_284');
+
+query II
+SELECT (SELECT count(*) FROM (FROM top_score_284 EXCEPT ALL FROM expected_284)),
+       (SELECT count(*) FROM (FROM expected_284 EXCEPT ALL FROM top_score_284));
+----
+0	0
+
+statement ok
+UPDATE scores_284 SET score=9 WHERE id=3;
+
+statement ok
+PRAGMA refresh('top_score_284');
+
+query II
+SELECT (SELECT count(*) FROM (FROM top_score_284 EXCEPT ALL FROM expected_284)),
+       (SELECT count(*) FROM (FROM expected_284 EXCEPT ALL FROM top_score_284));
+----
+0	0
+
+statement ok
+UPDATE scores_284 SET score=1 WHERE id=2;
+
+statement ok
+PRAGMA refresh('top_score_284');
+
+query II
+SELECT (SELECT count(*) FROM (FROM top_score_284 EXCEPT ALL FROM expected_284)),
+       (SELECT count(*) FROM (FROM expected_284 EXCEPT ALL FROM top_score_284));
+----
+0	0
+
+statement ok
+UPDATE scores_284 SET score=8 WHERE id=2;
+
+statement ok
+PRAGMA refresh('top_score_284');
+
+query II
+SELECT (SELECT count(*) FROM (FROM top_score_284 EXCEPT ALL FROM expected_284)),
+       (SELECT count(*) FROM (FROM expected_284 EXCEPT ALL FROM top_score_284));
+----
+0	0
+
+statement ok
+UPDATE scores_284 SET score=20 WHERE id IN (1,3);
+
+statement ok
+PRAGMA refresh('top_score_284');
+
+query II
+SELECT (SELECT count(*) FROM (FROM top_score_284 EXCEPT ALL FROM expected_284)),
+       (SELECT count(*) FROM (FROM expected_284 EXCEPT ALL FROM top_score_284));
+----
+0	0
+
+statement ok
+UPDATE scores_284 SET score=-20 WHERE id=1;
+
+statement ok
+PRAGMA refresh('top_score_284');
+
+query II
+SELECT (SELECT count(*) FROM (FROM top_score_284 EXCEPT ALL FROM expected_284)),
+       (SELECT count(*) FROM (FROM expected_284 EXCEPT ALL FROM top_score_284));
+----
+0	0
+
+statement ok
+BEGIN;
+INSERT INTO scores_284 VALUES (5,50),(6,NULL),(NULL,0);
+UPDATE scores_284 SET score=40 WHERE id=4;
+DELETE FROM scores_284 WHERE id IN (2,5);
+PRAGMA refresh('top_score_284');
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM (FROM top_score_284 EXCEPT ALL FROM expected_284)),
+       (SELECT count(*) FROM (FROM expected_284 EXCEPT ALL FROM top_score_284));
+----
+0	0
+
+statement ok
+DELETE FROM scores_284;
+
+statement ok
+PRAGMA refresh('top_score_284');
+
+query II
+SELECT (SELECT count(*) FROM (FROM top_score_284 EXCEPT ALL FROM expected_284)),
+       (SELECT count(*) FROM (FROM expected_284 EXCEPT ALL FROM top_score_284));
+----
+0	0
+
+statement ok
+INSERT INTO scores_284 VALUES (7,9),(8,9),(9,NULL);
+
+statement ok
+PRAGMA refresh('top_score_284');
+
+query II
+SELECT (SELECT count(*) FROM (FROM top_score_284 EXCEPT ALL FROM expected_284)),
+       (SELECT count(*) FROM (FROM expected_284 EXCEPT ALL FROM top_score_284));
+----
+0	0
+
+query I
+SELECT NOT contains(current_setting('disabled_optimizers'), 'row_group_pruner');
+----
+true
+
+statement ok
+RESET openivm_profile_refresh;
+
+statement ok
+RESET openivm_archive_compiled_sql;
+
+statement ok
+USE memory;
+DETACH topn_284;

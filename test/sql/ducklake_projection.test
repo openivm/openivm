@@ -4,10 +4,13 @@
 
 require openivm
 
+statement ok
+SET openivm_archive_compiled_sql = true;
+
 require parquet
 
 statement ok
-INSTALL ducklake;
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
 
 statement ok
 LOAD ducklake;
@@ -105,6 +108,25 @@ INSERT INTO dl.employees VALUES (1, 'Alice', 'eng'), (2, 'Bob', 'sales'), (3, 'C
 
 statement ok
 CREATE MATERIALIZED VIEW dl.mv_emp AS SELECT id, name FROM dl.employees;
+
+# DuckLake scans require statement rebind, but that alone must not force full refresh.
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_emp';
+----
+2
+
+# A query-dependent macro still forces full refresh when the source itself also requires rebind.
+statement ok
+CREATE MACRO ducklake_nested_now() AS CURRENT_TIMESTAMP;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.mv_emp_dynamic AS
+    SELECT id, ducklake_nested_now() AS observed_at FROM dl.employees;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_emp_dynamic';
+----
+3
 
 statement ok
 SET openivm_profile_refresh = true;
@@ -904,3 +926,683 @@ SELECT NOT contains(content, 'openivm_publish_next_') AND contains(content, 'ope
 FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_646c_6d61696e_7369676e65645f706172656e74_.sql');
 ----
 1
+
+# Snapshot publication keeps one maintenance copy and a stable read boundary.
+statement ok
+SET openivm_snapshot_publication=true;
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+CREATE TABLE dl.snap_source(k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO dl.snap_source VALUES (1,10),(1,10),(2,NULL),(NULL,4),(3,30);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.snap_parent AS SELECT * FROM dl.snap_source;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.snap_child AS SELECT * FROM dl.snap_parent;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.snap_aggregate AS SELECT k, SUM(v) AS total, COUNT(*) AS n FROM dl.snap_parent GROUP BY k;
+
+statement ok
+CREATE TABLE dl.snap_dimension(k INTEGER, label VARCHAR);
+
+statement ok
+INSERT INTO dl.snap_dimension VALUES (1,'one'),(2,'two');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.snap_join AS SELECT p.k,p.v,d.label FROM dl.snap_parent p JOIN dl.snap_dimension d ON p.k=d.k;
+
+# Global publication wrappers use the existing physical path.
+statement ok
+CREATE MATERIALIZED VIEW dl.snap_ordered AS SELECT * FROM dl.snap_source ORDER BY k NULLS LAST, v NULLS LAST LIMIT 2;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.snap_having AS SELECT k, SUM(v) AS total, COUNT(*) AS n FROM dl.snap_source GROUP BY k HAVING COUNT(*)>1;
+
+query I
+SELECT count(*) FROM duckdb_views() WHERE database_name='dl' AND view_name LIKE 'openivm_visible_%';
+----
+4
+
+# The archived CREATE holds the publication pinned to its committed snapshot and
+# the derived delta-table definitions that ran, not comments or executor operations.
+query IIII
+WITH s AS (
+  SELECT s.stmt_order, s.sql,
+         starts_with(s.sql, 'CREATE OR REPLACE VIEW ') AND contains(s.sql, 'openivm_visible_')
+             AND regexp_matches(s.sql, 'AT \(VERSION => \d+\)') AS is_publish
+  FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+  WHERE p.view_sql_name = 'snap_parent' AND p.operation = 'create'
+)
+SELECT count(*) FILTER (WHERE is_publish),
+       count(*) FILTER (WHERE starts_with(sql, 'create table if not exists ') AND contains(sql, 'openivm_delta_')
+           AND ends_with(sql, 'openivm_multiplicity INTEGER DEFAULT 1, openivm_timestamp TIMESTAMP DEFAULT make_timestamp(epoch_us(now())))')),
+       count(*) FILTER (WHERE starts_with(sql, '--') OR starts_with(sql, 'openivm_')),
+       min(stmt_order) FILTER (WHERE is_publish)
+           < min(stmt_order) FILTER (WHERE starts_with(sql, 'create table if not exists ') AND contains(sql, 'openivm_delta_openivm_visible_'))
+FROM s;
+----
+1	2	0	true
+
+statement ok
+SET openivm_snapshot_publication=false;
+
+# Existing snapshot views retain their mode when the creation setting changes.
+statement ok
+DELETE FROM dl.snap_source WHERE k=1;
+
+statement ok
+UPDATE dl.snap_source SET k=2, v=NULL WHERE k=3;
+
+statement ok
+INSERT INTO dl.snap_source VALUES (1,10),(2,NULL),(NULL,4),(4,40);
+
+statement ok
+PRAGMA refresh('snap_parent');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.snap_parent EXCEPT ALL SELECT * FROM dl.snap_source)),
+       (SELECT count(*) FROM (SELECT * FROM dl.snap_source EXCEPT ALL SELECT * FROM dl.snap_parent));
+----
+0	0
+
+# The archived refresh includes the executed snapshot publication, pinned to a
+# committed snapshot, after the data statements and before the watermark update.
+query IIII
+WITH s AS (
+  SELECT s.stmt_order, s.sql,
+         starts_with(s.sql, 'CREATE OR REPLACE VIEW ') AND contains(s.sql, 'openivm_visible_')
+             AND regexp_matches(s.sql, 'AT \(VERSION => \d+\)') AS is_publish
+  FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+  WHERE p.view_sql_name = 'snap_parent' AND p.operation = 'refresh' AND p.last_outcome = 'committed'
+    AND p.version = (SELECT max(version) FROM openivm_compiled_programs WHERE view_sql_name = 'snap_parent' AND operation = 'refresh')
+)
+SELECT count(*) FILTER (WHERE is_publish),
+       max(stmt_order) FILTER (WHERE contains(sql, 'dl.main.openivm_data_') AND NOT is_publish)
+           < min(stmt_order) FILTER (WHERE is_publish),
+       min(stmt_order) FILTER (WHERE is_publish)
+           < min(stmt_order) FILTER (WHERE regexp_matches(sql, 'SET last_snapshot_id = \d+,')),
+       max(stmt_order) FILTER (WHERE sql ILIKE '%refresh_in_progress = false%') = max(stmt_order)
+FROM s;
+----
+1	true	true	true
+
+# Two parent publications before a delayed child refresh must preserve net bags.
+statement ok
+UPDATE dl.snap_source SET v=20 WHERE k=2;
+
+statement ok
+DELETE FROM dl.snap_source WHERE k IS NULL;
+
+statement ok
+INSERT INTO dl.snap_source VALUES (2,20),(2,NULL),(NULL,NULL);
+
+statement ok
+PRAGMA refresh('snap_parent');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.snap_parent EXCEPT ALL SELECT * FROM dl.snap_source)),
+       (SELECT count(*) FROM (SELECT * FROM dl.snap_source EXCEPT ALL SELECT * FROM dl.snap_parent));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.snap_child EXCEPT ALL SELECT * FROM (VALUES (1,10),(1,10),(2,NULL),(NULL,4),(3,30)) t(k,v))),
+       (SELECT count(*) FROM (SELECT * FROM (VALUES (1,10),(1,10),(2,NULL),(NULL,4),(3,30)) t(k,v) EXCEPT ALL SELECT * FROM dl.snap_child));
+----
+0	0
+
+statement ok
+PRAGMA refresh('snap_child');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.snap_child EXCEPT ALL SELECT * FROM dl.snap_source)),
+       (SELECT count(*) FROM (SELECT * FROM dl.snap_source EXCEPT ALL SELECT * FROM dl.snap_child));
+----
+0	0
+
+statement ok
+PRAGMA refresh('snap_aggregate');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.snap_aggregate EXCEPT ALL SELECT k, SUM(v) AS total, COUNT(*) AS n FROM dl.snap_source GROUP BY k)),
+       (SELECT count(*) FROM (SELECT k, SUM(v) AS total, COUNT(*) AS n FROM dl.snap_source GROUP BY k EXCEPT ALL SELECT * FROM dl.snap_aggregate));
+----
+0	0
+
+statement ok
+PRAGMA refresh('snap_child');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.snap_child EXCEPT ALL SELECT * FROM dl.snap_source)),
+       (SELECT count(*) FROM (SELECT * FROM dl.snap_source EXCEPT ALL SELECT * FROM dl.snap_child));
+----
+0	0
+
+statement ok
+PRAGMA refresh('snap_ordered');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.snap_ordered EXCEPT ALL (SELECT * FROM dl.snap_source ORDER BY k NULLS LAST, v NULLS LAST LIMIT 2))),
+       (SELECT count(*) FROM ((SELECT * FROM dl.snap_source ORDER BY k NULLS LAST, v NULLS LAST LIMIT 2) EXCEPT ALL SELECT * FROM dl.snap_ordered));
+----
+0	0
+
+statement ok
+PRAGMA refresh('snap_having');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.snap_having EXCEPT ALL (SELECT k, SUM(v) AS total, COUNT(*) AS n FROM dl.snap_source GROUP BY k HAVING COUNT(*)>1))),
+       (SELECT count(*) FROM ((SELECT k, SUM(v) AS total, COUNT(*) AS n FROM dl.snap_source GROUP BY k HAVING COUNT(*)>1) EXCEPT ALL SELECT * FROM dl.snap_having));
+----
+0	0
+
+statement ok
+UPDATE dl.snap_dimension SET label='changed' WHERE k=1;
+
+statement ok
+INSERT INTO dl.snap_dimension VALUES (4,'four');
+
+statement ok
+PRAGMA refresh('snap_join');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.snap_join EXCEPT ALL SELECT p.k,p.v,d.label FROM dl.snap_source p JOIN dl.snap_dimension d ON p.k=d.k)),
+       (SELECT count(*) FROM (SELECT p.k,p.v,d.label FROM dl.snap_source p JOIN dl.snap_dimension d ON p.k=d.k EXCEPT ALL SELECT * FROM dl.snap_join));
+----
+0	0
+
+statement ok
+DROP VIEW dl.snap_join;
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW dl.snap_parent AS SELECT * FROM dl.snap_source;
+----
+CREATE OR REPLACE is not supported
+
+statement ok
+DROP VIEW dl.snap_aggregate;
+
+statement ok
+DROP VIEW dl.snap_child;
+
+statement ok
+DROP VIEW dl.snap_parent;
+
+query I
+SELECT count(*) FROM duckdb_views() WHERE database_name='dl' AND view_name LIKE 'openivm_visible_%';
+----
+0
+
+# Reusing a materialized-view name after a schema change must read fresh delta columns.
+statement ok
+SET openivm_snapshot_publication=true;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.snap_parent AS SELECT k, v, CAST(v AS BIGINT) * 2 AS doubled FROM dl.snap_source;
+
+statement ok
+INSERT INTO dl.snap_source VALUES (8,80),(8,80),(NULL,NULL);
+
+statement ok
+DELETE FROM dl.snap_source WHERE k=4;
+
+statement ok
+UPDATE dl.snap_source SET v=90 WHERE k=8;
+
+statement ok
+PRAGMA refresh('snap_parent');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.snap_parent EXCEPT ALL SELECT k,v,CAST(v AS BIGINT)*2 AS doubled FROM dl.snap_source)),
+       (SELECT count(*) FROM (SELECT k,v,CAST(v AS BIGINT)*2 AS doubled FROM dl.snap_source EXCEPT ALL SELECT * FROM dl.snap_parent));
+----
+0	0
+
+statement ok
+DROP VIEW dl.snap_parent;
+
+# Snapshot publication must also advance on full refresh and after-hook retry.
+statement ok
+CREATE TABLE dl.review_snapshot_source(k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO dl.review_snapshot_source VALUES (1,10),(1,10),(2,NULL);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.review_snapshot AS SELECT k, SUM(v) AS total, COUNT(*) AS n FROM dl.review_snapshot_source GROUP BY k;
+
+statement ok
+SET openivm_refresh_mode='full';
+
+statement ok
+INSERT INTO dl.review_snapshot_source VALUES (3,30),(3,30),(NULL,4);
+
+statement ok
+DELETE FROM dl.review_snapshot_source WHERE k=2;
+
+statement ok
+UPDATE dl.review_snapshot_source SET v=15 WHERE k=1;
+
+statement ok
+PRAGMA refresh('review_snapshot');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.review_snapshot EXCEPT ALL SELECT k,SUM(v) AS total,COUNT(*) AS n FROM dl.review_snapshot_source GROUP BY k)),
+       (SELECT count(*) FROM (SELECT k,SUM(v) AS total,COUNT(*) AS n FROM dl.review_snapshot_source GROUP BY k EXCEPT ALL SELECT * FROM dl.review_snapshot));
+----
+0	0
+
+statement ok
+SET openivm_refresh_mode='auto';
+
+statement ok
+INSERT INTO openivm_refresh_hooks SELECT view_name,'SELECT error(''snapshot review after-hook failure'')','after' FROM openivm_views WHERE view_sql_name='review_snapshot';
+
+statement ok
+INSERT INTO dl.review_snapshot_source VALUES (3,35),(4,NULL);
+
+statement ok
+DELETE FROM dl.review_snapshot_source WHERE k IS NULL;
+
+statement ok
+UPDATE dl.review_snapshot_source SET v=20 WHERE k=1;
+
+statement error
+PRAGMA refresh_pipeline('review_snapshot');
+----
+snapshot review after-hook failure
+
+query I
+SELECT pending_after_hook FROM openivm_views WHERE view_sql_name='review_snapshot';
+----
+true
+
+# A failed after-hook happens after publication and must not leave an old snapshot.
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.review_snapshot EXCEPT ALL SELECT k,SUM(v) AS total,COUNT(*) AS n FROM dl.review_snapshot_source GROUP BY k)),
+       (SELECT count(*) FROM (SELECT k,SUM(v) AS total,COUNT(*) AS n FROM dl.review_snapshot_source GROUP BY k EXCEPT ALL SELECT * FROM dl.review_snapshot));
+----
+0	0
+
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql='SELECT 1' WHERE view_name IN (SELECT view_name FROM openivm_views WHERE view_sql_name='review_snapshot');
+
+statement ok
+PRAGMA refresh_pipeline('review_snapshot');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.review_snapshot EXCEPT ALL SELECT k,SUM(v) AS total,COUNT(*) AS n FROM dl.review_snapshot_source GROUP BY k)),
+       (SELECT count(*) FROM (SELECT k,SUM(v) AS total,COUNT(*) AS n FROM dl.review_snapshot_source GROUP BY k EXCEPT ALL SELECT * FROM dl.review_snapshot));
+----
+0	0
+
+query I
+SELECT pending_after_hook FROM openivm_views WHERE view_sql_name='review_snapshot';
+----
+false
+
+statement ok
+DROP VIEW dl.review_snapshot;
+
+# Retention warnings must leave ordinary DML and dry-run maintenance usable.
+statement ok
+CREATE MATERIALIZED VIEW dl.retention_warning_mv AS SELECT * FROM dl.snap_source;
+
+statement ok
+CALL ducklake_expire_snapshots('dl', older_than => TIMESTAMPTZ '1900-01-01', dry_run => true);
+
+statement ok
+SELECT * FROM ducklake_cleanup_old_files('dl', older_than => TIMESTAMPTZ '1900-01-01', dry_run => true);
+
+# An empty expiration candidate set exercises the warning without deleting history.
+statement ok
+CALL ducklake_expire_snapshots('dl', older_than => TIMESTAMPTZ '1900-01-01');
+
+statement ok
+SELECT * FROM ducklake_cleanup_old_files('dl', older_than => TIMESTAMPTZ '1900-01-01');
+
+statement ok
+INSERT INTO dl.snap_source VALUES (9,90),(9,90),(NULL,8);
+
+statement ok
+DELETE FROM dl.snap_source WHERE k=8;
+
+statement ok
+UPDATE dl.snap_source SET v=95 WHERE k=9;
+
+statement ok
+PRAGMA refresh('retention_warning_mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.retention_warning_mv EXCEPT ALL SELECT * FROM dl.snap_source)),
+       (SELECT count(*) FROM (SELECT * FROM dl.snap_source EXCEPT ALL SELECT * FROM dl.retention_warning_mv));
+----
+0	0
+
+statement ok
+DROP VIEW dl.retention_warning_mv;
+
+# Binary collation affects the logical query, but DuckLake stores plain VARCHAR.
+
+statement ok
+CREATE MACRO decode(x) AS 'shadowed';
+
+statement ok
+CREATE MACRO cast_to_type(x, t) AS 'shadowed';
+
+statement ok
+SET SESSION default_collation = 'nocase';
+
+statement ok
+CREATE TABLE dl.binary_output_source (id INT, k VARCHAR, n INT);
+
+statement ok
+INSERT INTO dl.binary_output_source VALUES (1,'A',1),(2,'a',2),(3,'Ä',3),(4,NULL,4);
+
+statement ok
+CREATE VIEW binary_output_projection AS
+SELECT id,k COLLATE "binary" AS k,n FROM dl.binary_output_source;
+
+statement ok
+CREATE VIEW binary_output_sum AS
+SELECT k COLLATE "binary" AS k,SUM(n) AS total FROM dl.binary_output_source GROUP BY k COLLATE "binary";
+
+statement ok
+CREATE VIEW binary_output_distinct AS
+SELECT DISTINCT k COLLATE "binary" AS k FROM dl.binary_output_source;
+
+statement ok
+CREATE VIEW binary_output_nested AS
+SELECT id,k,
+       struct_pack("quoted key" := k COLLATE "binary", folded := k COLLATE nocase, n := n) AS s,
+       [k COLLATE "binary", NULL] AS l,
+       CASE WHEN k IS NOT NULL THEN MAP([k COLLATE "binary"], [n]) END AS m,
+       CASE WHEN k IS NOT NULL THEN MAP([k COLLATE "binary"], [k COLLATE nocase]) END AS mixed_m
+FROM dl.binary_output_source;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.binary_output_projection AS
+SELECT id,k COLLATE "binary" AS k,n FROM dl.binary_output_source;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.binary_output_sum AS
+SELECT k COLLATE "binary" AS k,SUM(n) AS total FROM dl.binary_output_source GROUP BY k COLLATE "binary";
+
+statement ok
+CREATE MATERIALIZED VIEW dl.binary_output_distinct AS
+SELECT DISTINCT k COLLATE "binary" AS k FROM dl.binary_output_source;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.binary_output_nested AS
+SELECT id,k,
+       struct_pack("quoted key" := k COLLATE "binary", folded := k COLLATE nocase, n := n) AS s,
+       [k COLLATE "binary", NULL] AS l,
+       CASE WHEN k IS NOT NULL THEN MAP([k COLLATE "binary"], [n]) END AS m,
+       CASE WHEN k IS NOT NULL THEN MAP([k COLLATE "binary"], [k COLLATE nocase]) END AS mixed_m
+FROM dl.binary_output_source;
+
+statement ok
+DELETE FROM dl.binary_output_source WHERE id=2;
+
+statement ok
+INSERT INTO dl.binary_output_source VALUES (2,'a',20),(5,'A',10),(6,'ä',30),(7,'X',99);
+
+statement ok
+UPDATE dl.binary_output_source SET n=n+1 WHERE id IN (2,3);
+
+statement ok
+DELETE FROM dl.binary_output_source WHERE id=7;
+
+foreach shape projection sum distinct nested
+
+statement ok
+PRAGMA refresh('dl.binary_output_{shape}');
+
+query II
+SELECT (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM dl.binary_output_{shape}
+            EXCEPT ALL SELECT *,hex(k) FROM binary_output_{shape})),
+       (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM binary_output_{shape}
+            EXCEPT ALL SELECT *,hex(k) FROM dl.binary_output_{shape}));
+----
+0	0
+
+endloop
+
+# The user-facing view applies the stored outputs' collations again, so comparisons on the
+# materialized view keep the query's semantics: binary at the top level and inside nested
+# values, and an explicit NOCASE output stays case-insensitive.
+foreach shape projection sum distinct nested
+
+query I
+SELECT (SELECT count(*) FROM dl.binary_output_{shape} WHERE k = 'a')
+     = (SELECT count(*) FROM binary_output_{shape} WHERE k = 'a');
+----
+true
+
+endloop
+
+query IIII
+SELECT (SELECT count(*) FROM dl.binary_output_nested WHERE s."quoted key" = 'a'),
+       (SELECT count(*) FROM dl.binary_output_nested WHERE s.folded = 'a'),
+       (SELECT count(*) FROM dl.binary_output_nested WHERE l = ['a', NULL]),
+       (SELECT count(*) FROM dl.binary_output_nested WHERE list_contains(map_keys(m), 'a'));
+----
+1	3	1	1
+
+query I
+SELECT (SELECT list(count) FROM (
+            SELECT count(*) FILTER (WHERE s."quoted key" = 'a') FROM dl.binary_output_nested
+            UNION ALL SELECT count(*) FILTER (WHERE s.folded = 'a') FROM dl.binary_output_nested
+            UNION ALL SELECT count(*) FILTER (WHERE l = ['a', NULL]) FROM dl.binary_output_nested
+            UNION ALL SELECT count(*) FILTER (WHERE l[1] = 'a') FROM dl.binary_output_nested) t(count))
+     = (SELECT list(count) FROM (
+            SELECT count(*) FILTER (WHERE s."quoted key" = 'a') FROM binary_output_nested
+            UNION ALL SELECT count(*) FILTER (WHERE s.folded = 'a') FROM binary_output_nested
+            UNION ALL SELECT count(*) FILTER (WHERE l = ['a', NULL]) FROM binary_output_nested
+            UNION ALL SELECT count(*) FILTER (WHERE l[1] = 'a') FROM binary_output_nested) t(count));
+----
+true
+
+statement ok
+SET SESSION default_collation = '';
+CREATE VIEW nocase_output_expected AS
+    SELECT id, k COLLATE nocase AS k, n FROM dl.binary_output_source;
+CREATE MATERIALIZED VIEW dl.nocase_output_mv AS
+    SELECT id, k COLLATE nocase AS k, n FROM dl.binary_output_source;
+SET SESSION default_collation = 'nocase';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.binary_output_child AS SELECT * FROM dl.binary_output_projection WHERE id > 0;
+
+# Snapshot-published views cannot be replaced, so replace a view published as a table.
+statement ok
+SET openivm_snapshot_publication = false;
+CREATE MATERIALIZED VIEW dl.binary_output_replaced AS SELECT id, n FROM dl.binary_output_source;
+CREATE OR REPLACE MATERIALIZED VIEW dl.binary_output_replaced AS
+SELECT k COLLATE "binary" AS k,SUM(n) AS total FROM dl.binary_output_source GROUP BY k COLLATE "binary";
+SET openivm_snapshot_publication = true;
+
+statement ok
+INSERT INTO dl.binary_output_source VALUES (8,'b',8),(9,'B',9);
+UPDATE dl.binary_output_source SET k='A' WHERE id=2;
+UPDATE dl.binary_output_source SET k='a' WHERE id=5;
+DELETE FROM dl.binary_output_source WHERE id=9;
+
+statement ok
+PRAGMA refresh('dl.binary_output_projection');
+PRAGMA refresh('dl.binary_output_child');
+PRAGMA refresh('dl.binary_output_sum');
+PRAGMA refresh('dl.binary_output_replaced');
+PRAGMA refresh('dl.nocase_output_mv');
+
+foreach shape projection sum
+
+query II
+SELECT (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM dl.binary_output_{shape}
+            EXCEPT ALL SELECT *,hex(k) FROM binary_output_{shape})),
+       (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM binary_output_{shape}
+            EXCEPT ALL SELECT *,hex(k) FROM dl.binary_output_{shape}));
+----
+0	0
+
+query I
+SELECT (SELECT count(*) FROM dl.binary_output_{shape} WHERE k = 'a')
+     = (SELECT count(*) FROM binary_output_{shape} WHERE k = 'a');
+----
+true
+
+endloop
+
+query III
+SELECT (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM dl.binary_output_replaced EXCEPT ALL SELECT *,hex(k) FROM binary_output_sum)),
+       (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM binary_output_sum EXCEPT ALL SELECT *,hex(k) FROM dl.binary_output_replaced)),
+       (SELECT count(*) FROM dl.binary_output_replaced WHERE k = 'a')
+     = (SELECT count(*) FROM binary_output_sum WHERE k = 'a');
+----
+0	0	true
+
+query II
+SELECT (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM dl.binary_output_child
+            EXCEPT ALL SELECT *,hex(k) FROM binary_output_projection WHERE id > 0)),
+       (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM binary_output_projection WHERE id > 0
+            EXCEPT ALL SELECT *,hex(k) FROM dl.binary_output_child));
+----
+0	0
+
+statement ok
+SET SESSION default_collation = '';
+
+query III
+SELECT (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM dl.nocase_output_mv EXCEPT ALL SELECT *,hex(k) FROM nocase_output_expected)),
+       (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM nocase_output_expected EXCEPT ALL SELECT *,hex(k) FROM dl.nocase_output_mv)),
+       (SELECT count(*) FROM dl.nocase_output_mv WHERE k = 'a')
+     = (SELECT count(*) FROM nocase_output_expected WHERE k = 'a');
+----
+0	0	true
+
+statement ok
+SET SESSION default_collation = 'nocase';
+
+statement ok
+SET SESSION default_collation = '';
+
+statement ok
+DROP MACRO decode;
+
+statement ok
+DROP MACRO cast_to_type;
+
+# Restricting one LEFT JOIN scan must never reinsert untouched UNION ALL rows.
+statement ok
+CREATE TABLE dl.lj299_l(id INT);
+CREATE TABLE dl.lj299_r(id INT, v INT);
+CREATE TABLE dl.lj299_other(id INT, v INT);
+INSERT INTO dl.lj299_l VALUES (1), (2), (NULL);
+INSERT INTO dl.lj299_r VALUES (2, 7);
+INSERT INTO dl.lj299_other VALUES (1, 8), (3, 10), (NULL, 11);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.lj299_mv AS
+SELECT l.id, r.v FROM dl.lj299_l l LEFT JOIN dl.lj299_r r USING (id)
+UNION ALL SELECT id, v FROM dl.lj299_other;
+
+statement ok
+CREATE VIEW lj299_expected AS
+SELECT l.id, r.v FROM dl.lj299_l l LEFT JOIN dl.lj299_r r USING (id)
+UNION ALL SELECT id, v FROM dl.lj299_other;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'lj299_mv';
+----
+2
+
+statement ok
+INSERT INTO dl.lj299_r VALUES (1, 8);
+
+statement ok
+SET VARIABLE lj299_snapshot = (SELECT id FROM dl.current_snapshot());
+
+statement ok
+PRAGMA refresh('dl.lj299_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.lj299_mv EXCEPT ALL FROM lj299_expected)),
+       (SELECT count(*) FROM (FROM lj299_expected EXCEPT ALL FROM dl.lj299_mv));
+----
+0	0
+
+statement ok
+SET VARIABLE lj299_latest = (SELECT id FROM dl.current_snapshot());
+
+query II
+SELECT (SELECT count(*) FROM ducklake_table_insertions('dl', 'main',
+            'openivm_data___openivm_mv_646c_6d61696e_6c6a3239395f6d76_', getvariable('lj299_snapshot'),
+            getvariable('lj299_latest')) WHERE id = 3),
+       (SELECT count(*) FROM ducklake_table_deletions('dl', 'main',
+            'openivm_data___openivm_mv_646c_6d61696e_6c6a3239395f6d76_', getvariable('lj299_snapshot'),
+            getvariable('lj299_latest')) WHERE id = 3);
+----
+0	0
+
+statement ok
+INSERT INTO dl.lj299_r VALUES (1, 12), (NULL, 13);
+UPDATE dl.lj299_r SET v = 14 WHERE id = 1;
+DELETE FROM dl.lj299_r WHERE id = 1 OR id IS NULL;
+
+statement ok
+PRAGMA refresh('dl.lj299_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.lj299_mv EXCEPT ALL FROM lj299_expected)),
+       (SELECT count(*) FROM (FROM lj299_expected EXCEPT ALL FROM dl.lj299_mv));
+----
+0	0
+
+# A UNION on the nullable side can still use the preserved-side key pushdown.
+statement ok
+CREATE MATERIALIZED VIEW dl.lj299_rhs AS
+SELECT l.id, r.v FROM dl.lj299_l l LEFT JOIN
+    (SELECT id, v FROM dl.lj299_r UNION ALL SELECT id, v FROM dl.lj299_other WHERE id <> 1) r USING (id);
+
+statement ok
+CREATE VIEW lj299_rhs_expected AS
+SELECT l.id, r.v FROM dl.lj299_l l LEFT JOIN
+    (SELECT id, v FROM dl.lj299_r UNION ALL SELECT id, v FROM dl.lj299_other WHERE id <> 1) r USING (id);
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'lj299_rhs';
+----
+2
+
+statement ok
+INSERT INTO dl.lj299_r VALUES (1, 9);
+
+statement ok
+PRAGMA refresh('dl.lj299_rhs');
+
+query III
+SELECT (SELECT count(*) FROM (FROM dl.lj299_rhs EXCEPT ALL FROM lj299_rhs_expected)),
+       (SELECT count(*) FROM (FROM lj299_rhs_expected EXCEPT ALL FROM dl.lj299_rhs)),
+       (SELECT count(*) FROM openivm_compiled_statements
+        WHERE operation = 'refresh'
+          AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'lj299_rhs')
+          AND contains(sql, 'openivm_lj_src')) > 0;
+----
+0	0	true

@@ -1,0 +1,79 @@
+# name: test/sql/issue_264_filtered_join_projection.test
+# description: A filter-only scan column must not shift a join input's visible columns
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+CREATE TABLE sensors(site VARCHAR, sensor_id VARCHAR, enabled BOOLEAN);
+CREATE TABLE readings(sensor_id VARCHAR, temp_c INTEGER, humidity INTEGER, pressure INTEGER, valid BOOLEAN);
+CREATE MATERIALIZED VIEW alerts AS
+WITH r AS (
+    SELECT s.site, s.sensor_id,
+           CASE WHEN x.temp_c > 40 THEN x.temp_c END AS hot,
+           CASE WHEN x.humidity > 90 THEN x.humidity END AS humid
+    FROM (SELECT * FROM sensors WHERE enabled) s
+    JOIN (SELECT * FROM readings WHERE valid) x ON x.sensor_id = s.sensor_id
+)
+SELECT site, sensor_id, 'hot' AS kind, hot AS value FROM r WHERE hot IS NOT NULL
+UNION ALL
+SELECT site, sensor_id, 'humid', humid FROM r WHERE humid IS NOT NULL;
+
+statement ok
+CREATE VIEW expected AS
+SELECT s.site, s.sensor_id, 'hot' AS kind, x.temp_c AS value
+FROM sensors s JOIN readings x USING (sensor_id)
+WHERE s.enabled AND x.valid AND x.temp_c > 40
+UNION ALL
+SELECT s.site, s.sensor_id, 'humid', x.humidity
+FROM sensors s JOIN readings x USING (sensor_id)
+WHERE s.enabled AND x.valid AND x.humidity > 90;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'alerts';
+----
+2
+
+statement ok
+INSERT INTO sensors VALUES ('north', 'a1', true), ('south', 'b2', true);
+INSERT INTO readings VALUES ('a1', 45, 20, 1000, true), ('b2', 10, 95, 1000, true);
+PRAGMA refresh('alerts');
+
+query II
+SELECT (SELECT count(*) FROM (FROM alerts EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM alerts));
+----
+0	0
+
+foreach nterm false true
+
+statement ok
+SET openivm_regular_nterm = {nterm};
+DELETE FROM readings;
+PRAGMA refresh('alerts');
+
+query II
+SELECT (SELECT count(*) FROM (FROM alerts EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM alerts));
+----
+0	0
+
+statement ok
+INSERT INTO readings VALUES ('a1', 47, 100, 2, true), ('a1', 99, 99, 3, false),
+                            ('b2', 88, 98, 4, true), (NULL, 98, 99, 5, true);
+UPDATE readings SET humidity = 96 WHERE temp_c = 47;
+UPDATE readings SET valid = true WHERE temp_c = 99;
+DELETE FROM readings WHERE temp_c = 88;
+INSERT INTO sensors VALUES ('west', 'c3', false), ('unknown', NULL, true);
+UPDATE sensors SET enabled = true WHERE sensor_id = 'c3';
+DELETE FROM sensors WHERE sensor_id = 'c3';
+PRAGMA refresh('alerts');
+
+query II
+SELECT (SELECT count(*) FROM (FROM alerts EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM alerts));
+----
+0	0
+
+endloop

@@ -39,8 +39,13 @@ The examples below register hooks by selecting the key this way. A hook row whos
 - **Empty deltas:** with `openivm_skip_empty_deltas = true` (the default), a hook-bearing
   view whose source deltas are all empty is skipped entirely — its hook does not run.
   Cascade traversal continues to dependent views.
-- **Errors:** in `PRAGMA refresh`, a failing `before` or `replace` hook prints a warning and
-  the refresh continues. In `PRAGMA refresh_pipeline`, any hook failure stops the run.
+- **Cascades:** every view a refresh reaches through `openivm_cascade_refresh` (ancestors and
+  descendants) runs its own hook exactly as if it had been refreshed by name, including the
+  empty-delta skip above.
+- **Errors:** a failing hook fails the refresh with an error, in `PRAGMA refresh`,
+  `PRAGMA refresh_pipeline`, and for cascaded views. A failing `before` or `replace` hook leaves
+  that view unchanged. Views of the same autocommit cascade that refreshed earlier stay
+  committed, and views after the failing one are not refreshed.
 - **After-hooks:** when every write of the hook binds to the MV's own catalog, the hook runs in
   the refresh transaction; if it fails, the refresh rolls back. DuckLake MVs, hooks that write
   to another database, and scripts whose write targets cannot be resolved before execution run
@@ -49,6 +54,11 @@ The examples below register hooks by selecting the key this way. A hook row whos
   the hook commits but before the flag is cleared can repeat the hook, so use idempotent SQL.
 - **Explicit transactions:** inside `BEGIN ... COMMIT`, hooks are emitted inline into the
   refresh program and commit or roll back with the caller's transaction.
+- **Collation:** a view's own statements run under the `default_collation` it was created with
+  (see [limitations](limitations.md#other-limitations)). Hooks are user SQL and always run under
+  the refreshing session's collation, in every mode, in autocommit and inside explicit
+  transactions. A hook that changes the session's collation (`SET SESSION default_collation`)
+  does not change how any view in the refresh is maintained.
 
 ## Examples
 
@@ -118,10 +128,8 @@ Hooks are respected by:
 
 The daemon checks for hooks before each scheduled refresh.
 
-In an autocommit `PRAGMA refresh`, only the named view runs its hook. Views refreshed
-through `openivm_cascade_refresh` (ancestors or descendants) are refreshed without their
-hooks; use `refresh_pipeline` when each node's hook must run. Inside an explicit
-transaction, the hooks of every cascaded view are included.
+Views refreshed through `openivm_cascade_refresh` (ancestors or descendants) run their
+hooks too, in autocommit and inside explicit transactions.
 
 ## Use Cases
 

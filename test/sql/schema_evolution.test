@@ -85,7 +85,7 @@ SELECT count(*) FROM (
 statement error
 ALTER TABLE t DROP COLUMN val;
 ----
-referenced by materialized view
+referenced by materialized view 'main.mv'. Drop the view first.
 
 # ==========================================
 # Test 4: RENAME unreferenced column — delta synced, IVM works
@@ -1503,6 +1503,14 @@ SELECT count(*) FROM ((SELECT * FROM cross_catalog_join EXCEPT ALL SELECT a.id,a
 ----
 0
 
+# The source delta lives in another native catalog than the metadata, so its cleanup is
+# deferred to the commit of the refresh's data transaction. With a single consumer that
+# consumed every row, nothing is left behind.
+query I
+SELECT count(*) FROM source_other.openivm_delta_cross_catalog_source;
+----
+0
+
 # An external source delta shared with a slower consumer must survive cleanup.
 statement ok
 CREATE MATERIALIZED VIEW cross_catalog_copy AS SELECT * FROM source_other.cross_catalog_source;
@@ -1764,5 +1772,427 @@ DROP TABLE source_other.cross_catalog_source CASCADE;
 
 query I
 SELECT count(*) FROM main.openivm_views WHERE view_sql_name='cross_catalog_join';
+----
+0
+
+# ==========================================
+# Errors name the user-facing view, not the internal __openivm_mv_ key
+# ==========================================
+
+statement ok
+CREATE TABLE ike_t (id INT, v INT);
+
+statement ok
+INSERT INTO ike_t VALUES (1, 10);
+
+statement ok
+CREATE MATERIALIZED VIEW ike_mv_t AS SELECT id, SUM(v) AS s FROM ike_t GROUP BY id;
+
+# DROP COLUMN guard reports the qualified view_sql_name
+statement error
+ALTER TABLE ike_t DROP COLUMN v;
+----
+referenced by materialized view 'main.ike_mv_t'. Drop the view first.
+
+# The blocked DROP leaves the view usable
+statement ok
+INSERT INTO ike_t VALUES (1, 5);
+
+statement ok
+PRAGMA refresh('ike_mv_t');
+
+query I
+SELECT count(*) FROM (
+    SELECT id, s FROM ike_mv_t
+    EXCEPT ALL
+    SELECT id, SUM(v) FROM ike_t GROUP BY id
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    SELECT id, SUM(v) AS s FROM ike_t GROUP BY id
+    EXCEPT ALL
+    SELECT id, s FROM ike_mv_t
+);
+----
+0
+
+# A refresh that fails while executing names 'main.ike_mv_c', not the internal key.
+# The cast overflows only when the delta row is processed by the refresh.
+statement ok
+CREATE TABLE ike_tc (id INT, v INT);
+
+statement ok
+INSERT INTO ike_tc VALUES (1, 1);
+
+statement ok
+CREATE MATERIALIZED VIEW ike_mv_c AS SELECT id, CAST(v AS TINYINT) AS c FROM ike_tc;
+
+statement ok
+INSERT INTO ike_tc VALUES (2, 1000);
+
+statement error
+PRAGMA refresh('ike_mv_c');
+----
+IVM refresh of 'main.ike_mv_c' failed
+
+statement error
+PRAGMA refresh('main.ike_mv_c');
+----
+<!REGEX>:(?s).*__openivm_mv_.*
+
+# The guard still never leaks the internal key with several views present
+statement ok
+CREATE MATERIALIZED VIEW ike_mv_h AS SELECT id, SUM(v) AS s FROM ike_t GROUP BY id;
+
+statement error
+ALTER TABLE ike_t DROP COLUMN v;
+----
+<!REGEX>:(?s).*__openivm_mv_.*
+
+# Missing views produce the current lookup message
+statement error
+PRAGMA refresh('main.ike_mv_missing');
+----
+check view_sql_name, view_catalog and view_schema
+
+# Representative history cannot be reconstructed from current row order. Use a
+# quotient so both initial representatives give the same public value, while a
+# later batch exposes any loss of the retained raw SUM input.
+statement ok
+SET openivm_distinct_aux_state=true;
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+SET openivm_disable_daemon=true;
+
+statement ok
+SET threads=1;
+
+statement ok
+CREATE TABLE se_rep_collated_source(id INT,v VARCHAR COLLATE NOCASE);
+
+statement ok
+INSERT INTO se_rep_collated_source VALUES(1,'A'),(2,'a');
+
+statement ok
+CREATE MATERIALIZED VIEW se_rep_collated AS WITH d AS(SELECT DISTINCT v FROM se_rep_collated_source),p AS(SELECT ascii(v) n FROM d) SELECT SUM(n)//150 a FROM p;
+
+statement ok
+CREATE VIEW se_rep_collated_expected AS WITH d AS(SELECT DISTINCT v FROM se_rep_collated_source),p AS(SELECT ascii(v) n FROM d) SELECT SUM(n)//150 a FROM p;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='se_rep_collated';
+----
+8
+
+statement ok
+DELETE FROM se_rep_collated_source WHERE id=1;
+
+statement ok
+INSERT INTO se_rep_collated_source VALUES(1,'A'),(99,'A');
+
+statement ok
+UPDATE se_rep_collated_source SET v='C' WHERE id=99;
+
+statement ok
+DELETE FROM se_rep_collated_source WHERE id=99;
+
+statement ok
+PRAGMA refresh('se_rep_collated');
+
+query I
+SELECT count(*) FROM((SELECT * FROM se_rep_collated EXCEPT ALL SELECT * FROM se_rep_collated_expected) UNION ALL(SELECT * FROM se_rep_collated_expected EXCEPT ALL SELECT * FROM se_rep_collated));
+----
+0
+
+statement ok
+CREATE TABLE se_rep_collated_backup AS SELECT * FROM openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f636f6c6c61746564_;
+
+statement ok
+DROP TABLE openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f636f6c6c61746564_;
+
+statement error
+PRAGMA refresh('se_rep_collated');
+----
+Cannot repair DISTINCT representative state
+
+query I
+SELECT count(*) FROM((SELECT * FROM se_rep_collated EXCEPT ALL SELECT * FROM se_rep_collated_expected) UNION ALL(SELECT * FROM se_rep_collated_expected EXCEPT ALL SELECT * FROM se_rep_collated));
+----
+0
+
+# The rejected repair neither replaces state nor rewrites the materialized data.
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name='openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f636f6c6c61746564_';
+----
+0
+
+statement ok
+CREATE TABLE openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f636f6c6c61746564_ AS SELECT * FROM se_rep_collated_backup;
+
+statement ok
+INSERT INTO se_rep_collated_source VALUES(99,'A'),(3,'C');
+
+statement ok
+UPDATE se_rep_collated_source SET v='a' WHERE id=99;
+
+statement ok
+DELETE FROM se_rep_collated_source WHERE id IN(1,99);
+
+statement ok
+PRAGMA refresh('se_rep_collated');
+
+query I
+SELECT count(*) FROM((SELECT * FROM se_rep_collated EXCEPT ALL SELECT * FROM se_rep_collated_expected) UNION ALL(SELECT * FROM se_rep_collated_expected EXCEPT ALL SELECT * FROM se_rep_collated));
+----
+0
+
+statement ok
+ALTER TABLE openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f636f6c6c61746564_ ADD COLUMN unexpected INT;
+
+statement error
+PRAGMA refresh('se_rep_collated');
+----
+Cannot repair DISTINCT representative state
+
+query I
+SELECT count(*) FROM((SELECT * FROM se_rep_collated EXCEPT ALL SELECT * FROM se_rep_collated_expected) UNION ALL(SELECT * FROM se_rep_collated_expected EXCEPT ALL SELECT * FROM se_rep_collated));
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE table_name='openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f636f6c6c61746564_' AND column_name='unexpected';
+----
+1
+
+statement ok
+ALTER TABLE openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f636f6c6c61746564_ DROP COLUMN unexpected;
+
+statement ok
+PRAGMA refresh('se_rep_collated');
+
+query I
+SELECT count(*) FROM((SELECT * FROM se_rep_collated EXCEPT ALL SELECT * FROM se_rep_collated_expected) UNION ALL(SELECT * FROM se_rep_collated_expected EXCEPT ALL SELECT * FROM se_rep_collated));
+----
+0
+
+statement ok
+CREATE TABLE se_rep_float_source(id INT,v FLOAT);
+
+statement ok
+INSERT INTO se_rep_float_source VALUES(1,'-0.0'::FLOAT),(2,0::FLOAT);
+
+statement ok
+CREATE MATERIALIZED VIEW se_rep_float AS WITH d AS(SELECT DISTINCT v FROM se_rep_float_source),p AS(SELECT CASE WHEN signbit(v) THEN 1 ELSE 0 END n FROM d) SELECT SUM(n)//2 a FROM p;
+
+statement ok
+CREATE VIEW se_rep_float_expected AS WITH d AS(SELECT DISTINCT v FROM se_rep_float_source),p AS(SELECT CASE WHEN signbit(v) THEN 1 ELSE 0 END n FROM d) SELECT SUM(n)//2 a FROM p;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='se_rep_float';
+----
+8
+
+statement ok
+DELETE FROM se_rep_float_source WHERE id=1;
+
+statement ok
+INSERT INTO se_rep_float_source VALUES(1,'-0.0'::FLOAT),(99,'-0.0'::FLOAT);
+
+statement ok
+UPDATE se_rep_float_source SET v=-1::FLOAT WHERE id=99;
+
+statement ok
+DELETE FROM se_rep_float_source WHERE id=99;
+
+statement ok
+PRAGMA refresh('se_rep_float');
+
+query I
+SELECT count(*) FROM((SELECT * FROM se_rep_float EXCEPT ALL SELECT * FROM se_rep_float_expected) UNION ALL(SELECT * FROM se_rep_float_expected EXCEPT ALL SELECT * FROM se_rep_float));
+----
+0
+
+statement ok
+CREATE TABLE se_rep_float_backup AS SELECT * FROM openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f666c6f6174_;
+
+statement ok
+DROP TABLE openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f666c6f6174_;
+
+statement error
+PRAGMA refresh('se_rep_float');
+----
+Cannot repair DISTINCT representative state
+
+query I
+SELECT count(*) FROM((SELECT * FROM se_rep_float EXCEPT ALL SELECT * FROM se_rep_float_expected) UNION ALL(SELECT * FROM se_rep_float_expected EXCEPT ALL SELECT * FROM se_rep_float));
+----
+0
+
+# The rejected repair neither replaces state nor rewrites the materialized data.
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name='openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f666c6f6174_';
+----
+0
+
+statement ok
+CREATE TABLE openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f666c6f6174_ AS SELECT * FROM se_rep_float_backup;
+
+statement ok
+INSERT INTO se_rep_float_source VALUES(99,'-0.0'::FLOAT),(3,-1::FLOAT);
+
+statement ok
+UPDATE se_rep_float_source SET v=0::FLOAT WHERE id=99;
+
+statement ok
+DELETE FROM se_rep_float_source WHERE id IN(1,99);
+
+statement ok
+PRAGMA refresh('se_rep_float');
+
+query I
+SELECT count(*) FROM((SELECT * FROM se_rep_float EXCEPT ALL SELECT * FROM se_rep_float_expected) UNION ALL(SELECT * FROM se_rep_float_expected EXCEPT ALL SELECT * FROM se_rep_float));
+----
+0
+
+statement ok
+ALTER TABLE openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f666c6f6174_ ADD COLUMN unexpected INT;
+
+statement error
+PRAGMA refresh('se_rep_float');
+----
+Cannot repair DISTINCT representative state
+
+query I
+SELECT count(*) FROM((SELECT * FROM se_rep_float EXCEPT ALL SELECT * FROM se_rep_float_expected) UNION ALL(SELECT * FROM se_rep_float_expected EXCEPT ALL SELECT * FROM se_rep_float));
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE table_name='openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f666c6f6174_' AND column_name='unexpected';
+----
+1
+
+statement ok
+ALTER TABLE openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f666c6f6174_ DROP COLUMN unexpected;
+
+statement ok
+PRAGMA refresh('se_rep_float');
+
+query I
+SELECT count(*) FROM((SELECT * FROM se_rep_float EXCEPT ALL SELECT * FROM se_rep_float_expected) UNION ALL(SELECT * FROM se_rep_float_expected EXCEPT ALL SELECT * FROM se_rep_float));
+----
+0
+
+statement ok
+CREATE TABLE se_rep_double_source(id INT,v DOUBLE);
+
+statement ok
+INSERT INTO se_rep_double_source VALUES(1,'-0.0'::DOUBLE),(2,0::DOUBLE);
+
+statement ok
+CREATE MATERIALIZED VIEW se_rep_double AS WITH d AS(SELECT DISTINCT v FROM se_rep_double_source),p AS(SELECT CASE WHEN signbit(v) THEN 1 ELSE 0 END n FROM d) SELECT SUM(n)//2 a FROM p;
+
+statement ok
+CREATE VIEW se_rep_double_expected AS WITH d AS(SELECT DISTINCT v FROM se_rep_double_source),p AS(SELECT CASE WHEN signbit(v) THEN 1 ELSE 0 END n FROM d) SELECT SUM(n)//2 a FROM p;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='se_rep_double';
+----
+8
+
+statement ok
+DELETE FROM se_rep_double_source WHERE id=1;
+
+statement ok
+INSERT INTO se_rep_double_source VALUES(1,'-0.0'::DOUBLE),(99,'-0.0'::DOUBLE);
+
+statement ok
+UPDATE se_rep_double_source SET v=-1::DOUBLE WHERE id=99;
+
+statement ok
+DELETE FROM se_rep_double_source WHERE id=99;
+
+statement ok
+PRAGMA refresh('se_rep_double');
+
+query I
+SELECT count(*) FROM((SELECT * FROM se_rep_double EXCEPT ALL SELECT * FROM se_rep_double_expected) UNION ALL(SELECT * FROM se_rep_double_expected EXCEPT ALL SELECT * FROM se_rep_double));
+----
+0
+
+statement ok
+CREATE TABLE se_rep_double_backup AS SELECT * FROM openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f646f75626c65_;
+
+statement ok
+DROP TABLE openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f646f75626c65_;
+
+statement error
+PRAGMA refresh('se_rep_double');
+----
+Cannot repair DISTINCT representative state
+
+query I
+SELECT count(*) FROM((SELECT * FROM se_rep_double EXCEPT ALL SELECT * FROM se_rep_double_expected) UNION ALL(SELECT * FROM se_rep_double_expected EXCEPT ALL SELECT * FROM se_rep_double));
+----
+0
+
+# The rejected repair neither replaces state nor rewrites the materialized data.
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name='openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f646f75626c65_';
+----
+0
+
+statement ok
+CREATE TABLE openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f646f75626c65_ AS SELECT * FROM se_rep_double_backup;
+
+statement ok
+INSERT INTO se_rep_double_source VALUES(99,'-0.0'::DOUBLE),(3,-1::DOUBLE);
+
+statement ok
+UPDATE se_rep_double_source SET v=0::DOUBLE WHERE id=99;
+
+statement ok
+DELETE FROM se_rep_double_source WHERE id IN(1,99);
+
+statement ok
+PRAGMA refresh('se_rep_double');
+
+query I
+SELECT count(*) FROM((SELECT * FROM se_rep_double EXCEPT ALL SELECT * FROM se_rep_double_expected) UNION ALL(SELECT * FROM se_rep_double_expected EXCEPT ALL SELECT * FROM se_rep_double));
+----
+0
+
+statement ok
+ALTER TABLE openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f646f75626c65_ ADD COLUMN unexpected INT;
+
+statement error
+PRAGMA refresh('se_rep_double');
+----
+Cannot repair DISTINCT representative state
+
+query I
+SELECT count(*) FROM((SELECT * FROM se_rep_double EXCEPT ALL SELECT * FROM se_rep_double_expected) UNION ALL(SELECT * FROM se_rep_double_expected EXCEPT ALL SELECT * FROM se_rep_double));
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE table_name='openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f646f75626c65_' AND column_name='unexpected';
+----
+1
+
+statement ok
+ALTER TABLE openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_73655f7265705f646f75626c65_ DROP COLUMN unexpected;
+
+statement ok
+PRAGMA refresh('se_rep_double');
+
+query I
+SELECT count(*) FROM((SELECT * FROM se_rep_double EXCEPT ALL SELECT * FROM se_rep_double_expected) UNION ALL(SELECT * FROM se_rep_double_expected EXCEPT ALL SELECT * FROM se_rep_double));
 ----
 0

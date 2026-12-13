@@ -4,6 +4,12 @@
 
 require openivm
 
+# Loading OpenIVM must retain DuckDB's insertion-order default.
+query I
+SELECT current_setting('preserve_insertion_order')::INT;
+----
+1
+
 statement ok
 SET openivm_files_path='__TEST_DIR__';
 
@@ -57,7 +63,7 @@ SELECT count(*) FROM (
 # Test 3: PRAGMA refresh_status returns correct metadata (non-timestamp columns)
 # ==========================================
 
-# refresh_status returns 6 columns; we verify the pragma doesn't error out
+# A scheduled view can report its status before the daemon has attempted a refresh.
 statement ok
 PRAGMA refresh_status('mv_auto');
 
@@ -245,3 +251,167 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# ==========================================
+# Test 10: refresh_status reports every refresh strategy, including
+# COUNT_DISTINCT_INCREMENTAL (enum ordinal 11, after the unused ordinal 10)
+# ==========================================
+
+query TTTTTTTT
+PRAGMA refresh_status('mv_auto');
+----
+mv_auto	NULL	<REGEX>:.*	NULL	<REGEX>:.*	<REGEX>:.*	aggregate_group	NULL
+
+statement ok
+SET openivm_stateful_auxstate = true;
+
+statement ok
+CREATE TABLE status_cd (g INT, x INT);
+
+statement ok
+INSERT INTO status_cd VALUES (1, 10), (1, 20), (1, 10), (2, 30);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_status_cd REFRESH EVERY '1 hour' AS
+    SELECT g, COUNT(DISTINCT x) AS dx FROM status_cd GROUP BY g;
+
+query TTTTTTTT
+PRAGMA refresh_status('mv_status_cd');
+----
+mv_status_cd	3600	<REGEX>:.*	<REGEX>:.*	<REGEX>:.*	<REGEX>:.*	count_distinct_incremental	NULL
+
+statement ok
+INSERT INTO status_cd VALUES (1, 40), (2, 30), (3, 99);
+
+statement ok
+DELETE FROM status_cd WHERE g = 1 AND x = 20;
+
+statement ok
+UPDATE status_cd SET x = 31 WHERE g = 2;
+
+statement ok
+PRAGMA refresh('mv_status_cd');
+
+query I
+SELECT count(*) FROM (
+    SELECT g, dx FROM mv_status_cd
+    EXCEPT ALL
+    SELECT g, COUNT(DISTINCT x) FROM status_cd GROUP BY g
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    SELECT g, COUNT(DISTINCT x) FROM status_cd GROUP BY g
+    EXCEPT ALL
+    SELECT g, dx FROM mv_status_cd
+);
+----
+0
+
+statement ok
+SET openivm_stateful_auxstate = false;
+
+# Issue #92: CREATE and refresh, including failures, retain caller settings.
+foreach insertion_order true false
+
+foreach refresh_mode incremental full
+
+statement ok
+SET preserve_insertion_order={insertion_order};
+SET openivm_refresh_mode='{refresh_mode}';
+CREATE TABLE order_setting_src(id INT,v INT);
+INSERT INTO order_setting_src VALUES(1,10),(2,20);
+CREATE MATERIALIZED VIEW order_setting_mv AS
+    SELECT id,SUM(v) total,COUNT(*) n FROM order_setting_src GROUP BY id;
+CREATE VIEW order_setting_expected AS
+    SELECT id,SUM(v) total,COUNT(*) n FROM order_setting_src GROUP BY id;
+
+query I
+SELECT (current_setting('preserve_insertion_order')=CAST('{insertion_order}' AS BOOLEAN))::INT;
+----
+1
+
+statement error
+CREATE MATERIALIZED VIEW order_setting_mv AS SELECT * FROM order_setting_src;
+----
+already exists
+
+query I
+SELECT (current_setting('preserve_insertion_order')=CAST('{insertion_order}' AS BOOLEAN))::INT;
+----
+1
+
+statement ok
+INSERT INTO order_setting_src VALUES(1,5),(3,30),(99,100);
+UPDATE order_setting_src SET v=25 WHERE id=2;
+UPDATE order_setting_src SET id=100 WHERE id=99;
+DELETE FROM order_setting_src WHERE id=100;
+PRAGMA refresh('order_setting_mv');
+
+query I
+SELECT count(*) FROM((SELECT * FROM order_setting_mv EXCEPT ALL SELECT * FROM order_setting_expected)
+UNION ALL(SELECT * FROM order_setting_expected EXCEPT ALL SELECT * FROM order_setting_mv));
+----
+0
+
+query I
+SELECT (current_setting('preserve_insertion_order')=CAST('{insertion_order}' AS BOOLEAN))::INT;
+----
+1
+
+statement ok
+BEGIN;
+INSERT INTO order_setting_src VALUES(1,2),(99,500);
+UPDATE order_setting_src SET v=v+1 WHERE id=1;
+DELETE FROM order_setting_src WHERE id=99;
+PRAGMA refresh('order_setting_mv');
+
+query I
+SELECT count(*) FROM((SELECT * FROM order_setting_mv EXCEPT ALL SELECT * FROM order_setting_expected)
+UNION ALL(SELECT * FROM order_setting_expected EXCEPT ALL SELECT * FROM order_setting_mv));
+----
+0
+
+query I
+SELECT (current_setting('preserve_insertion_order')=CAST('{insertion_order}' AS BOOLEAN))::INT;
+----
+1
+
+statement ok
+COMMIT;
+
+query I
+SELECT (current_setting('preserve_insertion_order')=CAST('{insertion_order}' AS BOOLEAN))::INT;
+----
+1
+
+statement error
+PRAGMA refresh('missing_order_setting_mv');
+----
+does not exist in IVM metadata
+
+query I
+SELECT (current_setting('preserve_insertion_order')=CAST('{insertion_order}' AS BOOLEAN))::INT;
+----
+1
+
+query I
+SELECT count(*) FROM((SELECT * FROM order_setting_mv EXCEPT ALL SELECT * FROM order_setting_expected)
+UNION ALL(SELECT * FROM order_setting_expected EXCEPT ALL SELECT * FROM order_setting_mv));
+----
+0
+
+statement ok
+DROP VIEW order_setting_expected;
+DROP VIEW order_setting_mv;
+DROP TABLE order_setting_src;
+
+endloop
+
+endloop
+
+statement ok
+SET openivm_refresh_mode='incremental';
+SET preserve_insertion_order=true;

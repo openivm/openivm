@@ -281,12 +281,13 @@ FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d
 ----
 1
 
-# Join-delta unions plus one union consolidating old/new published rows.
+# Three N-term arms use two unions; their canonical old-state reconstructions
+# use three more, plus one union consolidating old/new published rows.
 query I
 SELECT ((length(content) - length(replace(content, 'UNION ALL', ''))) / length('UNION ALL'))
 FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_6373706a5f7472695f6d76_.sql');
 ----
-5
+6
 
 statement ok
 SET openivm_regular_nterm = false;
@@ -324,6 +325,40 @@ SELECT CASE WHEN COUNT(*) = 1 AND
 FROM openivm_compile_with_facts(
     'cspj_tri_mv',
     '{"target_dialect":"duckdb","compile_only":true,"delta_shape":{"cspj_tri_account":"UNCHANGED","cspj_tri_customer":"UNCHANGED","cspj_tri_broker":"MIXED"}}'
+)
+WHERE stmt_kind = 'data'
+  AND contains(sql, 'INSERT INTO memory.main.openivm_delta___openivm_mv_6d656d6f7279_6d61696e_6373706a5f7472695f6d76_');
+----
+1
+
+# Keys naming the same table at different qualification levels combine conservatively:
+# a changed shape wins over UNCHANGED whatever the key order, so the account delta term stays.
+query I
+SELECT CASE WHEN COUNT(*) = 1 AND
+                 bool_and(contains(sql, 'openivm_delta_cspj_tri_account')) AND
+                 bool_and(NOT contains(sql, 'openivm_delta_cspj_tri_customer')) AND
+                 bool_and(NOT contains(sql, 'openivm_delta_cspj_tri_broker')) AND
+                 bool_and(NOT contains(sql, 'UNION ALL'))
+            THEN 1 ELSE 0 END
+FROM openivm_compile_with_facts(
+    'cspj_tri_mv',
+    '{"target_dialect":"duckdb","compile_only":true,"delta_shape":{"cspj_tri_account":"UNCHANGED","main.cspj_tri_account":"MIXED","cspj_tri_customer":"UNCHANGED","cspj_tri_broker":"UNCHANGED"}}'
+)
+WHERE stmt_kind = 'data'
+  AND contains(sql, 'INSERT INTO memory.main.openivm_delta___openivm_mv_6d656d6f7279_6d61696e_6373706a5f7472695f6d76_');
+----
+1
+
+query I
+SELECT CASE WHEN COUNT(*) = 1 AND
+                 bool_and(contains(sql, 'openivm_delta_cspj_tri_account')) AND
+                 bool_and(NOT contains(sql, 'openivm_delta_cspj_tri_customer')) AND
+                 bool_and(NOT contains(sql, 'openivm_delta_cspj_tri_broker')) AND
+                 bool_and(NOT contains(sql, 'UNION ALL'))
+            THEN 1 ELSE 0 END
+FROM openivm_compile_with_facts(
+    'cspj_tri_mv',
+    '{"target_dialect":"duckdb","compile_only":true,"delta_shape":{"main.cspj_tri_account":"MIXED","cspj_tri_account":"UNCHANGED","cspj_tri_customer":"UNCHANGED","cspj_tri_broker":"UNCHANGED"}}'
 )
 WHERE stmt_kind = 'data'
   AND contains(sql, 'INSERT INTO memory.main.openivm_delta___openivm_mv_6d656d6f7279_6d61696e_6373706a5f7472695f6d76_');
@@ -514,7 +549,7 @@ query I
 SELECT ((length(content) - length(replace(content, 'UNION ALL', ''))) / length('UNION ALL'))
 FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_6373706a5f73656c665f6d76_.sql');
 ----
-5
+6
 
 statement ok
 INSERT INTO cspj_self_event VALUES (4, 1, 30, 'd'), (5, 2, 20, 'e'), (6, 2, 30, 'temporary');

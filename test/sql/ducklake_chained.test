@@ -7,7 +7,7 @@ require openivm
 require parquet
 
 statement ok
-INSTALL ducklake;
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
 
 statement ok
 LOAD ducklake;
@@ -1248,7 +1248,7 @@ SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM memory.main.pipe_lo
 statement error
 PRAGMA refresh_pipeline(NULL);
 ----
-No function matches
+non-empty
 
 statement error
 PRAGMA refresh_pipeline(NULL::VARCHAR);
@@ -1260,13 +1260,11 @@ PRAGMA refresh_pipeline('');
 ----
 non-empty
 
-statement ok
-SET openivm_cascade_refresh='invalid';
-
+# Unknown cascade modes are rejected when set (#315), so a pipeline never sees one.
 statement error
-PRAGMA refresh_pipeline('pipe_a');
+SET openivm_cascade_refresh='invalid';
 ----
-unknown cascade mode
+Invalid openivm_cascade_refresh 'invalid': expected one of off, upstream, downstream, both
 
 statement ok
 SET openivm_cascade_refresh='upstream';
@@ -2563,3 +2561,98 @@ SELECT count(*) FROM ((SELECT * FROM dl.other_observation.schema_summary EXCEPT 
 UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT * FROM dl.other_observation.schema_summary));
 ----
 0
+
+# A full-refresh macro query resolves its internal names under the creation search path (#355).
+load {TEST_DIR}/macro_controller.db
+
+statement ok
+LOAD ducklake;
+ATTACH '{TEST_DIR}/macro_path.ducklake' AS macro_lake (TYPE ducklake, DATA_PATH '{TEST_DIR}/macro_path_files');
+CREATE TABLE macro_lake.facts AS SELECT range AS id, range % 3 AS g FROM range(10);
+CREATE TABLE macro_lake.source_ids AS SELECT 1::BIGINT AS id UNION ALL SELECT 4;
+CREATE MATERIALIZED VIEW macro_lake.reached AS SELECT id FROM macro_lake.source_ids;
+SET search_path = 'macro_lake.main,macro_controller.main';
+
+statement ok
+CREATE MACRO macro_lake.lake_match(r) AS TABLE
+  SELECT id, g FROM facts WHERE id IN (SELECT * FROM query_table(r));
+CREATE MACRO macro_controller.main.native_match(r) AS TABLE
+  SELECT id, g FROM facts WHERE id IN (SELECT * FROM query_table(r));
+
+statement ok
+CREATE MATERIALIZED VIEW macro_lake.mv_lake_macro AS SELECT id AS x, g FROM lake_match('reached');
+
+statement ok
+CREATE MATERIALIZED VIEW macro_lake.mv_native_macro AS SELECT id AS x, g FROM native_match('reached');
+CREATE MATERIALIZED VIEW macro_controller.main.mv_tx_macro AS SELECT id AS x, g FROM native_match('reached');
+
+statement ok
+USE macro_controller;
+SET openivm_cascade_refresh = 'upstream';
+
+query TI
+SELECT view_sql_name, type FROM openivm_views
+WHERE view_sql_name IN ('reached', 'mv_lake_macro', 'mv_native_macro', 'mv_tx_macro')
+ORDER BY view_sql_name;
+----
+mv_lake_macro	3
+mv_native_macro	3
+mv_tx_macro	3
+reached	2
+
+statement ok
+INSERT INTO macro_lake.source_ids VALUES (5), (8), (9);
+UPDATE macro_lake.source_ids SET id = 6 WHERE id = 5;
+DELETE FROM macro_lake.source_ids WHERE id IN (1, 9);
+PRAGMA refresh('macro_lake.mv_lake_macro');
+
+query I
+SELECT count(*) FROM (
+    (FROM macro_lake.reached EXCEPT ALL FROM macro_lake.source_ids)
+    UNION ALL
+    (FROM macro_lake.source_ids EXCEPT ALL FROM macro_lake.reached)
+);
+----
+0
+
+query I
+WITH expected AS (SELECT id AS x, g FROM macro_lake.facts WHERE id IN (FROM macro_lake.source_ids))
+SELECT count(*) FROM (
+    (FROM macro_lake.mv_lake_macro EXCEPT ALL FROM expected)
+    UNION ALL
+    (FROM expected EXCEPT ALL FROM macro_lake.mv_lake_macro)
+);
+----
+0
+
+statement ok
+SET openivm_cascade_refresh = 'off';
+PRAGMA refresh_pipeline('macro_lake.mv_native_macro');
+
+query I
+WITH expected AS (SELECT id AS x, g FROM macro_lake.facts WHERE id IN (FROM macro_lake.source_ids))
+SELECT count(*) FROM (
+    (FROM macro_lake.mv_native_macro EXCEPT ALL FROM expected)
+    UNION ALL
+    (FROM expected EXCEPT ALL FROM macro_lake.mv_native_macro)
+);
+----
+0
+
+statement ok
+SET VARIABLE before_macro_path = current_setting('search_path');
+BEGIN;
+PRAGMA refresh('mv_tx_macro');
+
+query II
+WITH expected AS (SELECT id AS x, g FROM macro_lake.facts WHERE id IN (FROM macro_lake.source_ids))
+SELECT count(*), current_setting('search_path') = getvariable('before_macro_path') FROM (
+    (FROM mv_tx_macro EXCEPT ALL FROM expected)
+    UNION ALL
+    (FROM expected EXCEPT ALL FROM mv_tx_macro)
+);
+----
+0	true
+
+statement ok
+COMMIT;

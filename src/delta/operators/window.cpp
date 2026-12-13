@@ -5,6 +5,10 @@
 namespace duckdb {
 
 DeltaPlanFragment CompileWindowDelta(DeltaOperatorInput input) {
+	if (input.context.storage_type == RefreshType::SIMPLE_PROJECTION) {
+		// A window inside a projection (including lowered DISTINCT ON) can replace existing rows.
+		return CompileSelectionDiff(input);
+	}
 	LogDeltaOperatorStrategy(input, DeltaOperatorStrategy::WINDOW_PASSTHROUGH);
 	OPENIVM_DEBUG_PRINT("[DeltaWindow] Rewriting WINDOW node, %zu expressions\n", input.plan->expressions.size());
 
@@ -20,8 +24,8 @@ DeltaPlanFragment CompileWindowDelta(DeltaOperatorInput input) {
 	plan_as_window->ResolveOperatorTypes();
 
 	OPENIVM_DEBUG_PRINT("[DeltaWindow] Done, mul_binding: table=%lu col=%lu\n",
-	                    (unsigned long)child_mul.mul_binding.table_index,
-	                    (unsigned long)child_mul.mul_binding.column_index);
+	                    (unsigned long)child_mul.mul_binding.table_index.index,
+	                    (unsigned long)child_mul.mul_binding.column_index.GetIndex());
 	return {std::move(plan_as_window), child_mul.mul_binding};
 }
 

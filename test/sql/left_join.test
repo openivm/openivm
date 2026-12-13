@@ -1177,3 +1177,698 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+# Issue #114: a newly inserted preserved row needs a NULL pad when the batch
+# removes its pre-existing last match. The reverse transition must still avoid
+# retracting a pad for a brand-new preserved key. Include duplicate preserved rows.
+foreach direction down up
+
+foreach old_count 0 1 2
+
+foreach new_count 1 2
+
+statement ok
+CREATE TABLE new_pad_c(id INT NOT NULL);
+CREATE TABLE new_pad_o(oid INT,cid INT,v INT);
+INSERT INTO new_pad_c SELECT 58 FROM range({old_count});
+INSERT INTO new_pad_o SELECT 102,58,10 WHERE '{direction}'='down';
+CREATE MATERIALIZED VIEW new_pad_mv AS
+SELECT c.id,COUNT(o.oid) n,COUNT(*) rows,COUNT(c.id) preserved,SUM(o.v) total
+FROM new_pad_c c LEFT JOIN new_pad_o o ON c.id=o.cid GROUP BY c.id;
+CREATE VIEW new_pad_expected AS
+SELECT c.id,COUNT(o.oid) n,COUNT(*) rows,COUNT(c.id) preserved,SUM(o.v) total
+FROM new_pad_c c LEFT JOIN new_pad_o o ON c.id=o.cid GROUP BY c.id;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='new_pad_mv';
+----
+0
+
+statement ok
+INSERT INTO new_pad_c SELECT 58 FROM range({new_count});
+INSERT INTO new_pad_c VALUES(99);
+UPDATE new_pad_c SET id=100 WHERE id=99;
+DELETE FROM new_pad_c WHERE id=100;
+INSERT INTO new_pad_o VALUES(999,58,999);
+UPDATE new_pad_o SET cid=99 WHERE oid=999;
+DELETE FROM new_pad_o WHERE oid IN(102,999);
+INSERT INTO new_pad_o SELECT 103,58,20 WHERE '{direction}'='up';
+PRAGMA refresh('new_pad_mv');
+
+query I
+SELECT count(*) FROM((SELECT * FROM new_pad_mv EXCEPT ALL SELECT * FROM new_pad_expected)
+UNION ALL(SELECT * FROM new_pad_expected EXCEPT ALL SELECT * FROM new_pad_mv));
+----
+0
+
+statement ok
+INSERT INTO new_pad_o VALUES(104,58,30),(999,58,50);
+UPDATE new_pad_o SET v=40 WHERE oid=104;
+DELETE FROM new_pad_o WHERE oid=999;
+PRAGMA refresh('new_pad_mv');
+
+query I
+SELECT count(*) FROM((SELECT * FROM new_pad_mv EXCEPT ALL SELECT * FROM new_pad_expected)
+UNION ALL(SELECT * FROM new_pad_expected EXCEPT ALL SELECT * FROM new_pad_mv));
+----
+0
+
+statement ok
+INSERT INTO new_pad_c VALUES(99);
+UPDATE new_pad_c SET id=100 WHERE id=99;
+DELETE FROM new_pad_c;
+INSERT INTO new_pad_o VALUES(999,58,50);
+UPDATE new_pad_o SET v=100 WHERE oid=999;
+DELETE FROM new_pad_o;
+PRAGMA refresh('new_pad_mv');
+
+query I
+SELECT count(*) FROM((SELECT * FROM new_pad_mv EXCEPT ALL SELECT * FROM new_pad_expected)
+UNION ALL(SELECT * FROM new_pad_expected EXCEPT ALL SELECT * FROM new_pad_mv));
+----
+0
+
+statement ok
+INSERT INTO new_pad_c VALUES(58),(99);
+UPDATE new_pad_c SET id=100 WHERE id=99;
+DELETE FROM new_pad_c WHERE id=100;
+INSERT INTO new_pad_o VALUES(105,58,60),(999,58,50);
+UPDATE new_pad_o SET v=100 WHERE oid=999;
+DELETE FROM new_pad_o WHERE oid=999;
+PRAGMA refresh('new_pad_mv');
+
+query I
+SELECT count(*) FROM((SELECT * FROM new_pad_mv EXCEPT ALL SELECT * FROM new_pad_expected)
+UNION ALL(SELECT * FROM new_pad_expected EXCEPT ALL SELECT * FROM new_pad_mv));
+----
+0
+
+statement ok
+DROP VIEW new_pad_expected;
+DROP VIEW new_pad_mv;
+DROP TABLE new_pad_o;
+DROP TABLE new_pad_c;
+
+endloop
+
+endloop
+
+endloop
+
+# Issue #114: mixed inner/outer joins must keep partial aggregate EXPORT_STATE
+# rewrites out of the base template, before multiplicities are introduced.
+statement ok
+SET openivm_disable_daemon=true;
+SET openivm_cascade_refresh='off';
+CREATE TABLE c(id INT NOT NULL,grp INT);
+CREATE TABLE o(oid INT NOT NULL,cid INT,v INT);
+CREATE TABLE l(lid INT,oid INT,v INT);
+INSERT INTO c VALUES(1,10),(1,20),(2,10);
+INSERT INTO o VALUES(1,1,8),(2,2,6),(3,2,7);
+INSERT INTO l VALUES(1,1,8),(2,2,6);
+CREATE MATERIALIZED VIEW mv AS SELECT c.grp,COUNT(l.lid)n,COUNT(*)rows,COUNT(c.id)preserved,SUM(l.v)total FROM c JOIN o ON c.id=o.cid LEFT JOIN l ON o.oid=l.oid GROUP BY c.grp;
+CREATE VIEW e AS SELECT c.grp,COUNT(l.lid)n,COUNT(*)rows,COUNT(c.id)preserved,SUM(l.v)total FROM c JOIN o ON c.id=o.cid LEFT JOIN l ON o.oid=l.oid GROUP BY c.grp;
+
+statement ok
+DELETE FROM o WHERE cid=1;
+DELETE FROM l WHERE oid=4;
+UPDATE o SET cid=2 WHERE cid=2;
+UPDATE o SET oid=3 WHERE oid=1;
+DELETE FROM l WHERE v=2;
+DELETE FROM c WHERE id=3;
+DELETE FROM l WHERE lid=3;
+UPDATE o SET v=4 WHERE v=2;
+INSERT INTO o VALUES(1,1,4);
+UPDATE l SET v=4 WHERE v=1;
+UPDATE o SET oid=1 WHERE oid=3;
+INSERT INTO c VALUES(4,1);
+PRAGMA refresh('mv');
+
+query I
+SELECT count(*) FROM((SELECT * FROM mv EXCEPT ALL SELECT * FROM e)
+UNION ALL(SELECT * FROM e EXCEPT ALL SELECT * FROM mv));
+----
+0
+
+statement ok
+INSERT INTO c VALUES(3,3);
+UPDATE l SET lid=2 WHERE lid=3;
+DELETE FROM l WHERE v=3;
+UPDATE c SET grp=2 WHERE grp=3;
+INSERT INTO o VALUES(1,3,4);
+INSERT INTO c VALUES(1,1);
+UPDATE l SET v=3 WHERE v=4;
+UPDATE l SET lid=4 WHERE lid=2;
+DELETE FROM l WHERE oid=4;
+INSERT INTO l VALUES(3,1,4);
+INSERT INTO l VALUES(2,1,3);
+INSERT INTO c VALUES(3,4);
+PRAGMA refresh('mv');
+
+query I
+SELECT count(*) FROM((SELECT * FROM mv EXCEPT ALL SELECT * FROM e)
+UNION ALL(SELECT * FROM e EXCEPT ALL SELECT * FROM mv));
+----
+0
+
+statement ok
+UPDATE c SET id=2 WHERE id=2;
+INSERT INTO c VALUES(2,1);
+INSERT INTO o VALUES(1,1,2);
+INSERT INTO c VALUES(1,1);
+DELETE FROM l WHERE oid=1;
+UPDATE c SET id=3 WHERE id=1;
+INSERT INTO o VALUES(4,1,1);
+DELETE FROM l WHERE oid=2;
+UPDATE o SET v=2 WHERE v=4;
+INSERT INTO l VALUES(2,2,3);
+UPDATE l SET oid=4 WHERE oid=1;
+DELETE FROM l WHERE lid=1;
+PRAGMA refresh('mv');
+
+query I
+SELECT count(*) FROM((SELECT * FROM mv EXCEPT ALL SELECT * FROM e)
+UNION ALL(SELECT * FROM e EXCEPT ALL SELECT * FROM mv));
+----
+0
+
+statement ok
+DROP VIEW e;
+DROP VIEW mv;
+DROP TABLE l;
+DROP TABLE o;
+DROP TABLE c;
+
+# A payload UPDATE preserves match support even when new left rows use that key.
+statement ok
+CREATE TABLE payload_left(id INT NOT NULL,grp INT);
+CREATE TABLE payload_right(oid INT,cid INT,v INT);
+INSERT INTO payload_left VALUES(1,10),(3,20);
+INSERT INTO payload_right VALUES(1,1,4),(2,3,4);
+CREATE MATERIALIZED VIEW payload_mv AS
+    SELECT c.grp,COUNT(o.oid)n,COUNT(*)rows,COUNT(c.id)preserved,SUM(o.v)total
+    FROM payload_left c LEFT JOIN payload_right o ON c.id=o.cid GROUP BY c.grp;
+CREATE VIEW payload_expected AS
+    SELECT c.grp,COUNT(o.oid)n,COUNT(*)rows,COUNT(c.id)preserved,SUM(o.v)total
+    FROM payload_left c LEFT JOIN payload_right o ON c.id=o.cid GROUP BY c.grp;
+
+statement ok
+UPDATE payload_left SET id=3 WHERE id=1;
+INSERT INTO payload_left VALUES(3,30),(99,99);
+UPDATE payload_left SET id=100 WHERE id=99;
+DELETE FROM payload_left WHERE id=100;
+UPDATE payload_right SET v=2 WHERE cid=3;
+INSERT INTO payload_right VALUES(999,3,50);
+UPDATE payload_right SET v=60 WHERE oid=999;
+DELETE FROM payload_right WHERE oid=999;
+PRAGMA refresh('payload_mv');
+
+query I
+SELECT count(*) FROM((SELECT * FROM payload_mv EXCEPT ALL SELECT * FROM payload_expected)
+UNION ALL(SELECT * FROM payload_expected EXCEPT ALL SELECT * FROM payload_mv));
+----
+0
+
+statement ok
+DROP VIEW payload_expected;
+DROP VIEW payload_mv;
+DROP TABLE payload_right;
+DROP TABLE payload_left;
+
+# Only the preserved inputs used by the join can participate in old-row matching.
+# Re-evaluating an unused volatile generated column would hide the inserted row
+# from EXCEPT ALL and retract a NULL pad twice.
+statement ok
+CREATE SEQUENCE volatile_pad_seq;
+CREATE TABLE volatile_pad_left(k INT, grp INT, tag INT,
+    unused BIGINT GENERATED ALWAYS AS (nextval('volatile_pad_seq')));
+CREATE TABLE volatile_pad_right(k INT, v INT);
+INSERT INTO volatile_pad_left(k,grp,tag) VALUES (1,10,0),(2,20,0);
+CREATE MATERIALIZED VIEW volatile_pad_mv AS
+    SELECT p.grp,COUNT(*) n,COUNT(r.v) m,SUM(r.v) s
+    FROM volatile_pad_left p LEFT JOIN volatile_pad_right r ON p.k=r.k GROUP BY p.grp;
+CREATE VIEW volatile_pad_expected AS
+    SELECT p.grp,COUNT(*) n,COUNT(r.v) m,SUM(r.v) s
+    FROM volatile_pad_left p LEFT JOIN volatile_pad_right r ON p.k=r.k GROUP BY p.grp;
+UPDATE volatile_pad_left SET tag=1 WHERE k=1;
+INSERT INTO volatile_pad_left(k,grp,tag) VALUES (99,99,0);
+UPDATE volatile_pad_left SET tag=20 WHERE k=99;
+DELETE FROM volatile_pad_left WHERE k=99;
+INSERT INTO volatile_pad_right VALUES (1,5);
+PRAGMA refresh('volatile_pad_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM volatile_pad_mv EXCEPT ALL SELECT * FROM volatile_pad_expected)
+    UNION ALL
+    (SELECT * FROM volatile_pad_expected EXCEPT ALL SELECT * FROM volatile_pad_mv)
+);
+----
+0
+
+statement ok
+DROP VIEW volatile_pad_expected;
+DROP VIEW volatile_pad_mv;
+DROP TABLE volatile_pad_right;
+DROP TABLE volatile_pad_left;
+DROP SEQUENCE volatile_pad_seq;
+
+# ============================================================
+# Issue #334: anti join written as LEFT JOIN ... WHERE <right key> IS NULL.
+# Changes to the NULL-supplying table must refresh incrementally and exactly.
+# ============================================================
+
+statement ok
+CREATE TABLE anti334_l (k INTEGER, a INTEGER);
+
+statement ok
+CREATE TABLE anti334_m (k INTEGER);
+
+statement ok
+INSERT INTO anti334_l VALUES (1, 10), (2, 20);
+
+statement ok
+INSERT INTO anti334_m VALUES (1);
+
+statement ok
+CREATE MATERIALIZED VIEW anti334_v AS
+SELECT anti334_l.k, anti334_l.a FROM anti334_l LEFT JOIN anti334_m ON anti334_m.k = anti334_l.k
+WHERE anti334_m.k IS NULL;
+
+statement ok
+CREATE VIEW anti334_expected AS
+SELECT anti334_l.k, anti334_l.a FROM anti334_l LEFT JOIN anti334_m ON anti334_m.k = anti334_l.k
+WHERE anti334_m.k IS NULL;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'anti334_v';
+----
+2
+
+# Left-only change
+statement ok
+INSERT INTO anti334_l VALUES (3, 30);
+
+statement ok
+PRAGMA refresh('anti334_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM anti334_v EXCEPT ALL FROM anti334_expected)),
+       (SELECT count(*) FROM (FROM anti334_expected EXCEPT ALL FROM anti334_v));
+----
+0	0
+
+# The repro: a right insert removes a row
+statement ok
+INSERT INTO anti334_m VALUES (2);
+
+statement ok
+PRAGMA refresh('anti334_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM anti334_v EXCEPT ALL FROM anti334_expected)),
+       (SELECT count(*) FROM (FROM anti334_expected EXCEPT ALL FROM anti334_v));
+----
+0	0
+
+query II
+SELECT * FROM anti334_v ORDER BY ALL;
+----
+3	30
+
+# A right delete brings a row back
+statement ok
+DELETE FROM anti334_m WHERE k = 1;
+
+statement ok
+PRAGMA refresh('anti334_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM anti334_v EXCEPT ALL FROM anti334_expected)),
+       (SELECT count(*) FROM (FROM anti334_expected EXCEPT ALL FROM anti334_v));
+----
+0	0
+
+# Both sides in one batch
+statement ok
+INSERT INTO anti334_l VALUES (4, 40);
+
+statement ok
+INSERT INTO anti334_m VALUES (4);
+
+statement ok
+PRAGMA refresh('anti334_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM anti334_v EXCEPT ALL FROM anti334_expected)),
+       (SELECT count(*) FROM (FROM anti334_expected EXCEPT ALL FROM anti334_v));
+----
+0	0
+
+# Stress: conflicting inserts, updates and deletes on both tables, duplicates and NULL keys, one refresh.
+statement ok
+INSERT INTO anti334_l SELECT i % 7, i FROM range(40) t(i);
+
+statement ok
+INSERT INTO anti334_l VALUES (NULL, 500), (NULL, 501), (5, 50), (5, 50);
+
+statement ok
+INSERT INTO anti334_m VALUES (3), (3), (NULL), (6);
+
+statement ok
+UPDATE anti334_l SET k = 6 WHERE a IN (1, 2, 3);
+
+statement ok
+DELETE FROM anti334_m WHERE k = 2;
+
+statement ok
+UPDATE anti334_m SET k = 5 WHERE k = 6;
+
+statement ok
+DELETE FROM anti334_l WHERE a = 50 OR a = 8;
+
+statement ok
+INSERT INTO anti334_m VALUES (2);
+
+statement ok
+DELETE FROM anti334_m WHERE k = 3;
+
+statement ok
+UPDATE anti334_l SET a = a + 1000 WHERE k = 0;
+
+statement ok
+PRAGMA refresh('anti334_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM anti334_v EXCEPT ALL FROM anti334_expected)),
+       (SELECT count(*) FROM (FROM anti334_expected EXCEPT ALL FROM anti334_v));
+----
+0	0
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'anti334_v';
+----
+2
+
+# Any predicate on NULL-padded columns: a match the predicate rejects still retracts the padded row.
+statement ok
+CREATE TABLE pad334_l (k INTEGER, a INTEGER);
+
+statement ok
+CREATE TABLE pad334_m (k INTEGER, x INTEGER);
+
+statement ok
+INSERT INTO pad334_l VALUES (1, 10), (2, 20), (3, 30);
+
+statement ok
+INSERT INTO pad334_m VALUES (2, 9);
+
+statement ok
+CREATE MATERIALIZED VIEW pad334_v AS
+SELECT pad334_l.k, pad334_l.a, pad334_m.x FROM pad334_l LEFT JOIN pad334_m ON pad334_m.k = pad334_l.k
+WHERE pad334_m.x IS NULL OR pad334_m.x > 5;
+
+statement ok
+CREATE VIEW pad334_expected AS
+SELECT pad334_l.k, pad334_l.a, pad334_m.x FROM pad334_l LEFT JOIN pad334_m ON pad334_m.k = pad334_l.k
+WHERE pad334_m.x IS NULL OR pad334_m.x > 5;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'pad334_v';
+----
+2
+
+statement ok
+INSERT INTO pad334_m VALUES (1, 1);
+
+statement ok
+PRAGMA refresh('pad334_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM pad334_v EXCEPT ALL FROM pad334_expected)),
+       (SELECT count(*) FROM (FROM pad334_expected EXCEPT ALL FROM pad334_v));
+----
+0	0
+
+statement ok
+INSERT INTO pad334_m VALUES (3, 7), (3, 2), (1, 8);
+
+statement ok
+UPDATE pad334_m SET x = 1 WHERE k = 2;
+
+statement ok
+DELETE FROM pad334_m WHERE k = 1 AND x = 1;
+
+statement ok
+INSERT INTO pad334_l VALUES (1, 11), (4, 40), (NULL, 0);
+
+statement ok
+DELETE FROM pad334_l WHERE a = 30;
+
+statement ok
+UPDATE pad334_m SET x = NULL WHERE k = 3 AND x = 2;
+
+statement ok
+PRAGMA refresh('pad334_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM pad334_v EXCEPT ALL FROM pad334_expected)),
+       (SELECT count(*) FROM (FROM pad334_expected EXCEPT ALL FROM pad334_v));
+----
+0	0
+
+# ============================================================
+# #334 review: a row the filter rejects keeps only its outer-join key in the delta.
+# Its other values (here an uncastable string) never reach the projection.
+# ============================================================
+
+statement ok
+CREATE TABLE cast334_l (k INTEGER);
+
+statement ok
+CREATE TABLE cast334_r (k INTEGER, x VARCHAR);
+
+statement ok
+INSERT INTO cast334_l VALUES (1), (2), (3);
+
+statement ok
+INSERT INTO cast334_r VALUES (2, '20');
+
+statement ok
+CREATE MATERIALIZED VIEW cast334_v AS
+SELECT cast334_l.k, CAST(cast334_r.x AS INTEGER) AS n FROM cast334_l LEFT JOIN cast334_r ON cast334_l.k = cast334_r.k
+WHERE cast334_r.x IS NULL OR TRY_CAST(cast334_r.x AS INTEGER) IS NOT NULL;
+
+statement ok
+CREATE VIEW cast334_v_expected AS
+SELECT cast334_l.k, CAST(cast334_r.x AS INTEGER) AS n FROM cast334_l LEFT JOIN cast334_r ON cast334_l.k = cast334_r.k
+WHERE cast334_r.x IS NULL OR TRY_CAST(cast334_r.x AS INTEGER) IS NOT NULL;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'cast334_v';
+----
+2
+
+query II
+SELECT (SELECT count(*) FROM (FROM cast334_v EXCEPT ALL FROM cast334_v_expected)),
+       (SELECT count(*) FROM (FROM cast334_v_expected EXCEPT ALL FROM cast334_v));
+----
+0	0
+
+# The repro: a right row that fails the cast only removes the NULL-padded row.
+statement ok
+INSERT INTO cast334_r VALUES (1, 'bad');
+
+statement ok
+PRAGMA refresh('cast334_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM cast334_v EXCEPT ALL FROM cast334_v_expected)),
+       (SELECT count(*) FROM (FROM cast334_v_expected EXCEPT ALL FROM cast334_v));
+----
+0	0
+
+statement ok
+INSERT INTO cast334_r VALUES (3, 'oops'), (3, '30'), (4, 'x');
+INSERT INTO cast334_l VALUES (4), (5);
+UPDATE cast334_r SET x = 'nope' WHERE k = 2;
+DELETE FROM cast334_r WHERE k = 1;
+UPDATE cast334_r SET x = '11' WHERE x = 'x';
+DELETE FROM cast334_l WHERE k = 3;
+
+statement ok
+PRAGMA refresh('cast334_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM cast334_v EXCEPT ALL FROM cast334_v_expected)),
+       (SELECT count(*) FROM (FROM cast334_v_expected EXCEPT ALL FROM cast334_v));
+----
+0	0
+
+# An expression that replaces NULL (here COALESCE) must not run on a rejected row either: the projection evaluates
+# computed outputs only on weighted rows. Every key keeps a valid match, so the base query never casts 'bad'.
+statement ok
+CREATE TABLE coal334_l (k INTEGER);
+
+statement ok
+CREATE TABLE coal334_r (k INTEGER, x VARCHAR);
+
+statement ok
+INSERT INTO coal334_l VALUES (1), (2);
+
+statement ok
+INSERT INTO coal334_r VALUES (1, '1'), (2, '2');
+
+statement ok
+CREATE MATERIALIZED VIEW coal334_v AS
+SELECT coal334_l.k, CAST(COALESCE(coal334_r.x, 'bad') AS INTEGER) AS n
+FROM coal334_l LEFT JOIN coal334_r ON coal334_l.k = coal334_r.k
+WHERE coal334_r.x IS NULL OR TRY_CAST(coal334_r.x AS INTEGER) IS NOT NULL;
+
+statement ok
+CREATE VIEW coal334_v_expected AS
+SELECT coal334_l.k, CAST(COALESCE(coal334_r.x, 'bad') AS INTEGER) AS n
+FROM coal334_l LEFT JOIN coal334_r ON coal334_l.k = coal334_r.k
+WHERE coal334_r.x IS NULL OR TRY_CAST(coal334_r.x AS INTEGER) IS NOT NULL;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'coal334_v';
+----
+2
+
+query II
+SELECT (SELECT count(*) FROM (FROM coal334_v EXCEPT ALL FROM coal334_v_expected)),
+       (SELECT count(*) FROM (FROM coal334_v_expected EXCEPT ALL FROM coal334_v));
+----
+0	0
+
+# The repro: a second, uncastable match for key 1.
+statement ok
+INSERT INTO coal334_r VALUES (1, 'bad');
+
+statement ok
+PRAGMA refresh('coal334_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM coal334_v EXCEPT ALL FROM coal334_v_expected)),
+       (SELECT count(*) FROM (FROM coal334_v_expected EXCEPT ALL FROM coal334_v));
+----
+0	0
+
+statement ok
+INSERT INTO coal334_r VALUES (2, 'oops'), (2, '22'), (3, '3'), (3, 'zzz');
+INSERT INTO coal334_l VALUES (3);
+UPDATE coal334_r SET x = '11' WHERE x = '1';
+DELETE FROM coal334_r WHERE x = '2';
+UPDATE coal334_r SET x = 'nope' WHERE x = 'bad';
+
+statement ok
+PRAGMA refresh('coal334_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM coal334_v EXCEPT ALL FROM coal334_v_expected)),
+       (SELECT count(*) FROM (FROM coal334_v_expected EXCEPT ALL FROM coal334_v));
+----
+0	0
+
+# A select-list UNNEST sits between the filter and the projection: a rejected row unnests a list of NULLs, so the
+# projection above still skips it, and an UNNEST of a column from the NULL-padded side keeps the row's key.
+statement ok
+CREATE TABLE unn334_l (k INTEGER);
+
+statement ok
+CREATE TABLE unn334_r (k INTEGER, x VARCHAR, a INTEGER[]);
+
+statement ok
+INSERT INTO unn334_l VALUES (1), (2);
+
+statement ok
+INSERT INTO unn334_r VALUES (1, '1', [5]), (2, '2', [6, 7]);
+
+statement ok
+CREATE MATERIALIZED VIEW unn334_v AS
+SELECT unn334_l.k, unnest([1, 2]) AS i, CAST(COALESCE(unn334_r.x, 'bad') AS INTEGER) AS n
+FROM unn334_l LEFT JOIN unn334_r ON unn334_l.k = unn334_r.k
+WHERE unn334_r.x IS NULL OR TRY_CAST(unn334_r.x AS INTEGER) IS NOT NULL;
+
+statement ok
+CREATE VIEW unn334_v_expected AS
+SELECT unn334_l.k, unnest([1, 2]) AS i, CAST(COALESCE(unn334_r.x, 'bad') AS INTEGER) AS n
+FROM unn334_l LEFT JOIN unn334_r ON unn334_l.k = unn334_r.k
+WHERE unn334_r.x IS NULL OR TRY_CAST(unn334_r.x AS INTEGER) IS NOT NULL;
+
+statement ok
+CREATE MATERIALIZED VIEW unn334_a AS
+SELECT unn334_l.k, unnest(unn334_r.a) AS e
+FROM unn334_l LEFT JOIN unn334_r ON unn334_l.k = unn334_r.k
+WHERE unn334_r.x IS NULL OR TRY_CAST(unn334_r.x AS INTEGER) IS NOT NULL;
+
+statement ok
+CREATE VIEW unn334_a_expected AS
+SELECT unn334_l.k, unnest(unn334_r.a) AS e
+FROM unn334_l LEFT JOIN unn334_r ON unn334_l.k = unn334_r.k
+WHERE unn334_r.x IS NULL OR TRY_CAST(unn334_r.x AS INTEGER) IS NOT NULL;
+
+query T
+SELECT list(type ORDER BY view_sql_name) FROM openivm_views WHERE view_sql_name IN ('unn334_v', 'unn334_a');
+----
+[2, 2]
+
+query II
+SELECT (SELECT count(*) FROM (FROM unn334_v EXCEPT ALL FROM unn334_v_expected)),
+       (SELECT count(*) FROM (FROM unn334_v_expected EXCEPT ALL FROM unn334_v));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM unn334_a EXCEPT ALL FROM unn334_a_expected)),
+       (SELECT count(*) FROM (FROM unn334_a_expected EXCEPT ALL FROM unn334_a));
+----
+0	0
+
+# The repro: a second, uncastable match for key 1.
+statement ok
+INSERT INTO unn334_r VALUES (1, 'bad', [9]);
+
+statement ok
+PRAGMA refresh('unn334_v');
+
+statement ok
+PRAGMA refresh('unn334_a');
+
+query II
+SELECT (SELECT count(*) FROM (FROM unn334_v EXCEPT ALL FROM unn334_v_expected)),
+       (SELECT count(*) FROM (FROM unn334_v_expected EXCEPT ALL FROM unn334_v));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM unn334_a EXCEPT ALL FROM unn334_a_expected)),
+       (SELECT count(*) FROM (FROM unn334_a_expected EXCEPT ALL FROM unn334_a));
+----
+0	0
+
+statement ok
+INSERT INTO unn334_r VALUES (2, 'zz', [8]), (4, '4', NULL), (4, 'no', [1, 2]), (3, '3', [3]);
+INSERT INTO unn334_l VALUES (3), (4);
+UPDATE unn334_r SET x = '11', a = [] WHERE x = '1';
+DELETE FROM unn334_r WHERE x = '2';
+UPDATE unn334_r SET a = [10, 11] WHERE x = 'bad';
+
+statement ok
+PRAGMA refresh('unn334_v');
+
+statement ok
+PRAGMA refresh('unn334_a');
+
+query II
+SELECT (SELECT count(*) FROM (FROM unn334_v EXCEPT ALL FROM unn334_v_expected)),
+       (SELECT count(*) FROM (FROM unn334_v_expected EXCEPT ALL FROM unn334_v));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM unn334_a EXCEPT ALL FROM unn334_a_expected)),
+       (SELECT count(*) FROM (FROM unn334_a_expected EXCEPT ALL FROM unn334_a));
+----
+0	0

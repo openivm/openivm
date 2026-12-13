@@ -112,6 +112,7 @@ the threshold.
 
 ## Limitations
 
-- The MV is always a single row. If you delete all base table rows, the aggregates become NULL (not zero).
+- An ungrouped aggregate produces a single row. On empty input, `COUNT(*)` and
+  `COUNT(x)` return zero, while `SUM`, `AVG`, `MIN`, and `MAX` return NULL.
 - AVG decomposition adds two hidden columns (`openivm_sum_*`, `openivm_count_*`) to the MV table.
 - STDDEV/VARIANCE decomposition adds hidden SUM, SUM-of-squares, and COUNT columns.

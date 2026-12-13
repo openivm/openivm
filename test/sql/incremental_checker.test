@@ -63,6 +63,331 @@ CREATE MATERIALIZED VIEW mv_random AS SELECT x, RANDOM() AS r FROM t3;
 statement ok
 CREATE MATERIALIZED VIEW mv_now AS SELECT x, NOW() AS ts FROM t3;
 
+# DuckDB 2.0 can fold a nested SQL value function before logical-plan analysis.
+statement ok
+CREATE MATERIALIZED VIEW mv_nested_now AS
+    SELECT x, DATE_DIFF('day', TIMESTAMP '2020-01-01', CURRENT_TIMESTAMP) AS age_days FROM t3;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_nested_now';
+----
+3
+
+# A changing SQL value function must survive CREATE-time plan serialization.
+# These time zones always have different local dates at the same instant.
+statement ok
+SET TimeZone='Pacific/Kiritimati';
+
+statement ok
+CREATE TABLE t_date AS SELECT * FROM t3;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_nested_date AS
+    SELECT x, DATE_DIFF('day', DATE '2020-01-01', CURRENT_DATE) AS age_days FROM t_date;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_nested_date';
+----
+3
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM mv_nested_date EXCEPT ALL
+     SELECT x, DATE_DIFF('day', DATE '2020-01-01', CURRENT_DATE) FROM t_date)
+    UNION ALL
+    (SELECT x, DATE_DIFF('day', DATE '2020-01-01', CURRENT_DATE) FROM t_date EXCEPT ALL
+     SELECT * FROM mv_nested_date)
+);
+----
+0
+
+statement ok
+SET TimeZone='Pacific/Honolulu';
+
+statement ok
+CREATE MATERIALIZED VIEW mv_nested_date_west AS
+    SELECT x, DATE_DIFF('day', DATE '2020-01-01', CURRENT_DATE) AS age_days FROM t_date;
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM mv_nested_date_west EXCEPT ALL
+     SELECT x, DATE_DIFF('day', DATE '2020-01-01', CURRENT_DATE) FROM t_date)
+    UNION ALL
+    (SELECT x, DATE_DIFF('day', DATE '2020-01-01', CURRENT_DATE) FROM t_date EXCEPT ALL
+     SELECT * FROM mv_nested_date_west)
+);
+----
+0
+
+statement ok
+INSERT INTO t_date VALUES (4);
+
+statement ok
+PRAGMA refresh('mv_nested_date_west');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM mv_nested_date_west EXCEPT ALL
+     SELECT x, DATE_DIFF('day', DATE '2020-01-01', CURRENT_DATE) FROM t_date)
+    UNION ALL
+    (SELECT x, DATE_DIFF('day', DATE '2020-01-01', CURRENT_DATE) FROM t_date EXCEPT ALL
+     SELECT * FROM mv_nested_date_west)
+);
+----
+0
+
+statement ok
+SET TimeZone='Pacific/Kiritimati';
+
+statement ok
+PRAGMA refresh('mv_nested_date');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM mv_nested_date EXCEPT ALL
+     SELECT x, DATE_DIFF('day', DATE '2020-01-01', CURRENT_DATE) FROM t_date)
+    UNION ALL
+    (SELECT x, DATE_DIFF('day', DATE '2020-01-01', CURRENT_DATE) FROM t_date EXCEPT ALL
+     SELECT * FROM mv_nested_date)
+);
+----
+0
+
+statement ok
+SET TimeZone='UTC';
+
+# An ordered percentage limit is published over unlimited incremental state.
+statement ok
+CREATE TABLE t_percent(k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO t_percent VALUES (1,10),(2,20),(3,30),(4,40);
+
+statement ok
+CREATE VIEW expected_percent AS
+    SELECT k FROM t_percent GROUP BY k ORDER BY SUM(v) DESC, k LIMIT 50 PERCENT;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_percent AS
+    SELECT k FROM t_percent GROUP BY k ORDER BY SUM(v) DESC, k LIMIT 50 PERCENT;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_percent';
+----
+0
+
+query I
+SELECT k FROM mv_percent;
+----
+4
+3
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM mv_percent EXCEPT ALL SELECT * FROM expected_percent)
+    UNION ALL
+    (SELECT * FROM expected_percent EXCEPT ALL SELECT * FROM mv_percent)
+);
+----
+0
+
+statement ok
+INSERT INTO t_percent VALUES (5,50),(6,60);
+DELETE FROM t_percent WHERE k=4;
+UPDATE t_percent SET v=70 WHERE k=2;
+
+statement ok
+PRAGMA refresh('mv_percent');
+
+query I
+SELECT k FROM mv_percent;
+----
+2
+6
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM mv_percent EXCEPT ALL SELECT * FROM expected_percent)
+    UNION ALL
+    (SELECT * FROM expected_percent EXCEPT ALL SELECT * FROM mv_percent)
+);
+----
+0
+
+# Full-refresh fallback must preserve a sort value that is absent from the output.
+statement ok
+SET TimeZone='Pacific/Kiritimati';
+
+statement ok
+CREATE TABLE t_hidden_order(k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO t_hidden_order VALUES (1,10),(2,30),(3,20);
+
+statement ok
+CREATE VIEW expected_hidden_date_order AS
+    SELECT k FROM t_hidden_order GROUP BY k
+    ORDER BY CASE WHEN DATE_DIFF('day', (CURRENT_TIMESTAMP AT TIME ZONE 'Pacific/Honolulu')::DATE,
+                                 CURRENT_DATE)=0 THEN SUM(v) ELSE -SUM(v) END DESC, k LIMIT 2;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_hidden_date_order AS
+    SELECT k FROM t_hidden_order GROUP BY k
+    ORDER BY CASE WHEN DATE_DIFF('day', (CURRENT_TIMESTAMP AT TIME ZONE 'Pacific/Honolulu')::DATE,
+                                 CURRENT_DATE)=0 THEN SUM(v) ELSE -SUM(v) END DESC, k LIMIT 2;
+
+statement ok
+CREATE VIEW expected_hidden_date_percent AS
+    SELECT k FROM t_hidden_order GROUP BY k
+    ORDER BY CASE WHEN DATE_DIFF('day', (CURRENT_TIMESTAMP AT TIME ZONE 'Pacific/Honolulu')::DATE,
+                                 CURRENT_DATE)=0 THEN SUM(v) ELSE -SUM(v) END DESC, k LIMIT 67 PERCENT;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_hidden_date_percent AS
+    SELECT k FROM t_hidden_order GROUP BY k
+    ORDER BY CASE WHEN DATE_DIFF('day', (CURRENT_TIMESTAMP AT TIME ZONE 'Pacific/Honolulu')::DATE,
+                                 CURRENT_DATE)=0 THEN SUM(v) ELSE -SUM(v) END DESC, k LIMIT 67 PERCENT;
+
+query I
+SELECT k FROM mv_hidden_date_order;
+----
+1
+3
+
+query I
+SELECT k FROM mv_hidden_date_percent;
+----
+1
+3
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM mv_hidden_date_order EXCEPT ALL SELECT * FROM expected_hidden_date_order)
+    UNION ALL
+    (SELECT * FROM expected_hidden_date_order EXCEPT ALL SELECT * FROM mv_hidden_date_order)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM mv_hidden_date_percent EXCEPT ALL SELECT * FROM expected_hidden_date_percent)
+    UNION ALL
+    (SELECT * FROM expected_hidden_date_percent EXCEPT ALL SELECT * FROM mv_hidden_date_percent)
+);
+----
+0
+
+statement ok
+SET TimeZone='Pacific/Honolulu';
+
+statement ok
+UPDATE t_hidden_order SET v=45 WHERE k=1;
+DELETE FROM t_hidden_order WHERE k=2;
+INSERT INTO t_hidden_order VALUES (4,50);
+
+statement ok
+PRAGMA refresh('mv_hidden_date_order');
+
+statement ok
+PRAGMA refresh('mv_hidden_date_percent');
+
+query I
+SELECT k FROM mv_hidden_date_order;
+----
+4
+1
+
+query I
+SELECT k FROM mv_hidden_date_percent;
+----
+4
+1
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM mv_hidden_date_order EXCEPT ALL SELECT * FROM expected_hidden_date_order)
+    UNION ALL
+    (SELECT * FROM expected_hidden_date_order EXCEPT ALL SELECT * FROM mv_hidden_date_order)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM mv_hidden_date_percent EXCEPT ALL SELECT * FROM expected_hidden_date_percent)
+    UNION ALL
+    (SELECT * FROM expected_hidden_date_percent EXCEPT ALL SELECT * FROM mv_hidden_date_percent)
+);
+----
+0
+
+statement ok
+SET TimeZone='UTC';
+
+statement ok
+CREATE MACRO nested_now() AS CURRENT_TIMESTAMP;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_macro_now AS
+    SELECT x, DATE_DIFF('day', TIMESTAMP '2020-01-01', nested_now()) AS age_days FROM t3;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_macro_now';
+----
+3
+
+statement ok
+CREATE MACRO default_now(ts := CURRENT_TIMESTAMP) AS ts;
+
+# DuckDB evaluates macro defaults at CREATE MACRO time and stores this one as a timestamp literal.
+statement ok
+CREATE MATERIALIZED VIEW mv_macro_default_now AS SELECT x, default_now() AS observed_at FROM t3;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_macro_default_now';
+----
+2
+
+statement ok
+SET TimeZone='UTC';
+
+# Without an explicit offset the timestamp depends on the session's time zone.
+statement ok
+CREATE MATERIALIZED VIEW mv_timestamp_local AS
+    SELECT x, '2024-01-15 12:00:00'::TIMESTAMPTZ AS observed_at FROM t3;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_timestamp_local';
+----
+3
+
+# An explicit stable value remains incremental too.
+statement ok
+CREATE MATERIALIZED VIEW mv_macro_explicit_time AS
+    SELECT x, default_now(TIMESTAMP '2020-01-01') AS observed_at FROM t3;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_macro_explicit_time';
+----
+2
+
+# A same-named source column is not the CURRENT_TIMESTAMP SQL value function.
+statement ok
+CREATE TABLE runtime_name_source (current_timestamp TIMESTAMP);
+
+statement ok
+INSERT INTO runtime_name_source VALUES (TIMESTAMP '2020-01-02');
+
+statement ok
+CREATE MATERIALIZED VIEW mv_runtime_name_column AS
+    SELECT DATE_DIFF('day', TIMESTAMP '2020-01-01', current_timestamp) AS age_days FROM runtime_name_source;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_runtime_name_column';
+----
+2
+
 statement ok
 CREATE SEQUENCE volatile_unnest_seq START 1;
 
@@ -130,6 +455,44 @@ INSERT INTO t2 VALUES (3, 300);
 
 statement ok
 INSERT INTO t3 VALUES (4);
+
+# A macro's fixed timestamp keeps the same instant across session time zones.
+statement ok
+SET TimeZone='America/Los_Angeles';
+
+query I
+SELECT bool_and(observed_at <> '2024-01-15 12:00:00'::TIMESTAMPTZ) FROM mv_timestamp_local;
+----
+true
+
+statement ok
+PRAGMA refresh('mv_timestamp_local');
+
+query I
+WITH expected AS (SELECT x, '2024-01-15 12:00:00'::TIMESTAMPTZ AS observed_at FROM t3)
+SELECT count(*) FROM (
+    (SELECT * FROM mv_timestamp_local EXCEPT ALL SELECT * FROM expected)
+    UNION ALL
+    (SELECT * FROM expected EXCEPT ALL SELECT * FROM mv_timestamp_local)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('mv_macro_default_now');
+
+query I
+WITH expected AS (SELECT x, default_now() AS observed_at FROM t3)
+SELECT count(*) FROM (
+    (SELECT * FROM mv_macro_default_now EXCEPT ALL SELECT * FROM expected)
+    UNION ALL
+    (SELECT * FROM expected EXCEPT ALL SELECT * FROM mv_macro_default_now)
+);
+----
+0
+
+statement ok
+SET TimeZone='UTC';
 
 # LEFT JOIN MV: auto full refresh via PRAGMA refresh
 statement ok
@@ -287,6 +650,78 @@ SELECT COUNT(*) FROM (
 ----
 0
 
+# Blocking set operations stay on full refresh without requesting branch-local
+# hidden FULL OUTER JOIN state.
+statement ok
+CREATE TABLE setop_left(id INT, payload VARCHAR);
+
+statement ok
+CREATE TABLE setop_right(id INT, payload VARCHAR);
+
+statement ok
+CREATE TABLE setop_probe(id INT);
+
+statement ok
+INSERT INTO setop_left VALUES (1, 'left'), (2, 'both'), (4, 'duplicate');
+
+statement ok
+INSERT INTO setop_right VALUES (2, 'both'), (3, 'right'), (4, 'duplicate');
+
+statement ok
+INSERT INTO setop_probe VALUES (1), (2), (2), (3), (4);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_full_outer_intersect AS
+    SELECT COALESCE(l.id, r.id) AS id
+    FROM setop_left l FULL OUTER JOIN setop_right r ON l.id = r.id
+    INTERSECT ALL
+    SELECT id FROM setop_probe;
+
+query I
+SELECT type FROM openivm_views WHERE view_name LIKE '%6d765f66756c6c5f6f757465725f696e74657273656374%';
+----
+3
+
+# Batch conflicting source changes before one refresh.
+statement ok
+INSERT INTO setop_left VALUES (3, 'new match'), (5, 'new left');
+
+statement ok
+DELETE FROM setop_right WHERE id IN (2, 4);
+
+statement ok
+UPDATE setop_probe SET id = 5 WHERE id = 1;
+
+statement ok
+INSERT INTO setop_probe VALUES (3), (4);
+
+statement ok
+PRAGMA refresh('mv_full_outer_intersect');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT COALESCE(l.id, r.id) AS id
+     FROM setop_left l FULL OUTER JOIN setop_right r ON l.id = r.id
+     INTERSECT ALL
+     SELECT id FROM setop_probe)
+    EXCEPT ALL
+    SELECT id FROM mv_full_outer_intersect
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT id FROM mv_full_outer_intersect
+    EXCEPT ALL
+    (SELECT COALESCE(l.id, r.id) AS id
+     FROM setop_left l FULL OUTER JOIN setop_right r ON l.id = r.id
+     INTERSECT ALL
+     SELECT id FROM setop_probe)
+);
+----
+0
+
 # ==========================================
 # DISTINCT — incremental classification
 # ==========================================
@@ -345,17 +780,14 @@ CREATE MATERIALIZED VIEW mv_window_rank AS
 query IT
 SELECT type, group_columns FROM openivm_views WHERE view_name = '__openivm_mv_6d656d6f7279_6d61696e_6d765f77696e646f775f72616e6b_';
 ----
-5	dept=dept
+5	json:{"window_columns":["dept=dept"],"requires_result_diff":"false"}
 
-statement ok
+statement error
 CREATE MATERIALIZED VIEW mv_window_volatile AS
     SELECT id, dept, score, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY random()) AS rn
     FROM w_src;
-
-query I
-SELECT type FROM openivm_views WHERE view_name = '__openivm_mv_6d656d6f7279_6d61696e_6d765f77696e646f775f766f6c6174696c65_';
 ----
-3
+ORDER BY window expressions cannot be volatile
 
 statement ok
 INSERT INTO w_src VALUES (4, 'eng', 25), (5, 'ops', 1);
@@ -408,3 +840,183 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+# Unsupported aggregates over upstream MVs use the submitted SQL without
+# introducing a chain of generated CTEs (#325).
+statement ok
+CREATE TABLE large_query_source (k INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO large_query_source VALUES (1, 'a'), (1, 'b'), (2, 'c');
+
+statement ok
+CREATE MATERIALIZED VIEW mv_large_query_source AS FROM large_query_source;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_full_join_aggregate AS
+SELECT a.k, string_agg(a.v || b.v, ',' ORDER BY a.v, b.v) AS pairs
+FROM mv_large_query_source a
+JOIN (SELECT k, v FROM mv_large_query_source WHERE v <> 'c') b ON a.k = b.k
+GROUP BY a.k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_large_query_source';
+----
+2
+
+query II
+SELECT type, starts_with(sql_string, 'WITH')::INT
+FROM openivm_views WHERE view_sql_name = 'mv_full_join_aggregate';
+----
+3	0
+
+statement ok
+CREATE VIEW expected_full_join_aggregate AS
+SELECT a.k, string_agg(a.v || b.v, ',' ORDER BY a.v, b.v) AS pairs
+FROM large_query_source a
+JOIN (SELECT k, v FROM large_query_source WHERE v <> 'c') b ON a.k = b.k
+GROUP BY a.k;
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_full_join_aggregate EXCEPT ALL FROM expected_full_join_aggregate)),
+    (SELECT COUNT(*) FROM (FROM expected_full_join_aggregate EXCEPT ALL FROM mv_full_join_aggregate));
+----
+0	0
+
+statement ok
+INSERT INTO large_query_source VALUES (1, 'd'), (2, 'e'), (NULL, 'f');
+
+statement ok
+UPDATE large_query_source SET v = 'g' WHERE v = 'd';
+
+statement ok
+DELETE FROM large_query_source WHERE v IN ('a', 'g');
+
+statement ok
+PRAGMA refresh('mv_large_query_source');
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_large_query_source EXCEPT ALL FROM large_query_source)),
+    (SELECT COUNT(*) FROM (FROM large_query_source EXCEPT ALL FROM mv_large_query_source));
+----
+0	0
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_full_join_aggregate EXCEPT ALL FROM expected_full_join_aggregate)),
+    (SELECT COUNT(*) FROM (FROM expected_full_join_aggregate EXCEPT ALL FROM mv_full_join_aggregate));
+----
+0	0
+
+# Calls in aggregate inputs, FILTER, HAVING and join predicates are volatile
+# even when their result is fixed over the range of random() (#300).
+statement ok
+CREATE TABLE volatile_l (id INT, g VARCHAR, v INT);
+CREATE TABLE volatile_r (id INT, w INT);
+INSERT INTO volatile_l VALUES (1, 'only', 1), (2, 'drop', 4);
+INSERT INTO volatile_r VALUES (1, 5), (2, 10);
+
+statement ok
+CREATE MATERIALIZED VIEW vol_sum AS
+SELECT g, SUM(v * (1 + floor(random()))) AS s FROM volatile_l GROUP BY g;
+
+statement ok
+CREATE VIEW expected_vol_sum AS
+SELECT g, SUM(v * (1 + floor(random()))) AS s FROM volatile_l GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW vol_max AS
+SELECT g, MAX(floor(random())) AS m FROM volatile_l GROUP BY g;
+
+statement ok
+CREATE VIEW expected_vol_max AS
+SELECT g, MAX(floor(random())) AS m FROM volatile_l GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW vol_filter AS
+SELECT g, COUNT(*) FILTER (WHERE random() < 1) AS n FROM volatile_l GROUP BY g;
+
+statement ok
+CREATE VIEW expected_vol_filter AS
+SELECT g, COUNT(*) FILTER (WHERE random() < 1) AS n FROM volatile_l GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW vol_avg AS
+SELECT AVG(v * (1 + floor(random()))) AS a FROM volatile_l;
+
+statement ok
+CREATE VIEW expected_vol_avg AS
+SELECT AVG(v * (1 + floor(random()))) AS a FROM volatile_l;
+
+statement ok
+CREATE MATERIALIZED VIEW vol_having AS
+SELECT g, SUM(v) AS s FROM volatile_l GROUP BY g HAVING SUM(floor(random())) > -1;
+
+statement ok
+CREATE VIEW expected_vol_having AS
+SELECT g, SUM(v) AS s FROM volatile_l GROUP BY g HAVING SUM(floor(random())) > -1;
+
+statement ok
+CREATE MATERIALIZED VIEW vol_join_residual AS
+SELECT l.id FROM volatile_l l JOIN volatile_r r ON l.id = r.id AND random() < 1;
+
+statement ok
+CREATE VIEW expected_vol_join_residual AS
+SELECT l.id FROM volatile_l l JOIN volatile_r r ON l.id = r.id AND random() < 1;
+
+statement ok
+CREATE MATERIALIZED VIEW vol_join_operand AS
+SELECT l.id FROM volatile_l l JOIN volatile_r r ON l.v < r.w + floor(random());
+
+statement ok
+CREATE VIEW expected_vol_join_operand AS
+SELECT l.id FROM volatile_l l JOIN volatile_r r ON l.v < r.w + floor(random());
+
+statement ok
+CREATE MATERIALIZED VIEW vol_topk AS
+SELECT id FROM volatile_l WHERE g = 'only' ORDER BY random() LIMIT 1;
+
+statement ok
+CREATE VIEW expected_vol_topk AS
+SELECT id FROM volatile_l WHERE g = 'only' ORDER BY random() LIMIT 1;
+
+foreach mv vol_sum vol_max vol_filter vol_avg vol_having vol_join_residual vol_join_operand vol_topk
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = '{mv}';
+----
+3
+
+endloop
+
+# Conflicting writes, empty inputs, then a refill.
+loop phase 1 4
+
+statement ok
+BEGIN;
+INSERT INTO volatile_l SELECT * FROM (VALUES (3, NULL, 6), (9, 'gone', 7)) WHERE {phase} <> 2;
+UPDATE volatile_l SET v = v + 1 WHERE id IN (1, 3, 9);
+DELETE FROM volatile_l WHERE {phase} = 2 OR id IN (2, 9);
+INSERT INTO volatile_l SELECT 1, 'only', 3 WHERE {phase} = 3;
+INSERT INTO volatile_r SELECT * FROM (VALUES (3, 20), (9, 15)) WHERE {phase} <> 2;
+UPDATE volatile_r SET w = w + 1 WHERE id IN (3, 9);
+DELETE FROM volatile_r WHERE {phase} = 2 OR id IN (1, 9);
+INSERT INTO volatile_r SELECT 1, 9 WHERE {phase} = 3;
+COMMIT;
+
+foreach mv vol_sum vol_max vol_filter vol_avg vol_having vol_join_residual vol_join_operand vol_topk
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM {mv} EXCEPT ALL FROM expected_{mv})),
+       (SELECT COUNT(*) FROM (FROM expected_{mv} EXCEPT ALL FROM {mv}));
+----
+0	0
+
+endloop
+
+endloop

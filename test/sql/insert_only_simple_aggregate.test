@@ -157,3 +157,83 @@ SELECT (SELECT count(*) FROM (
         )) = 0 AS mixed_dml_bag_equal;
 ----
 true
+
+# Stored aliases come from the output projection, while a helper keeps its lower alias.
+# The same AVG can be exposed twice, and an independent SUM can own the helper suffix.
+statement ok
+CREATE TABLE saio_aliases (i INT);
+INSERT INTO saio_aliases VALUES (1), (2), (NULL);
+
+statement ok
+CREATE MATERIALIZED VIEW saio_aliased AS
+SELECT s."avg i" AS renamed, s."avg i" AS "select", s.total AS avg_i
+FROM (SELECT AVG(i) AS "avg i", SUM(i) AS total FROM saio_aliases) s;
+
+statement ok
+CREATE VIEW saio_aliased_expected AS
+SELECT AVG(i) AS renamed, AVG(i) AS "select", SUM(i) AS avg_i FROM saio_aliases;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'saio_aliased';
+----
+1
+
+statement ok
+INSERT INTO saio_aliases VALUES (3), (99), (100), (NULL);
+UPDATE saio_aliases SET i = 6 WHERE i = 99;
+DELETE FROM saio_aliases WHERE i IN (1, 100);
+
+statement ok
+PRAGMA refresh('saio_aliased');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM saio_aliased EXCEPT ALL FROM saio_aliased_expected)),
+       (SELECT COUNT(*) FROM (FROM saio_aliased_expected EXCEPT ALL FROM saio_aliased));
+----
+0	0
+
+# Simulate metadata written before scalar decomposition recorded its output formulas.
+statement ok
+UPDATE openivm_views SET derived_aggregate_outputs_json =
+    '{"complete":true,"outputs":[],"inputs":[{"column":"avg_i","aggregate":"sum"},{"column":"openivm_sum_avg_i","aggregate":"sum"},{"column":"openivm_count_avg_i","aggregate":"count"}]}'
+WHERE view_sql_name = 'saio_aliased';
+
+statement ok
+DELETE FROM saio_aliases;
+
+statement ok
+PRAGMA refresh('saio_aliased');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM saio_aliased EXCEPT ALL FROM saio_aliased_expected)),
+       (SELECT COUNT(*) FROM (FROM saio_aliased_expected EXCEPT ALL FROM saio_aliased));
+----
+0	0
+
+query II
+SELECT contains(derived_aggregate_outputs_json, '"column":"renamed"'),
+       contains(derived_aggregate_outputs_json, '"column":"select"')
+FROM openivm_views WHERE view_sql_name = 'saio_aliased';
+----
+true	true
+
+statement ok
+INSERT INTO saio_aliases VALUES (5), (10), (99), (NULL);
+UPDATE saio_aliases SET i = 7 WHERE i = 10;
+DELETE FROM saio_aliases WHERE i = 99;
+
+statement ok
+PRAGMA refresh('saio_aliased');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM saio_aliased EXCEPT ALL FROM saio_aliased_expected)),
+       (SELECT COUNT(*) FROM (FROM saio_aliased_expected EXCEPT ALL FROM saio_aliased));
+----
+0	0
+
+query II
+SELECT bool_or(contains(lower(sql), 'update memory.main.openivm_data_') AND contains(lower(sql), 'openivm_sum_avg_i')),
+       bool_or(contains(lower(sql), 'delete from memory.main.openivm_data_'))
+FROM openivm_compile_with_facts('saio_aliased', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true	false

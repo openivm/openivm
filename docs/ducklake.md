@@ -30,7 +30,7 @@ CREATE MATERIALIZED VIEW dl.product_summary AS
 
 -- Insert new data and refresh
 INSERT INTO dl.sales VALUES (1, 5, 50);
-PRAGMA refresh('product_summary');
+PRAGMA refresh('dl.product_summary');
 
 SELECT * FROM dl.product_summary ORDER BY pname;
 -- Alpha | 150 | 2
@@ -44,7 +44,7 @@ schemas can contain views with the same name. Use a qualified name when refreshi
 or inspecting one of those views:
 
 ```sql
--- Control metadata stays in the native frontend database's main schema.
+-- By default, control metadata stays in the native frontend database's main schema.
 SELECT view_sql_name, view_catalog, view_schema, view_name AS internal_key
 FROM main.openivm_views;
 PRAGMA refresh('dl.observation.product_summary');
@@ -79,7 +79,7 @@ ORDER BY database_name, schema_name, table_name;
 ```
 
 For DuckLake MVs, OpenIVM's control tables (`openivm_views`,
-`openivm_delta_tables`, dependency and refresh-history tables) already live in
+`openivm_delta_tables`, dependency and refresh-history tables) live by default in
 `main` of the native DuckDB frontend database, not as Parquet tables in DuckLake.
 Start the CLI with a persistent frontend file to retain them between sessions:
 
@@ -90,9 +90,32 @@ Start the CLI with a persistent frontend file to retain them between sessions:
 Then attach the lake and create views in its catalog as in the quick start. After
 reopening the same frontend file, attach the same lake under the same catalog name
 before refreshing. Starting the CLI without a filename uses an in-memory frontend;
-its OpenIVM metadata will not survive closing the process. There is currently no
-setting to relocate OpenIVM control tables into an `openivm` schema. Do not move
-those tables manually.
+its OpenIVM metadata will not survive closing the process. Do not move the control
+tables manually.
+
+To keep the control tables elsewhere, select a metadata catalog and schema before
+creating views. The catalog can be another attached DuckDB file or a PostgreSQL
+database attached with the `postgres` extension:
+
+The [startup sequence below](#running-without-a-persistent-frontend-file) shows
+the settings and attachment order for PostgreSQL control metadata.
+
+Backing and delta tables still live in the lake. DuckLake catalogs cannot hold the
+location marker, so OpenIVM records it in the frontend database: a persistent frontend
+file finds the metadata again after reopening, while a process with an in-memory
+frontend sets these two settings at startup, before refreshing. Views cannot be created
+inside a PostgreSQL metadata catalog. DuckDB cannot commit the lake and the metadata catalog in one
+transaction, so refresh uses a crash-safe three-step protocol whose data step is one
+lake transaction (downstream views never see a partly refreshed backing table), and
+lifecycle statements
+and refreshes inside explicit transactions are rejected for these views. The PostgreSQL
+metadata integration test runs against a local PostgreSQL 16 in CI; managed providers
+are untested, and a client process running OpenIVM is still required. A source change
+another client commits while a refresh runs is never lost: the stored watermark is a
+snapshot with the source state the refresh read, and a refresh that saw a source change retries (see
+[concurrency](concurrency.md#ducklake-sources-changing-during-a-refresh)). See
+[metadata placement](internals/metadata-placement.md) for discovery, recovery and
+multi-client semantics.
 
 For native sources in another attached DuckDB database, refresh commits the MV
 and its watermark together, then cleans up external source deltas. Rollback
@@ -100,6 +123,56 @@ cancels that cleanup. Cleanup retains changes needed by other consumers, includi
 MVs whose metadata lives in another native catalog. If cleanup encounters a
 conflict, OpenIVM reports that the refresh committed and cleanup was deferred;
 the committed watermark prevents those retained changes from being applied twice.
+
+### Running without a persistent frontend file
+
+Launch the built CLI without a database filename:
+
+```bash
+./build/release/duckdb
+```
+
+The frontend is now in memory. Attach your existing lake as `dl`, then attach
+the persistent control database and select its metadata schema before creating
+or refreshing views. For example, with PostgreSQL control metadata:
+
+```sql
+INSTALL postgres;
+LOAD postgres;
+ATTACH 'dbname=openivm host=localhost' AS control (TYPE postgres);
+SET openivm_metadata_catalog = 'control';
+SET openivm_metadata_schema = 'openivm';
+SET openivm_internal_schema = 'openivm_internal';
+SET openivm_archive_compiled_sql = true;
+SET openivm_compiled_sql_retention = 1;
+```
+
+Replace the connection string with your control database's connection details.
+On first setup, create the lake's MVs after these settings. Internal tables are
+created in `openivm_internal` of the lake; user-facing MVs keep their requested
+schemas. This setting does not move internal tables of existing MVs.
+
+On subsequent startups, reattach the same lake and control database under the
+same aliases and repeat the settings. Then refresh the existing MV directly:
+
+```sql
+PRAGMA refresh('dl.observation.product_summary');
+
+SELECT view_catalog, view_schema, view_sql_name, operation, version,
+       statement_count, last_outcome
+FROM control.openivm.openivm_compiled_programs
+WHERE view_catalog = 'dl' AND view_schema = 'observation'
+  AND view_sql_name = 'product_summary'
+ORDER BY operation, version;
+```
+
+The metadata and SQL archive survive closing the CLI because they are in the
+control database. The in-memory frontend's discovery marker does not survive,
+which is why the attachment aliases and metadata settings must be restored.
+Leave `openivm_files_path` unset to avoid compiled SQL files. Run lifecycle and
+refresh statements in autocommit mode when control metadata is separate from
+the lake. Remote metadata still requires a client running OpenIVM; publishing
+the extension does not install it in a managed service's server processes.
 
 ### Empty delta tables
 
@@ -121,9 +194,12 @@ DuckLake MV delta objects would require a code change, not manual deletion.
 SQL files are written only when `openivm_files_path` is set before the relevant
 compilation. `PRAGMA openivm_files('product_summary')` shows their paths and whether
 they exist. See [Inspect the generated SQL](build/building.md#inspect-the-generated-sql)
-for directory setup and [saving compiled SQL in a table](build/building.md#inspect-or-save-compiled-sql-without-files).
-Saving compiler output as rows already works; automatically retaining the last
-executed program in OpenIVM's own metadata is not currently implemented.
+for directory setup. For automatic storage in metadata tables, set
+`openivm_archive_compiled_sql = true` before CREATE or refresh. The default retains
+the latest 10 distinct programs per view and operation; set
+`openivm_compiled_sql_retention = 1` to retain only the latest of each kind.
+No SQL artifact files are needed. See [archive controls](build/building.md#archived-compiled-sql)
+and [compile-only output](build/building.md#inspect-or-save-compiled-sql-without-files).
 
 ## How it works
 
@@ -133,6 +209,9 @@ OpenIVM automatically detects DuckLake tables at view creation time. When a base
 is backed by a DuckLake catalog, its entry in `openivm_delta_tables` is stored with
 `catalog_type = 'ducklake'`. No user configuration is needed — DuckLake-specific
 optimizations activate automatically.
+
+When a full-refresh view calls a table macro, OpenIVM uses the view's creation
+search path to resolve names inside the macro during refresh.
 
 ### Source delta detection (snapshot-based)
 
@@ -146,7 +225,8 @@ the same delta format as standard delta tables but without maintaining a separat
 
 The last-refreshed snapshot ID is stored in `openivm_delta_tables` and updated
 after each refresh. The next refresh reads changes between the stored snapshot and the
-current one.
+current one. If the stored snapshot or a later snapshot in that range has expired,
+OpenIVM recomputes the view once and resumes incremental maintenance from the new checkpoint.
 
 ### N-term telescoping join rule
 
@@ -192,7 +272,7 @@ If all tables are unchanged, the refresh is skipped entirely via the [empty delt
 
 ## Supported operators
 
-DuckLake-backed views support the same operator families as standard DuckDB tables, with DuckLake-specific join maintenance:
+DuckLake-backed views support the following operator families. The refresh strategy depends on the query shape:
 
 - Projection, filter, expressions
 - Grouped and ungrouped aggregates, including AVG and STDDEV/VARIANCE decomposition
@@ -202,17 +282,42 @@ DuckLake-backed views support the same operator families as standard DuckDB tabl
 - UNION ALL
 - DISTINCT
 - Semi/anti joins for supported aux-state shapes
-- Window functions on supported single-table shapes
+- [Window functions](operators/window-functions.md) on supported single-table and join shapes
 - CTEs and decorrelated subqueries
 - Chained/cascading materialized views
 
+## Snapshot publication (experimental)
+
+```sql
+SET openivm_snapshot_publication = true;
+CREATE MATERIALIZED VIEW dl.main.sales AS
+SELECT customer_id, SUM(amount) AS total FROM dl.main.orders GROUP BY customer_id;
+PRAGMA refresh('sales');
+```
+
+New unordered DuckLake MVs without a publication HAVING filter can expose a view
+pinned to committed maintenance instead of writing a second complete table. This
+retains duplicate and NULL semantics, hides maintenance columns, and uses the
+maintenance table's DuckLake change feed for chained consumers. A child's stored
+query resolves the parent's current publication, rather than retaining its first
+snapshot. Turning the setting off affects future creation, not existing MVs.
+
+This first implementation requires retaining snapshot history: do not expire
+snapshots referenced by these views. DuckLake does not protect view references
+from explicit snapshot expiration. With OpenIVM loaded, expiration and old-file
+cleanup calls warn when the catalog contains snapshot-published MVs. The warning
+is conservative, names the dependent MVs, and does not block deletion; dry runs
+and ordinary row DELETEs do not warn. HAVING and ordered/limited publication retain
+the physical-table path. CREATE OR REPLACE of a snapshot-published MV is explicitly
+unsupported; use DROP VIEW and CREATE. Snapshot advancement is performed by the
+native refresh executor; exported refresh SQL alone does not perform publication.
+The option defaults to false and does not enable snapshot publication in Spark.
+
 ## Limitations
 
-- **Metadata and data are separate transactions.** OpenIVM's metadata lives in the native DuckDB database that
-  loaded the extension (no separate server needed), while data and deltas live in the attached DuckLake catalog. A
-  refresh commits lake-side writes and native metadata separately, not atomically; creation, refresh and `DROP VIEW`
-  use staged steps for this reason. A DuckLake file being readable by another DuckDB build says nothing about
-  OpenIVM extension compatibility.
+- **Metadata and data commit separately.** View data is published atomically in DuckLake. OpenIVM commits control
+  metadata and source watermarks in a separate transaction. CREATE and `DROP VIEW` are also staged across catalogs.
+  See [concurrency and operations](concurrency.md) and [metadata placement](internals/metadata-placement.md).
 - **MotherDuck is unverified.** There is no integration coverage for managed DuckLake on MotherDuck; local success
   does not establish it.
 

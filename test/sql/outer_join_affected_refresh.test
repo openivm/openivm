@@ -1,0 +1,435 @@
+# name: test/sql/outer_join_affected_refresh.test
+# description: Outer-join padding transitions without a projection key or with an aggregate HAVING filter
+# group: [sql]
+
+load {TEST_DIR}/openivm_outer_join_affected_refresh.db
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+CREATE TABLE a(id INT, g INT);
+CREATE TABLE d(id INT, v INT);
+INSERT INTO a VALUES (1,1),(8,1),(2,2),(4,2),(NULL,3);
+INSERT INTO d VALUES (1,10),(2,20),(3,30),(NULL,40);
+
+statement ok
+CREATE VIEW expected_expr AS
+SELECT a.id, d.v AS dv FROM a LEFT JOIN d ON a.id % 7 = d.id;
+CREATE VIEW expected_lh AS
+SELECT a.id, d.v, COUNT(*) AS n FROM a LEFT JOIN d ON a.id = d.id
+GROUP BY a.id, d.v HAVING COUNT(*) > 0;
+CREATE VIEW expected_fh AS
+SELECT a.g, COUNT(*) AS n, SUM(d.v) AS s FROM a FULL OUTER JOIN d ON a.id = d.id
+GROUP BY a.g HAVING COUNT(*) >= 2;
+CREATE VIEW expected_lh_child AS SELECT n, count(*) AS groups FROM expected_lh GROUP BY n;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_expr AS
+SELECT a.id, d.v AS dv FROM a LEFT JOIN d ON a.id % 7 = d.id;
+CREATE MATERIALIZED VIEW mv_lh AS
+SELECT a.id, d.v, COUNT(*) AS n FROM a LEFT JOIN d ON a.id = d.id
+GROUP BY a.id, d.v HAVING COUNT(*) > 0;
+CREATE MATERIALIZED VIEW mv_fh AS
+SELECT a.g, COUNT(*) AS n, SUM(d.v) AS s FROM a FULL OUTER JOIN d ON a.id = d.id
+GROUP BY a.g HAVING COUNT(*) >= 2;
+CREATE MATERIALIZED VIEW mv_lh_child AS SELECT n, count(*) AS groups FROM mv_lh GROUP BY n;
+
+query TI
+SELECT view_sql_name, type FROM openivm_views ORDER BY view_sql_name;
+----
+mv_expr	2
+mv_fh	4
+mv_lh	4
+mv_lh_child	0
+
+# The HAVING backing tables have persisted unique indexes.
+restart
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_archive_compiled_sql = true;
+
+# Compile while both deltas are empty. The exported HAVING refresh must still
+# account for changes on either side. An expression-key projection needs the
+# current diff on Spark when the widened join condition could throw.
+foreach view lh fh
+
+foreach cascade false true
+
+query II
+SELECT count(*) FILTER (WHERE regexp_matches(sql, '^CREATE TABLE `[^`]+`\.`main`\.`openivm_affected_')
+                        AND contains(sql, 'openivm_delta_a') AND contains(sql, 'openivm_delta_d')),
+       count(*) FILTER (WHERE regexp_matches(lower(sql),
+          'create( or replace)? temp(orary)? table|::integer|count_star\(|try\(|openivm_internal_value_key|list_transform|unnest\(range'))
+FROM openivm_compile_with_facts('mv_{view}',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":{cascade}}');
+----
+1	0
+
+endloop
+
+endloop
+
+query II
+SELECT count(*) FILTER (WHERE regexp_matches(sql, '^CREATE TABLE `[^`]+`\.`main`\.`openivm_current_')),
+       count(*) FILTER (WHERE regexp_matches(lower(sql), 'create( or replace)? temp(orary)? table|::integer|try\('))
+FROM openivm_compile_with_facts('mv_expr', '{"target_dialect":"spark","compile_only":true}');
+----
+1	0
+
+foreach dialect duckdb spark
+
+query II
+SELECT count(*) FILTER (WHERE starts_with(lower(sql), 'insert into')
+                         AND contains(sql, 'openivm_delta___openivm_mv_')) > 0,
+       count(*) FILTER (WHERE '{dialect}' = 'spark' AND regexp_matches(lower(sql),
+          'create( or replace)? temp(orary)? table|::integer|try\(|openivm_internal_value_key|list_transform|unnest\(range'))
+FROM openivm_compile_with_facts('mv_expr',
+    '{"target_dialect":"{dialect}","compile_only":true,"force_view_delta_cascade":true}');
+----
+1	0
+
+endloop
+
+statement ok
+INSERT INTO d VALUES (4,40),(4,50),(5,50),(7,70);
+UPDATE d SET v = 41 WHERE id = 4 AND v = 40;
+DELETE FROM d WHERE id IN (1,7) OR (id = 4 AND v = 50);
+INSERT INTO a VALUES (3,1),(4,2),(7,1);
+UPDATE a SET g = 2 WHERE id = 3;
+DELETE FROM a WHERE id = 7;
+
+foreach view expr lh fh
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_{view} EXCEPT ALL FROM expected_{view})),
+       (SELECT count(*) FROM (FROM expected_{view} EXCEPT ALL FROM mv_{view}));
+----
+0	0
+
+query II
+SELECT count(*) FILTER (WHERE starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_')),
+       count(*) FILTER (WHERE starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_current_'))
+FROM openivm_compiled_statements JOIN openivm_views USING (view_name)
+WHERE view_sql_name = 'mv_{view}' AND operation = 'refresh';
+----
+1	0
+
+endloop
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_lh_child EXCEPT ALL FROM expected_lh_child)),
+       (SELECT count(*) FROM (FROM expected_lh_child EXCEPT ALL FROM mv_lh_child));
+----
+0	0
+
+# After both sides have been consumed, a batch on only the preserved side
+# keeps the ordinary HAVING affected-group path.
+statement ok
+DELETE FROM a WHERE id = 4;
+INSERT INTO a VALUES (4,2),(4,2),(4,2);
+UPDATE a SET g = 1 WHERE id = 4;
+
+statement ok
+PRAGMA refresh('mv_lh');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_lh EXCEPT ALL FROM expected_lh)),
+       (SELECT count(*) FROM (FROM expected_lh EXCEPT ALL FROM mv_lh));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_lh_child EXCEPT ALL FROM expected_lh_child)),
+       (SELECT count(*) FROM (FROM expected_lh_child EXCEPT ALL FROM mv_lh_child));
+----
+0	0
+
+query I
+SELECT count(*) FILTER (WHERE NOT starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_'))
+       = count(*) AND count(*) > 0
+FROM openivm_compiled_statements JOIN openivm_views USING (view_name)
+WHERE view_sql_name = 'mv_lh' AND operation = 'refresh'
+  AND version = (SELECT max(p.version) FROM openivm_compiled_programs p
+                 WHERE p.operation = 'refresh' AND p.view_name = openivm_views.view_name);
+----
+1
+
+statement ok
+SET openivm_having_merge = false;
+DELETE FROM d;
+
+foreach view expr lh fh
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_{view} EXCEPT ALL FROM expected_{view})),
+       (SELECT count(*) FROM (FROM expected_{view} EXCEPT ALL FROM mv_{view}));
+----
+0	0
+
+endloop
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_lh_child EXCEPT ALL FROM expected_lh_child)),
+       (SELECT count(*) FROM (FROM expected_lh_child EXCEPT ALL FROM mv_lh_child));
+----
+0	0
+
+statement ok
+INSERT INTO d VALUES (1,10),(2,20),(4,40),(8,80),(NULL,90);
+UPDATE d SET v = 79 WHERE id IN (2,8);
+DELETE FROM d WHERE id = 4;
+
+foreach view expr lh fh
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_{view} EXCEPT ALL FROM expected_{view})),
+       (SELECT count(*) FROM (FROM expected_{view} EXCEPT ALL FROM mv_{view}));
+----
+0	0
+
+endloop
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_lh_child EXCEPT ALL FROM expected_lh_child)),
+       (SELECT count(*) FROM (FROM expected_lh_child EXCEPT ALL FROM mv_lh_child));
+----
+0	0
+
+# A keyed recompute must publish the sign of the recomputed floating group
+# key. SQL equality alone cannot observe that the representative changed.
+statement ok
+CREATE TABLE signed_l(id INT, k DOUBLE);
+CREATE TABLE signed_r(id INT, v INT);
+INSERT INTO signed_l VALUES (1,'-0.0'::DOUBLE);
+INSERT INTO signed_r VALUES (1,10);
+CREATE VIEW expected_signed AS
+SELECT signed_l.k, SUM(signed_r.v) AS s, COUNT(*) AS n
+FROM signed_l LEFT JOIN signed_r ON signed_l.id = signed_r.id
+GROUP BY signed_l.k HAVING COUNT(*) > 0;
+CREATE MATERIALIZED VIEW mv_signed AS
+SELECT signed_l.k, SUM(signed_r.v) AS s, COUNT(*) AS n
+FROM signed_l LEFT JOIN signed_r ON signed_l.id = signed_r.id
+GROUP BY signed_l.k HAVING COUNT(*) > 0;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_signed';
+----
+4
+
+restart
+
+statement ok
+SET openivm_disable_daemon = true;
+
+foreach key 0.0 -0.0
+
+statement ok
+DELETE FROM signed_l WHERE id = 1;
+INSERT INTO signed_l VALUES (1,'{key}'::DOUBLE);
+UPDATE signed_r SET v = v + 10 WHERE id = 1;
+
+statement ok
+PRAGMA refresh('mv_signed');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT signbit(k), s, n FROM mv_signed
+                             EXCEPT ALL SELECT signbit(k), s, n FROM expected_signed)),
+       (SELECT count(*) FROM (SELECT signbit(k), s, n FROM expected_signed
+                             EXCEPT ALL SELECT signbit(k), s, n FROM mv_signed));
+----
+0	0
+
+endloop
+
+# DuckDB binds the explicit NULL-safe disjunction as an arbitrary join.
+# After a right-side key moves away from NULL, publish the padded left row.
+statement ok
+CREATE TABLE null_key_left(id INT, k INT);
+CREATE TABLE null_key_right(k INT, payload INT);
+INSERT INTO null_key_left VALUES (1,NULL),(2,1),(3,2);
+INSERT INTO null_key_right VALUES (NULL,10),(1,20),(9,90);
+CREATE VIEW expected_null_key AS
+SELECT l.id, r.payload
+FROM null_key_left l LEFT JOIN null_key_right r
+ON l.k = r.k OR (l.k IS NULL AND r.k IS NULL);
+CREATE MATERIALIZED VIEW mv_null_key AS
+SELECT l.id, r.payload
+FROM null_key_left l LEFT JOIN null_key_right r
+ON l.k = r.k OR (l.k IS NULL AND r.k IS NULL);
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_null_key';
+----
+2
+
+statement ok
+BEGIN;
+UPDATE null_key_right SET k = 8 WHERE k IS NULL;
+DELETE FROM null_key_right WHERE k = 9;
+INSERT INTO null_key_right VALUES (2,30);
+COMMIT;
+
+statement ok
+PRAGMA refresh('mv_null_key');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_null_key EXCEPT ALL FROM expected_null_key)),
+       (SELECT count(*) FROM (FROM expected_null_key EXCEPT ALL FROM mv_null_key));
+----
+0	0
+
+# Spark EXCEPT ALL normalizes signed zeros, including those nested in arrays
+# and structs. Compare their encoded values and restore the types on publish.
+statement ok
+CREATE TABLE nested_l(id INTEGER);
+CREATE TABLE nested_r(id INTEGER, v DOUBLE);
+INSERT INTO nested_l VALUES (1),(2),(3);
+INSERT INTO nested_r VALUES (1,'-0.0'::DOUBLE),(2,2);
+CREATE VIEW expected_nested AS
+SELECT nested_l.id, struct_pack(v := nested_r.v, vals := [nested_r.v]) AS payload
+FROM nested_l LEFT JOIN nested_r ON nested_l.id % 7 = nested_r.id;
+CREATE MATERIALIZED VIEW mv_nested AS
+SELECT nested_l.id, struct_pack(v := nested_r.v, vals := [nested_r.v]) AS payload
+FROM nested_l LEFT JOIN nested_r ON nested_l.id % 7 = nested_r.id;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_nested';
+----
+2
+
+query III
+WITH program AS MATERIALIZED (
+    SELECT stmt_order, sql
+    FROM openivm_compile_with_facts('mv_nested',
+         '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+), stage AS (
+    SELECT stmt_order, regexp_extract(sql, '^CREATE TABLE (.*) AS', 1) AS relation
+    FROM program
+    WHERE regexp_matches(sql, '^CREATE TABLE `[^`]+`\.`main`\.`openivm_current_')
+)
+SELECT (SELECT count(*) FROM stage),
+       (SELECT count(*) FROM program, stage
+        WHERE program.stmt_order < stage.stmt_order AND starts_with(sql, 'DROP TABLE IF EXISTS ' || relation)),
+       count(*) FILTER (WHERE starts_with(lower(sql), 'insert into')
+                         AND contains(sql, 'openivm_delta___openivm_mv_')
+                         AND contains(sql, 'transform(') AND contains(sql, 'struct(')
+                         AND contains(sql, ' AS STRING)')
+                         AND contains(sql, ' AS DOUBLE)') AND contains(sql, 'EXCEPT ALL'))
+FROM program;
+----
+1	0	1
+
+statement ok
+DELETE FROM nested_r WHERE id = 1;
+INSERT INTO nested_r VALUES (1,'0.0'::DOUBLE),(2,4),(3,5);
+UPDATE nested_r SET v = v + 1 WHERE id IN (2,3);
+DELETE FROM nested_r WHERE id = 3;
+
+statement ok
+PRAGMA refresh('mv_nested');
+
+query II
+WITH actual AS (
+    SELECT *, signbit(payload.v) AS sign_v, signbit(payload.vals[1]) AS sign_element FROM mv_nested
+), expected AS (
+    SELECT *, signbit(payload.v) AS sign_v, signbit(payload.vals[1]) AS sign_element FROM expected_nested
+)
+SELECT (SELECT count(*) FROM (FROM actual EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM actual));
+----
+0	0
+
+# A safe CASE join key stays on source-delta discovery. The NULL-padded
+# STRUCT branch only needs Spark's inferred CASE type, and split sessions
+# must address all persistent stages in the view's internal schema.
+statement ok
+CREATE SCHEMA ivm_scratch;
+SET openivm_internal_schema = 'ivm_scratch';
+CREATE TABLE case_l(id INTEGER);
+CREATE TABLE case_r(id INTEGER, payload STRUCT(v DOUBLE));
+INSERT INTO case_l VALUES (1),(2),(NULL);
+INSERT INTO case_r VALUES (1,{'v':'-0.0'::DOUBLE});
+CREATE VIEW expected_case AS
+SELECT case_l.id, case_r.payload FROM case_l LEFT JOIN case_r
+ON (CASE WHEN case_l.id < 0 THEN 0 ELSE case_l.id END) = case_r.id;
+CREATE MATERIALIZED VIEW mv_case AS
+SELECT case_l.id, case_r.payload FROM case_l LEFT JOIN case_r
+ON (CASE WHEN case_l.id < 0 THEN 0 ELSE case_l.id END) = case_r.id;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_case';
+----
+2
+
+query IIIII
+WITH program AS MATERIALIZED (
+    SELECT stmt_order, sql
+    FROM openivm_compile_with_facts('mv_case',
+         '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+), stages AS (
+    SELECT stmt_order, regexp_extract(sql, '^CREATE TABLE ([^ ]+) AS', 1) AS relation
+    FROM program
+    WHERE regexp_matches(sql, '^CREATE TABLE `[^`]+`\.`ivm_scratch`\.`openivm_(old|affected)_')
+)
+SELECT (SELECT count(*) FROM stages),
+       (SELECT count(*) FROM program, stages
+        WHERE program.stmt_order < stages.stmt_order AND starts_with(sql, 'DROP TABLE IF EXISTS ' || relation)),
+       (SELECT count(*) FROM program, stages
+        WHERE program.stmt_order > stages.stmt_order AND starts_with(sql, 'DROP TABLE IF EXISTS ' || relation)),
+       count(*) FILTER (WHERE contains(sql, 'openivm_current_')),
+       count(*) FILTER (WHERE starts_with(lower(sql), 'insert into')
+                         AND contains(sql, 'openivm_delta___openivm_mv_')
+                         AND contains(sql, 'struct(') AND contains(sql, ' AS STRING)')
+                         AND contains(sql, ' AS DOUBLE)') AND contains(sql, 'EXCEPT ALL'))
+FROM program;
+----
+2	0	2	0	1
+
+statement ok
+DELETE FROM case_r WHERE id = 1;
+INSERT INTO case_r VALUES (1,{'v':'0.0'::DOUBLE}),(2,{'v':5}),(3,{'v':7});
+UPDATE case_r SET payload = {'v':6.0} WHERE id IN (2,3);
+DELETE FROM case_r WHERE id = 3;
+
+statement ok
+PRAGMA refresh('mv_case');
+
+query II
+WITH actual AS (SELECT *, signbit(payload.v) AS sign_v FROM mv_case),
+     expected AS (SELECT *, signbit(payload.v) AS sign_v FROM expected_case)
+SELECT (SELECT count(*) FROM (FROM actual EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM actual));
+----
+0	0
+
+# A fresh compilation after a failed execution must not reuse its staged relations.
+query II
+WITH first_compile AS MATERIALIZED (
+    SELECT regexp_extract(sql, '^CREATE TABLE ([^ ]+) AS', 1) AS relation
+    FROM openivm_compile_with_facts('mv_nested',
+         '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+    WHERE starts_with(sql, 'CREATE TABLE')
+), second_compile AS MATERIALIZED (
+    SELECT regexp_extract(sql, '^CREATE TABLE ([^ ]+) AS', 1) AS relation
+    FROM openivm_compile_with_facts('mv_nested',
+         '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+    WHERE starts_with(sql, 'CREATE TABLE')
+)
+SELECT count(*), count(*) FILTER (WHERE a.relation = b.relation)
+FROM first_compile a, second_compile b
+WHERE contains(a.relation, 'openivm_current_') AND contains(b.relation, 'openivm_current_');
+----
+1	0

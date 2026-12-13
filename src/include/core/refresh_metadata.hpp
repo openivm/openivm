@@ -2,33 +2,127 @@
 #define REFRESH_METADATA_HPP
 
 #include "core/derived_aggregate_output.hpp"
+#include "core/metadata_location.hpp"
 #include "duckdb.hpp"
 #include "duckdb/main/connection.hpp"
+#include "sql_dialect.hpp"
+
+#include <atomic>
 #include "core/openivm_constants.hpp"
 
 namespace duckdb {
+
+class TableCatalogEntry;
+class TransactionalMVMetadataState;
 
 // Centralized access to IVM metadata stored in system tables.
 // Wraps all raw SQL queries to openivm_views and openivm_delta_tables
 // behind typed methods. Takes a Connection reference — does NOT create its own.
 class RefreshMetadata {
+public:
+	// One view's openivm_views row (without its canonical plan) and openivm_delta_tables rows, read with a
+	// single statement. Refresh compilation reads dozens of these columns, each of which would otherwise be
+	// a planned statement. Columns written while a refresh runs (the interruption marker, the after-hook
+	// flag, the lease epoch, schedules and pending-row estimates) are always read live. One refresh attempt
+	// shares a single record between the attempt, SQL generation and the planning connection: a metadata
+	// write through any RefreshMetadata serving it invalidates it for all of them, and their later reads go
+	// to SQL. The refresh program's own writes run after the attempt's last metadata read.
+	struct ViewRecord {
+		string view_name;
+		case_insensitive_map_t<Value> view;
+		vector<case_insensitive_map_t<Value>> deltas;
+		mutable std::atomic<bool> invalidated {false};
+	};
+
+private:
 	Connection &con;
+	// Explicit refreshes plan using a helper but execute at the caller's DuckLake snapshot.
+	optional_ptr<ClientContext> snapshot_context;
+	shared_ptr<const ViewRecord> view_record;
+	// The record serving reads of `view_name`, or null when they go to SQL.
+	const ViewRecord *Record(const string &view_name) const;
+	// The record's openivm_delta_tables row of `table_name` (null when it has none). `answered` is false
+	// when the record cannot answer for `column`, which then has to be read with SQL.
+	const case_insensitive_map_t<Value> *RecordDelta(const string &view_name, const string &table_name,
+	                                                 const string &column, bool &answered) const;
+	// The record's values of `columns` for the view row (`table_name` empty) or a delta row; false when
+	// the record cannot answer all of them. A missing delta row reads as NULLs, like SQL without a row.
+	bool RecordValues(const string &view_name, const string &table_name, const vector<string> &columns,
+	                  vector<Value> &values) const;
+	static RefreshType ParseViewType(const string &view_name, const Value &type_value);
 	Value ReadViewValue(const string &view_name, const string &column);
+	// Like ReadViewValue, but NULL when the column cannot be read (metadata from an older release).
+	Value ReadOptionalViewValue(const string &view_name, const string &column);
 	string ReadViewString(const string &view_name, const string &column);
+	bool ReadViewBool(const string &view_name, const string &column);
+	// One column of a view's openivm_delta_tables row for `table_name`; NULL when missing.
+	Value ReadDeltaValue(const string &view_name, const string &table_name, const string &column);
 	vector<string> ReadViewList(const string &view_name, const string &column);
+	vector<string> ReadWindowColumns(const string &view_name, const string &column,
+	                                 optional<bool> *requires_result_diff = nullptr, bool *recovered = nullptr);
 
 public:
-	explicit RefreshMetadata(Connection &con) : con(con) {
+	explicit RefreshMetadata(Connection &con, optional_ptr<ClientContext> snapshot_context = nullptr)
+	    : con(con), snapshot_context(snapshot_context) {
 	}
 
+	// Reads `view_name`'s record through this connection and serves later reads of that view from it.
+	// Returns null (reads keep going to SQL) when the view is not registered or the record is unreadable.
+	shared_ptr<const ViewRecord> LoadView(const string &view_name);
+	// Serve reads of the record's view from `record` (read earlier in the same refresh); null clears it.
+	void UseView(shared_ptr<const ViewRecord> record);
+	// Every method that immediately writes openivm_views or openivm_delta_tables columns a record serves
+	// (anything but the volatile columns) must call this first. Writes emitted as refresh program text
+	// (watermark and DuckLake checkpoint UPDATEs) are exempt: they run after the attempt's last read.
+	void InvalidateView();
+	// Make `record` available to the optimizer rules planning ComputeDelta on `context` (a helper
+	// connection OpenIVM owns for one refresh), and look it up there.
+	static void RegisterPlanningView(ClientContext &context, shared_ptr<const ViewRecord> record);
+	static shared_ptr<const ViewRecord> PlanningView(ClientContext &context, const string &view_name);
+	// Whether the transaction of `context` can hold metadata changes a fresh helper connection cannot see.
+	// A helper connection OpenIVM opened to plan a refresh only reads committed metadata.
+	static bool TransactionMayHoldMetadata(ClientContext &context);
+	static void MarkPlanningHelper(ClientContext &context);
+	// The stored publication query, or NULL when the view has none or it cannot be read.
+	Value GetPublishedQuery(const string &view_name);
+
 	// Native view metadata belongs to the view catalog; external catalogs use the native default.
-	static void UseCatalog(ClientContext &context, Connection &con, const string &view_catalog = "");
+	// Within that catalog, metadata stays in the schema that already holds it. New metadata uses
+	// openivm_metadata_schema, or main when it is unset. Explicit transactions retain their
+	// recorded or caller-visible registry even if the setting changes before commit/rollback.
+	static MetadataLocation ResolveLocation(ClientContext &context, Connection &con, const string &view_catalog = "");
+	static MetadataLocation UseCatalog(ClientContext &context, Connection &con, const string &view_catalog = "");
+	// Select the location already resolved for a helper context; resolve it for any other context.
+	static void UseSameLocation(ClientContext &context, Connection &con);
+	// Select an already resolved catalog/schema identity without rediscovering it.
+	static void UseLocation(Connection &con, const MetadataLocation &location);
+	// The metadata location selected for a helper connection.
+	static MetadataLocation CurrentLocation(Connection &con);
+	static string MetadataTable(Connection &con, const string &table);
+	// The explicitly configured metadata schema; empty means keep existing metadata where it is.
+	static string ConfiguredMetadataSchema(ClientContext &context);
+	// Schemas of a native catalog that contain `table`, in name order.
+	static vector<string> FindMetadataSchemas(Connection &con, const string &catalog, const string &table);
+	static string ResolveMetadataSchema(Connection &con, const string &catalog, const string &preferred);
+	// In autocommit mode, move a catalog's metadata into the configured schema and, for a new
+	// materialized view, create that schema. Other metadata objects keep their placement.
+	static void PrepareMetadataSchema(ClientContext &context, const string &view_catalog, bool create_schema);
+	// Every native metadata location containing `table`; caller-snapshot discovery includes uncommitted schemas and
+	// registries.
+	static vector<MetadataLocation> MetadataLocations(ClientContext &context, const string &table);
+	static vector<string> MetadataTables(Connection &con, const string &table);
 
 	void SnapshotTransaction(ClientContext &context);
 	string ResolveViewName(const string &view_name, const string &catalog = "", const string &schema = "");
-	string FindViewKey(const string &catalog, const string &schema, const string &name);
+	// The key of the materialized view named catalog.schema.name, or "" when none. A failed lookup also yields ""
+	// unless strict, which then throws unless the selected metadata location has no views table.
+	string FindViewKey(const string &catalog, const string &schema, const string &name, bool strict = false);
 	string GetViewSQLName(const string &view_key);
+	unordered_map<string, QualifiedName> GetPublicViewNames(const vector<string> &view_keys);
 	string AllocateViewKey(const string &catalog, const string &schema, const string &name);
+	//! "schema.view" decoded from an internal view key, for messages; any other name is returned unchanged.
+	//! Keys store lower-cased identifiers.
+	static string KeyDisplayName(const string &view_key);
 
 	// Returns true if the given table name is NOT a tracked materialized view.
 	// (i.e., it's a base table that should have its deltas captured)
@@ -37,6 +131,10 @@ public:
 	// Get the stored SQL query for a materialized view.
 	// Returns empty string if not found.
 	string GetViewQuery(const string &view_name);
+	string GetViewQuery(const string &view_name, Value &search_path);
+	Value GetCreationSearchPath(const string &view_name) const;
+	// NULL marks ineligible views. Otherwise the proof records its refresh time and the bound plan.
+	Value GetFullRefreshPlan(const string &view_name);
 
 	// Get the IVM type for a materialized view.
 	RefreshType GetViewType(const string &view_name);
@@ -61,16 +159,31 @@ public:
 
 	// Get the last_update timestamp for a specific delta table entry.
 	string GetLastUpdate(const string &view_name, const string &table_name);
+	Value GetLastUpdateValue(const string &view_name, const string &table_name);
 
+	// Every metadata location that may consume delta tables (see MetadataLocator::All).
+	static vector<MetadataLocation> MetadataLocations(Connection &con);
 	// Accept both legacy short keys and qualified keys for sources with colliding names.
-	static vector<string> MetadataCatalogs(Connection &con);
 	static string SourceTableName(const string &key, const string &catalog, const string &schema);
-	static string SourcePredicate(const string &table, const string &catalog, const string &schema);
+	static string SourcePredicate(const string &table, const string &catalog, const string &schema,
+	                              SqlDialect dialect = SqlDialect::DUCKDB);
+	// Interpret NULL source locations relative to the registry that stores the row.
+	static string SourcePredicate(const string &table, const string &catalog, const string &schema,
+	                              const string &legacy_catalog, const string &legacy_schema,
+	                              SqlDialect dialect = SqlDialect::DUCKDB);
+	// Rows owned by a physical source table. DuckLake rows store the source name itself;
+	// native rows store the source's delta-table name.
+	static string SourceOwnerPredicate(const string &table, const string &catalog, const string &schema, bool ducklake,
+	                                   const string &legacy_catalog);
 
+	// A source's delta table lives beside the source unless openivm_internal_schema placed it in
+	// an internal schema of the same catalog; there its name encodes the source schema.
 	struct SourceLocation {
 		string catalog_name;
 		string schema_name;
 		string table_name;
+		string delta_schema_name;
+		string delta_table_name;
 	};
 	struct StoredViewLocation {
 		string catalog_name;
@@ -81,13 +194,57 @@ public:
 		string catalog_type;
 		string catalog_name;
 		string schema_name;
+		string delta_schema_name;
+		string delta_table_name;
 	};
+	// Call under the mutation gate. Replay every location for caller-transaction cleanup;
+	// after commit, omit transaction_state and inspect durable ownership. Exclusions are
+	// keyed by the fully qualified metadata table because view keys are location-local.
+	static bool HasSourceDeltaConsumers(Connection &con, const DeltaSource &source,
+	                                    optional_ptr<TransactionalMVMetadataState> transaction_state = nullptr,
+	                                    const unordered_map<string, string> &excluded_consumers = {});
+
+	// Physical source-delta naming. Internal-schema deltas encode the source schema so that
+	// same-named sources of different schemas have different preferred names. CREATE allocates
+	// a free name if a legacy colocated delta occupies that name and persists the result.
+	static string InternalSourceDeltaName(const string &source_schema, const string &table);
+	static string SourceDeltaTableName(const string &source_schema, const string &table, const string &delta_schema);
+	// Resolve a source delta through its local catalog mapping, without consulting control metadata.
+	// Requires an active transaction on `context`.
+	static optional_ptr<TableCatalogEntry> FindSourceDelta(ClientContext &context, const string &catalog,
+	                                                       const string &schema, const string &table);
+	// CREATE additionally validates control metadata ownership, including legacy physical names.
+	static optional_ptr<TableCatalogEntry> FindRegisteredSourceDelta(ClientContext &context, const string &catalog,
+	                                                                 const string &schema, const string &table);
+	static string SourceDeltaMappingDDL(const string &catalog, const string &schema, const string &table,
+	                                    const string &delta_schema, const string &delta_table,
+	                                    bool collated_identifiers);
+	static void RemoveSourceDeltaMapping(ClientContext &context, const string &catalog, const string &schema,
+	                                     const string &name, bool drop_schema);
+	// Allocation and native DML admission must also see ownership committed after
+	// the caller's snapshot began; an invisible/replaced delta requires a retry.
+	// Allocation/ALTER and the final DML lookup require the database mutation gate.
+	// The initial DML probe instead holds source admission, which excludes first
+	// publication; tracked writers must recheck after acquiring the mutation gate.
+	static optional_ptr<TableCatalogEntry> FindSourceDeltaForMutation(ClientContext &context, const string &catalog,
+	                                                                  const string &schema, const string &table);
 
 	SourceLocation GetSourceLocation(const string &view_name, const string &table_name,
 	                                 const string &fallback_catalog = "", const string &fallback_schema = "");
 	StoredViewLocation GetStoredViewLocation(const string &view_name, const string &fallback_catalog = "",
 	                                         const string &fallback_schema = "");
-	bool IsMaterializedViewDelta(const DeltaSource &source);
+	// Schema of a view's backing, publication, auxiliary-state and MV delta tables when
+	// openivm_internal_schema placed them apart from the view; empty means the view's schema.
+	string GetInternalSchema(const string &view_name);
+	// The default_collation the view was created under; NULL for a view created before it was recorded.
+	Value GetDefaultCollation(const string &view_name);
+	// The collation a refresh plans and runs under: the creation collation, else (older views) the caller's.
+	Value GetRefreshCollation(const string &view_name, ClientContext &caller);
+	StoredViewLocation GetInternalLocation(const string &view_name, const string &fallback_catalog = "",
+	                                       const string &fallback_schema = "");
+	// MV companions remain owned without consumers, across metadata locations and replay.
+	bool IsMaterializedViewDelta(const DeltaSource &source,
+	                             optional_ptr<TransactionalMVMetadataState> transaction_state = nullptr);
 	vector<DeltaSource> GetDeltaSources(const string &view_name, const string &fallback_catalog = "",
 	                                    const string &fallback_schema = "");
 	string ResolveDeltaQualifiedName(const string &view_name, const string &delta_table_name,
@@ -100,6 +257,9 @@ public:
 	};
 
 	DeltaChangeStats GetStandardDeltaChangeStats(const string &delta_table_sql, const string &last_update);
+	// The stats of several native deltas in one statement, in input order. An empty watermark, or a
+	// failure of the combined statement, falls back to GetStandardDeltaChangeStats per delta.
+	vector<DeltaChangeStats> GetStandardDeltaChangeStats(const vector<pair<string, string>> &deltas_and_watermarks);
 
 	vector<string> GetTableColumns(const string &catalog_name, const string &schema_name, const string &table_name);
 	bool TableColumnsMatch(const string &catalog_name, const string &schema_name, const string &table_name,
@@ -113,7 +273,10 @@ public:
 	// For table→mv1→mv2→mv3, GetDownstreamViews("mv1") returns ["mv2", "mv3"].
 	vector<string> GetDownstreamViews(const string &view_name);
 	vector<string> GetDownstreamViewsStrict(const string &view_name);
-	bool HasDownstreamViews(const string &view_name, bool include_published = true);
+	// Refresh order of a single-view cascade: upstream views, the view itself, then downstream views.
+	vector<string> CascadeOrder(const string &view_name, const string &cascade_mode);
+	bool HasDownstreamViews(const string &view_name, bool include_published = true,
+	                        optional_ptr<TransactionalMVMetadataState> transaction_state = nullptr);
 
 	// Select a multi-target pipeline and topologically order its induced dependency graph.
 	vector<string> GetPipelineRefreshOrder(const vector<string> &targets, const string &cascade_mode);
@@ -125,7 +288,10 @@ public:
 	// Returns the stored relation identity plus its schedule and last refresh watermark.
 	struct ScheduledView {
 		string metadata_catalog;
+		string metadata_schema;
 		string view_name;
+		//! schema.view as the user names it, for messages.
+		string display_name;
 		string catalog_name;
 		string schema_name;
 		int64_t interval_seconds;
@@ -133,19 +299,45 @@ public:
 	};
 	vector<ScheduledView> GetScheduledViews();
 
-	// Set/clear the refresh_in_progress flag for crash safety.
-	void SetRefreshInProgress(const string &view_name, bool in_progress);
+	// Watermarks of every consumer of this physical delta, across metadata locations.
+	// Publication and cleanup must use the same qualified source identity and inventory.
+	static string BuildDeltaConsumersSQL(const string &target, const string &metadata_key,
+	                                     const string &delta_metadata_table = "",
+	                                     const vector<string> &delta_metadata_tables = {},
+	                                     const string &source_catalog = "", const string &source_schema = "",
+	                                     SqlDialect dialect = SqlDialect::DUCKDB);
 
 	// Build SQL to delete old delta rows that all dependent views have already consumed.
+	// Execute after advancing the refreshing consumer's watermark, or defer until commit
+	// when cleanup writes a different native catalog.
 	// target: the (possibly schema-qualified) table to delete from.
 	// metadata_key: the name used in openivm_delta_tables (unqualified delta name).
+	// delta_metadata_tables: qualified openivm_delta_tables of every native metadata location.
+	// source_catalog/source_schema identify the source when the target is an internal-schema
+	// delta whose physical location differs from its source.
+	// join_consumers reads the consumers once through DELETE ... USING (DuckDB syntax only).
 	static string BuildDeltaCleanupSQL(const string &target, const string &metadata_key,
 	                                   const string &delta_metadata_table = "",
 	                                   vector<string> *deferred_cleanup = nullptr,
-	                                   const vector<string> &metadata_catalogs = {});
+	                                   const vector<string> &delta_metadata_tables = {},
+	                                   const string &source_catalog = "", const string &source_schema = "",
+	                                   const string &data_catalog = "", bool join_consumers = false,
+	                                   SqlDialect dialect = SqlDialect::DUCKDB);
 
 	// Get GROUP BY column names for a view. Returns empty vector if not stored.
+	static string SerializeViewList(const vector<string> &values);
 	vector<string> GetGroupColumns(const string &view_name);
+
+	// Window partition and order specs map a stored output column to its source column.
+	static string SerializeWindowColumn(const string &output, const string &source, bool tagged = false);
+	static bool IsTaggedWindowColumn(const string &spec);
+	static pair<string, string> ParseWindowColumn(const string &spec);
+	// recovered marks metadata a refresh rebuilt for a view created before it existed.
+	static string SerializeWindowColumns(const vector<string> &columns, optional<bool> requires_result_diff = {},
+	                                     bool recovered = false, const Value &creation_collation = Value());
+	vector<string> GetWindowPartitionColumns(const string &view_name, optional<bool> *requires_result_diff = nullptr,
+	                                         bool *recovered = nullptr);
+	Value GetWindowCreationCollation(const string &view_name);
 
 	// Get common window ORDER BY output/source mappings. Empty means the view
 	// predates this metadata or its window specifications do not share a simple key.
@@ -164,9 +356,11 @@ public:
 	struct GroupRecomputeSourceOccurrence {
 		string table_name;
 		idx_t count = 0;
+		string source_key;
 	};
 
 	GroupRecomputeAffectedMode GetGroupRecomputeAffectedMode(const string &view_name);
+	string GetGroupRecomputeAffectedQuery(const string &view_name);
 	vector<GroupRecomputeSourceOccurrence> GetGroupRecomputeSourceOccurrences(const string &view_name);
 	static string GroupRecomputeSourceOccurrencesToJson(const vector<GroupRecomputeSourceOccurrence> &occurrences);
 
@@ -179,6 +373,7 @@ public:
 	bool IsDuckLakeTable(const string &view_name, const string &table_name);
 
 	bool IsDuckLakeCatalog(const string &catalog_name);
+	bool IsNativeCatalog(const string &catalog_name);
 
 	int64_t GetCurrentDuckLakeSnapshot(const string &catalog_name);
 
@@ -192,13 +387,27 @@ public:
 		bool changed = false;
 	};
 
-	// Resolve the DuckLake table id recorded for a source table and repair stale/missing metadata.
+	// Compare a source at the refresh boundaries without changing the recorded identity.
 	DuckLakeSourceIdentity ResolveDuckLakeSourceIdentity(const string &view_name, const string &table_name,
-	                                                     const string &catalog_name, const string &schema_name);
+	                                                     const string &catalog_name, const string &schema_name,
+	                                                     int64_t last_snapshot_id, int64_t current_snapshot_id);
+	// The DuckLake table id that `catalog.schema.table` named at `snapshot_id`; -1 if unknown.
+	int64_t GetDuckLakeTableIdAt(const string &catalog_name, const string &schema_name, const string &table_name,
+	                             int64_t snapshot_id);
 
+	static string BuildDuckLakeTableIdAtSQL(const string &catalog_name, const string &schema_name,
+	                                        const string &table_name, const string &snapshot_expr);
+	//! The stored keys are already canonical. Application collation must not alias metadata rows.
+	static string ViewKeyPredicate(const string &view_name, const string &column = "view_name",
+	                               SqlDialect dialect = SqlDialect::DUCKDB);
+	static string DeltaSourceKeyPredicate(const string &view_name, const string &table_name,
+	                                      SqlDialect dialect = SqlDialect::DUCKDB);
 	static string BuildDuckLakeRefreshMetadataSQL(const string &view_name, const string &table_name,
-	                                              const string &snapshot_expr, const string &delta_metadata_table = "");
-	void UpdateDuckLakeRefreshMetadata(const string &view_name, const string &table_name, int64_t snapshot_id);
+	                                              const string &snapshot_expr, const string &delta_metadata_table = "",
+	                                              const string &source_table_id_expr = "",
+	                                              SqlDialect dialect = SqlDialect::DUCKDB);
+	void UpdateDuckLakeRefreshMetadata(const string &view_name, const string &table_name, int64_t snapshot_id,
+	                                   int64_t source_table_id = -1);
 
 	// --- Refresh history (learned cost model) ---
 
@@ -233,38 +442,54 @@ public:
 
 	// The same, pooled across every view rather than one.
 	//
-	// The per-view window holds at most `max_history` rows, fewer than the per-operator model has
-	// parameters, so fitting it per view would be underdetermined. Pooling is also what makes the
-	// weights useful: they describe how long an operator class takes on this hardware, which is a
-	// property of the machine rather than of any one view, so a view refreshing for the first time
-	// inherits them instead of starting uncalibrated.
+	// Pool observations so a new view can use measurements from other views in this catalog.
 	vector<RefreshHistoryEntry> GetPlanCostHistory(const string &method, int32_t feature_schema, idx_t limit = 500);
 
-	// How many usable samples exist for `method`, pooled across views. Used to tell an uncalibrated
-	// strategy from a well-measured one without pulling the rows.
-	idx_t CountPlanCostSamples(const string &method, int32_t feature_schema);
-
-	// Total refreshes recorded for one view, used to pace exploration.
-	idx_t CountRefreshHistory(const string &view_name);
+	// Consecutive measured decisions since the last exploratory execution.
+	idx_t RefreshesSinceExploration(const string &view_name);
 
 	// --- Aux-state DISTINCT (RefreshType::DISTINCT_INCREMENTAL) ---
 
 	// Metadata captured at CREATE-MV time for the aux-state DISTINCT pipeline.
 	// `aux_table` is the per-tuple count table (e.g. `openivm_distinct_count_<view>`);
-	// `cols` are the columns being deduplicated; `input_sql` is the DISTINCT subquery
-	// body with the DISTINCT keyword stripped; `source` is the base table referenced
-	// by `input_sql`'s FROM clause; `filter` is the WHERE predicate (empty if none);
+	// `cols` are the columns being deduplicated; `source_exprs` compute them from the
+	// base table `source`; `filter` is the WHERE predicate (empty if none);
 	// `sum_arg` and `sum_out` describe the parent aggregate's single SUM expression
-	// (`SUM(<sum_arg>) AS <sum_out>`). v0 supports exactly one SUM column.
+	// (`SUM(<sum_arg>) AS <sum_out>`); sum_out can name hidden state for a cast output.
+	// v0 supports exactly one SUM expression, with shared projected aliases.
 	struct DistinctAuxMeta {
 		string aux_table;
 		vector<string> cols;
 		vector<string> source_exprs;
-		string input_sql;
 		string source;
 		string filter;
 		string sum_arg;
 		string sum_out;
+		vector<DerivedAggregateOutput> group_inputs;
+		string sum_input_expr;
+		// Complex or limited inputs use cols/source_exprs for candidate counts. The stored selection
+		// reads openivm_topk_candidates through stable selected_source_columns aliases.
+		string selected_input_sql;
+		vector<string> selected_input_columns;
+		vector<string> selected_source_columns;
+		vector<string> selected_group_collations;
+		vector<string> sign_columns;
+		vector<string> selected_identity_exprs;
+		bool representative_input = false;
+		bool repair_representative_collations = false;
+		string selected_view_sql;
+		// Evaluated on representative transitions, after DISTINCT and before aggregation.
+		string post_filter;
+
+		// Stable across creation and refresh; separate from candidate/selection input names.
+		string InternalColumn(const string &name) const;
+		string RepresentativeKey(idx_t index, const string &alias = {}) const;
+		string RepresentativeKeys(const string &alias = {}, bool project = false) const;
+		string RepresentativeMatch(const string &left, const string &right) const;
+
+		string SelectionTable() const {
+			return selected_input_sql.empty() || representative_input ? "" : aux_table + "_selected";
+		}
 	};
 
 	// Read the JSON-encoded distinct-aux metadata. Returns false if the column is NULL
@@ -283,15 +508,33 @@ public:
 		string filter;
 	};
 
+	// JSON encoding of a metadata struct without nested objects (CountDistinctAuxMeta, SemiAntiAuxMeta,
+	// LeftJoinKeySource, LeftJoinNullableSources, FilteredGroupCountAuxMeta, LeftJoinSecondaryMeta).
+	template <class T>
+	static string ToJson(const T &meta);
 	bool GetCountDistinctAuxMeta(const string &view_name, CountDistinctAuxMeta &out);
-	static string CountDistinctAuxMetaToJson(const CountDistinctAuxMeta &meta);
 
 	struct SemiAntiAuxMeta {
 		string aux_table;
-		string join_type;
+		SemiAntiJoinType join_type = SemiAntiJoinType::SEMI;
+		// A plain relation name, or with derived_left a "(SELECT <left_cols> FROM ... [WHERE ...])"
+		// whose leaf relations' deltas refresh reads; left_nonlinear when it is diffed instead of
+		// maintained by delta terms (see ClassifySemiAntiInput). Likewise for the right side.
 		string left_table;
+		bool derived_left = false;
+		bool left_nonlinear = false;
+		// A non-linear left input whose rows change only per value of left column left_scope_col:
+		// per leaf, the column equated with it (SemiAntiInputScopeColumns), or empty.
+		string left_scope_col;
+		vector<string> left_scope_cols;
+		// The collation the key's equality compares with, when its columns have one.
+		string left_scope_collation;
 		string left_alias;
 		string right_table;
+		bool derived_right = false;
+		bool right_nonlinear = false;
+		// SELECT DISTINCT: the data table holds each visible output once with its support count.
+		bool distinct_output = false;
 		string right_alias;
 		string predicate;
 		string post_filter;
@@ -305,10 +548,9 @@ public:
 	};
 
 	bool GetSemiAntiAuxMeta(const string &view_name, SemiAntiAuxMeta &out);
-	static string SemiAntiAuxMetaToJson(const SemiAntiAuxMeta &meta);
 
 	struct WindowPartitionLineageOp {
-		string kind;
+		WindowLineageKind kind = WindowLineageKind::DIRECT;
 		string output_col;
 		string source;
 		string source_col;
@@ -319,10 +561,28 @@ public:
 		string lookup_cast;
 		string lookup_out;
 		string lookup_out_cast;
+		// Direct arm only: leading DESC rank order column and the backing column that exposes it. When both are set,
+		// a key whose changed rows all order strictly after the materialized rank-1 row is not affected.
+		string order_col;
+		string order_out;
+		// Lookup arm only: match changed source values to lookup values with IS NOT DISTINCT FROM.
+		bool null_safe = false;
 	};
 
-	bool GetWindowPartitionLineage(const string &view_name, vector<WindowPartitionLineageOp> &out);
-	static string WindowPartitionLineageToJson(const vector<WindowPartitionLineageOp> &ops);
+	struct WindowPartitionLineage {
+		vector<WindowPartitionLineageOp> ops;
+		// Absent in older databases. An empty proof covers no output columns.
+		optional<vector<string>> proven_columns;
+		// Older DELTA records did not prove that the window input could be replayed.
+		bool input_delta_proven = false;
+		vector<string> coalesce_columns;
+		string coalesce_preserved_source;
+
+		bool IsProven(const string &column) const;
+	};
+
+	bool GetWindowPartitionLineage(const string &view_name, WindowPartitionLineage &out);
+	static string WindowPartitionLineageToJson(const WindowPartitionLineage &lineage);
 
 	struct ProjectionKeyLineageStep {
 		string table;
@@ -353,11 +613,28 @@ public:
 		string table;
 		idx_t occurrence = 0;
 		string column;
+		string cast_type;
 		bool cardinality_transition_check_safe = false;
 	};
 
 	bool GetLeftJoinKeySource(const string &view_name, LeftJoinKeySource &out);
-	static string LeftJoinKeySourceToJson(const LeftJoinKeySource &source);
+
+	// Nested outer-join inputs used to discover NULL-padding keys of a FULL projection.
+	struct FullOuterScopeInput {
+		string table;
+		idx_t occurrence = 0;
+		idx_t presence_index = 0;
+	};
+	struct FullOuterScopeSource {
+		string key_column;
+		string presence_column;
+		vector<FullOuterScopeInput> inputs;
+	};
+	struct FullOuterScope {
+		FullOuterScopeSource left, right;
+	};
+	vector<FullOuterScope> GetFullOuterScopes(const string &view_name);
+	static string FullOuterScopesToJson(const vector<FullOuterScope> &scopes);
 
 	struct LeftJoinNullableSources {
 		vector<string> tables;
@@ -365,7 +642,6 @@ public:
 	};
 
 	bool GetLeftJoinNullableSources(const string &view_name, LeftJoinNullableSources &out);
-	static string LeftJoinNullableSourcesToJson(const LeftJoinNullableSources &src);
 
 	struct FilteredGroupCountAuxMeta {
 		string aux_table;
@@ -377,10 +653,10 @@ public:
 		string output_col;
 		string comparison_op;
 		string threshold_sql;
+		string filter;
 	};
 
 	bool GetFilteredGroupCountAuxMeta(const string &view_name, FilteredGroupCountAuxMeta &out);
-	static string FilteredGroupCountAuxMetaToJson(const FilteredGroupCountAuxMeta &meta);
 
 	// LEFT JOIN pipeline secondary-delta maintenance (Larson & Zhou). The secondary-delta SQL is
 	// generated once at CREATE time (from the plan) and stored; refresh substitutes the per-source
@@ -391,20 +667,26 @@ public:
 		vector<string> preserved_cols;
 		// Identities of the two sides whose pending changes the placeholders stand for. Refresh needs
 		// them to build the right row source per storage backend (delta table vs DuckLake snapshots).
-		vector<string> inner_tables; // bare base-table names of the inner (null-supplying) sides
+		vector<string> inner_tables; // qualified base-table names of the inner (null-supplying) sides
 		vector<string> inner_keys;   // join key columns on the inner sides
-		vector<string> pres_tables;  // bare base-table names of the preserved sides
-		vector<string> pres_keys;    // join key columns on the preserved sides
 	};
 
 	bool GetLeftJoinSecondaryMeta(const string &view_name, LeftJoinSecondaryMeta &out);
-	static string LeftJoinSecondaryMetaToJson(const LeftJoinSecondaryMeta &meta);
 
 	static vector<string> ExpectedDistinctAuxColumns(const DistinctAuxMeta &meta);
+	static vector<pair<string, string>> DistinctSignCountColumns(const DistinctAuxMeta &meta);
 	static vector<string> ExpectedCountDistinctAuxColumns(const CountDistinctAuxMeta &meta);
 	static vector<string> ExpectedFilteredGroupCountAuxColumns(const FilteredGroupCountAuxMeta &meta);
 	static vector<string> ExpectedSemiAntiAuxColumns(const SemiAntiAuxMeta &meta);
+	// The one-row table of an uncorrelated NOT IN's exact right row and NULL-key counts, or empty. Aux
+	// tuples keep those counts as of their last zero crossing, all their visibility depends on.
+	static string SemiAntiRightStatsTable(const SemiAntiAuxMeta &meta);
+	// Where a full refresh moves aux state it leaves behind, until the next rebuild drops it.
+	static string StaleAuxTableName(const string &aux_table) {
+		return aux_table + "_stale";
+	}
 	bool AuxStateNeedsRepair(const string &view_name, const string &catalog_name, const string &schema_name);
+	vector<string> GetAuxiliaryTables(const string &view_name);
 };
 
 } // namespace duckdb

@@ -2355,6 +2355,187 @@ SELECT COUNT(*) FROM (
 ----
 0
 
+# Ungrouped aggregates whose input becomes empty, either because the source table is
+# emptied or because the WHERE filter no longer matches any row: COUNT must be 0
+# (not NULL), and SUM/AVG/STDDEV/VARIANCE must be NULL (not 0 or NaN).
+statement ok
+CREATE TABLE sa_empty (id INT, v INT, d DOUBLE);
+
+statement ok
+INSERT INTO sa_empty VALUES (1, 1, 1.5), (2, 2, 2.5), (3, NULL, 3.0);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_sa_empty AS
+    SELECT SUM(v) AS s, COUNT(*) AS c, COUNT(v) AS cv, AVG(d) AS a, STDDEV_SAMP(d) AS sd, VAR_POP(d) AS vp FROM sa_empty;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_sa_filtered AS
+    SELECT SUM(v) AS s, COUNT(*) AS c, STDDEV_SAMP(d) AS sd FROM sa_empty WHERE d > 2;
+
+query I
+SELECT COUNT(*) FROM openivm_views WHERE view_name IN ('__openivm_mv_6d656d6f7279_6d61696e_6d765f73615f656d707479_', '__openivm_mv_6d656d6f7279_6d61696e_6d765f73615f66696c7465726564_') AND type = 1;
+----
+2
+
+# Filtered input becomes empty while the table keeps one row.
+statement ok
+INSERT INTO sa_empty VALUES (4, 4, 4.5);
+
+statement ok
+UPDATE sa_empty SET v = v + 10 WHERE id = 1;
+
+statement ok
+DELETE FROM sa_empty WHERE id IN (2, 3, 4);
+
+statement ok
+UPDATE sa_empty SET d = 1.0 WHERE id = 1;
+
+statement ok
+PRAGMA refresh('mv_sa_empty');
+
+statement ok
+PRAGMA refresh('mv_sa_filtered');
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT s, c, cv, round(a, 6), round(sd, 6), round(vp, 6) FROM mv_sa_empty
+    EXCEPT ALL
+    SELECT s, c, cv, round(a, 6), round(sd, 6), round(vp, 6) FROM (SELECT SUM(v) AS s, COUNT(*) AS c, COUNT(v) AS cv, AVG(d) AS a, STDDEV_SAMP(d) AS sd, VAR_POP(d) AS vp FROM sa_empty)
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT s, c, cv, round(a, 6), round(sd, 6), round(vp, 6) FROM (SELECT SUM(v) AS s, COUNT(*) AS c, COUNT(v) AS cv, AVG(d) AS a, STDDEV_SAMP(d) AS sd, VAR_POP(d) AS vp FROM sa_empty)
+    EXCEPT ALL
+    SELECT s, c, cv, round(a, 6), round(sd, 6), round(vp, 6) FROM mv_sa_empty
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT s, c, round(sd, 6) FROM mv_sa_filtered
+    EXCEPT ALL
+    SELECT s, c, round(sd, 6) FROM (SELECT SUM(v) AS s, COUNT(*) AS c, STDDEV_SAMP(d) AS sd FROM sa_empty WHERE d > 2)
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT s, c, round(sd, 6) FROM (SELECT SUM(v) AS s, COUNT(*) AS c, STDDEV_SAMP(d) AS sd FROM sa_empty WHERE d > 2)
+    EXCEPT ALL
+    SELECT s, c, round(sd, 6) FROM mv_sa_filtered
+);
+----
+0
+
+# The source table becomes empty.
+statement ok
+INSERT INTO sa_empty VALUES (5, 5, 5.0);
+
+statement ok
+UPDATE sa_empty SET v = 50 WHERE id = 5;
+
+statement ok
+DELETE FROM sa_empty;
+
+statement ok
+PRAGMA refresh('mv_sa_empty');
+
+statement ok
+PRAGMA refresh('mv_sa_filtered');
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT s, c, cv, round(a, 6), round(sd, 6), round(vp, 6) FROM mv_sa_empty
+    EXCEPT ALL
+    SELECT s, c, cv, round(a, 6), round(sd, 6), round(vp, 6) FROM (SELECT SUM(v) AS s, COUNT(*) AS c, COUNT(v) AS cv, AVG(d) AS a, STDDEV_SAMP(d) AS sd, VAR_POP(d) AS vp FROM sa_empty)
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT s, c, cv, round(a, 6), round(sd, 6), round(vp, 6) FROM (SELECT SUM(v) AS s, COUNT(*) AS c, COUNT(v) AS cv, AVG(d) AS a, STDDEV_SAMP(d) AS sd, VAR_POP(d) AS vp FROM sa_empty)
+    EXCEPT ALL
+    SELECT s, c, cv, round(a, 6), round(sd, 6), round(vp, 6) FROM mv_sa_empty
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT s, c, round(sd, 6) FROM mv_sa_filtered
+    EXCEPT ALL
+    SELECT s, c, round(sd, 6) FROM (SELECT SUM(v) AS s, COUNT(*) AS c, STDDEV_SAMP(d) AS sd FROM sa_empty WHERE d > 2)
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT s, c, round(sd, 6) FROM (SELECT SUM(v) AS s, COUNT(*) AS c, STDDEV_SAMP(d) AS sd FROM sa_empty WHERE d > 2)
+    EXCEPT ALL
+    SELECT s, c, round(sd, 6) FROM mv_sa_filtered
+);
+----
+0
+
+# Repopulate after the empty state.
+statement ok
+INSERT INTO sa_empty VALUES (6, 6, 6.0), (7, NULL, 7.5), (8, 8, 0.5), (9, 9, 9.0);
+
+statement ok
+UPDATE sa_empty SET v = 60 WHERE id = 6;
+
+statement ok
+DELETE FROM sa_empty WHERE id = 8;
+
+statement ok
+PRAGMA refresh('mv_sa_empty');
+
+statement ok
+PRAGMA refresh('mv_sa_filtered');
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT s, c, cv, round(a, 6), round(sd, 6), round(vp, 6) FROM mv_sa_empty
+    EXCEPT ALL
+    SELECT s, c, cv, round(a, 6), round(sd, 6), round(vp, 6) FROM (SELECT SUM(v) AS s, COUNT(*) AS c, COUNT(v) AS cv, AVG(d) AS a, STDDEV_SAMP(d) AS sd, VAR_POP(d) AS vp FROM sa_empty)
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT s, c, cv, round(a, 6), round(sd, 6), round(vp, 6) FROM (SELECT SUM(v) AS s, COUNT(*) AS c, COUNT(v) AS cv, AVG(d) AS a, STDDEV_SAMP(d) AS sd, VAR_POP(d) AS vp FROM sa_empty)
+    EXCEPT ALL
+    SELECT s, c, cv, round(a, 6), round(sd, 6), round(vp, 6) FROM mv_sa_empty
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT s, c, round(sd, 6) FROM mv_sa_filtered
+    EXCEPT ALL
+    SELECT s, c, round(sd, 6) FROM (SELECT SUM(v) AS s, COUNT(*) AS c, STDDEV_SAMP(d) AS sd FROM sa_empty WHERE d > 2)
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT s, c, round(sd, 6) FROM (SELECT SUM(v) AS s, COUNT(*) AS c, STDDEV_SAMP(d) AS sd FROM sa_empty WHERE d > 2)
+    EXCEPT ALL
+    SELECT s, c, round(sd, 6) FROM mv_sa_filtered
+);
+----
+0
+
 # LIST with large batch of mixed inserts/deletes
 statement ok
 CREATE TABLE list_heavy (bucket INT, token VARCHAR);
@@ -3503,10 +3684,11 @@ CREATE MATERIALIZED VIEW mv_sum_null_computed AS
     SELECT grp, SUM(amount) + 0 AS plus_zero, ROUND(SUM(amount), 0) AS rounded
     FROM sum_null_computed GROUP BY grp;
 
+# Raw SUM inputs now keep computed outputs on the incremental MERGE path.
 query I
 SELECT type FROM openivm_views WHERE view_name = '__openivm_mv_6d656d6f7279_6d61696e_6d765f73756d5f6e756c6c5f636f6d7075746564_';
 ----
-6
+0
 
 statement ok
 UPDATE sum_null_computed SET amount = NULL WHERE id = 1;
@@ -3537,8 +3719,7 @@ SELECT COUNT(*) FROM (
 ----
 0
 
-# A scalar computed aggregate has no affected group key, so it must recompute
-# the single result instead of using the additive scalar compiler.
+# Scalar expressions now finalize the single result from incrementally updated raw state.
 statement ok
 CREATE MATERIALIZED VIEW mv_sum_null_computed_scalar AS
     SELECT ROUND(SUM(amount), 0) AS rounded FROM sum_null_computed;
@@ -3546,7 +3727,7 @@ CREATE MATERIALIZED VIEW mv_sum_null_computed_scalar AS
 query I
 SELECT type FROM openivm_views WHERE view_name = '__openivm_mv_6d656d6f7279_6d61696e_6d765f73756d5f6e756c6c5f636f6d70757465645f7363616c6172_';
 ----
-3
+1
 
 statement ok
 UPDATE sum_null_computed SET amount = NULL;
@@ -3923,8 +4104,8 @@ SELECT COUNT(*) FROM (
 ----
 0
 
-# A direct SUM needs NULL-state helper data, but that internal aggregate must
-# not hide a second output that folds SUM/COUNT into one derived expression.
+# Both SUM inputs retain NULL-state helpers, including the one consumed by a
+# derived expression. These helpers must not hide the SUM/COUNT output formula.
 statement ok
 CREATE TABLE sum_null_shape (id INT, grp INT, x INT, y INT, z INT);
 
@@ -3940,10 +4121,10 @@ query I
 SELECT count(*) FROM pragma_table_info('openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d765f73756d5f6e756c6c5f7368617065_')
 WHERE name LIKE 'openivm_nonnull_sum_count_%';
 ----
-1
+2
 
-# The correct ratio changes from 15 to 40. A delta-MERGE incorrectly adds the
-# per-delta ratio (90), producing 105, unless shape accounting selects group recompute.
+# The correct ratio changes from 15 to 40. Finalization must use the updated
+# inputs, rather than adding the per-delta ratio (90) and producing 105.
 statement ok
 INSERT INTO sum_null_shape VALUES (3, 1, 30, 90, 1);
 
@@ -4606,3 +4787,3200 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+# Deep macro expansion exercises LPTS/OpenIVM expression rendering at 64 nested calls while a
+# conflicting DML batch is maintained incrementally.
+statement ok
+CREATE MACRO deep_agg_1(x) AS x + 1;
+
+statement ok
+CREATE MACRO deep_agg_2(x) AS deep_agg_1(deep_agg_1(x));
+
+statement ok
+CREATE MACRO deep_agg_3(x) AS deep_agg_2(deep_agg_2(x));
+
+statement ok
+CREATE MACRO deep_agg_4(x) AS deep_agg_3(deep_agg_3(x));
+
+statement ok
+CREATE MACRO deep_agg_5(x) AS deep_agg_4(deep_agg_4(x));
+
+statement ok
+CREATE MACRO deep_agg_6(x) AS deep_agg_5(deep_agg_5(x));
+
+statement ok
+CREATE MACRO deep_agg_7(x) AS deep_agg_6(deep_agg_6(x));
+
+statement ok
+CREATE TABLE deep_aggregate_source(k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO deep_aggregate_source VALUES (1, 1), (1, 2), (2, 3);
+
+statement ok
+CREATE MATERIALIZED VIEW deep_aggregate_mv AS
+SELECT k, SUM(deep_agg_7(v)) AS total, COUNT(*) AS row_count
+FROM deep_aggregate_source
+GROUP BY k;
+
+# Batch INSERT + UPDATE + DELETE before one refresh.
+statement ok
+INSERT INTO deep_aggregate_source VALUES (1, 5), (3, 7);
+
+statement ok
+UPDATE deep_aggregate_source SET v = v + 10 WHERE k = 2;
+
+statement ok
+DELETE FROM deep_aggregate_source WHERE k = 1 AND v = 1;
+
+statement ok
+PRAGMA refresh('deep_aggregate_mv');
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT k, total, row_count FROM deep_aggregate_mv
+    EXCEPT ALL
+    SELECT k, SUM(deep_agg_7(v)), COUNT(*) FROM deep_aggregate_source GROUP BY k
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT k, SUM(deep_agg_7(v)), COUNT(*) FROM deep_aggregate_source GROUP BY k
+    EXCEPT ALL
+    SELECT k, total, row_count FROM deep_aggregate_mv
+);
+----
+0
+
+# Issue #148: FILTER removes rows; replacing excluded arguments with NULL changes
+# FIRST/LAST and ARG_MIN_NULL/ARG_MAX_NULL because they retain NULL arguments.
+statement ok
+CREATE TABLE null_filter_scalar_source(id INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO null_filter_scalar_source VALUES (1, -10), (2, 5), (3, 9), (4, -20);
+
+statement ok
+CREATE MATERIALIZED VIEW null_filter_scalar_mv AS
+SELECT FIRST(v ORDER BY id) FILTER (WHERE v > 0) AS first_value,
+       LAST(v ORDER BY id) FILTER (WHERE v > 0) AS last_value,
+       ARG_MIN_NULL(v, id) FILTER (WHERE v > 0) AS min_value,
+       ARG_MAX_NULL(v, id) FILTER (WHERE v > 0) AS max_value
+FROM null_filter_scalar_source;
+
+statement ok
+CREATE VIEW null_filter_scalar_expected AS
+SELECT FIRST(v ORDER BY id) FILTER (WHERE v > 0) AS first_value,
+       LAST(v ORDER BY id) FILTER (WHERE v > 0) AS last_value,
+       ARG_MIN_NULL(v, id) FILTER (WHERE v > 0) AS min_value,
+       ARG_MAX_NULL(v, id) FILTER (WHERE v > 0) AS max_value
+FROM null_filter_scalar_source;
+
+query IIII
+SELECT * FROM null_filter_scalar_mv;
+----
+5	9	5	9
+
+query IIII
+SELECT * FROM null_filter_scalar_mv EXCEPT ALL SELECT * FROM null_filter_scalar_expected;
+----
+
+query IIII
+SELECT * FROM null_filter_scalar_expected EXCEPT ALL SELECT * FROM null_filter_scalar_mv;
+----
+
+# Without ORDER BY, FIRST/LAST reach the rewrite directly rather than through
+# DuckDB's ordered-aggregate normalization. ARBITRARY is an alias of FIRST.
+statement ok
+CREATE MATERIALIZED VIEW null_filter_unordered_mv AS
+SELECT FIRST(v) FILTER (WHERE v = 5) AS first_value,
+       LAST(v) FILTER (WHERE v = 5) AS last_value,
+       ARBITRARY(v) FILTER (WHERE v = 5) AS arbitrary_value
+FROM null_filter_scalar_source;
+
+statement ok
+CREATE VIEW null_filter_unordered_expected AS
+SELECT FIRST(v) FILTER (WHERE v = 5) AS first_value,
+       LAST(v) FILTER (WHERE v = 5) AS last_value,
+       ARBITRARY(v) FILTER (WHERE v = 5) AS arbitrary_value
+FROM null_filter_scalar_source;
+
+query III
+SELECT * FROM null_filter_unordered_mv;
+----
+5	5	5
+
+query III
+SELECT * FROM null_filter_unordered_mv EXCEPT ALL SELECT * FROM null_filter_unordered_expected;
+----
+
+query III
+SELECT * FROM null_filter_unordered_expected EXCEPT ALL SELECT * FROM null_filter_unordered_mv;
+----
+
+statement ok
+INSERT INTO null_filter_scalar_source VALUES (0, 15), (5, -30), (6, 25);
+
+statement ok
+UPDATE null_filter_scalar_source SET v = -15 WHERE id = 0;
+
+statement ok
+UPDATE null_filter_scalar_source SET v = 30 WHERE id = 4;
+
+statement ok
+DELETE FROM null_filter_scalar_source WHERE id IN (2, 6);
+
+statement ok
+PRAGMA refresh('null_filter_scalar_mv');
+
+query IIII
+SELECT * FROM null_filter_scalar_mv EXCEPT ALL SELECT * FROM null_filter_scalar_expected;
+----
+
+query IIII
+SELECT * FROM null_filter_scalar_expected EXCEPT ALL SELECT * FROM null_filter_scalar_mv;
+----
+
+statement ok
+DELETE FROM null_filter_scalar_source;
+
+statement ok
+PRAGMA refresh('null_filter_scalar_mv');
+
+query IIII
+SELECT * FROM null_filter_scalar_mv EXCEPT ALL SELECT * FROM null_filter_scalar_expected;
+----
+
+query IIII
+SELECT * FROM null_filter_scalar_expected EXCEPT ALL SELECT * FROM null_filter_scalar_mv;
+----
+
+# Qualifying NULL arguments must survive. Cover empty filtered groups, NULL
+# predicates, and ordinary SUM/COUNT filters in the same aggregate node.
+statement ok
+CREATE TABLE null_filter_group_source(grp INTEGER, id INTEGER, v INTEGER, active BOOLEAN);
+
+statement ok
+INSERT INTO null_filter_group_source VALUES
+    (1, 1, -10, false), (1, 2, 5, true), (1, 3, 9, true), (1, 4, -20, false),
+    (2, 1, 10, false), (2, 2, 20, NULL),
+    (3, 1, NULL, true), (3, 2, 7, true), (3, 3, NULL, true),
+    (4, 1, 11, true), (4, 2, NULL, true),
+    (5, 1, NULL, true), (5, 2, 12, true);
+
+statement ok
+CREATE MATERIALIZED VIEW null_filter_group_mv AS
+SELECT grp,
+       FIRST(v ORDER BY id) FILTER (WHERE active) AS first_value,
+       LAST(v ORDER BY id) FILTER (WHERE active) AS last_value,
+       ARG_MIN_NULL(v, id) FILTER (WHERE active) AS min_value,
+       ARG_MAX_NULL(v, id) FILTER (WHERE active) AS max_value,
+       SUM(v) FILTER (WHERE active) AS total,
+       COUNT(*) FILTER (WHERE active) AS n
+FROM null_filter_group_source GROUP BY grp;
+
+statement ok
+CREATE VIEW null_filter_group_expected AS
+SELECT grp,
+       FIRST(v ORDER BY id) FILTER (WHERE active) AS first_value,
+       LAST(v ORDER BY id) FILTER (WHERE active) AS last_value,
+       ARG_MIN_NULL(v, id) FILTER (WHERE active) AS min_value,
+       ARG_MAX_NULL(v, id) FILTER (WHERE active) AS max_value,
+       SUM(v) FILTER (WHERE active) AS total,
+       COUNT(*) FILTER (WHERE active) AS n
+FROM null_filter_group_source GROUP BY grp;
+
+query IIIIIII
+SELECT * FROM null_filter_group_mv ORDER BY grp;
+----
+1	5	9	5	9	14	2
+2	NULL	NULL	NULL	NULL	NULL	0
+3	NULL	NULL	NULL	NULL	7	3
+4	11	NULL	11	NULL	11	2
+5	NULL	12	NULL	12	12	2
+
+query IIIIIII
+SELECT * FROM null_filter_group_mv EXCEPT ALL SELECT * FROM null_filter_group_expected;
+----
+
+query IIIIIII
+SELECT * FROM null_filter_group_expected EXCEPT ALL SELECT * FROM null_filter_group_mv;
+----
+
+statement ok
+INSERT INTO null_filter_group_source VALUES
+    (1, 5, 13, true), (2, 3, 21, true), (3, 4, 15, true), (6, 1, 17, true);
+
+statement ok
+UPDATE null_filter_group_source SET v = NULL WHERE grp = 1 AND id = 2;
+
+statement ok
+UPDATE null_filter_group_source SET active = true WHERE grp = 1 AND id = 4;
+
+statement ok
+UPDATE null_filter_group_source SET active = false WHERE grp = 4 AND id = 1;
+
+statement ok
+UPDATE null_filter_group_source SET v = 40 WHERE grp = 6;
+
+statement ok
+DELETE FROM null_filter_group_source WHERE (grp = 1 AND id = 3) OR grp IN (5, 6);
+
+statement ok
+PRAGMA refresh('null_filter_group_mv');
+
+query IIIIIII
+SELECT * FROM null_filter_group_mv EXCEPT ALL SELECT * FROM null_filter_group_expected;
+----
+
+query IIIIIII
+SELECT * FROM null_filter_group_expected EXCEPT ALL SELECT * FROM null_filter_group_mv;
+----
+
+statement ok
+DELETE FROM null_filter_group_source WHERE active;
+
+statement ok
+PRAGMA refresh('null_filter_group_mv');
+
+query IIIIIII
+SELECT * FROM null_filter_group_mv EXCEPT ALL SELECT * FROM null_filter_group_expected;
+----
+
+query IIIIIII
+SELECT * FROM null_filter_group_expected EXCEPT ALL SELECT * FROM null_filter_group_mv;
+----
+
+statement ok
+DELETE FROM null_filter_group_source;
+
+statement ok
+PRAGMA refresh('null_filter_group_mv');
+
+query IIIIIII
+SELECT * FROM null_filter_group_mv EXCEPT ALL SELECT * FROM null_filter_group_expected;
+----
+
+query IIIIIII
+SELECT * FROM null_filter_group_expected EXCEPT ALL SELECT * FROM null_filter_group_mv;
+----
+
+# PR #159 review: unrecognized aggregate signatures must retain their FILTER.
+# The *_nulls_last variants retain NULL arguments, including their N variants.
+statement ok
+CREATE TABLE filter_safe_source(grp INT, id INT, v INT, p BOOLEAN);
+
+statement ok
+INSERT INTO filter_safe_source VALUES
+    (1, 1, 100, false), (1, 2, NULL, false), (1, 3, 5, true), (1, 4, 9, true),
+    (2, 1, NULL, true), (2, 2, 7, true), (2, NULL, 11, true), (3, 1, 8, NULL);
+
+statement ok
+CREATE MATERIALIZED VIEW nulls_last_filter_mv AS
+SELECT ARG_MIN_NULLS_LAST(v, id) FILTER (WHERE p) AS a,
+       ARG_MAX_NULLS_LAST(v, -id) FILTER (WHERE p) AS b,
+       ARG_MIN_NULLS_LAST(v, id, 2) FILTER (WHERE p) AS a_n,
+       ARG_MAX_NULLS_LAST(v, -id, 2) FILTER (WHERE p) AS b_n
+FROM filter_safe_source WHERE grp = 1;
+
+statement ok
+CREATE VIEW nulls_last_filter_expected AS
+SELECT ARG_MIN_NULLS_LAST(v, id) FILTER (WHERE p) AS a,
+       ARG_MAX_NULLS_LAST(v, -id) FILTER (WHERE p) AS b,
+       ARG_MIN_NULLS_LAST(v, id, 2) FILTER (WHERE p) AS a_n,
+       ARG_MAX_NULLS_LAST(v, -id, 2) FILTER (WHERE p) AS b_n
+FROM filter_safe_source WHERE grp = 1;
+
+query II
+SELECT a, b FROM nulls_last_filter_mv;
+----
+5	5
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM nulls_last_filter_mv EXCEPT ALL SELECT * FROM nulls_last_filter_expected)
+    UNION ALL
+    (SELECT * FROM nulls_last_filter_expected EXCEPT ALL SELECT * FROM nulls_last_filter_mv)
+);
+----
+0
+
+# Supported multi-argument aggregates keep their native FILTER and use the same
+# affected-group maintenance already used for filtered LIST aggregates.
+statement ok
+CREATE MATERIALIZED VIEW native_filter_mv AS
+SELECT grp,
+       ARG_MIN(v, id) FILTER (WHERE p) AS a, ARG_MAX(v, id) FILTER (WHERE p) AS b,
+       ARG_MIN(v, id, 2) FILTER (WHERE p) AS a_n, ARG_MAX(v, id, 2) FILTER (WHERE p) AS b_n,
+       MIN(v, 2) FILTER (WHERE p) AS lo_n, MAX(v, 2) FILTER (WHERE p) AS hi_n,
+       SUM(v) FILTER (WHERE p) AS total, COUNT(*) FILTER (WHERE p) AS n
+FROM filter_safe_source GROUP BY grp;
+
+statement ok
+CREATE VIEW native_filter_expected AS
+SELECT grp,
+       ARG_MIN(v, id) FILTER (WHERE p) AS a, ARG_MAX(v, id) FILTER (WHERE p) AS b,
+       ARG_MIN(v, id, 2) FILTER (WHERE p) AS a_n, ARG_MAX(v, id, 2) FILTER (WHERE p) AS b_n,
+       MIN(v, 2) FILTER (WHERE p) AS lo_n, MAX(v, 2) FILTER (WHERE p) AS hi_n,
+       SUM(v) FILTER (WHERE p) AS total, COUNT(*) FILTER (WHERE p) AS n
+FROM filter_safe_source GROUP BY grp;
+
+statement ok
+CREATE MATERIALIZED VIEW native_filter_scalar_mv AS
+SELECT ARG_MIN(v, grp * 100 + id) FILTER (WHERE p) AS a,
+       ARG_MAX(v, grp * 100 + id) FILTER (WHERE p) AS b,
+       LIST(v ORDER BY grp, id, v) AS all_values
+FROM filter_safe_source;
+
+statement ok
+CREATE VIEW native_filter_scalar_expected AS
+SELECT ARG_MIN(v, grp * 100 + id) FILTER (WHERE p) AS a,
+       ARG_MAX(v, grp * 100 + id) FILTER (WHERE p) AS b,
+       LIST(v ORDER BY grp, id, v) AS all_values
+FROM filter_safe_source;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'native_filter_scalar_mv';
+----
+1
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM native_filter_scalar_mv EXCEPT ALL SELECT * FROM native_filter_scalar_expected)
+    UNION ALL
+    (SELECT * FROM native_filter_scalar_expected EXCEPT ALL SELECT * FROM native_filter_scalar_mv)
+);
+----
+0
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'native_filter_mv';
+----
+6
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM native_filter_mv EXCEPT ALL SELECT * FROM native_filter_expected)
+    UNION ALL
+    (SELECT * FROM native_filter_expected EXCEPT ALL SELECT * FROM native_filter_mv)
+);
+----
+0
+
+# An insert-only refresh must also repair the selected N values correctly.
+statement ok
+INSERT INTO filter_safe_source VALUES (1, 5, 6, true), (2, 3, 6, true), (4, 1, 9, true), (4, 2, 10, false);
+
+statement ok
+PRAGMA refresh('nulls_last_filter_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM nulls_last_filter_mv EXCEPT ALL SELECT * FROM nulls_last_filter_expected)
+    UNION ALL
+    (SELECT * FROM nulls_last_filter_expected EXCEPT ALL SELECT * FROM nulls_last_filter_mv)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('native_filter_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM native_filter_mv EXCEPT ALL SELECT * FROM native_filter_expected)
+    UNION ALL
+    (SELECT * FROM native_filter_expected EXCEPT ALL SELECT * FROM native_filter_mv)
+);
+----
+0
+
+# Consolidate conflicting inserts, updates and deletes before refreshing.
+statement ok
+INSERT INTO filter_safe_source VALUES (1, 6, 3, true), (1, 7, -10, false), (2, 4, 9, true), (5, 1, 20, true);
+
+statement ok
+UPDATE filter_safe_source SET p = false WHERE grp = 1 AND id = 3;
+
+statement ok
+UPDATE filter_safe_source SET v = 4, p = true WHERE grp = 1 AND id = 7;
+
+statement ok
+UPDATE filter_safe_source SET v = 21 WHERE grp = 5;
+
+statement ok
+UPDATE filter_safe_source SET v = 2 WHERE grp = 2 AND id = 1;
+
+statement ok
+DELETE FROM filter_safe_source WHERE (grp = 1 AND id = 6) OR (grp = 2 AND id = 2) OR grp = 5;
+
+statement ok
+PRAGMA refresh('native_filter_scalar_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM native_filter_scalar_mv EXCEPT ALL SELECT * FROM native_filter_scalar_expected)
+    UNION ALL
+    (SELECT * FROM native_filter_scalar_expected EXCEPT ALL SELECT * FROM native_filter_scalar_mv)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('nulls_last_filter_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM nulls_last_filter_mv EXCEPT ALL SELECT * FROM nulls_last_filter_expected)
+    UNION ALL
+    (SELECT * FROM nulls_last_filter_expected EXCEPT ALL SELECT * FROM nulls_last_filter_mv)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('native_filter_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM native_filter_mv EXCEPT ALL SELECT * FROM native_filter_expected)
+    UNION ALL
+    (SELECT * FROM native_filter_expected EXCEPT ALL SELECT * FROM native_filter_mv)
+);
+----
+0
+
+statement ok
+DELETE FROM filter_safe_source WHERE p;
+
+statement ok
+PRAGMA refresh('nulls_last_filter_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM nulls_last_filter_mv EXCEPT ALL SELECT * FROM nulls_last_filter_expected)
+    UNION ALL
+    (SELECT * FROM nulls_last_filter_expected EXCEPT ALL SELECT * FROM nulls_last_filter_mv)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('native_filter_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM native_filter_mv EXCEPT ALL SELECT * FROM native_filter_expected)
+    UNION ALL
+    (SELECT * FROM native_filter_expected EXCEPT ALL SELECT * FROM native_filter_mv)
+);
+----
+0
+
+statement ok
+DELETE FROM filter_safe_source;
+
+statement ok
+PRAGMA refresh('nulls_last_filter_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM nulls_last_filter_mv EXCEPT ALL SELECT * FROM nulls_last_filter_expected)
+    UNION ALL
+    (SELECT * FROM nulls_last_filter_expected EXCEPT ALL SELECT * FROM nulls_last_filter_mv)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('native_filter_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM native_filter_mv EXCEPT ALL SELECT * FROM native_filter_expected)
+    UNION ALL
+    (SELECT * FROM native_filter_expected EXCEPT ALL SELECT * FROM native_filter_mv)
+);
+----
+0
+
+# Issue #150: maintain raw aggregate state and evaluate projected expressions
+# after applying deltas, including scalar and mixed MIN/MAX outputs.
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+CREATE TABLE derived_expr_source(id INT,k INT,v INT,x DOUBLE,y INT);
+
+statement ok
+INSERT INTO derived_expr_source VALUES
+(1,1,10,NULL,1),(2,1,15,10,1),(3,1,12,20,NULL),
+(4,2,1,2,2),(5,2,2,NULL,NULL),(6,2,3,4,4),
+(7,NULL,7,3,1),(8,NULL,8,5,NULL),(9,NULL,9,NULL,3);
+
+statement ok
+CREATE TABLE derived_expr_keys(k INT);
+
+statement ok
+INSERT INTO derived_expr_keys VALUES(1),(2),(3);
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_coalesce AS
+SELECT k,COUNT(*)+1 n,COALESCE(SUM(v),0) a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_coalesce_expected AS
+SELECT k,COUNT(*)+1 n,COALESCE(SUM(v),0) a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_bitwise AS
+SELECT k,COUNT(*)+1 n,COUNT(*) & 1 a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_bitwise_expected AS
+SELECT k,COUNT(*)+1 n,COUNT(*) & 1 a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_native_avg AS
+SELECT k,AVG(x) a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_native_avg_expected AS
+SELECT k,AVG(x) a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_min_round AS
+SELECT k,MIN(v) min_value,ROUND(MIN(v)/3.0,2) rounded FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_min_round_expected AS
+SELECT k,MIN(v) min_value,ROUND(MIN(v)/3.0,2) rounded FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_computed_key AS
+SELECT k+1 g,COUNT(*)+1 n,SUM(v) derived_expr_source FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_computed_key_expected AS
+SELECT k+1 g,COUNT(*)+1 n,SUM(v) derived_expr_source FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_count AS
+SELECT k,COUNT(*)+1 n FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_count_expected AS
+SELECT k,COUNT(*)+1 n FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_scalar AS
+SELECT COUNT(*)+1 n FROM derived_expr_source;
+
+statement ok
+CREATE VIEW derived_expr_scalar_expected AS
+SELECT COUNT(*)+1 n FROM derived_expr_source;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_count_value AS
+SELECT k,COUNT(y)+1 n FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_count_value_expected AS
+SELECT k,COUNT(y)+1 n FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_min AS
+SELECT k,COUNT(*)+1 n,MIN(v) lo FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_min_expected AS
+SELECT k,COUNT(*)+1 n,MIN(v) lo FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_max AS
+SELECT k,COUNT(*)*2 n,MAX(v) hi FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_max_expected AS
+SELECT k,COUNT(*)*2 n,MAX(v) hi FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_sum AS
+SELECT k,SUM(v)+1 n FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_sum_expected AS
+SELECT k,SUM(v)+1 n FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_abs AS
+SELECT k,COUNT(*)+1 n,ABS(COUNT(*)) a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_abs_expected AS
+SELECT k,COUNT(*)+1 n,ABS(COUNT(*)) a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_cast AS
+SELECT k,CAST(COUNT(*)-2 AS UINTEGER) n FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_cast_expected AS
+SELECT k,CAST(COUNT(*)-2 AS UINTEGER) n FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_having AS
+SELECT k,COUNT(*)+1 n FROM derived_expr_source GROUP BY k HAVING COUNT(*)>2;
+
+statement ok
+CREATE VIEW derived_expr_having_expected AS
+SELECT k,COUNT(*)+1 n FROM derived_expr_source GROUP BY k HAVING COUNT(*)>2;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_collision AS
+SELECT k,COUNT(y)+1 c,AVG(x) state_0 FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_collision_expected AS
+SELECT k,COUNT(y)+1 c,AVG(x) state_0 FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_multiple AS
+SELECT k,COUNT(*)*2+COUNT(y) n,SUM(v)-COUNT(y) a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_multiple_expected AS
+SELECT k,COUNT(*)*2+COUNT(y) n,SUM(v)-COUNT(y) a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_case AS
+SELECT k,CASE WHEN COUNT(y)>0 THEN SUM(v)/COUNT(y) ELSE 0 END n FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_case_expected AS
+SELECT k,CASE WHEN COUNT(y)>0 THEN SUM(v)/COUNT(y) ELSE 0 END n FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_left_join AS
+SELECT derived_expr_keys.k,COUNT(derived_expr_source.y)+1 n,COUNT(derived_expr_keys.k)*2 left_count FROM derived_expr_keys LEFT JOIN derived_expr_source ON derived_expr_keys.k=derived_expr_source.k GROUP BY derived_expr_keys.k;
+
+statement ok
+CREATE VIEW derived_expr_left_join_expected AS
+SELECT derived_expr_keys.k,COUNT(derived_expr_source.y)+1 n,COUNT(derived_expr_keys.k)*2 left_count FROM derived_expr_keys LEFT JOIN derived_expr_source ON derived_expr_keys.k=derived_expr_source.k GROUP BY derived_expr_keys.k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_hidden_key AS
+SELECT COUNT(*)+1 n FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_hidden_key_expected AS
+SELECT COUNT(*)+1 n FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_alias_cte AS
+WITH a AS(SELECT k,COUNT(*) n FROM derived_expr_source GROUP BY k) SELECT k,n+1 n FROM a;
+
+statement ok
+CREATE VIEW derived_expr_alias_cte_expected AS
+WITH a AS(SELECT k,COUNT(*) n FROM derived_expr_source GROUP BY k) SELECT k,n+1 n FROM a;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_duplicate AS
+SELECT k,COUNT(*)+1 n,COUNT(*)+1 m FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_duplicate_expected AS
+SELECT k,COUNT(*)+1 n,COUNT(*)+1 m FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_child AS SELECT k,SUM(n) n FROM derived_expr_count GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_child_expected AS SELECT k,SUM(n) n FROM (SELECT k,COUNT(*)+1 n FROM derived_expr_source GROUP BY k) a GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_scalar_child AS SELECT n*2 n FROM derived_expr_scalar;
+
+statement ok
+CREATE VIEW derived_expr_scalar_child_expected AS SELECT (COUNT(*)+1)*2 n FROM derived_expr_source;
+
+# Finalization preserves aggregate input types and named function arguments.
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_bit_group AS
+SELECT k,CAST(COUNT(*) AS BIT) a,CAST(COUNT(y) AS BIT) b FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_bit_group_expected AS
+SELECT k,CAST(COUNT(*) AS BIT) a,CAST(COUNT(y) AS BIT) b FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_bit_scalar AS
+SELECT CAST(COUNT(*) AS BIT) a FROM derived_expr_source;
+
+statement ok
+CREATE VIEW derived_expr_bit_scalar_expected AS
+SELECT CAST(COUNT(*) AS BIT) a FROM derived_expr_source;
+
+# The field name n also names a stored aggregate input, and must not be
+# substituted when the upsert replaces column references with updated state.
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_struct_group AS
+SELECT k,COUNT(*) n,struct_pack(n := COUNT(*),"field""quote" := SUM(v)) a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_struct_group_expected AS
+SELECT k,COUNT(*) n,struct_pack(n := COUNT(*),"field""quote" := SUM(v)) a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_struct_scalar AS
+SELECT COUNT(*) n,struct_pack(n := COUNT(*),"field""quote" := SUM(v)) a FROM derived_expr_source;
+
+statement ok
+CREATE VIEW derived_expr_struct_scalar_expected AS
+SELECT COUNT(*) n,struct_pack(n := COUNT(*),"field""quote" := SUM(v)) a FROM derived_expr_source;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_struct_nested AS
+SELECT k,CAST(struct_pack(n := COUNT(*),nested := struct_pack(total := SUM(v))) AS VARCHAR) a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_struct_nested_expected AS
+SELECT k,CAST(struct_pack(n := COUNT(*),nested := struct_pack(total := SUM(v))) AS VARCHAR) a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_struct_update AS
+SELECT k,struct_update(struct_pack(n := COUNT(*)),n := COUNT(*)+1) a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_struct_update_expected AS
+SELECT k,struct_update(struct_pack(n := COUNT(*)),n := COUNT(*)+1) a FROM derived_expr_source GROUP BY k;
+
+# Keyword function names use ordinary function-call syntax when quoted.
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_position_group AS
+SELECT k,POSITION('1' IN CAST(SUM(v) AS VARCHAR)) a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_position_group_expected AS
+SELECT k,POSITION('1' IN CAST(SUM(v) AS VARCHAR)) a FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_position_scalar AS
+SELECT POSITION('1' IN CAST(SUM(v) AS VARCHAR)) a FROM derived_expr_source;
+
+statement ok
+CREATE VIEW derived_expr_position_scalar_expected AS
+SELECT POSITION('1' IN CAST(SUM(v) AS VARCHAR)) a FROM derived_expr_source;
+
+# A type-field name is not a column reference, even when both are "select".
+statement ok
+CREATE MATERIALIZED VIEW derived_expr_struct_cast AS
+SELECT k,COUNT(*) AS "select",CAST(struct_pack("select" := COUNT(*)) AS STRUCT("select" INTEGER)) a
+FROM derived_expr_source GROUP BY k;
+
+statement ok
+CREATE VIEW derived_expr_struct_cast_expected AS
+SELECT k,COUNT(*) AS "select",CAST(struct_pack("select" := COUNT(*)) AS STRUCT("select" INTEGER)) a
+FROM derived_expr_source GROUP BY k;
+
+foreach variant bit_group struct_group struct_nested struct_update position_group struct_cast
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='derived_expr_{variant}';
+----
+0
+
+endloop
+
+foreach variant bit_scalar struct_scalar position_scalar
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='derived_expr_{variant}';
+----
+1
+
+endloop
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='derived_expr_count';
+----
+0
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='derived_expr_scalar';
+----
+1
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='derived_expr_sum';
+----
+0
+
+foreach variant coalesce bitwise native_avg min_round computed_key count scalar count_value min max sum abs cast having collision multiple case left_join hidden_key alias_cte duplicate child scalar_child bit_group bit_scalar struct_group struct_scalar struct_nested struct_update position_group position_scalar struct_cast
+
+query I
+SELECT count(*) FROM (
+  (SELECT * FROM derived_expr_{variant} EXCEPT ALL SELECT * FROM derived_expr_{variant}_expected)
+  UNION ALL
+  (SELECT * FROM derived_expr_{variant}_expected EXCEPT ALL SELECT * FROM derived_expr_{variant})
+);
+----
+0
+
+endloop
+
+# Insert-only MIN/MAX must retain the aggregate type after a derived COUNT output.
+
+statement ok
+INSERT INTO derived_expr_source VALUES(10,1,20,30,1),(11,2,5,6,NULL),(12,4,1,NULL,1),(13,4,2,NULL,2),(14,4,3,NULL,3);
+
+foreach variant coalesce bitwise native_avg min_round computed_key count scalar count_value min max sum abs cast having collision multiple case left_join hidden_key alias_cte duplicate child scalar_child bit_group bit_scalar struct_group struct_scalar struct_nested struct_update position_group position_scalar struct_cast
+
+statement ok
+PRAGMA refresh('derived_expr_{variant}');
+
+query I
+SELECT count(*) FROM (
+  (SELECT * FROM derived_expr_{variant} EXCEPT ALL SELECT * FROM derived_expr_{variant}_expected)
+  UNION ALL
+  (SELECT * FROM derived_expr_{variant}_expected EXCEPT ALL SELECT * FROM derived_expr_{variant})
+);
+----
+0
+
+endloop
+
+# Batch key moves, NULL changes, removals, and transient rows before a single refresh.
+
+statement ok
+INSERT INTO derived_expr_source VALUES(15,1,22,40,1),(16,5,1,2,1),(17,5,2,4,NULL),(18,5,3,NULL,3),(19,6,1,2,1);
+
+statement ok
+UPDATE derived_expr_source SET k=2,v=23 WHERE id=15;
+
+statement ok
+UPDATE derived_expr_source SET k=2 WHERE id=7;
+
+statement ok
+UPDATE derived_expr_source SET y=NULL,x=8 WHERE id=4;
+
+statement ok
+DELETE FROM derived_expr_source WHERE id IN(15,19) OR k=4;
+
+foreach variant coalesce bitwise native_avg min_round computed_key count scalar count_value min max sum abs cast having collision multiple case left_join hidden_key alias_cte duplicate child scalar_child bit_group bit_scalar struct_group struct_scalar struct_nested struct_update position_group position_scalar struct_cast
+
+statement ok
+PRAGMA refresh('derived_expr_{variant}');
+
+query I
+SELECT count(*) FROM (
+  (SELECT * FROM derived_expr_{variant} EXCEPT ALL SELECT * FROM derived_expr_{variant}_expected)
+  UNION ALL
+  (SELECT * FROM derived_expr_{variant}_expected EXCEPT ALL SELECT * FROM derived_expr_{variant})
+);
+----
+0
+
+endloop
+
+# Forced full refresh and subsequent incremental refresh preserve the same state.
+
+statement ok
+SET openivm_refresh_mode='full';
+
+statement ok
+INSERT INTO derived_expr_source VALUES(20,1,25,50,NULL),(21,5,4,6,4);
+
+statement ok
+UPDATE derived_expr_source SET v=26 WHERE id=20;
+
+foreach variant coalesce bitwise native_avg min_round computed_key count scalar count_value min max sum abs cast having collision multiple case left_join hidden_key alias_cte duplicate child scalar_child bit_group bit_scalar struct_group struct_scalar struct_nested struct_update position_group position_scalar struct_cast
+
+statement ok
+PRAGMA refresh('derived_expr_{variant}');
+
+query I
+SELECT count(*) FROM (
+  (SELECT * FROM derived_expr_{variant} EXCEPT ALL SELECT * FROM derived_expr_{variant}_expected)
+  UNION ALL
+  (SELECT * FROM derived_expr_{variant}_expected EXCEPT ALL SELECT * FROM derived_expr_{variant})
+);
+----
+0
+
+endloop
+
+statement ok
+SET openivm_refresh_mode='incremental';
+
+statement ok
+DELETE FROM derived_expr_source WHERE id=21;
+
+statement ok
+UPDATE derived_expr_source SET y=1 WHERE id=20;
+
+foreach variant coalesce bitwise native_avg min_round computed_key count scalar count_value min max sum abs cast having collision multiple case left_join hidden_key alias_cte duplicate child scalar_child bit_group bit_scalar struct_group struct_scalar struct_nested struct_update position_group position_scalar struct_cast
+
+statement ok
+PRAGMA refresh('derived_expr_{variant}');
+
+query I
+SELECT count(*) FROM (
+  (SELECT * FROM derived_expr_{variant} EXCEPT ALL SELECT * FROM derived_expr_{variant}_expected)
+  UNION ALL
+  (SELECT * FROM derived_expr_{variant}_expected EXCEPT ALL SELECT * FROM derived_expr_{variant})
+);
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM derived_expr_source;
+
+foreach variant coalesce bitwise native_avg min_round computed_key count scalar count_value min max sum abs cast having collision multiple case left_join hidden_key alias_cte duplicate child scalar_child bit_group bit_scalar struct_group struct_scalar struct_nested struct_update position_group position_scalar struct_cast
+
+statement ok
+PRAGMA refresh('derived_expr_{variant}');
+
+query I
+SELECT count(*) FROM (
+  (SELECT * FROM derived_expr_{variant} EXCEPT ALL SELECT * FROM derived_expr_{variant}_expected)
+  UNION ALL
+  (SELECT * FROM derived_expr_{variant}_expected EXCEPT ALL SELECT * FROM derived_expr_{variant})
+);
+----
+0
+
+endloop
+
+# Hidden ORDER BY expressions must finalize from updated raw aggregate state too.
+statement ok
+CREATE TABLE derived_sort_source(id INT,k INT,v INT);
+
+statement ok
+INSERT INTO derived_sort_source VALUES (1,1,5),(2,1,5),(3,2,6),(4,2,6),(5,3,7),(6,3,7);
+
+statement ok
+CREATE MATERIALIZED VIEW derived_sort_sum AS
+SELECT k,SUM(v)+1 n FROM derived_sort_source GROUP BY k ORDER BY SUM(v)+7 DESC,k LIMIT 1;
+
+statement ok
+CREATE VIEW derived_sort_sum_expected AS
+SELECT k,SUM(v)+1 n FROM derived_sort_source GROUP BY k ORDER BY SUM(v)+7 DESC,k LIMIT 1;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_sort_count AS
+SELECT k,COUNT(*)+1 n FROM derived_sort_source GROUP BY k
+ORDER BY CAST(COUNT(*)-2 AS UINTEGER) DESC,k LIMIT 1;
+
+statement ok
+CREATE VIEW derived_sort_count_expected AS
+SELECT k,COUNT(*)+1 n FROM derived_sort_source GROUP BY k
+ORDER BY CAST(COUNT(*)-2 AS UINTEGER) DESC,k LIMIT 1;
+
+# Aggregates used only by sorting still need raw inputs and finalization.
+statement ok
+CREATE MATERIALIZED VIEW derived_sort_hidden_sum AS SELECT k FROM derived_sort_source GROUP BY k ORDER BY SUM(v)+7 DESC NULLS LAST,k LIMIT 1;
+
+statement ok
+CREATE VIEW derived_sort_hidden_sum_expected AS SELECT k FROM derived_sort_source GROUP BY k ORDER BY SUM(v)+7 DESC NULLS LAST,k LIMIT 1;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_sort_hidden_count AS SELECT k FROM derived_sort_source GROUP BY k ORDER BY COUNT(v)+7 DESC,k LIMIT 1;
+
+statement ok
+CREATE VIEW derived_sort_hidden_count_expected AS SELECT k FROM derived_sort_source GROUP BY k ORDER BY COUNT(v)+7 DESC,k LIMIT 1;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_sort_hidden_count_star AS SELECT k FROM derived_sort_source GROUP BY k ORDER BY COUNT(*)+7 DESC,k LIMIT 1;
+
+statement ok
+CREATE VIEW derived_sort_hidden_count_star_expected AS SELECT k FROM derived_sort_source GROUP BY k ORDER BY COUNT(*)+7 DESC,k LIMIT 1;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_sort_hidden_count_visible AS SELECT k,COUNT(*) n FROM derived_sort_source GROUP BY k ORDER BY COUNT(v)+7 DESC,k LIMIT 1;
+
+statement ok
+CREATE VIEW derived_sort_hidden_count_visible_expected AS SELECT k,COUNT(*) n FROM derived_sort_source GROUP BY k ORDER BY COUNT(v)+7 DESC,k LIMIT 1;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_sort_hidden_coalesce AS SELECT k FROM derived_sort_source GROUP BY k ORDER BY COALESCE(COUNT(v)+7,0) DESC,k LIMIT 1;
+
+statement ok
+CREATE VIEW derived_sort_hidden_coalesce_expected AS SELECT k FROM derived_sort_source GROUP BY k ORDER BY COALESCE(COUNT(v)+7,0) DESC,k LIMIT 1;
+
+statement ok
+CREATE MATERIALIZED VIEW derived_sort_hidden_ratio AS SELECT k FROM derived_sort_source GROUP BY k ORDER BY SUM(v)/(COUNT(v)+1) DESC NULLS LAST,k LIMIT 1;
+
+statement ok
+CREATE VIEW derived_sort_hidden_ratio_expected AS SELECT k FROM derived_sort_source GROUP BY k ORDER BY SUM(v)/(COUNT(v)+1) DESC NULLS LAST,k LIMIT 1;
+
+foreach variant sum count hidden_sum hidden_count hidden_count_star hidden_count_visible hidden_coalesce hidden_ratio
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='derived_sort_{variant}';
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM derived_sort_{variant} EXCEPT ALL SELECT * FROM derived_sort_{variant}_expected) UNION ALL(SELECT * FROM derived_sort_{variant}_expected EXCEPT ALL SELECT * FROM derived_sort_{variant}));
+----
+0
+
+endloop
+
+# The one-row delta makes COUNT(*)-2 negative, although the new group count is valid.
+statement ok
+INSERT INTO derived_sort_source VALUES (7,1,1);
+
+foreach variant sum count hidden_sum hidden_count hidden_count_star hidden_count_visible hidden_coalesce hidden_ratio
+
+statement ok
+PRAGMA refresh('derived_sort_{variant}');
+
+query I
+SELECT count(*) FROM (
+  (SELECT * FROM derived_sort_{variant} EXCEPT ALL SELECT * FROM derived_sort_{variant}_expected)
+  UNION ALL
+  (SELECT * FROM derived_sort_{variant}_expected EXCEPT ALL SELECT * FROM derived_sort_{variant})
+);
+----
+0
+
+endloop
+
+# Conflicting changes, including a transient group, precede one refresh.
+statement ok
+INSERT INTO derived_sort_source VALUES (8,3,1),(9,4,1);
+
+statement ok
+UPDATE derived_sort_source SET k=2,v=30 WHERE id=7;
+
+statement ok
+UPDATE derived_sort_source SET v=1 WHERE id=5;
+
+statement ok
+UPDATE derived_sort_source SET v=NULL WHERE id=8;
+
+statement ok
+DELETE FROM derived_sort_source WHERE id IN (3,6,9);
+
+foreach variant sum count hidden_sum hidden_count hidden_count_star hidden_count_visible hidden_coalesce hidden_ratio
+
+statement ok
+PRAGMA refresh('derived_sort_{variant}');
+
+query I
+SELECT count(*) FROM (
+  (SELECT * FROM derived_sort_{variant} EXCEPT ALL SELECT * FROM derived_sort_{variant}_expected)
+  UNION ALL
+  (SELECT * FROM derived_sort_{variant}_expected EXCEPT ALL SELECT * FROM derived_sort_{variant})
+);
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM derived_sort_source;
+
+foreach variant sum count hidden_sum hidden_count hidden_count_star hidden_count_visible hidden_coalesce hidden_ratio
+
+statement ok
+PRAGMA refresh('derived_sort_{variant}');
+
+query I
+SELECT count(*) FROM (
+  (SELECT * FROM derived_sort_{variant} EXCEPT ALL SELECT * FROM derived_sort_{variant}_expected)
+  UNION ALL
+  (SELECT * FROM derived_sort_{variant}_expected EXCEPT ALL SELECT * FROM derived_sort_{variant})
+);
+----
+0
+
+endloop
+
+# Refill with NULL-only and mixed groups, then cross the full-refresh boundary.
+statement ok
+INSERT INTO derived_sort_source VALUES(30,1,NULL),(31,1,NULL),(40,2,4),(41,2,NULL),(99,1,0);
+
+statement ok
+UPDATE derived_sort_source SET k=2,v=9 WHERE id=99;
+
+statement ok
+DELETE FROM derived_sort_source WHERE id=99;
+
+foreach variant sum count hidden_sum hidden_count hidden_count_star hidden_count_visible hidden_coalesce hidden_ratio
+
+statement ok
+PRAGMA refresh('derived_sort_{variant}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM derived_sort_{variant} EXCEPT ALL SELECT * FROM derived_sort_{variant}_expected) UNION ALL(SELECT * FROM derived_sort_{variant}_expected EXCEPT ALL SELECT * FROM derived_sort_{variant}));
+----
+0
+
+endloop
+
+statement ok
+SET openivm_refresh_mode='full';
+
+foreach variant sum count hidden_sum hidden_count hidden_count_star hidden_count_visible hidden_coalesce hidden_ratio
+
+statement ok
+PRAGMA refresh('derived_sort_{variant}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM derived_sort_{variant} EXCEPT ALL SELECT * FROM derived_sort_{variant}_expected) UNION ALL(SELECT * FROM derived_sort_{variant}_expected EXCEPT ALL SELECT * FROM derived_sort_{variant}));
+----
+0
+
+endloop
+
+statement ok
+SET openivm_refresh_mode='incremental';
+
+statement ok
+INSERT INTO derived_sort_source VALUES(99,1,10);
+
+statement ok
+UPDATE derived_sort_source SET v=NULL WHERE id=40;
+
+statement ok
+DELETE FROM derived_sort_source WHERE id=99;
+
+foreach variant sum count hidden_sum hidden_count hidden_count_star hidden_count_visible hidden_coalesce hidden_ratio
+
+statement ok
+PRAGMA refresh('derived_sort_{variant}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM derived_sort_{variant} EXCEPT ALL SELECT * FROM derived_sort_{variant}_expected) UNION ALL(SELECT * FROM derived_sort_{variant}_expected EXCEPT ALL SELECT * FROM derived_sort_{variant}));
+----
+0
+
+endloop
+
+# Computed floating SUMs retain finite subtotals and non-finite support counts.
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+CREATE TABLE finite_sum_source(id INT,k INT,v DOUBLE);
+
+statement ok
+INSERT INTO finite_sum_source VALUES(1,1,'NaN'),(2,1,10),(3,2,'Infinity'),(4,2,20),(5,3,'-Infinity'),(6,3,30),(7,4,'Infinity'),(8,4,'-Infinity'),(9,4,40),(10,5,NULL),(11,5,50),(12,6,'NaN');
+
+statement ok
+CREATE MATERIALIZED VIEW finite_sum_group AS SELECT k,SUM(v)+1 a FROM finite_sum_source GROUP BY k;
+
+statement ok
+CREATE VIEW finite_sum_group_expected AS SELECT k,SUM(v)+1 a FROM finite_sum_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW finite_sum_scalar AS SELECT SUM(v)+1 a FROM finite_sum_source;
+
+statement ok
+CREATE VIEW finite_sum_scalar_expected AS SELECT SUM(v)+1 a FROM finite_sum_source;
+
+statement ok
+CREATE MATERIALIZED VIEW finite_sum_coalesce AS SELECT COALESCE(SUM(v),0)+1 a FROM finite_sum_source;
+
+statement ok
+CREATE VIEW finite_sum_coalesce_expected AS SELECT COALESCE(SUM(v),0)+1 a FROM finite_sum_source;
+
+statement ok
+CREATE MATERIALIZED VIEW finite_sum_cast AS SELECT k,CAST(SUM(v)+1 AS VARCHAR) a FROM finite_sum_source GROUP BY k;
+
+statement ok
+CREATE VIEW finite_sum_cast_expected AS SELECT k,CAST(SUM(v)+1 AS VARCHAR) a FROM finite_sum_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW finite_sum_having AS SELECT k,SUM(v)+1 a FROM finite_sum_source GROUP BY k HAVING SUM(v)>=0;
+
+statement ok
+CREATE VIEW finite_sum_having_expected AS SELECT k,SUM(v)+1 a FROM finite_sum_source GROUP BY k HAVING SUM(v)>=0;
+
+statement ok
+CREATE MATERIALIZED VIEW finite_sum_order AS SELECT k,SUM(v)+1 a FROM finite_sum_source GROUP BY k ORDER BY SUM(v) DESC,k LIMIT 4;
+
+statement ok
+CREATE VIEW finite_sum_order_expected AS SELECT k,SUM(v)+1 a FROM finite_sum_source GROUP BY k ORDER BY SUM(v) DESC,k LIMIT 4;
+
+statement ok
+CREATE MATERIALIZED VIEW finite_sum_mixed AS SELECT k,SUM(v) raw,SUM(v)+COUNT(*) a FROM finite_sum_source GROUP BY k;
+
+statement ok
+CREATE VIEW finite_sum_mixed_expected AS SELECT k,SUM(v) raw,SUM(v)+COUNT(*) a FROM finite_sum_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW finite_sum_avg_group AS SELECT k,AVG(v) m,SUM(v)+1 a FROM finite_sum_source GROUP BY k;
+
+statement ok
+CREATE VIEW finite_sum_avg_group_expected AS SELECT k,AVG(v) m,SUM(v)+1 a FROM finite_sum_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW finite_sum_avg_scalar AS SELECT AVG(v) m,SUM(v)+1 a FROM finite_sum_source;
+
+statement ok
+CREATE VIEW finite_sum_avg_scalar_expected AS SELECT AVG(v) m,SUM(v)+1 a FROM finite_sum_source;
+
+statement ok
+CREATE MATERIALIZED VIEW finite_sum_avg_count AS SELECT k,AVG(v) m,COUNT(*)+1 a FROM finite_sum_source GROUP BY k;
+
+statement ok
+CREATE VIEW finite_sum_avg_count_expected AS SELECT k,AVG(v) m,COUNT(*)+1 a FROM finite_sum_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW finite_sum_avg_int AS SELECT k,AVG(v) m,SUM(id)+1 a FROM finite_sum_source GROUP BY k;
+
+statement ok
+CREATE VIEW finite_sum_avg_int_expected AS SELECT k,AVG(v) m,SUM(id)+1 a FROM finite_sum_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW finite_sum_raw_int AS SELECT k,SUM(v) raw,SUM(id)+1 a FROM finite_sum_source GROUP BY k;
+
+statement ok
+CREATE VIEW finite_sum_raw_int_expected AS SELECT k,SUM(v) raw,SUM(id)+1 a FROM finite_sum_source GROUP BY k;
+
+# Floating sort-only SUMs must recover after retracting non-finite inputs too.
+statement ok
+CREATE MATERIALIZED VIEW finite_sum_hidden_order AS SELECT k FROM finite_sum_source GROUP BY k ORDER BY SUM(v)+7 DESC,k LIMIT 4;
+
+statement ok
+CREATE VIEW finite_sum_hidden_order_expected AS SELECT k FROM finite_sum_source GROUP BY k ORDER BY SUM(v)+7 DESC,k LIMIT 4;
+
+statement ok
+CREATE MATERIALIZED VIEW finite_sum_hidden_having_order AS SELECT k FROM finite_sum_source GROUP BY k HAVING SUM(v)>=0 ORDER BY SUM(v)+7 DESC,k LIMIT 4;
+
+statement ok
+CREATE VIEW finite_sum_hidden_having_order_expected AS SELECT k FROM finite_sum_source GROUP BY k HAVING SUM(v)>=0 ORDER BY SUM(v)+7 DESC,k LIMIT 4;
+
+query I
+SELECT count(*) FROM openivm_views WHERE view_sql_name LIKE 'finite_sum_%' AND type IN(3,6);
+----
+0
+
+foreach variant group scalar coalesce cast having order mixed avg_group avg_scalar avg_count avg_int raw_int hidden_order hidden_having_order
+
+query I
+SELECT count(*) FROM ((SELECT * FROM finite_sum_{variant} EXCEPT ALL SELECT * FROM finite_sum_{variant}_expected) UNION ALL(SELECT * FROM finite_sum_{variant}_expected EXCEPT ALL SELECT * FROM finite_sum_{variant}));
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM finite_sum_source WHERE NOT isfinite(v);
+
+statement ok
+INSERT INTO finite_sum_source VALUES(20,1,'NaN'),(21,2,'-Infinity');
+
+statement ok
+UPDATE finite_sum_source SET v=15 WHERE id=20;
+
+statement ok
+DELETE FROM finite_sum_source WHERE id IN(20,21);
+
+foreach variant group scalar coalesce cast having order mixed avg_group avg_scalar avg_count avg_int raw_int hidden_order hidden_having_order
+
+statement ok
+PRAGMA refresh('finite_sum_{variant}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM finite_sum_{variant} EXCEPT ALL SELECT * FROM finite_sum_{variant}_expected) UNION ALL(SELECT * FROM finite_sum_{variant}_expected EXCEPT ALL SELECT * FROM finite_sum_{variant}));
+----
+0
+
+endloop
+
+statement ok
+INSERT INTO finite_sum_source VALUES(30,1,'NaN'),(31,2,'Infinity'),(32,3,'-Infinity'),(33,4,'Infinity'),(34,4,'-Infinity'),(35,6,'NaN');
+
+statement ok
+UPDATE finite_sum_source SET v=25 WHERE id=2;
+
+statement ok
+DELETE FROM finite_sum_source WHERE id=4;
+
+statement ok
+INSERT INTO finite_sum_source VALUES(36,2,45);
+
+foreach variant group scalar coalesce cast having order mixed avg_group avg_scalar avg_count avg_int raw_int hidden_order hidden_having_order
+
+statement ok
+PRAGMA refresh('finite_sum_{variant}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM finite_sum_{variant} EXCEPT ALL SELECT * FROM finite_sum_{variant}_expected) UNION ALL(SELECT * FROM finite_sum_{variant}_expected EXCEPT ALL SELECT * FROM finite_sum_{variant}));
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM finite_sum_source WHERE NOT isfinite(v);
+
+statement ok
+UPDATE finite_sum_source SET v='NaN' WHERE id=9;
+
+statement ok
+UPDATE finite_sum_source SET v=55 WHERE id=9;
+
+foreach variant group scalar coalesce cast having order mixed avg_group avg_scalar avg_count avg_int raw_int hidden_order hidden_having_order
+
+statement ok
+PRAGMA refresh('finite_sum_{variant}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM finite_sum_{variant} EXCEPT ALL SELECT * FROM finite_sum_{variant}_expected) UNION ALL(SELECT * FROM finite_sum_{variant}_expected EXCEPT ALL SELECT * FROM finite_sum_{variant}));
+----
+0
+
+endloop
+
+statement ok
+SET openivm_refresh_mode='full';
+
+statement ok
+INSERT INTO finite_sum_source VALUES(40,1,'Infinity'),(41,7,'NaN');
+
+foreach variant group scalar coalesce cast having order mixed avg_group avg_scalar avg_count avg_int raw_int hidden_order hidden_having_order
+
+statement ok
+PRAGMA refresh('finite_sum_{variant}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM finite_sum_{variant} EXCEPT ALL SELECT * FROM finite_sum_{variant}_expected) UNION ALL(SELECT * FROM finite_sum_{variant}_expected EXCEPT ALL SELECT * FROM finite_sum_{variant}));
+----
+0
+
+endloop
+
+statement ok
+SET openivm_refresh_mode='incremental';
+
+statement ok
+DELETE FROM finite_sum_source WHERE NOT isfinite(v);
+
+statement ok
+UPDATE finite_sum_source SET v=60 WHERE id=11;
+
+foreach variant group scalar coalesce cast having order mixed avg_group avg_scalar avg_count avg_int raw_int hidden_order hidden_having_order
+
+statement ok
+PRAGMA refresh('finite_sum_{variant}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM finite_sum_{variant} EXCEPT ALL SELECT * FROM finite_sum_{variant}_expected) UNION ALL(SELECT * FROM finite_sum_{variant}_expected EXCEPT ALL SELECT * FROM finite_sum_{variant}));
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM finite_sum_source;
+
+foreach variant group scalar coalesce cast having order mixed avg_group avg_scalar avg_count avg_int raw_int hidden_order hidden_having_order
+
+statement ok
+PRAGMA refresh('finite_sum_{variant}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM finite_sum_{variant} EXCEPT ALL SELECT * FROM finite_sum_{variant}_expected) UNION ALL(SELECT * FROM finite_sum_{variant}_expected EXCEPT ALL SELECT * FROM finite_sum_{variant}));
+----
+0
+
+endloop
+
+statement ok
+INSERT INTO finite_sum_source VALUES(50,NULL,'NaN'),(51,NULL,10),(52,1,'Infinity'),(53,1,20);
+
+foreach variant group scalar coalesce cast having order mixed avg_group avg_scalar avg_count avg_int raw_int hidden_order hidden_having_order
+
+statement ok
+PRAGMA refresh('finite_sum_{variant}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM finite_sum_{variant} EXCEPT ALL SELECT * FROM finite_sum_{variant}_expected) UNION ALL(SELECT * FROM finite_sum_{variant}_expected EXCEPT ALL SELECT * FROM finite_sum_{variant}));
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM finite_sum_source WHERE NOT isfinite(v);
+
+foreach variant group scalar coalesce cast having order mixed avg_group avg_scalar avg_count avg_int raw_int hidden_order hidden_having_order
+
+statement ok
+PRAGMA refresh('finite_sum_{variant}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM finite_sum_{variant} EXCEPT ALL SELECT * FROM finite_sum_{variant}_expected) UNION ALL(SELECT * FROM finite_sum_{variant}_expected EXCEPT ALL SELECT * FROM finite_sum_{variant}));
+----
+0
+
+endloop
+
+query I
+SELECT (count(*)>0)::INTEGER FROM openivm_compile_with_facts('finite_sum_group','{"target_dialect":"spark","compile_only":true}') WHERE stmt_kind='data';
+----
+1
+
+# Finite overflow is recoverable, and the unscaled lane preserves subnormal inputs.
+statement ok
+CREATE TABLE overflow_sum_source(id INT,k INT,v DOUBLE);
+
+statement ok
+INSERT INTO overflow_sum_source VALUES(1,1,1e308),(2,1,1e308),(3,2,-1e308),(4,2,-1e308),(5,3,5e-324);
+
+statement ok
+CREATE MATERIALIZED VIEW overflow_sum_group AS SELECT k,SUM(v)+0 a FROM overflow_sum_source GROUP BY k;
+
+statement ok
+CREATE VIEW overflow_sum_group_expected AS SELECT k,SUM(v)+0 a FROM overflow_sum_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW overflow_sum_scalar AS SELECT SUM(v)+0 a FROM overflow_sum_source WHERE k=1;
+
+statement ok
+CREATE VIEW overflow_sum_scalar_expected AS SELECT SUM(v)+0 a FROM overflow_sum_source WHERE k=1;
+
+foreach variant group scalar
+
+query I
+SELECT count(*) FROM((SELECT * FROM overflow_sum_{variant} EXCEPT ALL SELECT * FROM overflow_sum_{variant}_expected) UNION ALL(SELECT * FROM overflow_sum_{variant}_expected EXCEPT ALL SELECT * FROM overflow_sum_{variant}));
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM overflow_sum_source WHERE id IN(2,4);
+
+statement ok
+INSERT INTO overflow_sum_source VALUES(6,1,1e308),(7,2,-1e308),(8,3,5e-324);
+
+statement ok
+UPDATE overflow_sum_source SET v=-v WHERE id IN(6,7);
+
+statement ok
+DELETE FROM overflow_sum_source WHERE id IN(6,7);
+
+foreach variant group scalar
+
+statement ok
+PRAGMA refresh('overflow_sum_{variant}');
+
+query I
+SELECT count(*) FROM((SELECT * FROM overflow_sum_{variant} EXCEPT ALL SELECT * FROM overflow_sum_{variant}_expected) UNION ALL(SELECT * FROM overflow_sum_{variant}_expected EXCEPT ALL SELECT * FROM overflow_sum_{variant}));
+----
+0
+
+endloop
+
+statement ok
+INSERT INTO overflow_sum_source VALUES(9,1,1e308),(10,2,-1e308);
+
+foreach variant group scalar
+
+statement ok
+PRAGMA refresh('overflow_sum_{variant}');
+
+query I
+SELECT count(*) FROM((SELECT * FROM overflow_sum_{variant} EXCEPT ALL SELECT * FROM overflow_sum_{variant}_expected) UNION ALL(SELECT * FROM overflow_sum_{variant}_expected EXCEPT ALL SELECT * FROM overflow_sum_{variant}));
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM overflow_sum_source WHERE id IN(9,10);
+
+foreach variant group scalar
+
+statement ok
+PRAGMA refresh('overflow_sum_{variant}');
+
+query I
+SELECT count(*) FROM((SELECT * FROM overflow_sum_{variant} EXCEPT ALL SELECT * FROM overflow_sum_{variant}_expected) UNION ALL(SELECT * FROM overflow_sum_{variant}_expected EXCEPT ALL SELECT * FROM overflow_sum_{variant}));
+----
+0
+
+endloop
+
+# Floating group representatives must still have support after a batched refresh.
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+CREATE TABLE group_sign_source(id INT,k INT,v DOUBLE,x INT);
+
+statement ok
+INSERT INTO group_sign_source VALUES(1,1,'-0.0'::DOUBLE,10),(2,1,0::DOUBLE,20),(3,2,'-0.0'::DOUBLE,30),(4,3,NULL,5);
+
+statement ok
+CREATE MATERIALIZED VIEW group_sign_visible AS SELECT v,CASE WHEN isnan(v) THEN NULL ELSE signbit(v) END negative,SUM(x)+1 a FROM group_sign_source WHERE k=1 GROUP BY v;
+
+statement ok
+CREATE VIEW group_sign_visible_expected AS SELECT v,CASE WHEN isnan(v) THEN NULL ELSE signbit(v) END negative,SUM(x)+1 a FROM group_sign_source WHERE k=1 GROUP BY v;
+
+statement ok
+CREATE MATERIALIZED VIEW group_sign_hidden AS SELECT CASE WHEN isnan(v) THEN NULL ELSE signbit(v) END negative,SUM(x)+1 a FROM group_sign_source WHERE k=1 GROUP BY v;
+
+statement ok
+CREATE VIEW group_sign_hidden_expected AS SELECT CASE WHEN isnan(v) THEN NULL ELSE signbit(v) END negative,SUM(x)+1 a FROM group_sign_source WHERE k=1 GROUP BY v;
+
+statement ok
+CREATE MATERIALIZED VIEW group_sign_multi AS SELECT k,v,CASE WHEN isnan(v) THEN NULL ELSE signbit(v) END negative,SUM(x)+1 a FROM group_sign_source GROUP BY k,v;
+
+statement ok
+CREATE VIEW group_sign_multi_expected AS SELECT k,v,CASE WHEN isnan(v) THEN NULL ELSE signbit(v) END negative,SUM(x)+1 a FROM group_sign_source GROUP BY k,v;
+
+statement ok
+CREATE MATERIALIZED VIEW group_sign_float AS SELECT k,v::FLOAT f,CASE WHEN isnan(v::FLOAT) THEN NULL ELSE signbit(v::FLOAT) END negative,SUM(x)+1 a FROM group_sign_source GROUP BY k,v::FLOAT;
+
+statement ok
+CREATE VIEW group_sign_float_expected AS SELECT k,v::FLOAT f,CASE WHEN isnan(v::FLOAT) THEN NULL ELSE signbit(v::FLOAT) END negative,SUM(x)+1 a FROM group_sign_source GROUP BY k,v::FLOAT;
+
+statement ok
+CREATE MATERIALIZED VIEW group_sign_nested AS WITH g AS(SELECT k,v,SUM(x) total FROM group_sign_source GROUP BY k,v) SELECT k,v,CASE WHEN isnan(v) THEN NULL ELSE signbit(v) END negative,total+1 a FROM g;
+
+statement ok
+CREATE VIEW group_sign_nested_expected AS WITH g AS(SELECT k,v,SUM(x) total FROM group_sign_source GROUP BY k,v) SELECT k,v,CASE WHEN isnan(v) THEN NULL ELSE signbit(v) END negative,total+1 a FROM g;
+
+statement ok
+CREATE MATERIALIZED VIEW group_sign_having AS SELECT k,v,CASE WHEN isnan(v) THEN NULL ELSE signbit(v) END negative,SUM(x)+1 a FROM group_sign_source GROUP BY k,v HAVING SUM(x)>0;
+
+statement ok
+CREATE VIEW group_sign_having_expected AS SELECT k,v,CASE WHEN isnan(v) THEN NULL ELSE signbit(v) END negative,SUM(x)+1 a FROM group_sign_source GROUP BY k,v HAVING SUM(x)>0;
+
+statement ok
+CREATE MATERIALIZED VIEW group_sign_count AS SELECT k,v,CASE WHEN isnan(v) THEN NULL ELSE signbit(v) END negative,COUNT(*)+1 a FROM group_sign_source GROUP BY k,v;
+
+statement ok
+CREATE VIEW group_sign_count_expected AS SELECT k,v,CASE WHEN isnan(v) THEN NULL ELSE signbit(v) END negative,COUNT(*)+1 a FROM group_sign_source GROUP BY k,v;
+
+foreach variant visible hidden multi float nested having count
+
+query I
+SELECT count(*) FROM openivm_views WHERE view_sql_name='group_sign_{variant}' AND type IN(3,6);
+----
+0
+
+query I
+SELECT count(*) FROM((SELECT * FROM group_sign_{variant} EXCEPT ALL SELECT * FROM group_sign_{variant}_expected) UNION ALL(SELECT * FROM group_sign_{variant}_expected EXCEPT ALL SELECT * FROM group_sign_{variant}));
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM group_sign_source WHERE id=1;
+
+statement ok
+INSERT INTO group_sign_source VALUES(10,1,'-0.0'::DOUBLE,999);
+
+statement ok
+UPDATE group_sign_source SET x=x+1 WHERE id=10;
+
+statement ok
+DELETE FROM group_sign_source WHERE id=10;
+
+foreach variant visible hidden multi float nested having count
+
+statement ok
+PRAGMA refresh('group_sign_{variant}');
+
+query I
+SELECT count(*) FROM((SELECT * FROM group_sign_{variant} EXCEPT ALL SELECT * FROM group_sign_{variant}_expected) UNION ALL(SELECT * FROM group_sign_{variant}_expected EXCEPT ALL SELECT * FROM group_sign_{variant}));
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM group_sign_source WHERE id=3;
+
+statement ok
+INSERT INTO group_sign_source VALUES(11,2,0::DOUBLE,30);
+
+statement ok
+DELETE FROM group_sign_source WHERE id=2;
+
+statement ok
+INSERT INTO group_sign_source VALUES(12,1,'-0.0'::DOUBLE,20);
+
+foreach variant visible hidden multi float nested having count
+
+statement ok
+PRAGMA refresh('group_sign_{variant}');
+
+query I
+SELECT count(*) FROM((SELECT * FROM group_sign_{variant} EXCEPT ALL SELECT * FROM group_sign_{variant}_expected) UNION ALL(SELECT * FROM group_sign_{variant}_expected EXCEPT ALL SELECT * FROM group_sign_{variant}));
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM group_sign_source;
+
+foreach variant visible hidden multi float nested having count
+
+statement ok
+PRAGMA refresh('group_sign_{variant}');
+
+query I
+SELECT count(*) FROM((SELECT * FROM group_sign_{variant} EXCEPT ALL SELECT * FROM group_sign_{variant}_expected) UNION ALL(SELECT * FROM group_sign_{variant}_expected EXCEPT ALL SELECT * FROM group_sign_{variant}));
+----
+0
+
+endloop
+
+statement ok
+INSERT INTO group_sign_source VALUES(20,1,0::DOUBLE,4),(21,2,'-0.0'::DOUBLE,6),(22,4,-('NaN'::DOUBLE),7),(23,3,NULL,5);
+
+foreach variant visible hidden multi float nested having count
+
+statement ok
+PRAGMA refresh('group_sign_{variant}');
+
+query I
+SELECT count(*) FROM((SELECT * FROM group_sign_{variant} EXCEPT ALL SELECT * FROM group_sign_{variant}_expected) UNION ALL(SELECT * FROM group_sign_{variant}_expected EXCEPT ALL SELECT * FROM group_sign_{variant}));
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM group_sign_source WHERE id=22;
+
+statement ok
+INSERT INTO group_sign_source VALUES(24,4,'NaN'::DOUBLE,7);
+
+foreach variant visible hidden multi float nested having count
+
+statement ok
+PRAGMA refresh('group_sign_{variant}');
+
+query I
+SELECT count(*) FROM((SELECT * FROM group_sign_{variant} EXCEPT ALL SELECT * FROM group_sign_{variant}_expected) UNION ALL(SELECT * FROM group_sign_{variant}_expected EXCEPT ALL SELECT * FROM group_sign_{variant}));
+----
+0
+
+endloop
+
+# NaN signs are unspecified; numerical NaN and NULL recovery remain correct.
+statement ok
+CREATE TABLE nan_sign_source(id INT,k INT,v DOUBLE);
+
+statement ok
+INSERT INTO nan_sign_source VALUES(1,1,-('NaN'::DOUBLE)),(2,1,10),(3,2,'NaN'),(4,2,20),(5,3,-('NaN'::DOUBLE));
+
+statement ok
+CREATE MATERIALIZED VIEW nan_sign_group AS SELECT k,SUM(v)+1 a FROM nan_sign_source GROUP BY k;
+
+statement ok
+CREATE VIEW nan_sign_group_expected AS SELECT k,SUM(v)+1 a FROM nan_sign_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW nan_sign_avg AS SELECT k,SUM(v)+1 a,AVG(v) m FROM nan_sign_source GROUP BY k;
+
+statement ok
+CREATE VIEW nan_sign_avg_expected AS SELECT k,SUM(v)+1 a,AVG(v) m FROM nan_sign_source GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW nan_sign_scalar AS SELECT SUM(v)+1 a FROM nan_sign_source WHERE k=1;
+
+statement ok
+CREATE VIEW nan_sign_scalar_expected AS SELECT SUM(v)+1 a FROM nan_sign_source WHERE k=1;
+
+statement ok
+CREATE MATERIALIZED VIEW nan_sign_float AS SELECT k,SUM(v::FLOAT)+1 a FROM nan_sign_source GROUP BY k;
+
+statement ok
+CREATE VIEW nan_sign_float_expected AS SELECT k,SUM(v::FLOAT)+1 a FROM nan_sign_source GROUP BY k;
+
+foreach variant group avg scalar float
+
+query I
+SELECT count(*) FROM((SELECT * FROM nan_sign_{variant} EXCEPT ALL SELECT * FROM nan_sign_{variant}_expected) UNION ALL(SELECT * FROM nan_sign_{variant}_expected EXCEPT ALL SELECT * FROM nan_sign_{variant}));
+----
+0
+
+endloop
+
+statement ok
+INSERT INTO nan_sign_source VALUES(6,1,'NaN');
+
+statement ok
+UPDATE nan_sign_source SET v=-('NaN'::DOUBLE) WHERE id=6;
+
+statement ok
+DELETE FROM nan_sign_source WHERE id=6;
+
+statement ok
+DELETE FROM nan_sign_source WHERE id IN(1,5);
+
+statement ok
+UPDATE nan_sign_source SET v=-('NaN'::DOUBLE) WHERE id=3;
+
+foreach variant group avg scalar float
+
+statement ok
+PRAGMA refresh('nan_sign_{variant}');
+
+query I
+SELECT count(*) FROM((SELECT * FROM nan_sign_{variant} EXCEPT ALL SELECT * FROM nan_sign_{variant}_expected) UNION ALL(SELECT * FROM nan_sign_{variant}_expected EXCEPT ALL SELECT * FROM nan_sign_{variant}));
+----
+0
+
+endloop
+
+statement ok
+INSERT INTO nan_sign_source VALUES(7,1,-('NaN'::DOUBLE)),(8,3,NULL);
+
+foreach variant group avg scalar float
+
+statement ok
+PRAGMA refresh('nan_sign_{variant}');
+
+query I
+SELECT count(*) FROM((SELECT * FROM nan_sign_{variant} EXCEPT ALL SELECT * FROM nan_sign_{variant}_expected) UNION ALL(SELECT * FROM nan_sign_{variant}_expected EXCEPT ALL SELECT * FROM nan_sign_{variant}));
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM nan_sign_source;
+
+foreach variant group avg scalar float
+
+statement ok
+PRAGMA refresh('nan_sign_{variant}');
+
+query I
+SELECT count(*) FROM((SELECT * FROM nan_sign_{variant} EXCEPT ALL SELECT * FROM nan_sign_{variant}_expected) UNION ALL(SELECT * FROM nan_sign_{variant}_expected EXCEPT ALL SELECT * FROM nan_sign_{variant}));
+----
+0
+
+endloop
+
+statement ok
+INSERT INTO nan_sign_source VALUES(9,1,'NaN'),(10,2,-('NaN'::DOUBLE)),(11,2,15);
+
+foreach variant group avg scalar float
+
+statement ok
+PRAGMA refresh('nan_sign_{variant}');
+
+query I
+SELECT count(*) FROM((SELECT * FROM nan_sign_{variant} EXCEPT ALL SELECT * FROM nan_sign_{variant}_expected) UNION ALL(SELECT * FROM nan_sign_{variant}_expected EXCEPT ALL SELECT * FROM nan_sign_{variant}));
+----
+0
+
+endloop
+
+# Hidden COUNT(*) remains the cardinality anchor when no computed aggregate is published.
+statement ok
+CREATE TABLE sign_count_anchor(id INT,v DOUBLE,x INT);
+
+statement ok
+INSERT INTO sign_count_anchor VALUES(1,'-0.0'::DOUBLE,NULL),(2,'-0.0'::DOUBLE,NULL);
+
+statement ok
+CREATE MATERIALIZED VIEW sign_count_anchor_mv AS SELECT v,SUM(x) s FROM sign_count_anchor GROUP BY v HAVING COUNT(*)>1;
+
+statement ok
+CREATE VIEW sign_count_anchor_expected AS SELECT v,SUM(x) s FROM sign_count_anchor GROUP BY v HAVING COUNT(*)>1;
+
+statement ok
+INSERT INTO sign_count_anchor VALUES(3,'-0.0'::DOUBLE,NULL);
+
+statement ok
+PRAGMA refresh('sign_count_anchor_mv');
+
+query I
+SELECT count(*) FROM((SELECT * FROM sign_count_anchor_mv EXCEPT ALL SELECT * FROM sign_count_anchor_expected) UNION ALL(SELECT * FROM sign_count_anchor_expected EXCEPT ALL SELECT * FROM sign_count_anchor_mv));
+----
+0
+
+statement ok
+DELETE FROM sign_count_anchor;
+
+statement ok
+INSERT INTO sign_count_anchor VALUES(4,0::DOUBLE,NULL),(5,0::DOUBLE,NULL);
+
+statement ok
+PRAGMA refresh('sign_count_anchor_mv');
+
+query I
+SELECT count(*) FROM((SELECT * FROM sign_count_anchor_mv EXCEPT ALL SELECT * FROM sign_count_anchor_expected) UNION ALL(SELECT * FROM sign_count_anchor_expected EXCEPT ALL SELECT * FROM sign_count_anchor_mv));
+----
+0
+
+# Issue #73: nested group keys support MERGE even though DuckDB ART indexes
+# reject their storage types. Scalar keys must retain their indexes. INTERVAL
+# retains full refresh because DuckDB inserts FIRST to keep its representative.
+foreach key list_key struct_key map_key array_key interval_key int_key
+
+statement ok
+CREATE TABLE complex_key_src(id INT, list_key INT[], struct_key STRUCT(x INT),
+    map_key MAP(INT,INT), array_key INT[2], interval_key INTERVAL, int_key INT,v INT);
+INSERT INTO complex_key_src VALUES
+    (1,[1],{'x':1},map([1],[1]),[1,2],INTERVAL '1 day',1,10),
+    (2,[1],{'x':1},map([1],[1]),[1,2],INTERVAL '1 day',1,20),
+    (3,[2],{'x':2},map([2],[2]),[2,3],INTERVAL '2 days',2,-30),
+    (4,NULL,NULL,NULL,NULL,NULL,NULL,8);
+CREATE MATERIALIZED VIEW complex_key_mv AS
+    SELECT {key} AS key,SUM(v) total,COUNT(*) n FROM complex_key_src GROUP BY {key};
+CREATE MATERIALIZED VIEW complex_key_having AS
+    SELECT {key} AS key,SUM(v) total,COUNT(*) n FROM complex_key_src GROUP BY {key} HAVING SUM(v)>0;
+CREATE VIEW complex_key_expected AS
+    SELECT {key} AS key,SUM(v) total,COUNT(*) n FROM complex_key_src GROUP BY {key};
+
+query I
+SELECT count(*) FROM openivm_views
+WHERE view_sql_name IN('complex_key_mv','complex_key_having')
+    AND type=CASE WHEN '{key}'='interval_key' THEN 3
+        WHEN view_sql_name='complex_key_having' THEN 4 ELSE 0 END;
+----
+2
+
+query I
+SELECT (count(*)=CASE WHEN '{key}'='int_key' THEN 2 ELSE 0 END)::INT
+FROM duckdb_indexes() i JOIN openivm_views v
+    ON i.table_name='openivm_data_'||v.view_name
+WHERE v.view_sql_name IN('complex_key_mv','complex_key_having');
+----
+1
+
+statement ok
+INSERT INTO complex_key_src VALUES
+    (5,[1],{'x':1},map([1],[1]),[1,2],INTERVAL '1 day',1,5),
+    (6,[3],{'x':3},map([3],[3]),[3,4],INTERVAL '3 days',3,40),
+    (99,[1],{'x':1},map([1],[1]),[1,2],INTERVAL '1 day',1,100);
+UPDATE complex_key_src SET v=15 WHERE id=1;
+UPDATE complex_key_src SET list_key=[2],struct_key={'x':2},map_key=map([2],[2]),
+    array_key=[2,3],interval_key=INTERVAL '2 days',int_key=2,v=-50 WHERE id=2;
+DELETE FROM complex_key_src WHERE id IN(3,99);
+PRAGMA refresh('complex_key_mv');
+PRAGMA refresh('complex_key_having');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM complex_key_mv EXCEPT ALL SELECT * FROM complex_key_expected)
+    UNION ALL(SELECT * FROM complex_key_expected EXCEPT ALL SELECT * FROM complex_key_mv)
+    UNION ALL(SELECT * FROM complex_key_having EXCEPT ALL SELECT * FROM complex_key_expected WHERE total>0)
+    UNION ALL(SELECT * FROM complex_key_expected WHERE total>0 EXCEPT ALL SELECT * FROM complex_key_having));
+----
+0
+
+statement ok
+SET openivm_refresh_mode='full';
+UPDATE complex_key_src SET v=-v WHERE id=2;
+INSERT INTO complex_key_src VALUES(99,NULL,NULL,NULL,NULL,NULL,NULL,100);
+UPDATE complex_key_src SET v=200 WHERE id=99;
+DELETE FROM complex_key_src WHERE id=99;
+
+query I
+SELECT ((bool_or(contains(sql,'MERGE INTO') AND contains(sql,'openivm_full_recompute_')
+        AND contains(sql,'openivm_target_rowid'))=('{key}'='int_key'))
+    AND NOT bool_or(contains(sql,'INSERT OR REPLACE')))::INT
+FROM openivm_compile_with_facts('complex_key_mv',
+    '{"target_dialect":"duckdb","compile_only":true,"force_view_delta_cascade":true}');
+----
+1
+
+statement ok
+PRAGMA refresh('complex_key_mv');
+PRAGMA refresh('complex_key_having');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM complex_key_mv EXCEPT ALL SELECT * FROM complex_key_expected)
+    UNION ALL(SELECT * FROM complex_key_expected EXCEPT ALL SELECT * FROM complex_key_mv)
+    UNION ALL(SELECT * FROM complex_key_having EXCEPT ALL SELECT * FROM complex_key_expected WHERE total>0)
+    UNION ALL(SELECT * FROM complex_key_expected WHERE total>0 EXCEPT ALL SELECT * FROM complex_key_having));
+----
+0
+
+statement ok
+SET openivm_refresh_mode='incremental';
+INSERT INTO complex_key_src VALUES(99,NULL,NULL,NULL,NULL,NULL,NULL,100);
+UPDATE complex_key_src SET v=200 WHERE id=99;
+DELETE FROM complex_key_src;
+PRAGMA refresh('complex_key_mv');
+PRAGMA refresh('complex_key_having');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM complex_key_mv EXCEPT ALL SELECT * FROM complex_key_expected)
+    UNION ALL(SELECT * FROM complex_key_expected EXCEPT ALL SELECT * FROM complex_key_mv)
+    UNION ALL(SELECT * FROM complex_key_having EXCEPT ALL SELECT * FROM complex_key_expected WHERE total>0)
+    UNION ALL(SELECT * FROM complex_key_expected WHERE total>0 EXCEPT ALL SELECT * FROM complex_key_having));
+----
+0
+
+statement ok
+DROP VIEW complex_key_expected;
+DROP VIEW complex_key_having;
+DROP VIEW complex_key_mv;
+DROP TABLE complex_key_src;
+
+endloop
+
+# Issue #317: DuckDB groups BIT keys by an injective sort key and selects the value through a hidden FIRST.
+# The view groups by the value itself and stays incremental, also for BIT keys nested in an expression,
+# HAVING and DISTINCT. A sort key the query groups by itself stays a BLOB key, alone or next to the BIT value.
+statement ok
+CREATE TABLE bit_key_src(id INT, g INT, bt BIT, v INT);
+INSERT INTO bit_key_src VALUES (1,1,'1',10),(2,2,'0',20),(3,1,'1',5),(4,3,'0101',7),(5,3,'101',8),(6,4,NULL,1);
+CREATE MATERIALIZED VIEW bit_key_plain AS SELECT bt, COUNT(*) c, SUM(v) s FROM bit_key_src GROUP BY bt;
+CREATE VIEW bit_key_plain_expected AS SELECT bt, COUNT(*) c, SUM(v) s FROM bit_key_src GROUP BY bt;
+CREATE MATERIALIZED VIEW bit_key_int AS SELECT g, COUNT(*) c FROM bit_key_src GROUP BY g;
+CREATE VIEW bit_key_int_expected AS SELECT g, COUNT(*) c FROM bit_key_src GROUP BY g;
+CREATE MATERIALIZED VIEW bit_key_multi AS SELECT g, bt, bit_count(bt) bits, SUM(v) s FROM bit_key_src GROUP BY g, bt;
+CREATE VIEW bit_key_multi_expected AS SELECT g, bt, bit_count(bt) bits, SUM(v) s FROM bit_key_src GROUP BY g, bt;
+CREATE MATERIALIZED VIEW bit_key_having AS SELECT bt, SUM(v) s FROM bit_key_src GROUP BY bt HAVING SUM(v) > 5;
+CREATE VIEW bit_key_having_expected AS SELECT bt, SUM(v) s FROM bit_key_src GROUP BY bt HAVING SUM(v) > 5;
+CREATE MATERIALIZED VIEW bit_key_distinct AS SELECT DISTINCT bt, g FROM bit_key_src;
+CREATE VIEW bit_key_distinct_expected AS SELECT DISTINCT bt, g FROM bit_key_src;
+CREATE MATERIALIZED VIEW bit_key_sortkey AS SELECT bitstring_byte_comparable(bt) AS k, COUNT(*) c FROM bit_key_src GROUP BY k;
+CREATE VIEW bit_key_sortkey_expected AS SELECT bitstring_byte_comparable(bt) AS k, COUNT(*) c FROM bit_key_src GROUP BY k;
+CREATE MATERIALIZED VIEW bit_key_both AS SELECT bitstring_byte_comparable(bt) AS k, bt, SUM(v) s FROM bit_key_src GROUP BY k, bt;
+CREATE VIEW bit_key_both_expected AS SELECT bitstring_byte_comparable(bt) AS k, bt, SUM(v) s FROM bit_key_src GROUP BY k, bt;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'bit_key_%' ORDER BY view_sql_name;
+----
+bit_key_both	0
+bit_key_distinct	0
+bit_key_having	4
+bit_key_int	0
+bit_key_multi	0
+bit_key_plain	0
+bit_key_sortkey	0
+
+foreach variant plain int multi having distinct sortkey both
+
+query I
+SELECT count(*) FROM (SELECT typeof(COLUMNS(*)) FROM bit_key_{variant} EXCEPT SELECT typeof(COLUMNS(*)) FROM bit_key_{variant}_expected);
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM bit_key_{variant} EXCEPT ALL SELECT * FROM bit_key_{variant}_expected) UNION ALL (SELECT * FROM bit_key_{variant}_expected EXCEPT ALL SELECT * FROM bit_key_{variant}));
+----
+0
+
+endloop
+
+# Conflicting DML in one batch: keys appear, vanish, move between groups and change length ('0101' vs '101').
+statement ok
+INSERT INTO bit_key_src VALUES (7,1,'1',3),(8,5,'11',4),(9,3,'0101',2),(10,6,'0',9);
+UPDATE bit_key_src SET bt='101' WHERE id=4;
+UPDATE bit_key_src SET v=v+100 WHERE id IN (1,8);
+DELETE FROM bit_key_src WHERE id IN (2,8);
+UPDATE bit_key_src SET bt=NULL, g=1 WHERE id=3;
+UPDATE bit_key_src SET bt='0' WHERE id=6;
+INSERT INTO bit_key_src VALUES (11,7,'0000',6);
+DELETE FROM bit_key_src WHERE id=10;
+
+foreach variant plain int multi having distinct sortkey both
+
+statement ok
+PRAGMA refresh('bit_key_{variant}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM bit_key_{variant} EXCEPT ALL SELECT * FROM bit_key_{variant}_expected) UNION ALL (SELECT * FROM bit_key_{variant}_expected EXCEPT ALL SELECT * FROM bit_key_{variant}));
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM bit_key_src WHERE bt='1' OR id=5;
+UPDATE bit_key_src SET bt='1', v=-v WHERE id=4;
+INSERT INTO bit_key_src VALUES (12,2,'0',1),(13,2,'00',2);
+UPDATE bit_key_src SET bt='000' WHERE id=13;
+
+foreach variant plain int multi having distinct sortkey both
+
+statement ok
+PRAGMA refresh('bit_key_{variant}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM bit_key_{variant} EXCEPT ALL SELECT * FROM bit_key_{variant}_expected) UNION ALL (SELECT * FROM bit_key_{variant}_expected EXCEPT ALL SELECT * FROM bit_key_{variant}));
+----
+0
+
+endloop
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'bit_key_%' ORDER BY view_sql_name;
+----
+bit_key_both	0
+bit_key_distinct	0
+bit_key_having	4
+bit_key_int	0
+bit_key_multi	0
+bit_key_plain	0
+bit_key_sortkey	0
+
+statement ok
+DROP VIEW bit_key_both;
+DROP VIEW bit_key_sortkey;
+DROP VIEW bit_key_distinct;
+DROP VIEW bit_key_having;
+DROP VIEW bit_key_multi;
+DROP VIEW bit_key_int;
+DROP VIEW bit_key_plain;
+
+# Bind GROUP BY keys to the stored SELECT outputs, including generated names
+# and quoted aliases whose sanitized spelling collides with another output.
+foreach sum_alias Mi_X mi_x
+
+statement ok
+CREATE TABLE group_output_names_src (id INT, k INT, v INT);
+INSERT INTO group_output_names_src VALUES (1,1,10),(2,2,10),(3,NULL,8);
+CREATE MATERIALIZED VIEW unnamed_list_key_mv AS
+    SELECT list_value(k), SUM(v) AS s, COUNT(*) AS n
+    FROM group_output_names_src GROUP BY list_value(k);
+CREATE MATERIALIZED VIEW quoted_scalar_key_mv AS
+    SELECT SUM(v) AS "{sum_alias}", k AS "Mi.X", COUNT(*) AS n
+    FROM group_output_names_src GROUP BY k HAVING SUM(v)>0;
+CREATE MATERIALIZED VIEW quoted_list_key_mv AS
+    SELECT SUM(v) AS "{sum_alias}", list_value(k) AS "Mi.X", COUNT(*) AS n
+    FROM group_output_names_src GROUP BY list_value(k);
+CREATE VIEW quoted_list_key_expected AS
+    SELECT SUM(v) AS "{sum_alias}", list_value(k) AS "Mi.X", COUNT(*) AS n
+    FROM group_output_names_src GROUP BY list_value(k);
+CREATE VIEW unnamed_list_key_expected AS
+    SELECT list_value(k), SUM(v) AS s, COUNT(*) AS n
+    FROM group_output_names_src GROUP BY list_value(k);
+CREATE VIEW quoted_scalar_key_expected AS
+    SELECT SUM(v) AS "{sum_alias}", k AS "Mi.X", COUNT(*) AS n
+    FROM group_output_names_src GROUP BY k HAVING SUM(v)>0;
+
+query I
+SELECT (count(*)=1 AND count(*) FILTER (WHERE v.view_sql_name='quoted_scalar_key_mv')=1)::INT
+FROM duckdb_indexes() i JOIN openivm_views v
+    ON i.table_name='openivm_data_'||v.view_name
+WHERE v.view_sql_name IN ('unnamed_list_key_mv','quoted_scalar_key_mv','quoted_list_key_mv')
+  AND i.is_unique;
+----
+1
+
+statement ok
+INSERT INTO group_output_names_src VALUES (4,1,-20),(5,3,15),(99,2,35);
+UPDATE group_output_names_src SET k=2,v=14 WHERE id=3;
+UPDATE group_output_names_src SET k=4,v=40 WHERE id=99;
+DELETE FROM group_output_names_src WHERE id IN (2,99);
+PRAGMA refresh('unnamed_list_key_mv');
+PRAGMA refresh('quoted_scalar_key_mv');
+PRAGMA refresh('quoted_list_key_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM unnamed_list_key_mv EXCEPT ALL SELECT * FROM unnamed_list_key_expected)
+    UNION ALL (SELECT * FROM unnamed_list_key_expected EXCEPT ALL SELECT * FROM unnamed_list_key_mv)
+    UNION ALL (SELECT * FROM quoted_scalar_key_mv EXCEPT ALL SELECT * FROM quoted_scalar_key_expected)
+    UNION ALL (SELECT * FROM quoted_scalar_key_expected EXCEPT ALL SELECT * FROM quoted_scalar_key_mv)
+    UNION ALL (SELECT * FROM quoted_list_key_mv EXCEPT ALL SELECT * FROM quoted_list_key_expected)
+    UNION ALL (SELECT * FROM quoted_list_key_expected EXCEPT ALL SELECT * FROM quoted_list_key_mv)
+);
+----
+0
+
+statement ok
+DROP VIEW quoted_list_key_mv;
+DROP VIEW quoted_list_key_expected;
+DROP VIEW quoted_scalar_key_mv;
+DROP VIEW unnamed_list_key_mv;
+DROP VIEW quoted_scalar_key_expected;
+DROP VIEW unnamed_list_key_expected;
+DROP TABLE group_output_names_src;
+
+endloop
+
+# A name that binds to an internal helper must fail during CREATE, even when
+# case folding or sanitization creates the collision.
+statement ok
+CREATE TABLE reserved_group_alias_src (k INT, v INT);
+INSERT INTO reserved_group_alias_src VALUES (1,10),(2,20);
+
+statement error
+CREATE MATERIALIZED VIEW reserved_group_alias AS
+    SELECT struct_pack(x:=k) AS "OPENIVM_COUNT_STAR", SUM(v) AS s
+    FROM reserved_group_alias_src GROUP BY struct_pack(x:=k);
+----
+reserved OpenIVM column 'OPENIVM_COUNT_STAR'
+
+statement error
+CREATE MATERIALIZED VIEW reserved_group_alias AS
+    SELECT list_value(k) AS "openivm.multiplicity", SUM(v) AS s
+    FROM reserved_group_alias_src GROUP BY list_value(k);
+----
+reserved OpenIVM column 'openivm.multiplicity'
+
+statement error
+CREATE MATERIALIZED VIEW reserved_group_alias AS
+    SELECT SUM(v) AS "OPENIVM_GROUP_KEY_0", COUNT(*) AS n
+    FROM reserved_group_alias_src GROUP BY list_value(k);
+----
+reserved OpenIVM column 'OPENIVM_GROUP_KEY_0'
+
+query I
+SELECT count(*) FROM openivm_views WHERE view_sql_name='reserved_group_alias';
+----
+0
+
+# The grouped-count helper is absent from a plain projection.
+statement ok
+CREATE MATERIALIZED VIEW noncolliding_count_alias AS
+    SELECT v AS "OPENIVM_COUNT_STAR" FROM reserved_group_alias_src;
+INSERT INTO reserved_group_alias_src VALUES (3,30),(4,40);
+UPDATE reserved_group_alias_src SET v=15 WHERE k=1;
+DELETE FROM reserved_group_alias_src WHERE k=4;
+PRAGMA refresh('noncolliding_count_alias');
+
+query I
+SELECT count(*) FROM (
+    (SELECT "OPENIVM_COUNT_STAR" FROM noncolliding_count_alias EXCEPT ALL SELECT v FROM reserved_group_alias_src)
+    UNION ALL
+    (SELECT v FROM reserved_group_alias_src EXCEPT ALL SELECT "OPENIVM_COUNT_STAR" FROM noncolliding_count_alias)
+);
+----
+0
+
+statement ok
+DROP VIEW noncolliding_count_alias;
+DROP TABLE reserved_group_alias_src;
+
+# A punctuation-only alias survives sanitization and must stay one group
+# column when stored alongside another key.
+foreach key k struct_pack(x:=k)
+
+statement ok
+CREATE TABLE comma_group_src (id INT, k INT, g INT, v INT);
+INSERT INTO comma_group_src VALUES (1,1,1,10),(2,2,1,20),(3,2,2,30),(4,NULL,2,40);
+CREATE MATERIALIZED VIEW comma_group_mv AS
+    SELECT {key} AS ",", g, SUM(v) AS s, COUNT(*) AS n
+    FROM comma_group_src GROUP BY {key},g;
+CREATE VIEW comma_group_expected AS
+    SELECT {key} AS ",", g, SUM(v) AS s, COUNT(*) AS n
+    FROM comma_group_src GROUP BY {key},g;
+
+statement ok
+INSERT INTO comma_group_src VALUES (5,2,1,6),(6,3,2,12),(99,1,1,99);
+UPDATE comma_group_src SET k=3,v=7 WHERE id=3;
+UPDATE comma_group_src SET g=2 WHERE id=99;
+DELETE FROM comma_group_src WHERE id IN (2,99);
+PRAGMA refresh('comma_group_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM comma_group_mv EXCEPT ALL SELECT * FROM comma_group_expected)
+    UNION ALL (SELECT * FROM comma_group_expected EXCEPT ALL SELECT * FROM comma_group_mv)
+);
+----
+0
+
+statement ok
+SET openivm_refresh_mode='full';
+UPDATE comma_group_src SET v=v+3 WHERE id=1;
+INSERT INTO comma_group_src VALUES (7,NULL,2,17);
+DELETE FROM comma_group_src WHERE id=6;
+PRAGMA refresh('comma_group_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM comma_group_mv EXCEPT ALL SELECT * FROM comma_group_expected)
+    UNION ALL (SELECT * FROM comma_group_expected EXCEPT ALL SELECT * FROM comma_group_mv)
+);
+----
+0
+
+statement ok
+SET openivm_refresh_mode='incremental';
+DROP VIEW comma_group_mv;
+DROP VIEW comma_group_expected;
+DROP TABLE comma_group_src;
+
+endloop
+
+# Floating zero group keys: the stored key keeps its sign while that sign has support and
+# flips once it loses it, for MERGE, keyed-upsert recompute, derived and unindexed views.
+# Only unambiguous zero groups (all -0.0 or all +0.0 rows) have a determined stored sign.
+statement ok
+CREATE TABLE fz(id INT, k INT, v DOUBLE, x INT);
+
+statement ok
+INSERT INTO fz VALUES (1,1,'-0.0',1),(2,1,'-0.0',2),(3,2,0.0,3),(4,2,0.0,4),(5,3,'-0.0',5),(6,3,0.0,6),
+    (7,4,'NaN',7),(8,4,-('NaN'::DOUBLE),8),(9,4,1.5,9),(10,5,NULL,10),(11,5,NULL,11),(12,6,'-0.0',12),
+    (13,8,2.5,13),(14,8,0.0,14),(15,9,-3.25,15);
+
+statement ok
+CREATE MATERIALIZED VIEW fz_merge AS SELECT k, v, COUNT(*) c, SUM(x) s FROM fz GROUP BY k, v;
+
+statement ok
+CREATE VIEW fz_merge_expected AS SELECT k, v, COUNT(*) c, SUM(x) s FROM fz GROUP BY k, v;
+
+statement ok
+CREATE MATERIALIZED VIEW fz_float AS SELECT k, v::FLOAT v, COUNT(*) c, SUM(x) s FROM fz GROUP BY k, v::FLOAT;
+
+statement ok
+CREATE VIEW fz_float_expected AS SELECT k, v::FLOAT v, COUNT(*) c, SUM(x) s FROM fz GROUP BY k, v::FLOAT;
+
+statement ok
+CREATE MATERIALIZED VIEW fz_having AS SELECT k, v, COUNT(*) c, SUM(x) s FROM fz GROUP BY k, v HAVING SUM(x) > 2;
+
+statement ok
+CREATE VIEW fz_having_expected AS SELECT k, v, COUNT(*) c, SUM(x) s FROM fz GROUP BY k, v HAVING SUM(x) > 2;
+
+statement ok
+CREATE MATERIALIZED VIEW fz_minmax AS SELECT k, v, COUNT(*) c, MIN(x) m FROM fz GROUP BY k, v;
+
+statement ok
+CREATE VIEW fz_minmax_expected AS SELECT k, v, COUNT(*) c, MIN(x) m FROM fz GROUP BY k, v;
+
+statement ok
+CREATE MATERIALIZED VIEW fz_avg AS SELECT k, v, COUNT(*) c, AVG(x::DOUBLE) a FROM fz GROUP BY k, v;
+
+statement ok
+CREATE VIEW fz_avg_expected AS SELECT k, v, COUNT(*) c, AVG(x::DOUBLE) a FROM fz GROUP BY k, v;
+
+statement ok
+CREATE MATERIALIZED VIEW fz_noindex AS SELECT k, v, [k] lk, COUNT(*) c, SUM(x) s FROM fz GROUP BY k, v, [k];
+
+statement ok
+CREATE VIEW fz_noindex_expected AS SELECT k, v, [k] lk, COUNT(*) c, SUM(x) s FROM fz GROUP BY k, v, [k];
+
+# The incremental MERGE path stays incremental; the nested-key view has no key index.
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('fz_merge', 'fz_float', 'fz_noindex', 'fz_avg') ORDER BY 1;
+----
+fz_avg	0
+fz_float	0
+fz_merge	0
+fz_noindex	0
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE table_name LIKE 'openivm_data%' AND table_name IN (SELECT 'openivm_data_' || view_name FROM openivm_views WHERE view_sql_name = 'fz_noindex');
+----
+0
+
+# Expected stored sign of every unambiguous zero group, per key type.
+statement ok
+CREATE VIEW fz_double_signs AS SELECT k, v, bool_and(signbit(v)) neg, bool_and(NOT signbit(v)) pos FROM fz WHERE v = 0 GROUP BY k, v;
+
+statement ok
+CREATE VIEW fz_float_signs AS SELECT k, v::FLOAT v, bool_and(signbit(v::FLOAT)) neg, bool_and(NOT signbit(v::FLOAT)) pos FROM fz WHERE v = 0 GROUP BY k, v::FLOAT;
+
+foreach variant merge float having minmax avg noindex
+
+query I
+SELECT count(*) FROM ((SELECT * FROM fz_{variant} EXCEPT ALL SELECT * FROM fz_{variant}_expected) UNION ALL (SELECT * FROM fz_{variant}_expected EXCEPT ALL SELECT * FROM fz_{variant}));
+----
+0
+
+endloop
+
+# Round 1, one batch: (k=1) -0 -> +0, (k=2) +0 -> -0, (k=3) mixed -> -0, (k=7) new group whose
+# delta mixes signs but ends all -0, (k=8) an update into -0 plus deleting its +0 row, (k=6)
+# untouched -0, NaN/NULL churn, and insert/update/delete conflicts on the same rows.
+statement ok
+INSERT INTO fz VALUES (20,1,0.0,20),(21,2,'-0.0',21),(22,2,'-0.0',22),(70,7,0.0,70),(71,7,'-0.0',71),
+    (40,4,'NaN',40),(50,5,NULL,50),(90,9,0.0,90);
+
+statement ok
+UPDATE fz SET x = x + 100 WHERE id IN (20, 21, 70, 71, 50, 2);
+
+statement ok
+DELETE FROM fz WHERE id IN (1, 2, 3, 4, 6, 70, 8, 90);
+
+statement ok
+UPDATE fz SET v = '-0.0' WHERE id = 13;
+
+statement ok
+DELETE FROM fz WHERE id = 14;
+
+statement ok
+UPDATE fz SET x = x - 1 WHERE k = 5;
+
+foreach variant merge float having minmax avg noindex
+
+statement ok
+PRAGMA refresh('fz_{variant}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM fz_{variant} EXCEPT ALL SELECT * FROM fz_{variant}_expected) UNION ALL (SELECT * FROM fz_{variant}_expected EXCEPT ALL SELECT * FROM fz_{variant}));
+----
+0
+
+endloop
+
+foreach variant merge having minmax avg noindex
+
+query I
+SELECT count(*) FROM fz_{variant} m JOIN fz_double_signs e ON m.k = e.k AND m.v = e.v WHERE (e.neg AND NOT signbit(m.v)) OR (e.pos AND signbit(m.v));
+----
+0
+
+endloop
+
+query I
+SELECT count(*) FROM fz_float m JOIN fz_float_signs e ON m.k = e.k AND m.v = e.v WHERE (e.neg AND NOT signbit(m.v)) OR (e.pos AND signbit(m.v));
+----
+0
+
+# The flipped groups are really stored with their new sign.
+query IIT
+SELECT k, signbit(v), c FROM fz_merge WHERE v = 0 ORDER BY k;
+----
+1	false	1
+2	true	2
+3	true	1
+6	true	1
+7	true	1
+8	true	1
+
+# Round 2, one batch: (k=1) back to -0, (k=3) mixed again (sticky), (k=6) deleted and re-inserted
+# as +0, (k=7) disappears, (k=2) gains a +0 row and then loses every -0 row.
+statement ok
+INSERT INTO fz VALUES (23,1,'-0.0',23),(60,6,0.0,60),(31,3,0.0,31),(24,2,0.0,24);
+
+statement ok
+DELETE FROM fz WHERE id IN (20, 12, 71, 21, 22);
+
+statement ok
+UPDATE fz SET x = x * 2 WHERE id IN (23, 60, 31, 24, 5);
+
+statement ok
+INSERT INTO fz VALUES (72,7,'-0.0',72);
+
+statement ok
+DELETE FROM fz WHERE id = 72;
+
+foreach variant merge float having minmax avg noindex
+
+statement ok
+PRAGMA refresh('fz_{variant}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM fz_{variant} EXCEPT ALL SELECT * FROM fz_{variant}_expected) UNION ALL (SELECT * FROM fz_{variant}_expected EXCEPT ALL SELECT * FROM fz_{variant}));
+----
+0
+
+endloop
+
+foreach variant merge having minmax avg noindex
+
+query I
+SELECT count(*) FROM fz_{variant} m JOIN fz_double_signs e ON m.k = e.k AND m.v = e.v WHERE (e.neg AND NOT signbit(m.v)) OR (e.pos AND signbit(m.v));
+----
+0
+
+endloop
+
+query I
+SELECT count(*) FROM fz_float m JOIN fz_float_signs e ON m.k = e.k AND m.v = e.v WHERE (e.neg AND NOT signbit(m.v)) OR (e.pos AND signbit(m.v));
+----
+0
+
+query IIT
+SELECT k, signbit(v), c FROM fz_merge WHERE v = 0 ORDER BY k;
+----
+1	true	1
+2	false	1
+3	true	2
+6	false	1
+8	true	1
+
+# Issue #197: a full refresh adopts the recomputed zero sign of an indexed float key, and the change
+# reaches the visible view and a downstream view, also through a later incremental refresh.
+statement ok
+CREATE TABLE fzr(id INT, k DOUBLE, v INT);
+
+statement ok
+INSERT INTO fzr VALUES (1,'-0.0',1),(2,'-0.0',2),(3,1.5,3),(4,2.5,4);
+
+statement ok
+CREATE MATERIALIZED VIEW fzr_mv AS SELECT k, COUNT(*) c, SUM(v) s FROM fzr GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW fzr_down AS SELECT k, signbit(k) neg, c FROM fzr_mv;
+
+statement ok
+CREATE VIEW fzr_expected AS SELECT k, COUNT(*) c, SUM(v) s FROM fzr GROUP BY k;
+
+statement ok
+CREATE VIEW fzr_down_expected AS SELECT k, signbit(k) neg, COUNT(*) c FROM fzr GROUP BY k;
+
+statement ok
+DELETE FROM fzr WHERE k = 0;
+
+statement ok
+INSERT INTO fzr VALUES (5,0.0,5),(6,0.0,6),(7,3.5,7);
+
+statement ok
+UPDATE fzr SET v = v + 10 WHERE id IN (3, 5);
+
+statement ok
+DELETE FROM fzr WHERE id IN (6, 4);
+
+statement ok
+SET openivm_refresh_mode='full';
+
+foreach view mv down
+
+statement ok
+PRAGMA refresh('fzr_{view}');
+
+endloop
+
+statement ok
+SET openivm_refresh_mode='incremental';
+
+query I
+SELECT count(*) FROM ((SELECT * FROM fzr_mv EXCEPT ALL SELECT * FROM fzr_expected) UNION ALL (SELECT * FROM fzr_expected EXCEPT ALL SELECT * FROM fzr_mv));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM fzr_down EXCEPT ALL SELECT * FROM fzr_down_expected) UNION ALL (SELECT * FROM fzr_down_expected EXCEPT ALL SELECT * FROM fzr_down));
+----
+0
+
+query IIT
+SELECT signbit(k), c, neg FROM fzr_down WHERE k = 0;
+----
+false	1	false
+
+query I
+SELECT signbit(k)::INT FROM fzr_mv WHERE k = 0;
+----
+0
+
+# An unrelated batch refreshed incrementally keeps the corrected sign everywhere.
+statement ok
+INSERT INTO fzr VALUES (8,4.5,8),(9,4.5,9);
+
+statement ok
+DELETE FROM fzr WHERE id = 9;
+
+statement ok
+UPDATE fzr SET v = v + 1 WHERE id = 7;
+
+foreach view mv down
+
+statement ok
+PRAGMA refresh('fzr_{view}');
+
+endloop
+
+query I
+SELECT count(*) FROM ((SELECT * FROM fzr_mv EXCEPT ALL SELECT * FROM fzr_expected) UNION ALL (SELECT * FROM fzr_expected EXCEPT ALL SELECT * FROM fzr_mv));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM fzr_down EXCEPT ALL SELECT * FROM fzr_down_expected) UNION ALL (SELECT * FROM fzr_down_expected EXCEPT ALL SELECT * FROM fzr_down));
+----
+0
+
+query IIT
+SELECT signbit(k), c, neg FROM fzr_down WHERE k = 0;
+----
+false	1	false
+
+# Back to -0.0 through another full refresh.
+statement ok
+DELETE FROM fzr WHERE k = 0;
+
+statement ok
+INSERT INTO fzr VALUES (10,'-0.0',10),(11,'-0.0',11);
+
+statement ok
+UPDATE fzr SET v = v * 2 WHERE id = 10;
+
+statement ok
+SET openivm_refresh_mode='full';
+
+foreach view mv down
+
+statement ok
+PRAGMA refresh('fzr_{view}');
+
+endloop
+
+statement ok
+SET openivm_refresh_mode='incremental';
+
+query I
+SELECT count(*) FROM ((SELECT * FROM fzr_mv EXCEPT ALL SELECT * FROM fzr_expected) UNION ALL (SELECT * FROM fzr_expected EXCEPT ALL SELECT * FROM fzr_mv));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM fzr_down EXCEPT ALL SELECT * FROM fzr_down_expected) UNION ALL (SELECT * FROM fzr_down_expected EXCEPT ALL SELECT * FROM fzr_down));
+----
+0
+
+query IIT
+SELECT signbit(k), c, neg FROM fzr_down WHERE k = 0;
+----
+true	2	true
+
+# Explicit binary aggregate keys remain separate under a nocase session.
+statement ok
+SET SESSION default_collation = 'nocase';
+CREATE TABLE binary_group_refresh_rows (id INT, k VARCHAR, v INT);
+INSERT INTO binary_group_refresh_rows VALUES (1,'A',10),(2,'B',20);
+CREATE VIEW binary_group_refresh_expected AS
+    SELECT k COLLATE "binary" AS k,sum(v) AS total
+    FROM binary_group_refresh_rows GROUP BY k COLLATE "binary";
+CREATE MATERIALIZED VIEW binary_group_refresh_mv AS SELECT * FROM binary_group_refresh_expected;
+
+statement ok
+DELETE FROM binary_group_refresh_rows WHERE id=1;
+INSERT INTO binary_group_refresh_rows VALUES (1,'A',11),(3,'a',12),(4,'b',41),(5,'x',5);
+UPDATE binary_group_refresh_rows SET v=13 WHERE id=3;
+DELETE FROM binary_group_refresh_rows WHERE id=5;
+
+statement ok
+PRAGMA refresh('binary_group_refresh_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT hex(k),total FROM binary_group_refresh_mv EXCEPT ALL SELECT hex(k),total FROM binary_group_refresh_expected)
+    UNION ALL
+    (SELECT hex(k),total FROM binary_group_refresh_expected EXCEPT ALL SELECT hex(k),total FROM binary_group_refresh_mv)
+);
+----
+0
+
+statement ok
+SET SESSION default_collation = '';
+
+# Preserve named and nested struct fields when HAVING is extracted.
+statement ok
+SET disabled_optimizers='expression_rewriter,common_subexpressions';
+
+statement ok
+CREATE TABLE having_struct_input (g INT, v INT);
+
+statement ok
+INSERT INTO having_struct_input VALUES (1, 1), (1, 2), (-1, 4), (NULL, 9);
+
+statement ok
+CREATE MATERIALIZED VIEW having_struct_mv AS
+SELECT g, COUNT(*) AS n FROM having_struct_input GROUP BY g
+HAVING struct_extract(struct_extract(struct_pack("Outer Name" := struct_pack("inner ""name""" := g)), 'Outer Name'), 'inner "name"') > 0;
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT * FROM having_struct_mv
+    EXCEPT ALL
+    SELECT g, COUNT(*) AS n FROM having_struct_input GROUP BY g
+    HAVING struct_extract(struct_extract(struct_pack("Outer Name" := struct_pack("inner ""name""" := g)), 'Outer Name'), 'inner "name"') > 0
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT g, COUNT(*) AS n FROM having_struct_input GROUP BY g
+    HAVING struct_extract(struct_extract(struct_pack("Outer Name" := struct_pack("inner ""name""" := g)), 'Outer Name'), 'inner "name"') > 0
+    EXCEPT ALL
+    SELECT * FROM having_struct_mv
+);
+----
+0
+
+statement ok
+INSERT INTO having_struct_input VALUES (1, 3), (2, 5);
+
+statement ok
+DELETE FROM having_struct_input WHERE g = 1 AND v = 1;
+
+statement ok
+UPDATE having_struct_input SET v = 7 WHERE g = 1 AND v = 2;
+
+statement ok
+PRAGMA refresh('having_struct_mv');
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT * FROM having_struct_mv
+    EXCEPT ALL
+    SELECT g, COUNT(*) AS n FROM having_struct_input GROUP BY g
+    HAVING struct_extract(struct_extract(struct_pack("Outer Name" := struct_pack("inner ""name""" := g)), 'Outer Name'), 'inner "name"') > 0
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT g, COUNT(*) AS n FROM having_struct_input GROUP BY g
+    HAVING struct_extract(struct_extract(struct_pack("Outer Name" := struct_pack("inner ""name""" := g)), 'Outer Name'), 'inner "name"') > 0
+    EXCEPT ALL
+    SELECT * FROM having_struct_mv
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('having_struct_mv', '{"target_dialect":"spark","compile_only":true}') WHERE refresh_type_name != 'AGGREGATE_HAVING';
+----
+0
+
+statement ok
+RESET disabled_optimizers;
+
+# A scalar computed AVG only exposes the computed value plus its hidden state.
+statement ok
+CREATE TABLE derived_scalar_input(id INT, x DOUBLE);
+INSERT INTO derived_scalar_input VALUES (1, 1), (2, 2), (3, NULL);
+CREATE VIEW derived_scalar_expected AS SELECT AVG(x) + 0 AS ax FROM derived_scalar_input;
+CREATE MATERIALIZED VIEW derived_scalar_mv AS SELECT AVG(x) + 0 AS ax FROM derived_scalar_input;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'derived_scalar_mv';
+----
+1
+
+statement ok
+UPDATE derived_scalar_input SET x = 4 WHERE id = 1;
+DELETE FROM derived_scalar_input WHERE id = 1;
+INSERT INTO derived_scalar_input VALUES (1, 6), (4, 16);
+DELETE FROM derived_scalar_input WHERE id = 4;
+
+statement ok
+PRAGMA refresh('derived_scalar_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM derived_scalar_mv EXCEPT ALL FROM derived_scalar_expected)),
+       (SELECT count(*) FROM (FROM derived_scalar_expected EXCEPT ALL FROM derived_scalar_mv));
+----
+0	0
+
+# Removing non-finite rows must restore the finite aggregate, including when a group already existed.
+statement ok
+CREATE TABLE nonfinite_plain_input(id INT, g INT, x DOUBLE);
+INSERT INTO nonfinite_plain_input VALUES (1, 1, 1), (2, 1, 3), (3, 1, 'inf'), (4, 1, '-inf'),
+                                        (5, NULL, 'nan'), (6, NULL, NULL);
+CREATE VIEW nonfinite_plain_expected AS SELECT g, SUM(x) AS s, AVG(x) AS a FROM nonfinite_plain_input GROUP BY g;
+CREATE MATERIALIZED VIEW nonfinite_plain_mv AS SELECT g, SUM(x) AS s, AVG(x) AS a FROM nonfinite_plain_input GROUP BY g;
+CREATE VIEW nonfinite_scalar_expected AS SELECT SUM(x) AS s FROM nonfinite_plain_input;
+CREATE MATERIALIZED VIEW nonfinite_scalar_mv AS SELECT SUM(x) AS s FROM nonfinite_plain_input;
+CREATE VIEW nonfinite_variance_expected AS
+    SELECT g, STDDEV_POP(x) AS s, VAR_POP(x) AS v FROM nonfinite_plain_input GROUP BY g;
+CREATE MATERIALIZED VIEW nonfinite_variance_mv AS
+    SELECT g, STDDEV_POP(x) AS s, VAR_POP(x) AS v FROM nonfinite_plain_input GROUP BY g;
+CREATE VIEW nonfinite_aux_expected AS
+    SELECT g, SUM(x) AS s FROM (SELECT DISTINCT g, x FROM nonfinite_plain_input) d GROUP BY g;
+CREATE VIEW nonfinite_top_expected AS
+    SELECT g, SUM(x) AS s FROM (
+        SELECT DISTINCT g, x FROM nonfinite_plain_input ORDER BY x DESC NULLS LAST, g LIMIT 4
+    ) d GROUP BY g;
+
+statement ok
+SET openivm_distinct_aux_state = true;
+
+statement ok
+CREATE MATERIALIZED VIEW nonfinite_aux_mv AS
+    SELECT g, SUM(x) AS s FROM (SELECT DISTINCT g, x FROM nonfinite_plain_input) d GROUP BY g;
+CREATE MATERIALIZED VIEW nonfinite_top_mv AS
+    SELECT g, SUM(x) AS s FROM (
+        SELECT DISTINCT g, x FROM nonfinite_plain_input ORDER BY x DESC NULLS LAST, g LIMIT 4
+    ) d GROUP BY g;
+
+statement ok
+RESET openivm_distinct_aux_state;
+
+query TI
+SELECT view_sql_name, type FROM openivm_views
+WHERE view_sql_name LIKE 'nonfinite_%_mv' ORDER BY view_sql_name;
+----
+nonfinite_aux_mv	8
+nonfinite_plain_mv	0
+nonfinite_scalar_mv	1
+nonfinite_top_mv	8
+nonfinite_variance_mv	0
+
+query I
+SELECT count(*) FROM duckdb_columns() c JOIN openivm_views v ON c.table_name = 'openivm_data_' || v.view_name
+WHERE v.view_sql_name = 'nonfinite_plain_mv' AND starts_with(c.column_name, 'openivm_nonnull_sum_count_');
+----
+1
+
+statement ok
+UPDATE nonfinite_plain_input SET x = 'nan' WHERE id = 3;
+DELETE FROM nonfinite_plain_input WHERE id IN (3, 4, 5);
+INSERT INTO nonfinite_plain_input VALUES (3, 1, 5), (7, NULL, '-inf');
+DELETE FROM nonfinite_plain_input WHERE id = 7;
+
+statement ok
+PRAGMA refresh('nonfinite_plain_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM nonfinite_plain_mv EXCEPT ALL FROM nonfinite_plain_expected)),
+       (SELECT count(*) FROM (FROM nonfinite_plain_expected EXCEPT ALL FROM nonfinite_plain_mv));
+----
+0	0
+
+statement ok
+PRAGMA refresh('nonfinite_scalar_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM nonfinite_scalar_mv EXCEPT ALL FROM nonfinite_scalar_expected)),
+       (SELECT count(*) FROM (FROM nonfinite_scalar_expected EXCEPT ALL FROM nonfinite_scalar_mv));
+----
+0	0
+
+statement ok
+PRAGMA refresh('nonfinite_variance_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM nonfinite_variance_mv EXCEPT ALL FROM nonfinite_variance_expected)),
+       (SELECT count(*) FROM (FROM nonfinite_variance_expected EXCEPT ALL FROM nonfinite_variance_mv));
+----
+0	0
+
+statement ok
+PRAGMA refresh('nonfinite_aux_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM nonfinite_aux_mv EXCEPT ALL FROM nonfinite_aux_expected)),
+       (SELECT count(*) FROM (FROM nonfinite_aux_expected EXCEPT ALL FROM nonfinite_aux_mv));
+----
+0	0
+
+statement ok
+PRAGMA refresh('nonfinite_top_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM nonfinite_top_mv EXCEPT ALL FROM nonfinite_top_expected)),
+       (SELECT count(*) FROM (FROM nonfinite_top_expected EXCEPT ALL FROM nonfinite_top_mv));
+----
+0	0
+
+# Test affected-key discovery for floating state across a last-match transition.
+statement ok
+SET openivm_archive_compiled_sql = true;
+
+statement ok
+CREATE TABLE nonfinite_left(id INT, g INT);
+CREATE TABLE nonfinite_right(id INT, x DOUBLE);
+INSERT INTO nonfinite_left VALUES (1, 1), (2, 1), (3, 2), (4, NULL);
+INSERT INTO nonfinite_right VALUES (1, 'inf'), (1, 1), (2, 2), (3, '-inf');
+CREATE VIEW nonfinite_outer_expected AS
+    SELECT l.g, SUM(r.x) AS s FROM nonfinite_left l LEFT JOIN nonfinite_right r ON l.id = r.id GROUP BY l.g;
+CREATE MATERIALIZED VIEW nonfinite_outer_mv AS
+    SELECT l.g, SUM(r.x) AS s FROM nonfinite_left l LEFT JOIN nonfinite_right r ON l.id = r.id GROUP BY l.g;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'nonfinite_outer_mv';
+----
+0
+
+statement ok
+DELETE FROM nonfinite_right WHERE id = 3 OR x = 'inf';
+UPDATE nonfinite_right SET x = 5 WHERE id = 1;
+INSERT INTO nonfinite_right VALUES (2, 8), (4, -1), (4, 9);
+DELETE FROM nonfinite_right WHERE id = 4 AND x = 9;
+
+statement ok
+PRAGMA refresh('nonfinite_outer_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM nonfinite_outer_mv EXCEPT ALL FROM nonfinite_outer_expected)),
+       (SELECT count(*) FROM (FROM nonfinite_outer_expected EXCEPT ALL FROM nonfinite_outer_mv));
+----
+0	0
+
+query II
+SELECT (count(*) FILTER (WHERE contains(s.sql, 'openivm_repaired')) > 0)::INTEGER,
+       count(*) FILTER (WHERE contains(s.sql, 'openivm_current_'))
+FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+WHERE v.view_sql_name = 'nonfinite_outer_mv';
+----
+1	0
+
+# A finite batch keeps the same arithmetic MERGE and skips the repair query.
+statement ok
+DELETE FROM openivm_compiled_statements
+WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'nonfinite_outer_mv');
+UPDATE nonfinite_right SET x = x + 1 WHERE id = 2;
+
+statement ok
+PRAGMA refresh('nonfinite_outer_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM nonfinite_outer_mv EXCEPT ALL FROM nonfinite_outer_expected)),
+       (SELECT count(*) FROM (FROM nonfinite_outer_expected EXCEPT ALL FROM nonfinite_outer_mv));
+----
+0	0
+
+query II
+SELECT (count(*) FILTER (WHERE contains(s.sql, 'RETURNING') AND contains(s.sql, 'MERGE INTO')) > 0)::INTEGER,
+       count(*) FILTER (WHERE contains(s.sql, 'openivm_repaired'))
+FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+WHERE v.view_sql_name = 'nonfinite_outer_mv';
+----
+1	0
+
+statement ok
+RESET openivm_archive_compiled_sql;
+
+# A signed update can leave AVG's SUM helper at NaN. Repair the helper
+# before applying expressions that reject NaN, using the retained group key.
+statement ok
+SET threads = 1;
+CREATE TABLE repaired_avg_input(id INT, g DOUBLE, x DOUBLE);
+INSERT INTO repaired_avg_input VALUES (1,'-0.0','Infinity'), (2,'0.0',2), (3,'-0.0',4);
+CREATE MATERIALIZED VIEW repaired_avg_scalar_mv AS
+    SELECT CASE WHEN AVG(x) = 'Infinity'::DOUBLE THEN 0 ELSE CAST(AVG(x) AS INTEGER) END AS a
+    FROM repaired_avg_input;
+CREATE VIEW repaired_avg_scalar_expected AS
+    SELECT CASE WHEN AVG(x) = 'Infinity'::DOUBLE THEN 0 ELSE CAST(AVG(x) AS INTEGER) END AS a
+    FROM repaired_avg_input;
+CREATE MATERIALIZED VIEW repaired_avg_group_mv AS
+    SELECT g, signbit(g) AS negative, SUM(x) AS s,
+           CASE WHEN AVG(x) = 'Infinity'::DOUBLE THEN 0 ELSE CAST(AVG(x) AS INTEGER) END AS a
+    FROM repaired_avg_input GROUP BY g;
+CREATE VIEW repaired_avg_group_expected AS
+    SELECT g, signbit(g) AS negative, SUM(x) AS s,
+           CASE WHEN AVG(x) = 'Infinity'::DOUBLE THEN 0 ELSE CAST(AVG(x) AS INTEGER) END AS a
+    FROM (SELECT * FROM repaired_avg_input ORDER BY id DESC) t GROUP BY g;
+
+query TI
+SELECT view_sql_name,type FROM openivm_views WHERE view_sql_name LIKE 'repaired_avg_%_mv' ORDER BY view_sql_name;
+----
+repaired_avg_group_mv	0
+repaired_avg_scalar_mv	1
+
+statement ok
+DELETE FROM repaired_avg_input WHERE id = 1;
+INSERT INTO repaired_avg_input VALUES (4,3,7);
+UPDATE repaired_avg_input SET x = 9 WHERE id = 4;
+DELETE FROM repaired_avg_input WHERE id = 4;
+
+foreach shape scalar group
+
+statement ok
+PRAGMA refresh('repaired_avg_{shape}_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM repaired_avg_{shape}_mv EXCEPT ALL FROM repaired_avg_{shape}_expected)),
+       (SELECT count(*) FROM (FROM repaired_avg_{shape}_expected EXCEPT ALL FROM repaired_avg_{shape}_mv));
+----
+0	0
+
+endloop
+
+query I
+SELECT count(*) FROM repaired_avg_group_mv WHERE negative IS DISTINCT FROM signbit(g);
+----
+0
+
+# The initial negative-zero DISTINCT representative still has support after
+# this batch. Order the reference input so its DISTINCT chooses that sign too.
+statement ok
+SET openivm_distinct_aux_state = true;
+CREATE TABLE repaired_distinct_input(id INT, x DOUBLE);
+INSERT INTO repaired_distinct_input VALUES (1,'-0.0'), (2,'0.0'), (3,'Infinity'), (4,5);
+CREATE MATERIALIZED VIEW repaired_distinct_mv AS
+    SELECT SUM(y) AS s FROM (
+        SELECT CASE WHEN x = 0 THEN signbit(x)::DOUBLE ELSE x END AS y
+        FROM (SELECT DISTINCT x FROM repaired_distinct_input) d
+    ) p;
+CREATE VIEW repaired_distinct_expected AS
+    SELECT SUM(y) AS s FROM (
+        SELECT CASE WHEN x = 0 THEN signbit(x)::DOUBLE ELSE x END AS y
+        FROM (SELECT DISTINCT x FROM (SELECT * FROM repaired_distinct_input ORDER BY id DESC)) d
+    ) p;
+RESET openivm_distinct_aux_state;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'repaired_distinct_mv';
+----
+8
+
+query II
+SELECT count(*) FILTER (WHERE contains(sql, 'openivm_distinct_count_')),
+       count(*) FILTER (WHERE contains(sql, '.`repaired_distinct_input`'))
+FROM openivm_compile_with_facts('repaired_distinct_mv',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, 'openivm_repaired');
+----
+1	0
+
+statement ok
+DELETE FROM repaired_distinct_input WHERE id IN (1,3);
+INSERT INTO repaired_distinct_input VALUES (5,'-0.0'), (6,12);
+UPDATE repaired_distinct_input SET x = 9 WHERE id = 6;
+DELETE FROM repaired_distinct_input WHERE id = 6;
+
+statement ok
+PRAGMA refresh('repaired_distinct_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM repaired_distinct_mv EXCEPT ALL FROM repaired_distinct_expected)),
+       (SELECT count(*) FROM (FROM repaired_distinct_expected EXCEPT ALL FROM repaired_distinct_mv));
+----
+0	0
+
+statement ok
+DELETE FROM repaired_distinct_input WHERE x = 0;
+INSERT INTO repaired_distinct_input VALUES (7,15);
+UPDATE repaired_distinct_input SET x = 16 WHERE id = 7;
+DELETE FROM repaired_distinct_input WHERE id = 7;
+
+statement ok
+PRAGMA refresh('repaired_distinct_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM repaired_distinct_mv EXCEPT ALL FROM repaired_distinct_expected)),
+       (SELECT count(*) FROM (FROM repaired_distinct_expected EXCEPT ALL FROM repaired_distinct_mv));
+----
+0	0
+
+statement ok
+CREATE TABLE repaired_quoted_input("net amount" DOUBLE);
+INSERT INTO repaired_quoted_input VALUES (1);
+CREATE MATERIALIZED VIEW repaired_quoted_mv AS SELECT SUM("net amount") AS s FROM repaired_quoted_input;
+CREATE MATERIALIZED VIEW repaired_exact_mv AS SELECT COUNT(*)::DOUBLE / 0.0 AS s FROM repaired_quoted_input;
+CREATE VIEW repaired_exact_expected AS SELECT COUNT(*)::DOUBLE / 0.0 AS s FROM repaired_quoted_input;
+
+query TI
+SELECT view_sql_name,type FROM openivm_views WHERE view_sql_name IN ('repaired_exact_mv','repaired_quoted_mv')
+ORDER BY view_sql_name;
+----
+repaired_exact_mv	1
+repaired_quoted_mv	1
+
+query II
+SELECT count(*) FILTER (WHERE contains(sql, '`net amount`')),
+       count(*) FILTER (WHERE contains(sql, '"net amount"') OR contains(sql, '"system"'))
+FROM openivm_compile_with_facts('repaired_quoted_mv', '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, 'openivm_repaired');
+----
+1	0
+
+query I
+SELECT count(*) FROM openivm_compile_with_facts('repaired_exact_mv',
+    '{"target_dialect":"duckdb","compile_only":true}')
+WHERE contains(sql, 'openivm_repaired');
+----
+0
+
+statement ok
+INSERT INTO repaired_quoted_input VALUES (2),(3);
+UPDATE repaired_quoted_input SET "net amount" = 4 WHERE "net amount" = 3;
+DELETE FROM repaired_quoted_input WHERE "net amount" = 4;
+
+statement ok
+PRAGMA refresh('repaired_exact_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM repaired_exact_mv EXCEPT ALL FROM repaired_exact_expected)),
+       (SELECT count(*) FROM (FROM repaired_exact_expected EXCEPT ALL FROM repaired_exact_mv));
+----
+0	0
+
+statement ok
+RESET threads;
+
+# A key-derived output cannot authorize adding deltas to a renamed AVG
+# whose formula is absent from the stored aggregate output bindings.
+statement ok
+SET openivm_archive_compiled_sql = true;
+CREATE TABLE orphan_avg_input(g INT, x INT);
+INSERT INTO orphan_avg_input VALUES (1,1),(1,3);
+CREATE MATERIALIZED VIEW orphan_avg_mv AS
+SELECT g, a AS renamed, g + 1 AS k FROM (SELECT g, AVG(x) AS a FROM orphan_avg_input GROUP BY g) s;
+CREATE VIEW orphan_avg_expected AS
+SELECT g, a AS renamed, g + 1 AS k FROM (SELECT g, AVG(x) AS a FROM orphan_avg_input GROUP BY g) s;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'orphan_avg_mv';
+----
+0
+
+statement ok
+INSERT INTO orphan_avg_input VALUES (1,8),(2,90);
+UPDATE orphan_avg_input SET x = 91 WHERE g = 2;
+DELETE FROM orphan_avg_input WHERE g = 2;
+
+statement ok
+PRAGMA refresh('orphan_avg_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM orphan_avg_mv EXCEPT ALL FROM orphan_avg_expected)),
+       (SELECT count(*) FROM (FROM orphan_avg_expected EXCEPT ALL FROM orphan_avg_mv));
+----
+0	0
+
+query II
+SELECT count(*) FILTER (WHERE starts_with(s.sql, 'CREATE OR REPLACE TEMP TABLE openivm_recompute_')),
+       count(*) FILTER (WHERE contains(s.sql, 'openivm_current_'))
+FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+WHERE v.view_sql_name = 'orphan_avg_mv';
+----
+1	0
+
+statement ok
+RESET openivm_archive_compiled_sql;
+
+
+# Discover changed groups even when the outer filter hides their partial aggregate (#288).
+statement ok
+SET openivm_archive_compiled_sql=true;
+CREATE TABLE amounts_288(id INTEGER, group_id INTEGER, amount INTEGER);
+INSERT INTO amounts_288 VALUES (1,1,6);
+CREATE MATERIALIZED VIEW mv_288 AS SELECT id, group_id, total FROM (SELECT group_id AS id, group_id, SUM(amount) AS total FROM amounts_288 GROUP BY group_id) q WHERE total > 5;
+CREATE VIEW expected_288 AS SELECT id, group_id, total FROM (SELECT group_id AS id, group_id, SUM(amount) AS total FROM amounts_288 GROUP BY group_id) q WHERE total > 5;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_288';
+----
+6
+
+statement ok
+CREATE TEMP TABLE spark_288_before AS
+SELECT stmt_order, regexp_replace(sql, '(openivm_affected_[a-z0-9_]+__)[0-9]+', '\1', 'g') AS sql
+FROM openivm_compile_with_facts('mv_288', '{"target_dialect":"spark","compile_only":true}');
+
+statement ok
+INSERT INTO amounts_288 VALUES (2,1,-2);
+
+query III
+WITH compiled AS (
+    SELECT stmt_order, regexp_replace(sql, '(openivm_affected_[a-z0-9_]+__)[0-9]+', '\1', 'g') AS sql
+    FROM openivm_compile_with_facts('mv_288', '{"target_dialect":"spark","compile_only":true}')
+)
+SELECT bool_or(contains(sql, 'openivm_delta_amounts_288') AND contains(sql, 'openivm_affected_')),
+       bool_or(contains(sql, '"system".main.') OR contains(sql, ' AS HUGEINT')),
+       (SELECT count(*) FROM (
+           (FROM compiled EXCEPT ALL FROM spark_288_before)
+           UNION ALL (FROM spark_288_before EXCEPT ALL FROM compiled)))
+FROM compiled;
+----
+true	false	0
+
+statement ok
+PRAGMA refresh('mv_288');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_288 EXCEPT ALL FROM expected_288)),
+       (SELECT count(*) FROM (FROM expected_288 EXCEPT ALL FROM mv_288));
+----
+0	0
+
+statement ok
+INSERT INTO amounts_288 VALUES (3,1,6),(4,NULL,9),(5,1,22);
+UPDATE amounts_288 SET amount=10 WHERE id=4;
+DELETE FROM amounts_288 WHERE id IN (2,5);
+PRAGMA refresh('mv_288');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_288 EXCEPT ALL FROM expected_288)),
+       (SELECT count(*) FROM (FROM expected_288 EXCEPT ALL FROM mv_288));
+----
+0	0
+
+statement ok
+DELETE FROM amounts_288;
+PRAGMA refresh('mv_288');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_288 EXCEPT ALL FROM expected_288)),
+       (SELECT count(*) FROM (FROM expected_288 EXCEPT ALL FROM mv_288));
+----
+0	0
+
+statement ok
+INSERT INTO amounts_288 VALUES (6,1,12),(7,NULL,6);
+PRAGMA refresh('mv_288');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_288 EXCEPT ALL FROM expected_288)),
+       (SELECT count(*) FROM (FROM expected_288 EXCEPT ALL FROM mv_288));
+----
+0	0
+
+query II
+SELECT bool_or(contains(sql, 'openivm_affected_')), bool_or(contains(sql, 'openivm_current_'))
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'mv_288');
+----
+true	false
+
+statement ok
+RESET openivm_archive_compiled_sql;
+
+# ==========================================
+# MEAN is DuckDB's alias of AVG and takes the AVG decomposition (#337)
+# ==========================================
+
+statement ok
+CREATE TABLE mean_alias_src (g INT, v DOUBLE);
+
+statement ok
+INSERT INTO mean_alias_src VALUES (1, 1), (1, 2), (2, NULL), (2, 4), (3, 6);
+
+statement ok
+CREATE MATERIALIZED VIEW mean_alias_mv AS SELECT g, mean(v) AS m, COUNT(*) AS n FROM mean_alias_src GROUP BY g;
+
+statement ok
+CREATE VIEW mean_alias_expected AS SELECT g, mean(v) AS m, COUNT(*) AS n FROM mean_alias_src GROUP BY g;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mean_alias_mv';
+----
+0
+
+query II
+SELECT (SELECT count(*) FROM (FROM mean_alias_mv EXCEPT ALL FROM mean_alias_expected)),
+       (SELECT count(*) FROM (FROM mean_alias_expected EXCEPT ALL FROM mean_alias_mv));
+----
+0	0
+
+statement ok
+INSERT INTO mean_alias_src VALUES (1, 8), (2, NULL), (4, 5), (3, 2);
+
+statement ok
+UPDATE mean_alias_src SET v = v + 1 WHERE g = 1;
+
+statement ok
+DELETE FROM mean_alias_src WHERE g = 3 AND v = 6;
+
+statement ok
+UPDATE mean_alias_src SET v = NULL WHERE g = 2;
+
+statement ok
+DELETE FROM mean_alias_src WHERE g = 4;
+
+statement ok
+INSERT INTO mean_alias_src VALUES (4, 10), (5, NULL);
+
+statement ok
+PRAGMA refresh('mean_alias_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mean_alias_mv EXCEPT ALL FROM mean_alias_expected)),
+       (SELECT count(*) FROM (FROM mean_alias_expected EXCEPT ALL FROM mean_alias_mv));
+----
+0	0

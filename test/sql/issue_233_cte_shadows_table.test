@@ -1,0 +1,70 @@
+# name: test/sql/issue_233_cte_shadows_table.test
+# description: IN and NOT IN bind to a CTE that shadows a catalog table
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+CREATE TABLE t(a INT, b INT);
+CREATE TABLE u(a INT, y INT);
+CREATE TABLE src(q INT);
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+INSERT INTO u VALUES (1, 1), (5, 5);
+INSERT INTO src VALUES (2), (3);
+
+statement ok
+CREATE VIEW q_qualified AS
+WITH u AS (SELECT q AS a FROM src) SELECT a, b FROM t WHERE a IN (SELECT u.a FROM u);
+CREATE VIEW q_unqualified AS
+WITH u AS (SELECT q AS a FROM src) SELECT a, b FROM t WHERE a IN (SELECT a FROM u);
+CREATE VIEW q_anti AS
+WITH u AS (SELECT q AS a FROM src) SELECT a, b FROM t WHERE a NOT IN (SELECT a FROM u);
+CREATE MATERIALIZED VIEW m_qualified AS
+WITH u AS (SELECT q AS a FROM src) SELECT a, b FROM t WHERE a IN (SELECT u.a FROM u);
+CREATE MATERIALIZED VIEW m_unqualified AS
+WITH u AS (SELECT q AS a FROM src) SELECT a, b FROM t WHERE a IN (SELECT a FROM u);
+CREATE MATERIALIZED VIEW m_anti AS
+WITH u AS (SELECT q AS a FROM src) SELECT a, b FROM t WHERE a NOT IN (SELECT a FROM u);
+
+query TI
+SELECT view_sql_name, type FROM openivm_views ORDER BY view_sql_name;
+----
+m_anti	9
+m_qualified	9
+m_unqualified	9
+
+foreach form qualified unqualified anti
+
+query II
+SELECT (SELECT count(*) FROM (FROM m_{form} EXCEPT ALL FROM q_{form})),
+       (SELECT count(*) FROM (FROM q_{form} EXCEPT ALL FROM m_{form}));
+----
+0	0
+
+endloop
+
+loop batch 0 3
+
+statement ok
+INSERT INTO t SELECT * FROM (VALUES (4, 40), (NULL, 50)) v(a, b) WHERE {batch} = 0;
+DELETE FROM src WHERE (q = 2 AND {batch} = 0) OR {batch} = 2;
+INSERT INTO src SELECT * FROM (VALUES (4), (99), (NULL)) v(q) WHERE {batch} = 0;
+UPDATE src SET q = 100 WHERE q = 99;
+DELETE FROM src WHERE q = 100 OR (q IS NULL AND {batch} = 1);
+UPDATE u SET a = 3 WHERE y = 1 AND {batch} = 0;
+
+foreach form qualified unqualified anti
+
+statement ok
+PRAGMA refresh('m_{form}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM m_{form} EXCEPT ALL FROM q_{form})),
+       (SELECT count(*) FROM (FROM q_{form} EXCEPT ALL FROM m_{form}));
+----
+0	0
+
+endloop
+
+endloop

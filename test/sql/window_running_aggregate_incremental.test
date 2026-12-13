@@ -1037,11 +1037,18 @@ CREATE TABLE wc_${key}_last(${key} INT,d INT,x INT);
 statement ok
 INSERT INTO wc_${key}_last VALUES (7,1,4),(8,1,2);
 
+# A visible openivm_* output would be hidden by the column hider, so it is rejected (#193).
+statement error
+CREATE MATERIALIZED VIEW wc_${key}_last_star_mv AS SELECT *,SUM(x) OVER (PARTITION BY ${key} ORDER BY d NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) s FROM wc_${key}_last;
+----
+Materialized-view output uses reserved OpenIVM column 'openivm_
+
+# Aliased, the internal-looking source key still partitions the window like any other column.
 statement ok
-CREATE MATERIALIZED VIEW wc_${key}_last_mv AS SELECT *,SUM(x) OVER (PARTITION BY ${key} ORDER BY d NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) s FROM wc_${key}_last;
+CREATE MATERIALIZED VIEW wc_${key}_last_mv AS SELECT ${key} AS k,d,x,SUM(x) OVER (PARTITION BY ${key} ORDER BY d NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) s FROM wc_${key}_last;
 
 statement ok
-CREATE VIEW wc_${key}_last_expected AS SELECT d,x,SUM(x) OVER (PARTITION BY ${key} ORDER BY d NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) s FROM wc_${key}_last;
+CREATE VIEW wc_${key}_last_expected AS SELECT ${key} AS k,d,x,SUM(x) OVER (PARTITION BY ${key} ORDER BY d NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) s FROM wc_${key}_last;
 
 statement ok
 INSERT INTO wc_${key}_last VALUES (7,NULL,3),(7,NULL,3),(8,NULL,5);
@@ -1057,10 +1064,10 @@ SELECT COUNT(*) FROM ((SELECT * FROM wc_${key}_last_mv EXCEPT ALL SELECT * FROM 
 statement ok
 SET VARIABLE wc_data_table = (SELECT 'openivm_data_' || view_name FROM openivm_views WHERE view_sql_name = 'wc_${key}_last_mv');
 
-# Internal-looking source keys are hidden publicly; verify their stored bags too.
+# Verify the stored bag too.
 query I
-WITH expected AS (SELECT *,SUM(x) OVER (PARTITION BY ${key} ORDER BY d NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) s FROM wc_${key}_last)
-SELECT COUNT(*) FROM ((SELECT ${key},d,x,s FROM query_table(getvariable('wc_data_table')) EXCEPT ALL SELECT * FROM expected) UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT ${key},d,x,s FROM query_table(getvariable('wc_data_table'))));
+WITH expected AS (SELECT ${key} AS k,d,x,SUM(x) OVER (PARTITION BY ${key} ORDER BY d NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) s FROM wc_${key}_last)
+SELECT COUNT(*) FROM ((SELECT k,d,x,s FROM query_table(getvariable('wc_data_table')) EXCEPT ALL SELECT * FROM expected) UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT k,d,x,s FROM query_table(getvariable('wc_data_table'))));
 ----
 0
 
@@ -1081,10 +1088,10 @@ SELECT COUNT(*) FROM ((SELECT * FROM wc_${key}_last_mv EXCEPT ALL SELECT * FROM 
 ----
 0
 
-# Internal-looking source keys are hidden publicly; verify their stored bags too.
+# Verify the stored bag too.
 query I
-WITH expected AS (SELECT *,SUM(x) OVER (PARTITION BY ${key} ORDER BY d NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) s FROM wc_${key}_last)
-SELECT COUNT(*) FROM ((SELECT ${key},d,x,s FROM query_table(getvariable('wc_data_table')) EXCEPT ALL SELECT * FROM expected) UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT ${key},d,x,s FROM query_table(getvariable('wc_data_table'))));
+WITH expected AS (SELECT ${key} AS k,d,x,SUM(x) OVER (PARTITION BY ${key} ORDER BY d NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) s FROM wc_${key}_last)
+SELECT COUNT(*) FROM ((SELECT k,d,x,s FROM query_table(getvariable('wc_data_table')) EXCEPT ALL SELECT * FROM expected) UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT k,d,x,s FROM query_table(getvariable('wc_data_table'))));
 ----
 0
 

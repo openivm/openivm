@@ -1,13 +1,9 @@
 #ifndef OPENIVM_COMPILE_FACTS_HPP
 #define OPENIVM_COMPILE_FACTS_HPP
 
-#pragma once
-
 #include "duckdb.hpp"
 #include "core/sql_utils.hpp"
 #include "duckdb/common/unordered_map.hpp"
-
-#include <memory>
 
 namespace duckdb {
 namespace openivm {
@@ -20,15 +16,24 @@ struct CompileFactsFkRelation {
 	bool rely = true;
 };
 
+// Pending changes of one tracked source, as measured by the native refresh that compiles the plan.
+// Never parsed from JSON facts: compile-only callers cannot see the deltas their plans will read.
+struct SourceDeltaActivity {
+	string delta_key;       // the source's openivm_delta_tables table_name
+	string delta_table_sql; // qualified physical delta table
+	Value last_update;      // the view's watermark for the source
+	int64_t pending_rows = 0;
+	int64_t delete_rows = 0;
+};
+
 // Per-call compile context for `openivm_compile_with_facts`. Field names are
 // snake_case to match the JSON wire form 1:1 — `ParseFactsJson` deserialises
 // the JSON object directly into these fields, and ignores unknown fields.
+// Native PRAGMA-refresh callers which have no JSON facts use a default-constructed
+// CompileFacts — every field stays at its conservative default.
 class CompileFacts {
 public:
-	// Bumped when the JSON fact schema changes in a backward-compatible way;
-	// unknown/extra fields are ignored by ParseFactsJson, so older writers work.
-	static constexpr int CURRENT_SCHEMA_VERSION = 2;
-	int schema_version = CURRENT_SCHEMA_VERSION;
+	// ParseFactsJson ignores unknown/extra fields (including schema_version), so older writers work.
 	SqlDialect target_dialect = SqlDialect::DUCKDB; // required when parsed from JSON
 	bool compile_only = false;                      // default false
 	bool force_view_delta_cascade = false;
@@ -39,6 +44,7 @@ public:
 	// re-enables the insert-only fast paths that compile_only otherwise disables.
 	// Defaults false — conservative.
 	bool assume_insert_only = false;
+	bool append_projection_delta = false; // Internal upsert decision, never supplied by the caller.
 	bool running_window_incremental = false;
 	bool emit_spark_hints = false;
 
@@ -47,17 +53,10 @@ public:
 	// constraints (e.g. Spark/Delta tables).
 	unordered_map<string, string> delta_shape;
 	vector<CompileFactsFkRelation> fk_relations;
-
-	// Returns a default-constructed CompileFacts wrapping the given dialect.
-	// Used by native PRAGMA-refresh callers which have no JSON facts — every
-	// field stays at its conservative default.
-	static CompileFacts Default(SqlDialect dialect = SqlDialect::DUCKDB);
+	// Keyed by the source's qualified catalog.schema.table name. Lets join compilation reuse the
+	// refresh's delta-activity counts and watermarks instead of re-querying every leaf.
+	unordered_map<string, SourceDeltaActivity> delta_activity;
 };
-
-// Parses a `CompileFacts` from JSON. Throws InvalidInputException on
-// malformed JSON, missing required `target_dialect`, or wrong types.
-// Unknown top-level fields are silently ignored for forward compatibility.
-CompileFacts ParseFactsJson(const string &json);
 
 // RAII installer for `CompileFacts` on the active ClientContext. The
 // optimizer rules in `join.cpp` and `refresh_insert_rule.cpp` cannot
@@ -81,6 +80,8 @@ public:
 	// CompileFacts when no slot is present (preserves native-refresh
 	// semantics). Safe to call from any optimizer-rule entry point.
 	static CompileFacts Get(ClientContext &ctx);
+	static void MarkStoredResultDelta(ClientContext &ctx);
+	bool UsesStoredResultDelta() const;
 
 private:
 	ClientContext &ctx;
@@ -97,7 +98,7 @@ private:
 unique_ptr<duckdb::FunctionData> OpenIvmCompileWithFactsBind(duckdb::ClientContext &context,
                                                              duckdb::TableFunctionBindInput &input,
                                                              duckdb::vector<duckdb::LogicalType> &return_types,
-                                                             duckdb::vector<duckdb::string> &names);
+                                                             duckdb::vector<duckdb::Identifier> &names);
 unique_ptr<duckdb::GlobalTableFunctionState> OpenIvmCompileWithFactsInit(duckdb::ClientContext &context,
                                                                          duckdb::TableFunctionInitInput &input);
 void OpenIvmCompileWithFactsExecute(duckdb::ClientContext &context, duckdb::TableFunctionInput &data_p,

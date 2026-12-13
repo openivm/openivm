@@ -1,0 +1,513 @@
+# name: test/sql/ducklake_topn_nested.test
+# description: Issue #192 review: nested ORDER BY ... LIMIT over DuckLake sources, including insert-only snapshots
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ducklake_topn_nested.db' AS dl (DATA_PATH '{TEST_DIR}/ducklake_topn_nested_files');
+
+statement ok
+CREATE TABLE dl.ins_t(id INT, y INT);
+
+statement ok
+INSERT INTO dl.ins_t VALUES (1, 10), (2, 20), (3, 30);
+
+statement ok
+CREATE TABLE dl.agg_t(g INT, x INT);
+
+statement ok
+INSERT INTO dl.agg_t VALUES (1, 10), (2, 20), (3, 30);
+
+statement ok
+CREATE TABLE dl.win_t(id INT, g INT);
+
+statement ok
+INSERT INTO dl.win_t VALUES (1, 1), (2, 2), (3, 1), (4, 3), (5, 2);
+
+statement ok
+CREATE TABLE dl.tie_t(k INT, g INT, x INT);
+
+# Tied rows on k are inserted against their tie-breaker order (g and x rise together), so a selection by k alone
+# would keep the first rows scanned rather than the ones the totalized order picks.
+statement ok
+INSERT INTO dl.tie_t VALUES (3, 9, 90), (2, 3, 7), (2, 2, 6), (2, 1, 5), (1, 4, 4);
+
+statement ok
+CREATE TABLE dl.lbl(parity INT, label VARCHAR);
+
+statement ok
+INSERT INTO dl.lbl VALUES (0, 'even'), (1, 'odd');
+
+# Insert-only DuckLake snapshots can still retract rows through a nested top-k.
+statement ok
+CREATE MATERIALIZED VIEW dl_topk_group AS SELECT y, COUNT(*) AS c FROM (SELECT y FROM dl.ins_t ORDER BY id LIMIT 2) q GROUP BY y;
+
+statement ok
+CREATE VIEW expected_dl_topk_group AS SELECT y, COUNT(*) AS c FROM (SELECT y FROM dl.ins_t ORDER BY id LIMIT 2) q GROUP BY y;
+
+statement ok
+CREATE MATERIALIZED VIEW dl_topk_minmax AS SELECT MIN(y) AS mn, MAX(y) AS mx FROM (SELECT y FROM dl.ins_t ORDER BY id LIMIT 2) q;
+
+statement ok
+CREATE VIEW expected_dl_topk_minmax AS SELECT MIN(y) AS mn, MAX(y) AS mx FROM (SELECT y FROM dl.ins_t ORDER BY id LIMIT 2) q;
+
+statement ok
+CREATE MATERIALIZED VIEW dl_topk_proj AS SELECT id, y FROM (SELECT id, y FROM dl.ins_t ORDER BY id LIMIT 2) q WHERE y > 0;
+
+statement ok
+CREATE VIEW expected_dl_topk_proj AS SELECT id, y FROM (SELECT id, y FROM dl.ins_t ORDER BY id LIMIT 2) q WHERE y > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW dl_topk_distinct AS SELECT DISTINCT y FROM (SELECT y FROM dl.ins_t ORDER BY id LIMIT 2) q WHERE y > 0;
+
+statement ok
+CREATE VIEW expected_dl_topk_distinct AS SELECT DISTINCT y FROM (SELECT y FROM dl.ins_t ORDER BY id LIMIT 2) q WHERE y > 0;
+
+# Top-k over an aggregate, evaluated over the pre-delta DuckLake snapshot.
+statement ok
+CREATE MATERIALIZED VIEW dl_topk_agg_filter AS SELECT g, s FROM (SELECT g, SUM(x) AS s FROM dl.agg_t GROUP BY g ORDER BY s DESC, g LIMIT 2) q WHERE s > 0;
+
+statement ok
+CREATE VIEW expected_dl_topk_agg_filter AS SELECT g, s FROM (SELECT g, SUM(x) AS s FROM dl.agg_t GROUP BY g ORDER BY s DESC, g LIMIT 2) q WHERE s > 0;
+
+# A window over a DuckLake top-k recomputes the partitions of the rows that entered or left the selection.
+statement ok
+CREATE MATERIALIZED VIEW dl_topk_window AS SELECT id, g, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM (SELECT id, g FROM dl.win_t ORDER BY id LIMIT 3) q;
+
+statement ok
+CREATE VIEW expected_dl_topk_window AS SELECT id, g, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM (SELECT id, g FROM dl.win_t ORDER BY id LIMIT 3) q;
+
+# Ties: the stored query keeps the totalized top-k order, so recompute keeps the same tied rows as the delta.
+statement ok
+CREATE MATERIALIZED VIEW dl_topk_window_tie AS SELECT g, x, COUNT(*) OVER (PARTITION BY g) AS c FROM (SELECT g, x FROM dl.tie_t ORDER BY k LIMIT 3) q;
+
+statement ok
+CREATE VIEW expected_dl_topk_window_tie AS SELECT g, x, COUNT(*) OVER (PARTITION BY g) AS c FROM (SELECT g, x FROM dl.tie_t ORDER BY k, g, x LIMIT 3) q;
+
+# A top-k over a join whose labels never change: only the changed source is read at its pre-delta snapshot.
+statement ok
+CREATE MATERIALIZED VIEW dl_topk_join AS SELECT label, COUNT(*) AS c, SUM(y) AS s FROM (SELECT i.id, i.y, l.label FROM dl.ins_t i JOIN dl.lbl l ON i.y % 2 = l.parity ORDER BY i.id LIMIT 3) q GROUP BY label;
+
+statement ok
+CREATE VIEW expected_dl_topk_join AS SELECT label, COUNT(*) AS c, SUM(y) AS s FROM (SELECT i.id, i.y, l.label FROM dl.ins_t i JOIN dl.lbl l ON i.y % 2 = l.parity ORDER BY i.id, i.y, l.label LIMIT 3) q GROUP BY label;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('dl_topk_window', 'dl_topk_window_tie', 'dl_topk_join') ORDER BY view_sql_name;
+----
+dl_topk_join	0
+dl_topk_window	5
+dl_topk_window_tie	5
+
+query I
+SELECT COUNT(*) FROM openivm_views WHERE type = 3;
+----
+0
+
+foreach mv dl_topk_group dl_topk_minmax dl_topk_proj dl_topk_distinct dl_topk_agg_filter dl_topk_window dl_topk_window_tie dl_topk_join
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 1, insert-only: a new row ranks first and evicts a selected row; an aggregate group overtakes another.
+statement ok
+INSERT INTO dl.ins_t VALUES (0, 5);
+
+statement ok
+INSERT INTO dl.agg_t VALUES (1, 100);
+
+statement ok
+INSERT INTO dl.win_t VALUES (0, 3), (-1, 2);
+
+statement ok
+INSERT INTO dl.tie_t VALUES (2, 0, 4), (2, 8, 80);
+
+foreach mv dl_topk_group dl_topk_minmax dl_topk_proj dl_topk_distinct dl_topk_agg_filter dl_topk_window dl_topk_window_tie dl_topk_join
+
+statement ok
+PRAGMA refresh('{mv}');
+
+endloop
+
+foreach mv dl_topk_group dl_topk_minmax dl_topk_proj dl_topk_distinct dl_topk_agg_filter dl_topk_window dl_topk_window_tie dl_topk_join
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 2: conflicting INSERT, UPDATE and DELETE on the same rows.
+statement ok
+INSERT INTO dl.ins_t VALUES (-1, 7), (-2, 8);
+
+statement ok
+UPDATE dl.ins_t SET id = 10 WHERE id = -1;
+
+statement ok
+DELETE FROM dl.ins_t WHERE id = 0;
+
+statement ok
+UPDATE dl.ins_t SET y = y + 1 WHERE id = -2;
+
+statement ok
+DELETE FROM dl.agg_t WHERE g = 1;
+
+statement ok
+INSERT INTO dl.agg_t VALUES (2, 1), (4, 25);
+
+statement ok
+UPDATE dl.agg_t SET x = 0 WHERE g = 3;
+
+statement ok
+DELETE FROM dl.win_t WHERE id = -1;
+
+statement ok
+UPDATE dl.win_t SET g = 1 WHERE id = 0;
+
+statement ok
+UPDATE dl.win_t SET id = 10 WHERE id = 1;
+
+statement ok
+INSERT INTO dl.win_t VALUES (-2, 4), (6, 4);
+
+statement ok
+DELETE FROM dl.tie_t WHERE k = 1;
+
+statement ok
+UPDATE dl.tie_t SET k = 2 WHERE k = 3;
+
+statement ok
+UPDATE dl.tie_t SET k = 5 WHERE g = 0;
+
+foreach mv dl_topk_group dl_topk_minmax dl_topk_proj dl_topk_distinct dl_topk_agg_filter dl_topk_window dl_topk_window_tie dl_topk_join
+
+statement ok
+PRAGMA refresh('{mv}');
+
+endloop
+
+foreach mv dl_topk_group dl_topk_minmax dl_topk_proj dl_topk_distinct dl_topk_agg_filter dl_topk_window dl_topk_window_tie dl_topk_join
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 3, insert-only again.
+statement ok
+INSERT INTO dl.ins_t VALUES (-10, 1), (-9, 1);
+
+statement ok
+INSERT INTO dl.agg_t VALUES (9, 500);
+
+statement ok
+INSERT INTO dl.win_t VALUES (-5, 2), (-4, 5);
+
+statement ok
+INSERT INTO dl.tie_t VALUES (0, 7, 70), (0, 6, 60);
+
+foreach mv dl_topk_group dl_topk_minmax dl_topk_proj dl_topk_distinct dl_topk_agg_filter dl_topk_window dl_topk_window_tie dl_topk_join
+
+statement ok
+PRAGMA refresh('{mv}');
+
+endloop
+
+foreach mv dl_topk_group dl_topk_minmax dl_topk_proj dl_topk_distinct dl_topk_agg_filter dl_topk_window dl_topk_window_tie dl_topk_join
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# A DuckLake target can use a hidden key for maintenance without exposing it in publication.
+statement ok
+CREATE TABLE dl.topk_hidden_src(id INT, g INT);
+
+statement ok
+INSERT INTO dl.topk_hidden_src VALUES (1, 1), (2, 1), (3, 2), (4, 3);
+
+statement ok
+CREATE VIEW dl.expected_topk_hidden AS
+SELECT id, count(*) OVER (PARTITION BY g) AS n
+FROM (SELECT * FROM dl.topk_hidden_src ORDER BY id LIMIT 3) q;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.topk_hidden AS SELECT * FROM dl.expected_topk_hidden;
+
+query IT
+SELECT type, contains(lineage_json, 'openivm_window_key_')::VARCHAR
+FROM openivm_views WHERE view_sql_name = 'topk_hidden';
+----
+5	true
+
+statement ok
+INSERT INTO dl.topk_hidden_src VALUES (0, 1), (6, 4);
+
+statement ok
+UPDATE dl.topk_hidden_src SET g = 2 WHERE id IN (2, 6);
+
+statement ok
+DELETE FROM dl.topk_hidden_src WHERE id = 6;
+
+# Compiled downstream refreshes need both signed legs of the maintained partitions.
+query I
+SELECT count(*) > 0
+FROM openivm_compile_with_facts('dl.topk_hidden',
+    '{"target_dialect":"duckdb","compile_only":true,"force_view_delta_cascade":true}')
+WHERE stmt_kind = 'data' AND sql LIKE '%INSERT INTO%openivm_delta_%'
+    AND sql LIKE '%CAST(-1 AS INTEGER)%' AND sql LIKE '%CAST(1 AS INTEGER)%';
+----
+true
+
+statement ok
+PRAGMA refresh('dl.topk_hidden');
+
+query II
+SELECT
+    (SELECT count(*) FROM (SELECT * FROM dl.topk_hidden EXCEPT ALL SELECT * FROM dl.expected_topk_hidden)),
+    (SELECT count(*) FROM (SELECT * FROM dl.expected_topk_hidden EXCEPT ALL SELECT * FROM dl.topk_hidden));
+----
+0	0
+
+# The DuckLake maintenance query retains the outer selection. A row from an
+# unchanged partition can enter the selected result when an earlier row is deleted.
+statement ok
+CREATE TABLE dl.outer_limit_src(id INT, g VARCHAR);
+INSERT INTO dl.outer_limit_src VALUES (1,'A'), (2,'B'), (3,'C'), (4,'D');
+
+statement ok
+CREATE VIEW dl.expected_outer_limit AS
+SELECT id, g, COUNT(*) OVER (PARTITION BY g) AS n
+FROM dl.outer_limit_src ORDER BY id LIMIT 3;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.outer_limit AS
+SELECT id, g, COUNT(*) OVER (PARTITION BY g) AS n
+FROM dl.outer_limit_src ORDER BY id LIMIT 3;
+
+statement ok
+CREATE VIEW dl.expected_outer_offset AS
+SELECT id, g, COUNT(*) OVER (PARTITION BY g) AS n
+FROM dl.outer_limit_src ORDER BY id LIMIT 2 OFFSET 1;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.outer_offset AS
+SELECT id, g, COUNT(*) OVER (PARTITION BY g) AS n
+FROM dl.outer_limit_src ORDER BY id LIMIT 2 OFFSET 1;
+
+foreach mode limit offset
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'outer_{mode}';
+----
+5
+
+query II
+SELECT
+    (SELECT count(*) FROM (FROM dl.outer_{mode} EXCEPT ALL FROM dl.expected_outer_{mode})),
+    (SELECT count(*) FROM (FROM dl.expected_outer_{mode} EXCEPT ALL FROM dl.outer_{mode}));
+----
+0	0
+
+endloop
+
+statement ok
+INSERT INTO dl.outer_limit_src VALUES (5,'A'), (6,NULL);
+UPDATE dl.outer_limit_src SET g = 'A2' WHERE id IN (1,5);
+DELETE FROM dl.outer_limit_src WHERE id IN (1,5,6);
+
+foreach mode limit offset
+
+statement ok
+PRAGMA refresh('dl.outer_{mode}');
+
+query II
+SELECT
+    (SELECT count(*) FROM (FROM dl.outer_{mode} EXCEPT ALL FROM dl.expected_outer_{mode})),
+    (SELECT count(*) FROM (FROM dl.expected_outer_{mode} EXCEPT ALL FROM dl.outer_{mode}));
+----
+0	0
+
+query I
+SELECT contains(lineage_json, '"all_partitions"') AND (
+    SELECT count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE %openivm_window_current_%') = 1
+       AND count(*) FILTER (WHERE sql LIKE 'DELETE FROM dl.main.openivm_data_%' AND contains(sql, 'WHERE')) = 1
+    FROM openivm_compile_with_facts('dl.outer_{mode}', '{"target_dialect":"duckdb","compile_only":true}')
+    WHERE stmt_kind = 'data'
+)
+FROM openivm_views WHERE view_sql_name = 'outer_{mode}';
+----
+true
+
+endloop
+
+# A dependent keeps binding the old publication layout when replacement normalizes its backing names.
+statement ok
+CREATE TABLE dl.topk_replace_src(id INT, k INT, "json:q" INT);
+INSERT INTO dl.topk_replace_src VALUES (1,1,7), (2,2,8), (3,3,9);
+CREATE MATERIALIZED VIEW dl.topk_replace_mv AS
+SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM dl.topk_replace_src;
+CREATE MATERIALIZED VIEW dl.topk_replace_child AS SELECT id, "json:q" FROM dl.topk_replace_mv;
+
+statement ok
+CREATE VIEW topk_replace_expected AS
+SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn
+FROM (SELECT * FROM dl.topk_replace_src ORDER BY id LIMIT 2) q;
+CREATE OR REPLACE MATERIALIZED VIEW dl.topk_replace_mv AS SELECT * FROM topk_replace_expected;
+
+query II
+SELECT count(*) FILTER (WHERE view_sql_name = 'topk_replace_mv' AND type = 5),
+       count(*) FILTER (WHERE view_sql_name = 'topk_replace_child' AND type = 2)
+FROM openivm_views;
+----
+1	1
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW dl.topk_replace_mv AS
+SELECT id, k, "json:q" AS json_q, rn FROM topk_replace_expected;
+----
+Cannot change the visible schema
+
+statement ok
+INSERT INTO dl.topk_replace_src VALUES (4,4,10), (5,NULL,11);
+UPDATE dl.topk_replace_src SET "json:q" = 12 WHERE id IN (2,5);
+DELETE FROM dl.topk_replace_src WHERE id IN (1,5);
+
+statement ok
+PRAGMA refresh('dl.topk_replace_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.topk_replace_mv EXCEPT ALL FROM topk_replace_expected)),
+       (SELECT count(*) FROM (FROM topk_replace_expected EXCEPT ALL FROM dl.topk_replace_mv));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.topk_replace_child EXCEPT ALL SELECT id,"json:q" FROM topk_replace_expected)),
+       (SELECT count(*) FROM (SELECT id,"json:q" FROM topk_replace_expected EXCEPT ALL FROM dl.topk_replace_child));
+----
+0	0
+
+# A subsequent live write must not overwrite an explicit historical selection on the old side.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/ducklake_topn_pin.db' AS topk_time (DATA_PATH '{TEST_DIR}/ducklake_topn_pin_files');
+CREATE TABLE topk_time.pin_t(id INT);
+INSERT INTO topk_time.pin_t VALUES (10);
+
+query I
+SELECT id FROM topk_time.current_snapshot();
+----
+2
+
+statement ok
+UPDATE topk_time.pin_t SET id=20 WHERE id=10;
+CREATE VIEW topk_pin_expected AS
+SELECT SUM(id) AS s FROM (SELECT id FROM topk_time.pin_t AT (VERSION => 2) ORDER BY id LIMIT 1) q;
+CREATE MATERIALIZED VIEW topk_time.pin_mv AS
+SELECT SUM(id) AS s FROM (SELECT id FROM topk_time.pin_t AT (VERSION => 2) ORDER BY id LIMIT 1) q;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'pin_mv';
+----
+1
+
+statement ok
+INSERT INTO topk_time.pin_t VALUES (30), (31);
+UPDATE topk_time.pin_t SET id=32 WHERE id=31;
+DELETE FROM topk_time.pin_t WHERE id=32;
+
+statement ok
+PRAGMA refresh('topk_time.pin_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_time.pin_mv EXCEPT ALL FROM topk_pin_expected)),
+       (SELECT count(*) FROM (FROM topk_pin_expected EXCEPT ALL FROM topk_time.pin_mv));
+----
+0	0
+
+# A reverse replacement keeps the public spelling and maps signed rows to
+# the physical publication names already bound by downstream views.
+statement ok
+CREATE TABLE dl.topk_reverse_src(id INT, k INT, "json:q" INT);
+INSERT INTO dl.topk_reverse_src VALUES (1,1,7), (2,1,8), (3,2,9), (4,NULL,10);
+CREATE MATERIALIZED VIEW dl.topk_reverse_mv AS
+SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn
+FROM (SELECT * FROM dl.topk_reverse_src ORDER BY id LIMIT 2) q;
+CREATE MATERIALIZED VIEW dl.topk_reverse_child AS SELECT id, "json:q" FROM dl.topk_reverse_mv;
+CREATE VIEW topk_reverse_expected AS
+SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM dl.topk_reverse_src;
+CREATE OR REPLACE MATERIALIZED VIEW dl.topk_reverse_mv AS SELECT * FROM topk_reverse_expected;
+
+query II
+SELECT count(*) FILTER (WHERE view_sql_name = 'topk_reverse_mv' AND type = 5),
+       count(*) FILTER (WHERE view_sql_name = 'topk_reverse_child' AND type = 2)
+FROM openivm_views;
+----
+1	1
+
+query I
+SELECT "json:q" FROM dl.topk_reverse_mv WHERE id = 1;
+----
+7
+
+statement ok
+SET openivm_archive_compiled_sql = true;
+INSERT INTO dl.topk_reverse_src VALUES (5,1,15), (6,NULL,16), (7,2,17);
+UPDATE dl.topk_reverse_src SET "json:q" = "json:q" + 1 WHERE id IN (2,6,7);
+DELETE FROM dl.topk_reverse_src WHERE id IN (1,7);
+PRAGMA refresh('dl.topk_reverse_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.topk_reverse_mv EXCEPT ALL FROM topk_reverse_expected)),
+       (SELECT count(*) FROM (FROM topk_reverse_expected EXCEPT ALL FROM dl.topk_reverse_mv));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.topk_reverse_child EXCEPT ALL SELECT id,"json:q" FROM topk_reverse_expected)),
+       (SELECT count(*) FROM (SELECT id,"json:q" FROM topk_reverse_expected EXCEPT ALL FROM dl.topk_reverse_child));
+----
+0	0
+
+query I
+SELECT bool_or(contains(sql, 'openivm_window_signed') AND contains(sql, 'openivm_window_changed_'))
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'topk_reverse_mv');
+----
+true

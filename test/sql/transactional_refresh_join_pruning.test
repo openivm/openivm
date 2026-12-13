@@ -1,0 +1,258 @@
+# name: test/sql/transactional_refresh_join_pruning.test
+# description: A refresh inside an explicit transaction prunes join terms from the delta shapes its transaction sees
+# group: [sql]
+
+require openivm
+
+# Explicit-transaction refreshes compile a program that runs right away in the caller's transaction. Join terms
+# of unchanged sources are pruned from the delta shapes that transaction sees, including its own uncommitted rows.
+# Before, the deltas written inside the transaction were invisible to the compiler and their terms were dropped.
+
+statement ok
+CREATE TABLE ta(id INT, k INT, v INT);
+
+statement ok
+CREATE TABLE tb(id INT, k INT, v INT);
+
+statement ok
+CREATE TABLE tc(id INT, k INT, v INT);
+
+statement ok
+INSERT INTO ta SELECT i, i % 5, (i * 7) % 11 FROM range(40) r(i);
+
+statement ok
+INSERT INTO tb SELECT i, i % 5, (i * 7) % 11 FROM range(40) r(i);
+
+statement ok
+INSERT INTO tc SELECT i, i % 5, (i * 7) % 11 FROM range(40) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW txn_agg AS
+SELECT tc.k, SUM(ta.v) AS s, COUNT(*) AS n FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id GROUP BY tc.k;
+
+statement ok
+CREATE MATERIALIZED VIEW txn_proj AS
+SELECT ta.id, tb.v AS bv, tc.v AS cv FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id;
+
+# Deltas of ta committed before the transaction, deltas of tb and tc written inside it.
+statement ok
+INSERT INTO ta VALUES (100, 1, 2), (101, 2, 3);
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO tb SELECT * FROM tb WHERE id < 3;
+
+statement ok
+DELETE FROM tc WHERE id = 4;
+
+statement ok
+UPDATE tb SET v = v + 1 WHERE id = 1;
+
+statement ok
+PRAGMA refresh('txn_agg');
+
+statement ok
+PRAGMA refresh('txn_proj');
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM txn_agg EXCEPT ALL
+            SELECT tc.k, SUM(ta.v), COUNT(*) FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id GROUP BY tc.k)),
+       (SELECT count(*) FROM (SELECT tc.k, SUM(ta.v), COUNT(*) FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id
+            GROUP BY tc.k EXCEPT ALL SELECT * FROM txn_agg));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM txn_proj EXCEPT ALL
+            SELECT ta.id, tb.v, tc.v FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id)),
+       (SELECT count(*) FROM (SELECT ta.id, tb.v, tc.v FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id
+            EXCEPT ALL SELECT * FROM txn_proj));
+----
+0	0
+
+# All deltas committed before the transaction: the refresh prunes the terms of the unchanged sources.
+statement ok
+INSERT INTO tb SELECT i, i % 5, (i * 7) % 11 FROM range(200, 205) r(i);
+
+statement ok
+DELETE FROM tb WHERE id = 2;
+
+statement ok
+INSERT INTO ta SELECT * FROM ta WHERE id < 3;
+
+statement ok
+UPDATE ta SET v = (v + 1) % 11 WHERE id % 4 = 0;
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('txn_agg');
+
+statement ok
+PRAGMA refresh('txn_proj');
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM txn_agg EXCEPT ALL
+            SELECT tc.k, SUM(ta.v), COUNT(*) FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id GROUP BY tc.k)),
+       (SELECT count(*) FROM (SELECT tc.k, SUM(ta.v), COUNT(*) FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id
+            GROUP BY tc.k EXCEPT ALL SELECT * FROM txn_agg));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM txn_proj EXCEPT ALL
+            SELECT ta.id, tb.v, tc.v FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id)),
+       (SELECT count(*) FROM (SELECT ta.id, tb.v, tc.v FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id
+            EXCEPT ALL SELECT * FROM txn_proj));
+----
+0	0
+
+# A before-hook runs inside the refresh program and may change a source after the shapes are read, so a node
+# behind a hook is compiled without them. Here the hook inserts into tc, which has no other pending change, rows
+# whose ids match existing ta.v values: had tc been pruned as unchanged, the MV would miss their join rows.
+statement ok
+INSERT INTO openivm_refresh_hooks
+SELECT view_name, 'INSERT INTO tc VALUES (1, 2, 3), (2, 3, 4)', 'before' FROM openivm_views
+WHERE view_sql_name = 'txn_agg';
+
+statement ok
+INSERT INTO ta VALUES (300, 2, 0), (301, 3, 1);
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('txn_agg');
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM txn_agg EXCEPT ALL
+            SELECT tc.k, SUM(ta.v), COUNT(*) FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id GROUP BY tc.k)),
+       (SELECT count(*) FROM (SELECT tc.k, SUM(ta.v), COUNT(*) FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id
+            GROUP BY tc.k EXCEPT ALL SELECT * FROM txn_agg));
+----
+0	0
+
+statement ok
+DELETE FROM openivm_refresh_hooks;
+
+# A transaction adds new parent keys and inserts and deletes child rows under a catalog FK.
+statement ok
+CREATE TABLE fk_parent(id INT PRIMARY KEY, v INT);
+
+statement ok
+CREATE TABLE fk_child(id INT, p_id INT REFERENCES fk_parent(id), w INT);
+
+statement ok
+INSERT INTO fk_parent SELECT i, i * 10 FROM range(10) r(i);
+
+statement ok
+INSERT INTO fk_child SELECT i, i % 10, i FROM range(30) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW txn_fk AS
+SELECT fk_parent.v, SUM(fk_child.w) AS s, COUNT(*) AS n FROM fk_child JOIN fk_parent ON fk_child.p_id = fk_parent.id
+GROUP BY fk_parent.v;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO fk_parent VALUES (10, 100), (11, 110);
+
+statement ok
+INSERT INTO fk_child VALUES (100, 10, 7), (101, 11, 8), (102, 3, 9);
+
+statement ok
+DELETE FROM fk_child WHERE id % 7 = 0;
+
+statement ok
+PRAGMA refresh('txn_fk');
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM txn_fk EXCEPT ALL
+            SELECT fk_parent.v, SUM(fk_child.w), COUNT(*) FROM fk_child JOIN fk_parent ON fk_child.p_id = fk_parent.id
+            GROUP BY fk_parent.v)),
+       (SELECT count(*) FROM (SELECT fk_parent.v, SUM(fk_child.w), COUNT(*) FROM fk_child
+            JOIN fk_parent ON fk_child.p_id = fk_parent.id GROUP BY fk_parent.v EXCEPT ALL SELECT * FROM txn_fk));
+----
+0	0
+
+# A downstream view over a view refreshed earlier in the same program: its source delta is written by that earlier
+# node, so it is never pruned from the shape read before the program runs.
+statement ok
+CREATE MATERIALIZED VIEW txn_down AS SELECT txn_agg.k, txn_agg.s, tb.v FROM txn_agg JOIN tb ON txn_agg.k = tb.id;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO ta VALUES (400, 1, 4), (401, 4, 5);
+
+statement ok
+DELETE FROM ta WHERE id = 100;
+
+statement ok
+PRAGMA refresh('txn_agg');
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM txn_down EXCEPT ALL
+            SELECT txn_agg.k, txn_agg.s, tb.v FROM txn_agg JOIN tb ON txn_agg.k = tb.id)),
+       (SELECT count(*) FROM (SELECT txn_agg.k, txn_agg.s, tb.v FROM txn_agg JOIN tb ON txn_agg.k = tb.id
+            EXCEPT ALL SELECT * FROM txn_down));
+----
+0	0
+
+# The batch is one ClientContext::Query call. The refresh sees tb's writes
+# when it determines which join terms can be pruned.
+statement ok
+SET openivm_archive_compiled_sql = true;
+SET openivm_cascade_refresh = 'off';
+BEGIN;
+SELECT COUNT(*) FROM tb;
+
+statement ok
+INSERT INTO tb VALUES (1, 21, 1000), (2, 22, 1001), (NULL, 23, 1002);
+UPDATE tb SET v = 2000 WHERE v IN (1000, 1001, 1002);
+DELETE FROM tb WHERE k = 22 AND v = 2000;
+PRAGMA refresh('txn_agg');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM txn_agg EXCEPT ALL
+            SELECT tc.k, SUM(ta.v), COUNT(*) FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id GROUP BY tc.k)),
+       (SELECT count(*) FROM (SELECT tc.k, SUM(ta.v), COUNT(*) FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id
+            GROUP BY tc.k EXCEPT ALL SELECT * FROM txn_agg));
+----
+0	0
+
+query I
+SELECT count(*) = 1
+FROM openivm_compiled_statements s
+JOIN openivm_compiled_programs p USING (view_name, operation, version)
+WHERE p.view_sql_name = 'txn_agg' AND p.operation = 'refresh'
+  AND contains(s.sql, 'INSERT INTO memory.main.openivm_delta___openivm_mv_')
+  AND contains(s.sql, 'openivm_delta_tb')
+  AND NOT contains(s.sql, 'openivm_delta_ta')
+  AND NOT contains(s.sql, 'openivm_delta_tc');
+----
+true
+
+statement ok
+COMMIT;

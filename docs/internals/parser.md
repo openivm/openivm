@@ -1,8 +1,12 @@
 # Parser
 
-OpenIVM intercepts `CREATE MATERIALIZED VIEW`, `CREATE OR REPLACE MATERIALIZED VIEW`, and `ALTER MATERIALIZED VIEW` statements through a DuckDB parser override (`MaterializedViewParserExtension::OverrideFunction` in `src/core/parser_parse.cpp`). A recognized statement is replaced by the internal pragma `openivm_materialized_view_lifecycle`, which plans the view and returns the sequence of DDL operations that set up the materialized view, its delta tables, and its metadata. Native `DROP VIEW` and `DROP TABLE` statements are routed through the internal pragma `openivm_materialized_view_drop`, so dropping an MV or a tracked source table cleans up OpenIVM objects in the caller transaction.
+OpenIVM extends DuckDB's PEG grammar with `CREATE MATERIALIZED VIEW`, `CREATE OR REPLACE MATERIALIZED VIEW`, and `ALTER MATERIALIZED VIEW` rules. OpenIVM enables these rules automatically in DuckDB's fallback override mode and leaves the session's `active_grammar_extensions` setting under the caller's control. To select the grammar explicitly, add `openivm` to that setting. Each recognized statement becomes an extension AST. DuckDB parses and executes statements in order, and a post-bind planner hook expands lifecycle DDL into steps that bind and execute in the caller's transaction.
 
-Before planning, the statement text is lowercased outside single-quoted string literals, `--` comments are stripped, and `MATERIALIZED VIEW` is replaced with `TABLE IF NOT EXISTS` so DuckDB can parse the body. The query result is materialized into the data table `openivm_data_<internal_key>` (see [Metadata Columns](metadata-columns.md)). `CREATE OR REPLACE` replaces the old MV (view, data table, delta tables, metadata); changes still pending for downstream consumers are preserved in the replacement's delta table.
+The OpenIVM PEG grammar maps DuckDB's `MaterializedViewEntry` rule to `CatalogType::VIEW_ENTRY`, so `DROP MATERIALIZED VIEW` produces a native `DROP VIEW` statement. DuckDB handles qualified names, `IF EXISTS`, and `CASCADE`/`RESTRICT`. The same planner hook routes native `DROP VIEW`, `DROP TABLE`, and `DROP SCHEMA ... CASCADE` through ownership cleanup. Schema cascades include MVs published in that schema and consumers of its sources or internal objects, including consumers registered in other metadata catalogs. Cleanup runs before the physical schema drop, retaining shared source deltas until their final consumer is removed. `DROP SCHEMA` without `CASCADE` keeps DuckDB's dependency checks. Cross-catalog cleanup uses the staged execution described below.
+
+For native schema CASCADE, the physical executor also discards pending local appends to the removed tables after the drop succeeds. The pinned DuckDB schema cascade bypasses the local-storage cleanup used by ordinary table DROP. Capturing the caller-visible table allocations before dropping the schema prevents commit from flushing into removed tables and permits schema/table names to be reused within the transaction; rollback restores the original catalog and data.
+
+The grammar transforms the view body into a DuckDB select statement. OpenIVM materializes its result into `openivm_data_<internal_key>`. `CREATE OR REPLACE` rebuilds the materialized view and preserves changes still pending for downstream consumers in its delta table. [Metadata columns](metadata-columns.md)
 
 ## Aggregate function aliasing
 
@@ -17,7 +21,13 @@ Output columns without an explicit alias get a stable name derived from DuckDB's
 | `MAX(price)` | `MAX(price) AS max_price` |
 | `AVG(score)` | `AVG(score) AS avg_score` |
 
-Expressions that already have an explicit `AS` alias are left unchanged. Each run of non-alphanumeric characters in the default name becomes one underscore, and a trailing underscore is dropped (e.g., `SUM(a + b)` becomes `sum_a_b`).
+Each run of non-alphanumeric characters in the default name becomes one underscore, and a trailing underscore is dropped (e.g., `SUM(a + b)` becomes `sum_a_b`).
+
+### Internal and public names
+
+The maintenance tables (`openivm_data_<view>` and the delta tables) sanitize every output name this way, including explicit aliases and pass-through source columns, and suffix collisions with `_1`, `_2`, ... (case-insensitively). Refresh SQL references only these internal names.
+
+The user-facing view restores the query's own names with a column alias list (`PreparePublicOutputNames`): an explicit alias or a pass-through column keeps its exact spelling, so `SELECT "a,b", SUM(v) AS "Tot-al"` exposes `a,b` and `Tot-al`, as a plain `CREATE VIEW` would. Only an expression written without an alias keeps the derived name from the table above. Provenance is decided per output position, so `SELECT SUM(v), SUM(v) AS "sum(v)"` exposes `sum_v` and `sum(v)`. Positional set operations take names from their first branch. `UNION BY NAME` takes them from every branch in binder order, and an output is derived only when no branch aliases it. To learn which outputs are derived, OpenIVM binds each `SELECT` that names the outputs on its own, under the CTE scopes that enclose it. Each enclosing `WITH` wraps it in `SELECT * FROM (...)` carrying that `WITH`, mirroring the original nesting, so DuckDB resolves every CTE in its own lexical scope. The wrapper deduplicates repeated labels, so the two binds are compared only by position, and the published names always come from DuckDB's bind of the query itself. It binds it twice: once as written, and once with every entry that DuckDB would name after its text tagged by its position (`openivm_derived_output:<i>`). DuckDB's binder does every expansion itself in both: stars, `COLUMNS`, `REPLACE`, `unnest` of a struct (whose fields keep their names) and select aliases. A tag never changes a `SELECT`'s width, so an output is derived when its counterpart in the tagged bind carries a tag. Explicit aliases, column references (including positional ones such as `#1`) and entries that expand the select list (`*`, `t.*`, `* EXCLUDE`/`REPLACE`, `COLUMNS(...)`, filtered stars such as `* LIKE 'a%'`) stay untagged. Following the binder, an unpacked `*COLUMNS(*)`, the star of `COUNT(t.*)` (as an aggregate or a window) and a star in a `FILTER` do not expand the select list, so their entries are tagged. Result modifiers are dropped from the tagged copy, since they never change output names or widths. Only the first branch of a positional set operation names outputs, and a set operation takes its final labels from DuckDB's own bind of it (one with modifiers is wrapped in a subquery that deduplicates them). `UNION BY NAME` merges its branches' real names as the binder does (case-insensitively, in order of first appearance), and an output is derived only when every branch that produces it derives it. The result must match DuckDB's own names output by output; an output that does not, or a query that cannot be described, keeps DuckDB's own name, as a plain view would. Duplicate public names get DuckDB's `_1`, `_2` suffixes. Views stored from the original SQL (LPTS fallback, DuckLake window layouts) already hold DuckDB's own names and need no alias list; semi/anti views keep their auxiliary state under the sanitized names, so they are restored like incremental ones.
 
 ## DISTINCT rewriting
 
@@ -101,16 +111,18 @@ The IVM compatibility checker validates the entire plan tree, flagging unsupport
 The parser produces a sequence of DDL statements, but does not mutate the catalog
 during bind. Native-catalog lifecycle statements are rendered as a SQL program and
 execute in the caller transaction. A later lifecycle or refresh statement in that
-same transaction replays only the affected view's uncommitted metadata into
-constrained temporary shadow tables for compilation. DuckLake and other
+same transaction uses temporary metadata shadows for compilation. Lifecycle replay
+retains all committed ownership rows and applies transaction-local changes, so
+independent views sharing a source delta remain visible to cleanup. Only per-view
+bookkeeping is restricted to the affected dependency closure. DuckLake and other
 cross-catalog lifecycles use staged execution because DuckDB cannot commit writes to
 two attached catalogs in one transaction.
 
-1. **System tables**: `openivm_views`, `openivm_delta_tables`, `openivm_mv_dependencies`, `openivm_refresh_hooks`, `openivm_refresh_history`, and `openivm_refresh_profile`, created once in `main` of the native default database. In autocommit mode this runs in a short, serialized setup transaction; see [Concurrency](concurrency.md#locking).
+1. **System tables**: `openivm_views`, `openivm_delta_tables`, `openivm_mv_dependencies`, `openivm_refresh_hooks`, `openivm_refresh_history`, `openivm_refresh_profile`, and the compiled SQL archive (`openivm_compiled_programs`, `openivm_compiled_statements`). By default these live in the native MV catalog's `main` schema, or the native frontend's `main` for DuckLake views. [Metadata placement](metadata-placement.md) selects another catalog and schema. In autocommit mode local setup runs in a short, serialized transaction; see [Concurrency](concurrency.md#locking).
 2. **Metadata inserts**: Registers the internal key, SQL name, location, query string, type, and source table mappings.
 3. **MV table**: `CREATE TABLE openivm_data_<internal_key> AS <query>` to materialize the initial result.
 4. **Published table and view**: `openivm_visible_<internal_key>` holds the visible rows, `openivm_delta_openivm_visible_<internal_key>` their signed changes, and the SQL view `<view_name>` selects from the published table.
-5. **Delta tables**: One `openivm_delta_<table_name>` per native source table, in the source's catalog and schema, with `openivm_multiplicity` and `openivm_timestamp` columns. DuckLake sources get none.
+5. **Delta tables**: One delta per native source table, in the source's catalog, with `openivm_multiplicity` and `openivm_timestamp` columns. It stays beside the source unless `openivm_internal_schema` selects a separate schema; its persisted physical name distinguishes same-named sources. DuckLake sources get none. See [Metadata placement](metadata-placement.md) for the independent placement of backing, publication, auxiliary and delta objects.
 6. **Delta view table**: `openivm_delta_<internal_key>` for downstream chained MV support.
 7. **Index** (`AGGREGATE_GROUP` and `AGGREGATE_HAVING`, native MVs only): A unique index `openivm_data_<internal_key>openivm_index` on the GROUP BY columns, used by the MERGE INTO upsert strategy.
 
@@ -134,8 +146,8 @@ Stores one row per materialized view.
 | `last_update` | `TIMESTAMP` | When the view was last created or replaced. |
 | `refresh_interval` | `BIGINT` | Automatic refresh interval in seconds. `NULL` = manual only. See [Automatic Refresh](../refresh/automatic-refresh.md). |
 | `refresh_in_progress` | `BOOLEAN` | Crash safety flag — `true` while a refresh is in flight. See [Automatic Refresh: Crash safety](../refresh/automatic-refresh.md#crash-safety). |
-| `group_columns` | `VARCHAR` | Comma-separated group keys, window partition keys, or source mappings used by refresh. |
-| `window_order_columns` | `VARCHAR` | Common window ORDER BY keys, when every window function shares them. |
+| `group_columns` | `VARCHAR` | GROUP BY keys, or window partition keys as `output=source` mappings. See [List encoding](#list-encoding). |
+| `window_order_columns` | `VARCHAR` | Common window ORDER BY keys as `output=source` mappings, when every window function shares them. |
 | `aggregate_types` | `VARCHAR` | Aggregate function names used by aggregate refresh compilation. |
 | `derived_aggregate_outputs_json` | `VARCHAR` | JSON metadata for outputs computed from aggregates. |
 | `group_recompute_affected_mode`, `group_recompute_source_occurrences_json` | `VARCHAR` | How `GROUP_RECOMPUTE` finds affected keys, and which source occurrences feed them. |
@@ -152,6 +164,20 @@ Stores one row per materialized view.
 | `published_query` | `VARCHAR` | Query that produces the visible rows published to `openivm_visible_<internal_key>`. |
 | `pending_after_hook` | `BOOLEAN` | Set while a committed refresh still has to deliver its `after` [refresh hook](../refresh_hooks.md). |
 | `signature_hash`, `canonical_plan_blob`, `output_columns_json`, `predicate_summary_json`, `fd_summary_json`, `nullified_columns_json` | Mixed | View-matching metadata. These stay NULL unless view matching is enabled. |
+
+#### List encoding
+
+`group_columns`, `window_order_columns` and `aggregate_types` keep the plain comma-separated form when no name needs escaping, for example `a,b` or `k=k`. A list that contains a name with a comma, or a name starting with `json:`, is stored as `json:` followed by a JSON array of strings, for example `json:["a,b","c"]`.
+
+A window key normally maps a stored output column to its window source column as `output=source`. Readers split an untagged key at the first `=`, so only its source name may contain `=`. The key is stored as the tagged pair `json:["output","source"]` when the output name contains `=` or starts with `json:`. It is also tagged when the window named the key with an `=` but it resolved to a source column without one, which records that the key needed quoted-name resolution. A partition key that no stored output carries is dropped, because it cannot scope a refresh.
+
+New window views always store their partition list in an object form that also records whether the view needs a result diff:
+
+```
+json:{"window_columns":["k=k","json:[\"p=key\",\"key\"]"],"requires_result_diff":"false"}
+```
+
+Readers go through `RefreshMetadata`: `GetGroupColumns` (which returns nothing for a window list), `GetWindowPartitionColumns`, `GetWindowOrderColumns` and `ParseWindowColumn`. They also accept the older forms, in which a bare name `k` means `k=k`. Window lineage in `lineage_json` records the proven output keys in `proven_columns`. An empty list is still a proof: it tells refresh not to re-plan the view to look for one. A refresh can recover missing metadata by planning the stored query. When the data and metadata updates share a transaction, refresh saves the recovered list and proof for later use. A cross-catalog refresh can plan the legacy query again on subsequent runs. The stored list carries `"recovered":"true"` so that refresh keeps such a view's earlier collation behaviour.
 
 Example content:
 

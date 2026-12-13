@@ -11,13 +11,14 @@
 
 namespace duckdb {
 
+struct PlannerExtensionInput;
+struct BoundStatement;
+
 //! Name of the setting that declares which SQL dialect the caller writes materialized-view bodies in.
 constexpr const char *OPENIVM_INPUT_DIALECT_SETTING = "openivm_input_dialect";
 
-//! Parser-extension state. `parse_function` and `parser_override` run before any ClientContext
-//! exists, so the input dialect is mirrored here from the `openivm_input_dialect` setting: it
-//! decides whether a materialized-view body must be normalized out of its source dialect before
-//! DuckDB's parser ever sees it.
+//! The token fallback has no ClientContext, so mirror the input dialect for normalization
+//! before the materialized-view grammar parses the body.
 struct MaterializedViewParserExtensionInfo : ParserExtensionInfo {
 	std::atomic<uint8_t> input_dialect {static_cast<uint8_t>(SqlDialect::DUCKDB)};
 
@@ -31,51 +32,58 @@ struct MaterializedViewParserExtensionInfo : ParserExtensionInfo {
 
 class MaterializedViewParserExtension : public ParserExtension {
 public:
-	explicit MaterializedViewParserExtension() {
-		parse_function = ParseFunction;
-		plan_function = PlanFunction;
+	explicit MaterializedViewParserExtension(parse_function_t parser, plan_function_t planner) {
+		parse_function = parser;
+		plan_function = planner;
 		parser_override = OverrideFunction;
 		parser_info = make_shared_ptr<MaterializedViewParserExtensionInfo>();
 	}
 
-	static ParserExtensionParseResult ParseFunction(ParserExtensionInfo *info, const string &query);
+	static ParserExtensionParseResult ParseCreateFunction(ParserExtensionInfo *info, const vector<SimpleToken> &tokens);
+	static ParserExtensionParseResult ParseAlterFunction(ParserExtensionInfo *info, const vector<SimpleToken> &tokens);
 	static ParserOverrideResult OverrideFunction(ParserExtensionInfo *info, const string &query,
 	                                             ParserOptions &options);
-	static ParserExtensionPlanResult PlanFunction(ParserExtensionInfo *info, ClientContext &context,
-	                                              unique_ptr<ParserExtensionParseData> parse_data);
+	static ParserExtensionPlanResult PlanCreateFunction(ParserExtensionInfo *info, ClientContext &context,
+	                                                    unique_ptr<ParserExtensionParseData> parse_data);
+	static ParserExtensionPlanResult PlanAlterFunction(ParserExtensionInfo *info, ClientContext &context,
+	                                                   unique_ptr<ParserExtensionParseData> parse_data);
+
+private:
+	static ParserExtensionParseResult ParseFunction(ParserExtensionInfo *info, const vector<SimpleToken> &tokens);
 };
 
-//! Parse a materialized-view lifecycle statement written in `input_dialect`.
-ParserExtensionParseResult ParseMaterializedViewStatement(const string &query, SqlDialect input_dialect);
-
-//! The dialect materialized-view bodies arrive in for this session (`openivm_input_dialect`).
-SqlDialect OpenIvmInputDialect(ClientContext &context);
+void RegisterMaterializedViewGrammar(DatabaseInstance &db);
 
 //! `openivm_input_dialect` set callback: validates the value and mirrors it onto the parser extension.
 void SetOpenIvmInputDialect(ClientContext &context, SetScope scope, Value &parameter);
 
-string MaterializedViewLifecycleQuery(ClientContext &context, const FunctionParameters &parameters);
-string MaterializedViewDropQuery(ClientContext &context, const FunctionParameters &parameters);
+void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement &statement);
 
 struct MaterializedViewParseData : ParserExtensionParseData {
 	unique_ptr<SQLStatement> statement;
 	int64_t refresh_interval = -1; // seconds, -1 = not specified (manual only)
 	bool is_replace = false;       // CREATE OR REPLACE: drop old MV before creating
+	bool reclassify = false;       // Refresh-time replacement of an existing FULL_REFRESH view.
 	string alter_sql;              // non-empty for ALTER MATERIALIZED VIEW (executed directly in plan function)
 	string target_name;            // parsed catalog-qualified CREATE/ALTER target
+	string view_query;             // the CREATE's AS body, normalized to DuckDB SQL
+	string original_query;         // lifecycle SQL for native verification/reparsing
 
 	unique_ptr<ParserExtensionParseData> Copy() const override {
 		auto copy = make_uniq_base<ParserExtensionParseData, MaterializedViewParseData>(statement->Copy());
 		auto &data = dynamic_cast<MaterializedViewParseData &>(*copy);
 		data.refresh_interval = refresh_interval;
 		data.is_replace = is_replace;
+		data.reclassify = reclassify;
 		data.alter_sql = alter_sql;
 		data.target_name = target_name;
+		data.view_query = view_query;
+		data.original_query = original_query;
 		return copy;
 	}
 
 	string ToString() const override {
-		return statement->ToString();
+		return original_query;
 	}
 
 	explicit MaterializedViewParseData(unique_ptr<SQLStatement> statement, int64_t refresh_interval = -1)

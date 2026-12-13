@@ -1618,3 +1618,279 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+statement ok
+CREATE TABLE marked_facts(id INTEGER, a VARCHAR, b VARCHAR);
+
+statement ok
+CREATE TABLE marked_dim(k VARCHAR);
+
+statement ok
+INSERT INTO marked_facts VALUES (1, 'a', 'b'), (1, 'a', 'b'), (2, 'c', NULL), (3, 'z', 'z');
+
+statement ok
+INSERT INTO marked_dim VALUES ('a'), ('a'), (NULL);
+
+statement ok
+CREATE VIEW marked_expected AS
+WITH stage AS (SELECT * FROM marked_facts)
+SELECT *,
+       CASE WHEN EXISTS (SELECT 1 FROM marked_dim d WHERE src.a = d.k) THEN CAST(src.a AS VARCHAR) ELSE '-1' END AS ra,
+       CASE WHEN EXISTS (SELECT 1 FROM marked_dim d WHERE d.k = src.b) THEN src.b ELSE '-1' END AS rb
+FROM stage src;
+
+statement ok
+CREATE MATERIALIZED VIEW marked_mv AS
+WITH stage AS (SELECT * FROM marked_facts)
+SELECT *,
+       CASE WHEN EXISTS (SELECT 1 FROM marked_dim d WHERE src.a = d.k) THEN CAST(src.a AS VARCHAR) ELSE '-1' END AS ra,
+       CASE WHEN EXISTS (SELECT 1 FROM marked_dim d WHERE d.k = src.b) THEN src.b ELSE '-1' END AS rb
+FROM stage src;
+
+query T
+SELECT DISTINCT refresh_type_name FROM openivm_compile_with_facts(
+    'marked_mv', '{"target_dialect":"spark","compile_only":true}');
+----
+SIMPLE_PROJECTION
+
+query II
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM marked_mv EXCEPT ALL SELECT * FROM marked_expected)),
+       (SELECT COUNT(*) FROM (SELECT * FROM marked_expected EXCEPT ALL SELECT * FROM marked_mv));
+----
+0	0
+
+statement ok
+DELETE FROM marked_dim WHERE k = 'a' AND rowid = (SELECT MIN(rowid) FROM marked_dim WHERE k = 'a');
+
+statement ok
+INSERT INTO marked_dim VALUES ('b');
+
+statement ok
+UPDATE marked_facts SET a = 'b' WHERE id = 2;
+
+statement ok
+INSERT INTO marked_facts VALUES (4, NULL, NULL), (5, 'b', 'a');
+
+statement ok
+PRAGMA refresh('marked_mv');
+
+query II
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM marked_mv EXCEPT ALL SELECT * FROM marked_expected)),
+       (SELECT COUNT(*) FROM (SELECT * FROM marked_expected EXCEPT ALL SELECT * FROM marked_mv));
+----
+0	0
+
+statement ok
+DELETE FROM marked_dim WHERE k IN ('a', 'b');
+
+statement ok
+INSERT INTO marked_dim VALUES ('z'), ('z');
+
+statement ok
+DELETE FROM marked_facts WHERE id = 2;
+
+statement ok
+UPDATE marked_facts SET b = 'z' WHERE id = 5;
+
+statement ok
+PRAGMA refresh('marked_mv');
+
+query II
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM marked_mv EXCEPT ALL SELECT * FROM marked_expected)),
+       (SELECT COUNT(*) FROM (SELECT * FROM marked_expected EXCEPT ALL SELECT * FROM marked_mv));
+----
+0	0
+
+statement ok
+CREATE TABLE coercion_facts(k INTEGER);
+
+statement ok
+INSERT INTO coercion_facts VALUES (1);
+
+statement ok
+INSERT INTO marked_dim VALUES ('01'), ('1');
+
+statement ok
+DELETE FROM marked_dim WHERE k = 'z';
+
+statement ok
+CREATE MATERIALIZED VIEW coercion_mv AS
+SELECT CASE WHEN EXISTS (SELECT 1 FROM marked_dim d WHERE f.k = d.k) THEN f.k ELSE -1 END AS resolved
+FROM coercion_facts f;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'coercion_mv';
+----
+3
+
+query I
+SELECT resolved FROM coercion_mv;
+----
+1
+
+statement ok
+CREATE TABLE shadowed_dim(k INTEGER, src STRUCT(k INTEGER));
+
+statement ok
+INSERT INTO shadowed_dim VALUES (1, {'k': 1});
+
+statement ok
+INSERT INTO coercion_facts VALUES (2);
+
+statement ok
+CREATE MATERIALIZED VIEW shadowed_mv AS
+SELECT CASE WHEN EXISTS (SELECT 1 FROM shadowed_dim d WHERE src.k = d.k) THEN src.k ELSE -1 END AS resolved
+FROM coercion_facts src;
+
+query I rowsort
+SELECT resolved FROM shadowed_mv;
+----
+1
+2
+
+statement ok
+CREATE TABLE guarded_facts(k INTEGER, payload INTEGER);
+
+statement ok
+CREATE TABLE guarded_dim(k INTEGER);
+
+statement ok
+INSERT INTO guarded_facts VALUES (1, 100), (1, 100), (3, NULL);
+
+statement ok
+CREATE VIEW guarded_star_expected AS
+SELECT f.k, CASE WHEN EXISTS (SELECT 1 FROM guarded_dim d WHERE f.k = d.k) THEN f.k ELSE -1 END AS resolved
+FROM guarded_facts f WHERE COLUMNS(*) IS NOT NULL;
+
+statement ok
+CREATE MATERIALIZED VIEW guarded_star_mv AS
+SELECT f.k, CASE WHEN EXISTS (SELECT 1 FROM guarded_dim d WHERE f.k = d.k) THEN f.k ELSE -1 END AS resolved
+FROM guarded_facts f WHERE COLUMNS(*) IS NOT NULL;
+
+query II
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM guarded_star_mv EXCEPT ALL SELECT * FROM guarded_star_expected)),
+       (SELECT COUNT(*) FROM (SELECT * FROM guarded_star_expected EXCEPT ALL SELECT * FROM guarded_star_mv));
+----
+0	0
+
+statement ok
+CREATE VIEW guarded_group_expected AS
+SELECT f.k, CASE WHEN EXISTS (SELECT 1 FROM guarded_dim d WHERE f.k = d.k) THEN f.k ELSE -1 END AS resolved
+FROM guarded_facts f GROUP BY f.k;
+
+statement ok
+CREATE MATERIALIZED VIEW guarded_group_mv AS
+SELECT f.k, CASE WHEN EXISTS (SELECT 1 FROM guarded_dim d WHERE f.k = d.k) THEN f.k ELSE -1 END AS resolved
+FROM guarded_facts f GROUP BY f.k;
+
+statement ok
+INSERT INTO guarded_dim VALUES (1), (1);
+
+statement ok
+INSERT INTO guarded_facts VALUES (2, 200), (2, 200), (4, NULL);
+
+statement ok
+PRAGMA refresh('guarded_star_mv');
+
+query II
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM guarded_star_mv EXCEPT ALL SELECT * FROM guarded_star_expected)),
+       (SELECT COUNT(*) FROM (SELECT * FROM guarded_star_expected EXCEPT ALL SELECT * FROM guarded_star_mv));
+----
+0	0
+
+statement ok
+PRAGMA refresh('guarded_group_mv');
+
+query II
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM guarded_group_mv EXCEPT ALL SELECT * FROM guarded_group_expected)),
+       (SELECT COUNT(*) FROM (SELECT * FROM guarded_group_expected EXCEPT ALL SELECT * FROM guarded_group_mv));
+----
+0	0
+
+# Projected correlated EXISTS preserves each customer row even when SELECT *
+# returns distinct right-side payloads (#327).
+statement ok
+CREATE TABLE mark_customer (c_custkey INTEGER);
+
+statement ok
+CREATE TABLE mark_orders (o_orderkey INTEGER, o_custkey INTEGER);
+
+statement ok
+INSERT INTO mark_customer VALUES (1), (2), (3);
+
+statement ok
+INSERT INTO mark_orders VALUES (10, 1), (11, 1), (12, 1), (20, 2);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_projected_exists AS
+SELECT c_custkey, EXISTS (SELECT * FROM mark_orders WHERE o_custkey = c_custkey) AS no_orders
+FROM mark_customer;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_projected_exists';
+----
+3
+
+statement ok
+CREATE VIEW expected_projected_exists AS
+SELECT c_custkey, EXISTS (SELECT * FROM mark_orders WHERE o_custkey = c_custkey) AS no_orders
+FROM mark_customer;
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_projected_exists EXCEPT ALL FROM expected_projected_exists)),
+    (SELECT COUNT(*) FROM (FROM expected_projected_exists EXCEPT ALL FROM mv_projected_exists));
+----
+0	0
+
+# id=1 loses its last match, id=3 gains its first, and NULL remains unmatched.
+statement ok
+INSERT INTO mark_customer VALUES (3), (NULL);
+
+statement ok
+UPDATE mark_orders SET o_custkey = 3 WHERE o_orderkey = 10;
+
+statement ok
+DELETE FROM mark_orders WHERE o_custkey = 1;
+
+statement ok
+INSERT INTO mark_orders VALUES (30, 3), (31, NULL), (32, 1);
+
+statement ok
+DELETE FROM mark_orders WHERE o_orderkey = 32;
+
+statement ok
+PRAGMA refresh('mv_projected_exists');
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_projected_exists EXCEPT ALL FROM expected_projected_exists)),
+    (SELECT COUNT(*) FROM (FROM expected_projected_exists EXCEPT ALL FROM mv_projected_exists));
+----
+0	0
+
+statement ok
+DELETE FROM mark_orders;
+
+statement ok
+PRAGMA refresh('mv_projected_exists');
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_projected_exists EXCEPT ALL FROM expected_projected_exists)),
+    (SELECT COUNT(*) FROM (FROM expected_projected_exists EXCEPT ALL FROM mv_projected_exists));
+----
+0	0
+
+statement ok
+INSERT INTO mark_orders VALUES (10, 1), (11, 1), (12, NULL);
+
+statement ok
+PRAGMA refresh('mv_projected_exists');
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_projected_exists EXCEPT ALL FROM expected_projected_exists)),
+    (SELECT COUNT(*) FROM (FROM expected_projected_exists EXCEPT ALL FROM mv_projected_exists));
+----
+0	0

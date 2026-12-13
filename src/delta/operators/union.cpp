@@ -17,8 +17,7 @@ DeltaPlanFragment CompileUnionDelta(DeltaOperatorInput input) {
 	}
 
 	for (auto &child : input.plan->children) {
-		auto child_delta = input.CompileChild(child, input.root);
-		child = std::move(child_delta.op);
+		child = input.CompileChild(child, input.root).op;
 	}
 
 	// Update the UNION's column count to match the rewritten children (which now include multiplicity).
@@ -26,11 +25,11 @@ DeltaPlanFragment CompileUnionDelta(DeltaOperatorInput input) {
 	set_op.column_count = input.plan->children[0]->GetColumnBindings().size();
 	input.plan->ResolveOperatorTypes();
 
-	auto union_bindings = input.plan->GetColumnBindings();
-	ColumnBinding new_mul_binding = union_bindings.back();
+	auto new_mul_binding = input.plan->GetColumnBindings().back();
 
 	OPENIVM_DEBUG_PRINT("[DeltaUnion] Done, mul_binding: table=%lu col=%lu\n",
-	                    (unsigned long)new_mul_binding.table_index, (unsigned long)new_mul_binding.column_index);
+	                    (unsigned long)new_mul_binding.table_index.index,
+	                    (unsigned long)new_mul_binding.column_index.GetIndex());
 	return {std::move(input.plan), new_mul_binding};
 }
 

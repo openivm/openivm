@@ -312,49 +312,30 @@ delete-and-insert that writes them.
 `PLAN_FEATURE_SCHEMA` versions the layout. History rows carrying a different value are skipped by the
 fitter rather than reinterpreted.
 
-### Costing the plan that runs
+### Plan selection and calibration
 
-`GenerateRefreshSQL` used to decide at line ~584 and build the incremental delta plan ~800 lines
-later, so the model costed a plan that was never executed. `BuildIncrementalDeltaPlan` is now hoisted
-above the decision and the result moved into the delta-production branch, so nothing is planned
-twice. Safe because nothing the rewrite rules observe changes between those points: compile facts are
-final beforehand, and no setting, context slot or metadata row is written in between.
+Eligible native projection and aggregate refreshes build the delta plan before the adaptive
+decision and reuse it if incremental execution wins. Strategies with dedicated auxiliary state
+keep their own planning paths. Forced, compile-only and recovery paths skip exploration.
 
-### The fit
+The pooled fit uses decayed observations from the same metadata catalog. Coordinate descent
+revisits nonnegative ridge coefficients with a free intercept. Each method needs at least eight
+observations and three per varying feature plus three for the intercept. A candidate that changes
+a constant training feature, including introducing an unseen operator, falls back to local history.
 
-Weighted ridge least squares, non-negative feature weights, free intercept. Non-negativity matters:
-an operator cannot make a refresh finish sooner, and unconstrained fitting on correlated features
-produces negative coefficients that predict nonsense on plan shapes absent from training.
+Each method falls back independently to a per-view regression from nine samples, a decayed mean
+from three, then the hand-tuned estimate.
 
-Fitted across views, not per view. The weights describe how long an operator class takes on this
-hardware, which is a property of the machine, so a view refreshing for the first time inherits them.
-Pooling is also what makes a thirteen-parameter fit possible: per-view retention is 100 rows.
+### Exploration and storage
 
-The sample requirement scales with the parameters the data exercises, three per fitted parameter with
-a floor of eight. Most plans leave most features at zero, and a column that never varies contributes
-nothing but dimensionality.
+With `openivm_adaptive_explore` enabled, an eligible refresh can try the alternative when it
+lacks a usable pooled prediction and the last ten observations contain no exploration.
+This spacing survives pruning at 100 rows per view.
 
-### Fallback chain
-
-1. Per-operator weights (pooled, needs the most evidence)
-2. Two-term per-view regression (3 parameters, needs 9 samples)
-3. Hand-tuned prior
-
-### Exploration
-
-A model that learns only from what it runs cannot observe the road not taken: a strategy it stops
-choosing stops producing samples, so the estimate that sidelined it is never corrected. Every tenth
-refresh runs the losing strategy while that strategy has fewer than 24 samples. Deterministic, not
-random, so runs are reproducible. Self-limiting. Skipped for views that cannot be maintained
-incrementally, since full recompute is always legal and the reverse is not. Controlled by
-`openivm_adaptive_explore`, recorded in `openivm_refresh_history.exploratory` so its cost is
-auditable.
-
-### Storage
-
-`openivm_refresh_history` gains `plan_features DOUBLE[]`, `feature_schema INTEGER`, `exploratory
-BOOLEAN`. A DuckDB list rather than JSON: no parser needed to read it back and no extension needed to
-write it. Retention rose from 20 rows per view to 100.
+`openivm_refresh_history` stores the dispatched method, `exploratory`, estimated operator
+rows in `plan_features`, and independent `feature_schema` and `duration_schema` versions.
+Duration version 1 starts at SQL generation and ends after commit and metadata updates, before
+the history insert. Earlier execution-only timings remain visible but are excluded from fitting.
 
 ## The benchmark
 
@@ -500,7 +481,7 @@ literal.
    lookup time before attributing the full gap to calibration.
 2. **Validate model selection.** Compare the pooled operator model with the per-view fit on
    held-out cycles; a more complex model should earn its precedence.
-3. **Bound exploration regret.** The unchanged deterministic override can select full refresh
+3. **Bound exploration regret.** The deterministic override can select full refresh
    when both predictions and measurements favor incremental by a wide margin.
 4. **Rerun the full ladder after further model changes.** Use the retained WIP branch and pin
    its exact commit in the runner; the old sweep-build integration branch is retired.

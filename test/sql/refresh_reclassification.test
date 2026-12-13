@@ -1,0 +1,417 @@
+# name: test/sql/refresh_reclassification.test
+# description: Upgrade previously full-refresh materialized views on refresh
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+CREATE TABLE s (id INT, k INT, v INT);
+INSERT INTO s VALUES (1, 10, 4), (2, 10, NULL), (3, 20, 6), (4, NULL, 7);
+CREATE VIEW expected AS SELECT k, SUM(v) AS total FROM s GROUP BY k;
+CREATE MATERIALIZED VIEW parent AS
+    SELECT k, SUM(v) AS total FROM s WHERE random() < 1 GROUP BY k;
+CREATE MATERIALIZED VIEW child AS SELECT k, total FROM parent;
+CREATE MATERIALIZED VIEW leaf AS SELECT k, total FROM child;
+
+# Simulate a previous compiler that stored only the visible aggregation result.
+statement ok
+UPDATE openivm_views
+SET reclassification_query = 'SELECT k, SUM(v) AS total FROM memory.main.s GROUP BY k',
+    classification_version = 'previous'
+WHERE view_sql_name = 'parent';
+
+statement ok
+CREATE TEMP TABLE original_parent AS
+SELECT table_oid FROM duckdb_tables()
+WHERE table_name = (SELECT 'openivm_visible_' || view_name FROM openivm_views WHERE view_sql_name = 'parent');
+
+statement ok
+SET openivm_refresh_mode = 'full';
+INSERT INTO s VALUES (5, 20, 8), (6, 40, 9);
+UPDATE s SET v = 11 WHERE id = 1;
+DELETE FROM s WHERE id IN (2, 6);
+PRAGMA refresh('parent');
+
+query IT
+SELECT type, classification_version FROM openivm_views WHERE view_sql_name = 'parent';
+----
+3	previous
+
+query IIIIII
+SELECT (SELECT COUNT(*) FROM (FROM parent EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM parent)),
+       (SELECT COUNT(*) FROM (FROM child EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM child)),
+       (SELECT COUNT(*) FROM (FROM leaf EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM leaf));
+----
+0	0	0	0	0	0
+
+# The aggregate needs a rebuild to initialize its maintenance state.
+statement ok
+SET openivm_refresh_mode = 'incremental';
+INSERT INTO s VALUES (7, NULL, 2), (8, 20, 15);
+UPDATE s SET k = 20 WHERE id IN (1, 8);
+DELETE FROM s WHERE id IN (3, 8);
+PRAGMA refresh('parent');
+
+query III
+SELECT type, (d.table_oid <> p.table_oid)::INT,
+       (p.table_oid = (SELECT table_oid FROM original_parent))::INT
+FROM openivm_views v
+JOIN duckdb_tables() d ON d.table_name = 'openivm_data_' || v.view_name
+JOIN duckdb_tables() p ON p.table_name = 'openivm_visible_' || v.view_name
+WHERE view_sql_name = 'parent';
+----
+0	1	1
+
+query II
+SELECT SUM(type)::INT, COUNT(*)::INT FROM openivm_views WHERE view_sql_name IN ('child', 'leaf');
+----
+4	2
+
+query IIIIII
+SELECT (SELECT COUNT(*) FROM (FROM parent EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM parent)),
+       (SELECT COUNT(*) FROM (FROM child EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM child)),
+       (SELECT COUNT(*) FROM (FROM leaf EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM leaf));
+----
+0	0	0	0	0	0
+
+statement ok
+INSERT INTO s VALUES (9, 20, NULL), (10, NULL, 1);
+UPDATE s SET id = 11, v = 10 WHERE id IN (4, 10);
+DELETE FROM s WHERE id IN (1, 11);
+PRAGMA refresh('parent');
+
+query IIIIII
+SELECT (SELECT COUNT(*) FROM (FROM parent EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM parent)),
+       (SELECT COUNT(*) FROM (FROM child EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM child)),
+       (SELECT COUNT(*) FROM (FROM leaf EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM leaf));
+----
+0	0	0	0	0	0
+
+# An older projection with the same physical layout can keep its pending deltas.
+statement ok
+CREATE MATERIALIZED VIEW projection AS SELECT id, k, v FROM s WHERE id > 0;
+UPDATE openivm_views
+SET type = 3, sql_string = 'SELECT id, k, v FROM memory.main.s WHERE id > 0',
+    reclassification_query = 'SELECT id, k, v FROM memory.main.s WHERE id > 0',
+    classification_version = 'previous'
+WHERE view_sql_name = 'projection';
+ALTER TABLE openivm_views DROP COLUMN full_refresh_plan;
+CREATE TEMP TABLE original_projection AS
+SELECT table_oid FROM duckdb_tables()
+WHERE table_name = (SELECT 'openivm_data_' || view_name FROM openivm_views WHERE view_sql_name = 'projection');
+
+statement ok
+INSERT INTO s VALUES (12, 20, NULL), (13, NULL, 1);
+UPDATE s SET v = 10 WHERE id IN (7, 12, 13);
+DELETE FROM s WHERE id IN (5, 13);
+PRAGMA refresh('projection');
+
+query II
+SELECT type, (d.table_oid = (SELECT table_oid FROM original_projection))::INT
+FROM openivm_views v JOIN duckdb_tables() d ON d.table_name = 'openivm_data_' || v.view_name
+WHERE view_sql_name = 'projection';
+----
+2	1
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM projection EXCEPT ALL SELECT id, k, v FROM s WHERE id > 0)),
+       (SELECT COUNT(*) FROM (SELECT id, k, v FROM s WHERE id > 0 EXCEPT ALL FROM projection));
+----
+0	0
+
+# A still-unsupported definition stays full and records the compiler that checked it.
+statement ok
+CREATE MATERIALIZED VIEW unsupported AS SELECT k, SUM(v) AS total FROM s WHERE random() < 1 GROUP BY k;
+UPDATE openivm_views SET classification_version = 'previous' WHERE view_sql_name = 'unsupported';
+INSERT INTO s VALUES (14, NULL, 15);
+PRAGMA refresh('unsupported');
+
+query II
+SELECT type, (classification_version = (
+    SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'openivm'
+))::INT FROM openivm_views WHERE view_sql_name = 'unsupported';
+----
+3	1
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM unsupported EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM unsupported));
+----
+0	0
+
+# A failure while populating replacement data rolls back the native lifecycle
+# program. Refresh continues against the original definition and backing table.
+statement ok
+CREATE MATERIALIZED VIEW failing_upgrade AS SELECT id, k, v FROM s WHERE id > 0;
+UPDATE openivm_views
+SET type = 3, sql_string = 'SELECT id, k, v FROM memory.main.s WHERE id > 0',
+    reclassification_query = 'SELECT id, k, CAST(CASE WHEN id = 15 THEN ''bad'' ELSE v::VARCHAR END AS INT) AS v FROM memory.main.s WHERE id > 0',
+    classification_version = 'previous'
+WHERE view_sql_name = 'failing_upgrade';
+CREATE TEMP TABLE original_failed_upgrade AS
+SELECT table_oid FROM duckdb_tables()
+WHERE table_name = (SELECT 'openivm_data_' || view_name FROM openivm_views WHERE view_sql_name = 'failing_upgrade');
+INSERT INTO s VALUES (15, 20, 1), (16, NULL, 2);
+UPDATE s SET v = 12 WHERE id IN (7, 16);
+DELETE FROM s WHERE id IN (9, 16);
+PRAGMA refresh('failing_upgrade');
+
+query III
+SELECT type, (d.table_oid = (SELECT table_oid FROM original_failed_upgrade))::INT,
+       (classification_version = (SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'openivm'))::INT
+FROM openivm_views v JOIN duckdb_tables() d ON d.table_name = 'openivm_data_' || v.view_name
+WHERE view_sql_name = 'failing_upgrade';
+----
+3	1	1
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM failing_upgrade EXCEPT ALL SELECT id, k, v FROM s WHERE id > 0)),
+       (SELECT COUNT(*) FROM (SELECT id, k, v FROM s WHERE id > 0 EXCEPT ALL FROM failing_upgrade));
+----
+0	0
+
+# A full-refresh descendant whose input did not publish changes skips its rebuild.
+statement ok
+SET openivm_archive_compiled_sql = true;
+CREATE SCHEMA cascade_parent;
+CREATE TABLE cascade_src (id INT, k INT, v INT);
+INSERT INTO cascade_src VALUES (1, 10, 4), (2, 10, NULL), (3, NULL, 7);
+CREATE MATERIALIZED VIEW cascade_parent.cascade_first AS
+    SELECT k, MAX(v) AS hi, len(string_agg(id::VARCHAR, ',')) AS n FROM cascade_src GROUP BY k;
+CREATE MATERIALIZED VIEW cascade_second AS
+    SELECT k, MAX(hi) AS hi, len(string_agg(n::VARCHAR, ',')) AS n FROM cascade_parent.cascade_first GROUP BY k;
+CREATE MATERIALIZED VIEW cascade_third AS
+    SELECT k, median(hi) AS hi, len(string_agg(n::VARCHAR, ',')) AS n FROM cascade_second GROUP BY k;
+CREATE VIEW cascade_expected_first AS
+    SELECT k, MAX(v) AS hi, len(string_agg(id::VARCHAR, ',')) AS n FROM cascade_src GROUP BY k;
+CREATE VIEW cascade_expected_second AS
+    SELECT k, MAX(hi) AS hi, len(string_agg(n::VARCHAR, ',')) AS n FROM cascade_expected_first GROUP BY k;
+CREATE VIEW cascade_expected_third AS
+    SELECT k, median(hi) AS hi, len(string_agg(n::VARCHAR, ',')) AS n FROM cascade_expected_second GROUP BY k;
+
+query II
+SELECT COUNT(*), COUNT(*) FILTER (WHERE type = 3)
+FROM openivm_views WHERE view_sql_name IN ('cascade_first', 'cascade_second', 'cascade_third');
+----
+3	3
+
+# Only the first two views have input deltas. The second's output stays unchanged.
+statement ok
+INSERT INTO cascade_src VALUES (4, NULL, 1), (5, NULL, 2);
+UPDATE cascade_src SET v = -1 WHERE id IN (4, 5);
+DELETE FROM cascade_src WHERE id = 5;
+PRAGMA refresh('cascade_parent.cascade_first');
+
+query T
+SELECT DISTINCT v.view_sql_name
+FROM openivm_compiled_statements c JOIN openivm_views v USING (view_name)
+WHERE c.operation = 'refresh' AND starts_with(v.view_sql_name, 'cascade_')
+ORDER BY 1;
+----
+cascade_first
+cascade_second
+
+query IIIIII
+SELECT (SELECT COUNT(*) FROM (FROM cascade_parent.cascade_first EXCEPT ALL FROM cascade_expected_first)),
+       (SELECT COUNT(*) FROM (FROM cascade_expected_first EXCEPT ALL FROM cascade_parent.cascade_first)),
+       (SELECT COUNT(*) FROM (FROM cascade_second EXCEPT ALL FROM cascade_expected_second)),
+       (SELECT COUNT(*) FROM (FROM cascade_expected_second EXCEPT ALL FROM cascade_second)),
+       (SELECT COUNT(*) FROM (FROM cascade_third EXCEPT ALL FROM cascade_expected_third)),
+       (SELECT COUNT(*) FROM (FROM cascade_expected_third EXCEPT ALL FROM cascade_third));
+----
+0	0	0	0	0	0
+
+# Older stored SQL can refer to an unqualified public parent in another schema.
+# A pending delta now reaches the third view, so all three are rebuilt.
+statement ok
+UPDATE openivm_views
+SET sql_string = 'SELECT k, MAX(hi) AS hi, len(string_agg(n::VARCHAR, '','')) AS n FROM cascade_first GROUP BY k'
+WHERE view_sql_name = 'cascade_second';
+UPDATE cascade_src SET v = 12 WHERE id = 3;
+PRAGMA refresh('cascade_parent.cascade_first');
+
+query I
+SELECT EXISTS (
+    SELECT * FROM openivm_compiled_statements c JOIN openivm_views v USING (view_name)
+    WHERE c.operation = 'refresh' AND v.view_sql_name = 'cascade_third'
+);
+----
+true
+
+query IIIIII
+SELECT (SELECT COUNT(*) FROM (FROM cascade_parent.cascade_first EXCEPT ALL FROM cascade_expected_first)),
+       (SELECT COUNT(*) FROM (FROM cascade_expected_first EXCEPT ALL FROM cascade_parent.cascade_first)),
+       (SELECT COUNT(*) FROM (FROM cascade_second EXCEPT ALL FROM cascade_expected_second)),
+       (SELECT COUNT(*) FROM (FROM cascade_expected_second EXCEPT ALL FROM cascade_second)),
+       (SELECT COUNT(*) FROM (FROM cascade_third EXCEPT ALL FROM cascade_expected_third)),
+       (SELECT COUNT(*) FROM (FROM cascade_expected_third EXCEPT ALL FROM cascade_third));
+----
+0	0	0	0	0	0
+
+# A changed binding also requires a refresh, even without source writes.
+statement ok
+CREATE MACRO cascade_shift(x) AS x + 1;
+CREATE MATERIALIZED VIEW cascade_macro AS SELECT string_agg(cascade_shift(v)::VARCHAR, ',' ORDER BY id) AS v FROM cascade_src;
+CREATE VIEW cascade_expected_macro AS SELECT string_agg(cascade_shift(v)::VARCHAR, ',' ORDER BY id) AS v FROM cascade_src;
+CREATE OR REPLACE MACRO cascade_shift(x) AS x + 2;
+PRAGMA refresh('cascade_macro');
+
+query III
+SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'cascade_macro'),
+       (SELECT COUNT(*) FROM (FROM cascade_macro EXCEPT ALL FROM cascade_expected_macro)),
+       (SELECT COUNT(*) FROM (FROM cascade_expected_macro EXCEPT ALL FROM cascade_macro));
+----
+3	0	0
+
+# Restoring the original binding must compare against the most recent refresh.
+statement ok
+CREATE OR REPLACE MACRO cascade_shift(x) AS x + 1;
+PRAGMA refresh('cascade_macro');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM cascade_macro EXCEPT ALL FROM cascade_expected_macro)),
+       (SELECT COUNT(*) FROM (FROM cascade_expected_macro EXCEPT ALL FROM cascade_macro));
+----
+0	0
+
+# An explicit-transaction program updates the data and watermarks without attesting its binding.
+statement ok
+BEGIN;
+CREATE OR REPLACE MACRO cascade_shift(x) AS x + 3;
+PRAGMA refresh('cascade_macro');
+COMMIT;
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM cascade_macro EXCEPT ALL FROM cascade_expected_macro)),
+       (SELECT COUNT(*) FROM (FROM cascade_expected_macro EXCEPT ALL FROM cascade_macro));
+----
+0	0
+
+statement ok
+CREATE OR REPLACE MACRO cascade_shift(x) AS x + 1;
+PRAGMA refresh('cascade_macro');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM cascade_macro EXCEPT ALL FROM cascade_expected_macro)),
+       (SELECT COUNT(*) FROM (FROM cascade_expected_macro EXCEPT ALL FROM cascade_macro));
+----
+0	0
+
+# A rebuild with pending changes leaves the prior proof stale even if the old binding returns.
+statement ok
+CREATE OR REPLACE MACRO cascade_shift(x) AS x + 4;
+UPDATE cascade_src SET v = 13 WHERE id = 2;
+PRAGMA refresh('cascade_macro');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM cascade_macro EXCEPT ALL FROM cascade_expected_macro)),
+       (SELECT COUNT(*) FROM (FROM cascade_expected_macro EXCEPT ALL FROM cascade_macro));
+----
+0	0
+
+statement ok
+CREATE OR REPLACE MACRO cascade_shift(x) AS x + 1;
+PRAGMA refresh('cascade_macro');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM cascade_macro EXCEPT ALL FROM cascade_expected_macro)),
+       (SELECT COUNT(*) FROM (FROM cascade_expected_macro EXCEPT ALL FROM cascade_macro));
+----
+0	0
+
+# A volatile filter still runs without source writes, even when it happens to keep every row.
+statement ok
+CREATE MATERIALIZED VIEW cascade_volatile AS
+    SELECT any_value(v ORDER BY id) AS v FROM cascade_src WHERE random() < 1;
+PRAGMA refresh('cascade_volatile');
+
+query IIII
+SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'cascade_volatile'),
+       (SELECT COUNT(*) FROM (FROM cascade_volatile EXCEPT ALL SELECT any_value(v ORDER BY id) FROM cascade_src)),
+       (SELECT COUNT(*) FROM (SELECT any_value(v ORDER BY id) FROM cascade_src EXCEPT ALL FROM cascade_volatile)),
+       (SELECT EXISTS (
+           SELECT * FROM openivm_compiled_statements c JOIN openivm_views v USING (view_name)
+           WHERE c.operation = 'refresh' AND v.view_sql_name = 'cascade_volatile'));
+----
+3	0	0	true
+
+# Standalone full-refresh views can prove unchanged inputs across joins and CTEs with set operations.
+statement ok
+CREATE TABLE broad_left (id INT, k INT, v INT);
+CREATE TABLE broad_right (id INT, k INT, v INT);
+INSERT INTO broad_left VALUES (1, 10, 4), (2, 20, 6), (3, NULL, 7);
+INSERT INTO broad_right VALUES (1, 10, 6), (2, 10, 8), (3, NULL, 9);
+CREATE MATERIALIZED VIEW broad_join AS
+    SELECT l.k, median(r.v) AS med, count(*) AS n
+    FROM broad_left l LEFT JOIN broad_right r ON l.k IS NOT DISTINCT FROM r.k GROUP BY l.k;
+CREATE VIEW broad_expected_join AS
+    SELECT l.k, median(r.v) AS med, count(*) AS n
+    FROM broad_left l LEFT JOIN broad_right r ON l.k IS NOT DISTINCT FROM r.k GROUP BY l.k;
+CREATE MATERIALIZED VIEW broad_set AS
+    WITH inputs AS MATERIALIZED (
+        SELECT k, v FROM broad_left UNION ALL SELECT k, v FROM broad_right
+        EXCEPT ALL SELECT k, v FROM broad_right WHERE v < 8
+    )
+    SELECT k, any_value(v ORDER BY v) AS first, len(array_agg(v)) AS n FROM inputs GROUP BY k;
+CREATE VIEW broad_expected_set AS
+    WITH inputs AS MATERIALIZED (
+        SELECT k, v FROM broad_left UNION ALL SELECT k, v FROM broad_right
+        EXCEPT ALL SELECT k, v FROM broad_right WHERE v < 8
+    )
+    SELECT k, any_value(v ORDER BY v) AS first, len(array_agg(v)) AS n FROM inputs GROUP BY k;
+
+query II
+SELECT COUNT(*), COUNT(*) FILTER (WHERE type = 3)
+FROM openivm_views WHERE view_sql_name IN ('broad_join', 'broad_set');
+----
+2	2
+
+statement ok
+PRAGMA refresh('broad_join');
+PRAGMA refresh('broad_set');
+
+query I
+SELECT COUNT(*) FROM openivm_compiled_statements c JOIN openivm_views v USING (view_name)
+WHERE c.operation = 'refresh' AND v.view_sql_name IN ('broad_join', 'broad_set');
+----
+0
+
+query IIII
+SELECT (SELECT COUNT(*) FROM (FROM broad_join EXCEPT ALL FROM broad_expected_join)),
+       (SELECT COUNT(*) FROM (FROM broad_expected_join EXCEPT ALL FROM broad_join)),
+       (SELECT COUNT(*) FROM (FROM broad_set EXCEPT ALL FROM broad_expected_set)),
+       (SELECT COUNT(*) FROM (FROM broad_expected_set EXCEPT ALL FROM broad_set));
+----
+0	0	0	0
+
+# Change one input, including first and last matches and a conflicting batch on a NULL key.
+statement ok
+INSERT INTO broad_right VALUES (4, 20, 10), (5, NULL, 12);
+UPDATE broad_right SET v = 13 WHERE id IN (4, 5);
+DELETE FROM broad_right WHERE id IN (1, 2, 5);
+PRAGMA refresh('broad_join');
+PRAGMA refresh('broad_set');
+
+query I
+SELECT COUNT(DISTINCT v.view_sql_name) FROM openivm_compiled_statements c JOIN openivm_views v USING (view_name)
+WHERE c.operation = 'refresh' AND v.view_sql_name IN ('broad_join', 'broad_set');
+----
+2
+
+query IIII
+SELECT (SELECT COUNT(*) FROM (FROM broad_join EXCEPT ALL FROM broad_expected_join)),
+       (SELECT COUNT(*) FROM (FROM broad_expected_join EXCEPT ALL FROM broad_join)),
+       (SELECT COUNT(*) FROM (FROM broad_set EXCEPT ALL FROM broad_expected_set)),
+       (SELECT COUNT(*) FROM (FROM broad_expected_set EXCEPT ALL FROM broad_set));
+----
+0	0	0	0

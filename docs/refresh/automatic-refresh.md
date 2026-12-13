@@ -1,6 +1,6 @@
 # Automatic Refresh
 
-OpenIVM can automatically refresh materialized views on a schedule using `REFRESH EVERY`. A background daemon thread checks for due views every 30 seconds and refreshes them using the same `PRAGMA refresh()` pipeline.
+OpenIVM can automatically refresh materialized views on a schedule using `REFRESH EVERY`. A background daemon thread checks for due views every 30 seconds (`openivm_daemon_wake_seconds`) and refreshes them using the same `PRAGMA refresh()` pipeline.
 
 ## Syntax
 
@@ -16,7 +16,7 @@ CREATE MATERIALIZED VIEW mv AS
     FROM sales GROUP BY region;
 ```
 
-Supported intervals: `N minutes` (also `minute`, `min`), `N hours` (`hour`), `N days` (`day`), with `N` a positive integer. Minimum is 1 minute.
+Supported intervals: `N minutes` (also `minute`, `min`), `N hours` (`hour`), `N days` (`day`), with `N` a positive integer. Minimum is 1 minute, maximum 36500 days (100 years). An unqualified name in `ALTER MATERIALIZED VIEW` follows `search_path`, like `SELECT` and `DROP`.
 
 Change or remove the schedule of an existing view with `ALTER MATERIALIZED VIEW`:
 
@@ -25,22 +25,29 @@ ALTER MATERIALIZED VIEW mv SET REFRESH EVERY '1 hour';
 ALTER MATERIALIZED VIEW mv SET REFRESH MANUAL;  -- clears refresh_interval
 ```
 
-Manual `PRAGMA refresh()` still works on views with `REFRESH EVERY` — the two mechanisms coexist.
+Manual `PRAGMA refresh('mv')` also works on scheduled views. For a local test, use
+`REFRESH EVERY '1 minute'` and `SET GLOBAL openivm_daemon_wake_seconds = 1`. The setting makes the
+daemon check once a second. The view becomes due on its one-minute schedule. Commit a source change,
+keep the database open, then use `PRAGMA refresh_status('mv')` to see when the refresh has run.
 
 ## How it works
 
-The refresh daemon is a background `std::thread` started at extension load. It:
+Scheduled refresh needs a live DuckDB process with the database open and OpenIVM loaded. The
+schedule is stored in the database, and the next process that opens it with OpenIVM can refresh
+pending changes. See [running scheduled refresh](../concurrency.md#scheduled-refresh-needs-a-running-process).
 
-1. Wakes every 30 seconds
+Each database that loads OpenIVM gets its own refresh daemon, a background `std::thread` started at extension load and owned by that database. Several databases in one process each keep their own schedule. Closing a database stops its daemon; if a scheduling cycle is running at that moment, its refreshes finish first (as long as the process keeps running) and the daemon then closes the database. Nothing waits for a daemon at process exit: exiting during a cycle can crash the process, and the unfinished refresh's deltas stay pending for the next refresh. The daemon:
+
+1. Wakes every `openivm_daemon_wake_seconds` seconds (default 30)
 2. Queries `openivm_views` in every attached catalog that has OpenIVM metadata for views with `refresh_interval IS NOT NULL`
-3. For each view where `now() - MIN(last_update)` over its sources is at least the (possibly backed-off) interval, or that has no source watermark: calls `PRAGMA refresh_options('<catalog>', '<schema>', '<view>')`
+3. For each view where `now() - MIN(last_update)` over its sources is at least the (possibly backed-off) interval, or that has no source watermark, and the daemon has not refreshed it within that interval: calls `PRAGMA refresh_options('<catalog>', '<schema>', '<view>')`
 4. Waits for any active OpenIVM mutation, then refreshes the due view
 
 Views refreshed through a cascade earlier in the same cycle are not refreshed again. A failed refresh prints a warning and is retried on the next cycle.
 
 The daemon reads settings through its own connection, so it sees global values only. Use `SET GLOBAL` for settings that should affect scheduled refreshes, for example `SET GLOBAL openivm_cascade_refresh = 'both'`.
 
-`PRAGMA refresh_start_daemon` stops any running daemon, starts a new one on the caller's database, and wakes it immediately. It returns `started = true` and cannot run inside a transaction.
+`PRAGMA refresh_start_daemon` stops the caller's database's daemon if it runs, starts a new one for that database, and wakes it immediately. Daemons of other databases are not affected. A daemon started this way runs even when `openivm_disable_daemon` is set. It returns `started = true` and cannot run inside a transaction.
 
 ## Checking refresh status
 
@@ -55,14 +62,18 @@ Returns a single row:
 | `view_name` | VARCHAR | Name of the materialized view |
 | `refresh_interval` | BIGINT | Configured interval in seconds (NULL if manual) |
 | `last_refresh` | TIMESTAMP | Earliest source watermark, `MIN(last_update)` in `openivm_delta_tables` |
-| `next_refresh` | TIMESTAMP | Estimated next refresh (last_refresh + interval) |
-| `status` | VARCHAR | `idle`, or `refreshing` while the daemon is refreshing this view |
+| `next_refresh` | TIMESTAMP | Estimated next refresh: the effective interval after `last_refresh`, or after the daemon's last refresh of the view when that refresh found no changes and left `last_refresh` unchanged |
+| `status` | VARCHAR | `idle`, `refreshing` while the daemon runs this view, or `failed` after a scheduled attempt fails |
 | `effective_interval` | BIGINT | Current interval after backoff (same as configured if no backoff) |
 | `refresh_strategy` | VARCHAR | Stored refresh type, such as `aggregate_group`, `window_partition`, or `full_refresh` |
+| `last_error` | VARCHAR | Most recent scheduled refresh error for this view, or NULL |
+
+The daemon keeps errors in memory. An error is visible during retries and clears after a successful
+scheduled refresh, a later refresh that advances the view's watermark, or a daemon restart.
 
 ## Adaptive backoff
 
-When a refresh takes longer than its interval (e.g., a 3-minute refresh on a 1-minute interval), the daemon doubles the effective interval to avoid running continuously. The effective interval is capped at 24 hours and resets when a refresh completes within the interval.
+When a refresh takes longer than its interval (e.g., a 3-minute refresh on a 1-minute interval), the daemon doubles the effective interval to avoid running continuously. Doubling stops at 24 hours (a configured interval above that is never shortened), and the backoff resets when a refresh completes within the interval.
 
 ```
 Warning: refresh of 'mv_sales' took 185s (interval: 60s).
@@ -71,7 +82,7 @@ Increasing effective interval to 120s. Set openivm_adaptive_backoff = false to d
 
 The comparison uses the configured interval: a refresh slower than `refresh_interval` doubles the effective interval again, and a refresh that finishes within it clears the backoff.
 
-Backoff is runtime-only — the configured `refresh_interval` in metadata is never modified. Restarting the database or the daemon resets all backoffs. The daemon reads this setting on each wake-up; disable with:
+Backoff is runtime-only — the configured `refresh_interval` in metadata is never modified. Restarting the database or the daemon resets all backoffs. The daemon reads this setting on each wake-up and clears existing backoffs when it is off; disable with:
 
 ```sql
 SET GLOBAL openivm_adaptive_backoff = false;
@@ -95,7 +106,8 @@ This adds two small UPDATE statements per refresh cycle (one before, one after t
 
 Automatic refresh uses the same database-wide mutation gate as manual `PRAGMA refresh()`:
 
-- **Reads during refresh**: native MVs are read consistently (the refresh commits in one transaction); DuckLake refreshes are not yet atomic for readers ([#88](https://github.com/ila/openivm/issues/88)). See [concurrency and operations](../concurrency.md).
+- **Reads during refresh** see the previous or the new committed result of each native or DuckLake view.
+  DuckLake control metadata can commit separately. See [concurrency and operations](../concurrency.md).
 - **Concurrent refreshes**: serialized by the mutation gate. The daemon and manual refreshes wait for the active mutation to finish.
 - **Tracked DML during refresh**: serialized by the same gate, preventing delta writes from racing with refresh bookkeeping.
 
@@ -103,8 +115,8 @@ Automatic refresh uses the same database-wide mutation gate as manual `PRAGMA re
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
-| `openivm_adaptive_backoff` | BOOLEAN | `true` | Auto-increase refresh interval when refresh takes longer than the interval (daemon reads the global value) |
-| `openivm_disable_daemon` | BOOLEAN | `false` | Disable the background refresh daemon at extension load |
+| `openivm_disable_daemon` | BOOLEAN | `false` | Database-wide. Set at extension load, no daemon is started; set later, the daemon skips its cycles until it is cleared. Does not affect a daemon started by `PRAGMA refresh_start_daemon` |
+| `openivm_daemon_wake_seconds` | BIGINT | `30` | Database-wide; seconds between the daemon's checks for due views (1 to 86400). Takes effect immediately |
 | `openivm_profile_refresh` | BOOLEAN | `false` | Record per-step refresh timings in `openivm_refresh_profile` |
 | `openivm_profile_retention_days` | BIGINT | `31` | Delete profile rows older than this many days when profiling writes new rows |
 

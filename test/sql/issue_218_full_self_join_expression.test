@@ -1,0 +1,48 @@
+# name: test/sql/issue_218_full_self_join_expression.test
+# description: Both sides of a FULL self-join can change when a computed join key changes
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+CREATE TABLE a(k INT, g VARCHAR);
+INSERT INTO a VALUES (1, 'x'), (2, 'y');
+CREATE VIEW q_proj AS
+SELECT x.k AS xk, x.g, y.k AS yk, y.g AS g2 FROM a x FULL OUTER JOIN a y ON x.k = y.k + 1;
+CREATE VIEW q_agg AS
+SELECT x.g, y.g AS g2, COUNT(*) AS n FROM a x FULL OUTER JOIN a y ON x.k = y.k + 1 GROUP BY x.g, y.g;
+CREATE MATERIALIZED VIEW m_proj AS
+SELECT x.k AS xk, x.g, y.k AS yk, y.g AS g2 FROM a x FULL OUTER JOIN a y ON x.k = y.k + 1;
+CREATE MATERIALIZED VIEW m_agg AS
+SELECT x.g, y.g AS g2, COUNT(*) AS n FROM a x FULL OUTER JOIN a y ON x.k = y.k + 1 GROUP BY x.g, y.g;
+
+query TI
+SELECT view_sql_name, type FROM openivm_views ORDER BY view_sql_name;
+----
+m_agg	6
+m_proj	2
+
+loop batch 0 4
+
+statement ok
+INSERT INTO a SELECT 3, 'z' WHERE {batch} = 0;
+INSERT INTO a SELECT * FROM (VALUES (5, 'p'), (5, 'q'), (NULL, 'n')) v(k, g) WHERE {batch} IN (1, 3);
+UPDATE a SET k = 4 WHERE k = 2 AND {batch} = 1;
+UPDATE a SET g = 'P' WHERE k = 5 AND g = 'p';
+DELETE FROM a WHERE (k = 1 AND {batch} = 1) OR (k = 5 AND g = 'q') OR {batch} = 2;
+
+foreach shape proj agg
+
+statement ok
+PRAGMA refresh('m_{shape}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM m_{shape} EXCEPT ALL FROM q_{shape})),
+       (SELECT count(*) FROM (FROM q_{shape} EXCEPT ALL FROM m_{shape}));
+----
+0	0
+
+endloop
+
+endloop
