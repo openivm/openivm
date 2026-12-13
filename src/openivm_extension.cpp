@@ -108,6 +108,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	const auto off = Value::BOOLEAN(false);
 	const vector<PlainOption> plain_options = {
 	    {"openivm_files_path", "path for compiled SQL reference files", LogicalType::VARCHAR, Value()},
+	    {"openivm_adaptive_explore", "occasionally measure an undertrained legal alternative during adaptive refresh",
+	     LogicalType::BOOLEAN, on},
 	    {"openivm_adaptive_refresh", "experimental: enable adaptive cost model (when off, always use IVM)",
 	     LogicalType::BOOLEAN, off},
 	    {"openivm_adaptive_backoff", "auto-increase refresh interval when refresh takes longer than the interval",

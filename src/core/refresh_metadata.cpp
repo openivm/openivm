@@ -2366,26 +2366,43 @@ void RefreshMetadata::UpdateDuckLakeRefreshMetadata(const string &view_name, con
 void RefreshMetadata::RecordRefreshHistory(const string &view_name, const string &method,
                                            double incremental_compute_est, double incremental_upsert_est,
                                            double recompute_compute_est, double recompute_replace_est,
-                                           int64_t actual_duration_ms, idx_t max_history) {
-	// Remote metadata catalogs do not apply DuckDB column defaults; supply the key explicitly.
-	auto result = con.Query("INSERT INTO " + string(openivm::HISTORY_TABLE) +
-	                        " (view_name, refresh_timestamp, method, incremental_compute_est, incremental_upsert_est,"
-	                        " recompute_compute_est, recompute_replace_est, actual_duration_ms)"
-	                        " VALUES ('" +
-	                        SqlUtils::EscapeValue(view_name) + "', CAST(current_timestamp AS TIMESTAMP), '" +
-	                        SqlUtils::EscapeValue(method) + "', " + to_string(incremental_compute_est) + ", " +
-	                        to_string(incremental_upsert_est) + ", " + to_string(recompute_compute_est) + ", " +
-	                        to_string(recompute_replace_est) + ", " + to_string(actual_duration_ms) + ")");
+                                           int64_t actual_duration_ms, const vector<double> &plan_features,
+                                           int32_t feature_schema, bool exploratory, idx_t max_history) {
+	// A DuckDB list literal rather than JSON: it needs no parser to read back, and no extension to be
+	// loaded to write. NULL when absent, so "no features" is distinguishable from "all zeroes".
+	string features_sql = "NULL";
+	if (!plan_features.empty()) {
+		features_sql = "[";
+		for (idx_t i = 0; i < plan_features.size(); i++) {
+			if (i > 0) {
+				features_sql += ", ";
+			}
+			features_sql += to_string(plan_features[i]);
+		}
+		features_sql += "]::DOUBLE[]";
+	}
+	auto result =
+	    con.Query("INSERT INTO " + CurrentLocation(con).Table(openivm::HISTORY_TABLE) +
+	              " (view_name, refresh_timestamp, method, incremental_compute_est, incremental_upsert_est,"
+	              " recompute_compute_est, recompute_replace_est, actual_duration_ms,"
+	              " plan_features, feature_schema, exploratory, duration_schema)"
+	              " VALUES ('" +
+	              SqlUtils::EscapeValue(view_name) + "', CAST(current_timestamp AS TIMESTAMP), '" +
+	              SqlUtils::EscapeValue(method) + "', " + to_string(incremental_compute_est) + ", " +
+	              to_string(incremental_upsert_est) + ", " + to_string(recompute_compute_est) + ", " +
+	              to_string(recompute_replace_est) + ", " + to_string(actual_duration_ms) + ", " + features_sql + ", " +
+	              to_string(feature_schema) + ", " + (exploratory ? "true" : "false") + ", 1)");
 	if (result->HasError()) {
 		OPENIVM_DEBUG_PRINT("[HISTORY] Failed to record: %s\n", result->GetError().c_str());
 		return;
 	}
 
 	// Prune old entries beyond the window
-	con.Query("DELETE FROM " + string(openivm::HISTORY_TABLE) + " WHERE view_name = '" +
+	con.Query("DELETE FROM " + CurrentLocation(con).Table(openivm::HISTORY_TABLE) + " WHERE view_name = '" +
 	          SqlUtils::EscapeValue(view_name) + "' AND refresh_timestamp NOT IN (SELECT refresh_timestamp FROM " +
-	          string(openivm::HISTORY_TABLE) + " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) +
-	          "' ORDER BY refresh_timestamp DESC LIMIT " + to_string(max_history) + ")");
+	          CurrentLocation(con).Table(openivm::HISTORY_TABLE) + " WHERE view_name = '" +
+	          SqlUtils::EscapeValue(view_name) + "' ORDER BY refresh_timestamp DESC LIMIT " + to_string(max_history) +
+	          ")");
 }
 
 vector<RefreshMetadata::RefreshHistoryEntry> RefreshMetadata::GetRefreshHistory(const string &view_name,
@@ -2401,9 +2418,10 @@ vector<RefreshMetadata::RefreshHistoryEntry> RefreshMetadata::GetRefreshHistory(
 	string col2 = is_full ? "recompute_replace_est" : "incremental_upsert_est";
 
 	auto result =
-	    con.Query("SELECT " + col1 + ", " + col2 + ", actual_duration_ms FROM " + string(openivm::HISTORY_TABLE) +
-	              " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' AND method = '" +
-	              SqlUtils::EscapeValue(method) + "' ORDER BY refresh_timestamp ASC LIMIT " + to_string(limit));
+	    con.Query("SELECT " + col1 + ", " + col2 + ", actual_duration_ms FROM " +
+	              CurrentLocation(con).Table(openivm::HISTORY_TABLE) + " WHERE duration_schema = 1 AND view_name = '" +
+	              SqlUtils::EscapeValue(view_name) + "' AND method = '" + SqlUtils::EscapeValue(method) +
+	              "' ORDER BY refresh_timestamp DESC LIMIT " + to_string(limit));
 
 	vector<RefreshHistoryEntry> entries;
 	if (result->HasError() || result->RowCount() == 0) {
@@ -2416,6 +2434,51 @@ vector<RefreshMetadata::RefreshHistoryEntry> RefreshMetadata::GetRefreshHistory(
 		entry.actual_ms = result->Collection().GetValue(2, i).GetValue<double>();
 		entries.push_back(entry);
 	}
+	// Bound the window to the newest evidence, then return oldest first for decay weighting.
+	std::reverse(entries.begin(), entries.end());
+	return entries;
+}
+
+idx_t RefreshMetadata::RefreshesSinceExploration(const string &view_name) {
+	auto result = con.Query(
+	    "SELECT count(*) FROM (SELECT exploratory FROM " + CurrentLocation(con).Table(openivm::HISTORY_TABLE) +
+	    " WHERE duration_schema = 1 AND " + ViewKeyPredicate(view_name) +
+	    " ORDER BY refresh_timestamp DESC LIMIT 10) recent HAVING NOT coalesce(bool_or(exploratory), false)");
+	if (result->HasError() || !result->RowCount()) {
+		return 0;
+	}
+	return result->Collection().GetValue(0, 0).GetValue<idx_t>();
+}
+
+vector<RefreshMetadata::RefreshHistoryEntry> RefreshMetadata::GetPlanCostHistory(const string &method,
+                                                                                 int32_t feature_schema, idx_t limit) {
+	auto result = con.Query("SELECT actual_duration_ms, plan_features FROM " +
+	                        CurrentLocation(con).Table(openivm::HISTORY_TABLE) + " WHERE method = '" +
+	                        SqlUtils::EscapeValue(method) +
+	                        "' AND duration_schema = 1 AND actual_duration_ms IS NOT NULL AND plan_features IS NOT "
+	                        "NULL AND feature_schema = " +
+	                        to_string(feature_schema) + " ORDER BY refresh_timestamp DESC LIMIT " + to_string(limit));
+
+	vector<RefreshHistoryEntry> entries;
+	if (result->HasError() || result->RowCount() == 0) {
+		return entries;
+	}
+	for (idx_t i = 0; i < result->RowCount(); i++) {
+		RefreshHistoryEntry entry {};
+		entry.actual_ms = result->Collection().GetValue(0, i).GetValue<double>();
+		auto features_value = result->Collection().GetValue(1, i);
+		for (auto &child : ListValue::GetChildren(features_value)) {
+			if (child.IsNull()) {
+				entry.plan_features.clear();
+				break;
+			}
+			entry.plan_features.push_back(child.GetValue<double>());
+		}
+		entry.feature_schema = feature_schema;
+		entries.push_back(entry);
+	}
+	// Oldest first, matching GetRefreshHistory, so decay weighting indexes the same way.
+	std::reverse(entries.begin(), entries.end());
 	return entries;
 }
 

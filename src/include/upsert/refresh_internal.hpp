@@ -11,6 +11,7 @@
 #include "duckdb/planner/logical_operator.hpp"
 #include "upsert/refresh_compiler.hpp"
 
+#include <algorithm>
 #include <chrono>
 
 #include <functional>
@@ -136,6 +137,14 @@ struct DeltaActivityResult {
 		bool backfill_source_table_id = false;
 	};
 	vector<Source> sources;
+
+	// DuckLake scan cardinality can include snapshots consumed by the last refresh.
+	bool CanPriceDeltaPlan(RefreshType type) const {
+		return !requires_full_refresh && !sources.empty() &&
+		       (type == RefreshType::SIMPLE_PROJECTION || type == RefreshType::AGGREGATE_GROUP ||
+		        type == RefreshType::SIMPLE_AGGREGATE) &&
+		       std::none_of(sources.begin(), sources.end(), [](const Source &source) { return source.ducklake; });
+	}
 };
 
 struct DuckLakeTableActivity {
@@ -172,6 +181,11 @@ struct ProjectionDeleteRetryPlan {
 		return !expected_count_statement.empty() && !delete_statement.empty();
 	}
 };
+
+unique_ptr<LogicalOperator> PlanRefreshDelta(ClientContext &planning_context, Connection &con,
+                                             const string &internal_catalog_name, const string &internal_schema_name,
+                                             const string &view_name, bool cross_system, SqlDialect target_dialect,
+                                             const string &mode);
 
 // Mirrors the caller's session-scoped OpenIVM planning settings onto a fresh connection.
 void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to);

@@ -303,11 +303,17 @@ void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to) {
 	// session-scoped planning settings and TimeZone (which can be folded into
 	// the plan) still need to be mirrored onto the fresh planning connection.
 	static const char *PLANNING_SETTINGS[] = {
-	    "openivm_adaptive_refresh",        "openivm_cost_decay",
-	    "openivm_skip_empty_deltas",       "openivm_fk_pruning",
-	    "openivm_ducklake_nterm",          "openivm_regular_nterm",
-	    "openivm_regular_nterm_left",      "TimeZone",
-	    "openivm_late_append_window_trim", "openivm_spark_expression_markers",
+	    "openivm_adaptive_refresh",
+	    "openivm_adaptive_explore",
+	    "openivm_cost_decay",
+	    "openivm_skip_empty_deltas",
+	    "openivm_fk_pruning",
+	    "openivm_ducklake_nterm",
+	    "openivm_regular_nterm",
+	    "openivm_regular_nterm_left",
+	    "TimeZone",
+	    "openivm_late_append_window_trim",
+	    "openivm_spark_expression_markers",
 	    OPENIVM_SPARK_SCHEMA_ONLY_SETTING,
 	};
 	for (auto setting_name : PLANNING_SETTINGS) {
@@ -749,6 +755,34 @@ static void EnsureAuxState(RefreshMetadata &metadata, Connection &con, const str
 }
 
 } // namespace
+
+unique_ptr<LogicalOperator> PlanRefreshDelta(ClientContext &planning_context, Connection &con,
+                                             const string &internal_catalog_name, const string &internal_schema_name,
+                                             const string &view_name, bool cross_system, SqlDialect target_dialect,
+                                             const string &mode) {
+	string compute_delta = "select * from ComputeDelta('" + SqlUtils::EscapeValue(internal_catalog_name) + "','" +
+	                       SqlUtils::EscapeValue(internal_schema_name) + "','" + SqlUtils::EscapeValue(view_name) +
+	                       "'" + (mode.empty() ? string() : ",'" + mode + "'") + ");";
+	OPENIVM_DEBUG_PRINT("[UPSERT] Planning ComputeDelta query: %s\n", compute_delta.c_str());
+	Parser p(SqlUtils::BuiltinParserOptions(planning_context));
+	p.ParseQuery(compute_delta);
+	con.BeginTransaction();
+	Planner planner(planning_context);
+	planner.CreatePlan(std::move(p.statements[0]));
+	// deliminator: overflow guard on the deep generated SQL. Template set: keep the serialized
+	// delta plan data-independent (the rewrite rule fires within this Optimize()).
+	ScopedDisabledOptimizers disabled_optimizers(planning_context,
+	                                             string(openivm::REFRESH_DISABLED_OPTIMIZERS) + "," +
+	                                                 FinalPlanDisabledOptimizers(planning_context, cross_system));
+	Optimizer optimizer(*planner.binder, planning_context);
+	auto plan = optimizer.Optimize(std::move(planner.plan));
+	LowerNegativeSignWitness(planning_context, *plan, target_dialect);
+	con.Rollback();
+	if (target_dialect != SqlDialect::DUCKDB) {
+		NeutralizeNestedZeroCounts(*plan);
+	}
+	return plan;
+}
 
 string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_name, const string &view_schema_name,
                           const string &view_name, bool cross_system, const string &attached_db_catalog_name,
@@ -1392,6 +1426,21 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 	}
 
+	auto plan_compute_delta = [&](const string &mode) {
+		return PlanRefreshDelta(planning_context, con, internal_catalog_name, internal_schema_name, view_name,
+		                        cross_system, target_dialect, mode);
+	};
+	DeltaFastPathFlags fast_paths;
+	auto resolve_fast_paths = [&]() {
+		fast_paths = ResolveDeltaFastPathFlags(context, metadata, con, view_name, view_query_type, delta_table_names,
+		                                       view_catalog_name, view_schema_name, attached_db_catalog_name,
+		                                       attached_db_schema_name, refresh_delta_activity, &active_facts);
+	};
+	unique_ptr<LogicalOperator> priced_delta;
+	RefreshPlan refresh_plan;
+	refresh_plan.refresh_type = view_query_type;
+	refresh_plan.force_full_refresh = force_full_refresh;
+	refresh_plan.metadata_requires_full_refresh = metadata_requires_full_refresh;
 	bool adaptive_refresh = SqlUtils::GetBoolSetting(context, "openivm_adaptive_refresh", false);
 	bool adaptive_recompute = false;
 	if (adaptive_refresh) {
@@ -1401,15 +1450,29 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			    BuildDeltaActivityResult(metadata, con, view_name, delta_table_names, view_catalog_name,
 			                             view_schema_name, attached_db_catalog_name, attached_db_schema_name);
 		}
-		con.BeginTransaction();
-		auto cost_estimate =
-		    EstimateViewRefreshCost(planning_context, view_query_sql, view_name,
-		                            refresh_delta_activity ? *refresh_delta_activity : local_delta_activity);
-		con.Rollback();
-		if (out_adaptive_estimate) {
-			*out_adaptive_estimate = cost_estimate;
+		// Avoid compiling a delta for a strategy with its own publication or auxiliary state.
+		const auto &activity = refresh_delta_activity ? *refresh_delta_activity : local_delta_activity;
+		const bool can_choose = !refresh_plan.RequiresFullRecompute() && !refresh_plan.SkipsDeltaProduction() &&
+		                        !active_facts.compile_only && out_adaptive_estimate &&
+		                        !active_facts.force_view_delta_cascade && !cross_system && !source_has_left_join &&
+		                        !has_minmax && activity.CanPriceDeltaPlan(view_query_type);
+		if (can_choose) {
+			if (view_query_type == RefreshType::SIMPLE_PROJECTION) {
+				resolve_fast_paths();
+				inner_facts_slot_facts->append_projection_delta = fast_paths.skip_proj_delete;
+			}
+			priced_delta = plan_compute_delta("");
 		}
-		adaptive_recompute = cost_estimate.ShouldRecompute();
+		con.BeginTransaction();
+		auto cost_estimate = EstimateViewRefreshCost(planning_context, view_query_sql, view_name, activity,
+		                                             priced_delta.get(), can_choose);
+		con.Rollback();
+		adaptive_recompute = cost_estimate.ShouldRecompute() &&
+		                     view_query_type != RefreshType::COUNT_DISTINCT_INCREMENTAL &&
+		                     view_query_type != RefreshType::SEMI_ANTI_RECOMPUTE;
+		if (out_adaptive_estimate) {
+			*out_adaptive_estimate = std::move(cost_estimate);
+		}
 		if (adaptive_recompute) {
 			OPENIVM_DEBUG_PRINT("[ADAPTIVE] Full recompute is cheaper — skipping IVM\n");
 		}
@@ -1417,10 +1480,6 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		                 adaptive_recompute ? "strategy=full" : "strategy=incremental");
 	}
 
-	RefreshPlan refresh_plan;
-	refresh_plan.refresh_type = view_query_type;
-	refresh_plan.force_full_refresh = force_full_refresh;
-	refresh_plan.metadata_requires_full_refresh = metadata_requires_full_refresh;
 	refresh_plan.adaptive_recompute = adaptive_recompute;
 
 	string delta_view_name_bare = SqlUtils::DeltaName(view_name);
@@ -1447,6 +1506,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		use_full_recompute = true;
 	}
 
+	if (out_adaptive_estimate) {
+		out_adaptive_estimate->dispatched_full = use_full_recompute;
+	}
 	if (use_full_recompute && !full_recompute_needs_cascade_delta) {
 		auto full_refresh_start = profile_now();
 		// A recomputed MV committed without its new watermarks would replay the old deltas incrementally.
@@ -1591,15 +1653,15 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 
 	auto fast_path_start = profile_now();
 	// The semi/anti upsert has no insert-only fast path; skip classifying the batch.
-	DeltaFastPathFlags fast_paths;
+
 	if (view_query_type == RefreshType::SEMI_ANTI_RECOMPUTE) {
 		fast_paths.active_delta_table_names = refresh_delta_activity && !active_facts.compile_only
 		                                          ? refresh_delta_activity->active_delta_table_names
 		                                          : delta_table_names;
 	} else {
-		fast_paths = ResolveDeltaFastPathFlags(context, metadata, con, view_name, view_query_type, delta_table_names,
-		                                       view_catalog_name, view_schema_name, attached_db_catalog_name,
-		                                       attached_db_schema_name, refresh_delta_activity, &active_facts);
+		if (!priced_delta || view_query_type != RefreshType::SIMPLE_PROJECTION) {
+			resolve_fast_paths();
+		}
 	}
 	add_profile_step("generate_refresh_sql.delta_fast_paths", fast_path_start,
 	                 "insert_only=" + string(fast_paths.insert_only ? "true" : "false") +
@@ -1812,31 +1874,6 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			options.render_recompute_query = render_spark_group_query;
 		}
 		return options;
-	};
-	// Plan ComputeDelta(<view>[, mode]); the rewrite rule compiles the delta plan while it is optimized.
-	auto plan_compute_delta = [&](const string &mode) {
-		string compute_delta = "select * from ComputeDelta('" + SqlUtils::EscapeValue(internal_catalog_name) + "','" +
-		                       SqlUtils::EscapeValue(internal_schema_name) + "','" + SqlUtils::EscapeValue(view_name) +
-		                       "'" + (mode.empty() ? string() : ",'" + mode + "'") + ");";
-		OPENIVM_DEBUG_PRINT("[UPSERT] Planning ComputeDelta query: %s\n", compute_delta.c_str());
-		Parser p(SqlUtils::BuiltinParserOptions(context));
-		p.ParseQuery(compute_delta);
-		con.BeginTransaction();
-		Planner planner(planning_context);
-		planner.CreatePlan(std::move(p.statements[0]));
-		// deliminator: overflow guard on the deep generated SQL. Template set: keep the serialized
-		// delta plan data-independent (the rewrite rule fires within this Optimize()).
-		ScopedDisabledOptimizers disabled_optimizers(planning_context,
-		                                             string(openivm::REFRESH_DISABLED_OPTIMIZERS) + "," +
-		                                                 FinalPlanDisabledOptimizers(planning_context, cross_system));
-		Optimizer optimizer(*planner.binder, planning_context);
-		auto plan = optimizer.Optimize(std::move(planner.plan));
-		LowerNegativeSignWitness(planning_context, *plan, target_dialect);
-		con.Rollback();
-		if (!duckdb_target) {
-			NeutralizeNestedZeroCounts(*plan);
-		}
-		return plan;
 	};
 	// A window over a nested top-k: SELECT the partition keys of the rows its input gained or lost, or "" if none.
 	auto render_window_partition_keys = [&]() {
@@ -2601,7 +2638,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 	} else {
 		auto compute_delta_plan_start = profile_now();
-		auto plan = plan_compute_delta("");
+		auto plan = priced_delta ? std::move(priced_delta) : plan_compute_delta("");
 		if (dispatch_refresh_type == RefreshType::SIMPLE_AGGREGATE && inner_facts_slot.UsesStoredResultDelta()) {
 			// These are complete scalar result rows. Additive upsert can lose precision subtracting old state.
 			upsert_query = CompileProjectionDelta(data_table, delta_view_name, column_names, column_types,

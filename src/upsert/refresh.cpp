@@ -1,3 +1,4 @@
+#include "core/parser_create_mv_helpers.hpp"
 #include "upsert/refresh.hpp"
 #include "core/mv_profiler.hpp"
 
@@ -442,6 +443,20 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	try {
 		bool adaptive_refresh = SqlUtils::GetBoolSetting(context, "openivm_adaptive_refresh", false);
 		RefreshCostEstimate cost_estimate = {};
+		if (adaptive_refresh) {
+			vector<string> migrations;
+			probe_con.context->RunFunctionInTransaction([&] {
+				auto table = SqlUtils::TryGetTable(*probe_con.context, metadata_location.catalog,
+				                                   metadata_location.schema, openivm::HISTORY_TABLE);
+				if (table) {
+					AppendMetadataMigrationSQL(migrations, openivm::HISTORY_TABLE, table,
+					                           !metadata_location.IsNative());
+				}
+			});
+			for (auto &migration : migrations) {
+				SqlUtils::QueryOrThrow(probe_con, migration, "Cannot migrate adaptive refresh history: %s");
+			}
+		}
 
 		// For cross_system (DuckLake or separately stored metadata) MVs, split the refresh SQL
 		// into data ops (MV catalog) and metadata ops to avoid the cross-catalog write error.
@@ -760,7 +775,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 			set_archived_program();
 			result = execute_program(fallback_sql, nullptr);
 		}
-		auto end = std::chrono::steady_clock::now();
+
 		profiler.AddStep("execute_refresh_sql", start,
 		                 "bytes=" + to_string(sql.size()) + ", statements=" + to_string(executed_statement_count));
 
@@ -962,18 +977,19 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		// Record execution history for the learned cost model.
 		if (!cost_estimate.strategy_label.empty()) {
 			auto history_start = std::chrono::steady_clock::now();
-			auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
-			// Record "full" when openivm_refresh_mode = 'full' or the adaptive cost model picked
-			// full recompute; otherwise record the selected refresh strategy label.
-			string method = cost_estimate.strategy_label;
-			if (cost_estimate.ShouldRecompute() ||
-			    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
-				method = "full";
+			auto duration_ms =
+			    std::chrono::duration_cast<std::chrono::milliseconds>(history_start - generate_start).count();
+			string method = cost_estimate.dispatched_full ? "full" : cost_estimate.strategy_label;
+			vector<double> features;
+			if (cost_estimate.has_features) {
+				const auto &values = cost_estimate.dispatched_full ? cost_estimate.recompute_features
+				                                                   : cost_estimate.incremental_features;
+				features.assign(values.begin(), values.end());
 			}
-
-			RefreshMetadata(exec_con).RecordRefreshHistory(
-			    vn, method, cost_estimate.incremental_compute, cost_estimate.incremental_upsert,
-			    cost_estimate.recompute_compute, cost_estimate.recompute_replace, duration_ms);
+			probe_meta.RecordRefreshHistory(vn, method, cost_estimate.incremental_compute,
+			                                cost_estimate.incremental_upsert, cost_estimate.recompute_compute,
+			                                cost_estimate.recompute_replace, duration_ms, features, PLAN_FEATURE_SCHEMA,
+			                                cost_estimate.exploration != 0);
 			OPENIVM_DEBUG_PRINT("[HISTORY] Recorded: view=%s, method=%s, duration=%ldms\n", vn.c_str(), method.c_str(),
 			                    (long)duration_ms);
 			profiler.AddStep("record_refresh_history", history_start, method);

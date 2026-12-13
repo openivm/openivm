@@ -176,10 +176,19 @@ static const vector<std::pair<string, vector<MetadataColumn>>> &MetadataTableDef
 	      {"delta_table_name varchar default null", ADDED},
 	      "primary key(view_name, table_name)"}},
 	    {openivm::HISTORY_TABLE,
-	     {"view_name varchar, refresh_timestamp timestamp default current_timestamp, method varchar, "
-	      "incremental_compute_est double, incremental_upsert_est double, recompute_compute_est double, "
-	      "recompute_replace_est double, actual_duration_ms bigint",
+	     {"view_name varchar",
+	      "refresh_timestamp timestamp default current_timestamp",
+	      "method varchar",
+	      "incremental_compute_est double",
+	      "incremental_upsert_est double",
+	      "recompute_compute_est double",
+	      "recompute_replace_est double",
+	      "actual_duration_ms bigint",
 	      {"strategy varchar default 'incremental'", ADDED},
+	      {"plan_features double[]", ADDED},
+	      {"feature_schema integer", ADDED},
+	      {"duration_schema integer", ADDED},
+	      {"exploratory boolean", ADDED},
 	      "primary key(view_name, refresh_timestamp)"}},
 	    {openivm::PROFILE_TABLE,
 	     {"refresh_id varchar, view_name varchar, profile_timestamp timestamp default current_timestamp, "
