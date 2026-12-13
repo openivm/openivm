@@ -1451,12 +1451,11 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                             view_schema_name, attached_db_catalog_name, attached_db_schema_name);
 		}
 		// Avoid compiling a delta for a strategy with its own publication or auxiliary state.
-		const bool can_choose =
-		    !refresh_plan.RequiresFullRecompute() && !refresh_plan.SkipsDeltaProduction() &&
-		    !active_facts.compile_only && out_adaptive_estimate && !active_facts.force_view_delta_cascade &&
-		    !cross_system && !source_has_left_join && !has_minmax &&
-		    (view_query_type == RefreshType::AGGREGATE_GROUP || view_query_type == RefreshType::SIMPLE_AGGREGATE ||
-		     view_query_type == RefreshType::SIMPLE_PROJECTION);
+		const auto &activity = refresh_delta_activity ? *refresh_delta_activity : local_delta_activity;
+		const bool can_choose = !refresh_plan.RequiresFullRecompute() && !refresh_plan.SkipsDeltaProduction() &&
+		                        !active_facts.compile_only && out_adaptive_estimate &&
+		                        !active_facts.force_view_delta_cascade && !cross_system && !source_has_left_join &&
+		                        !has_minmax && activity.CanPriceDeltaPlan(view_query_type);
 		if (can_choose) {
 			if (view_query_type == RefreshType::SIMPLE_PROJECTION) {
 				resolve_fast_paths();
@@ -1465,9 +1464,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			priced_delta = plan_compute_delta("");
 		}
 		con.BeginTransaction();
-		auto cost_estimate = EstimateViewRefreshCost(
-		    planning_context, view_query_sql, view_name,
-		    refresh_delta_activity ? *refresh_delta_activity : local_delta_activity, priced_delta.get(), can_choose);
+		auto cost_estimate = EstimateViewRefreshCost(planning_context, view_query_sql, view_name, activity,
+		                                             priced_delta.get(), can_choose);
 		con.Rollback();
 		adaptive_recompute = cost_estimate.ShouldRecompute() &&
 		                     view_query_type != RefreshType::COUNT_DISTINCT_INCREMENTAL &&

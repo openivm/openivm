@@ -1036,9 +1036,7 @@ string RefreshCostQuery(ClientContext &context, const FunctionParameters &parame
 	                             resolved.view_catalog_name, resolved.view_schema_name, string(), string());
 	unique_ptr<LogicalOperator> delta;
 	auto type = metadata.GetViewType(view_name);
-	if (!delta_activity.requires_full_refresh && !resolved.cross_system &&
-	    (type == RefreshType::SIMPLE_PROJECTION || type == RefreshType::AGGREGATE_GROUP ||
-	     type == RefreshType::SIMPLE_AGGREGATE)) {
+	if (!resolved.cross_system && delta_activity.CanPriceDeltaPlan(type)) {
 		auto location = metadata.GetInternalLocation(view_name, resolved.view_catalog_name, resolved.view_schema_name);
 		delta = PlanRefreshDelta(*con.context, con, location.catalog_name, location.schema_name, view_name,
 		                         resolved.cross_system, SqlDialect::DUCKDB, "");
