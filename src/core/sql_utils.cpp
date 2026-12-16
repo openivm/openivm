@@ -483,6 +483,40 @@ void SessionCollation::Restore(ClientContext &context) const {
 	}
 }
 
+SessionExtensionSetting SessionExtensionSetting::Capture(ClientContext &context, const string &name) {
+	SessionExtensionSetting result;
+	ExtensionOption option;
+	if (!DBConfig::GetConfig(context).TryGetExtensionOption(Identifier(name), option) ||
+	    !option.setting_index.IsValid()) {
+		return result;
+	}
+	result.index = option.setting_index.GetIndex();
+	result.is_set = context.config.user_settings.IsSet(result.index);
+	if (result.is_set) {
+		context.TryGetCurrentSetting(Identifier(name), result.value);
+	}
+	return result;
+}
+
+bool SessionExtensionSetting::Set(ClientContext &context, const Value &new_value) {
+	if (index == DConstants::INVALID_INDEX) {
+		return false;
+	}
+	context.config.user_settings.SetUserSetting(index, new_value);
+	return true;
+}
+
+void SessionExtensionSetting::Restore(ClientContext &context) const {
+	if (index == DConstants::INVALID_INDEX) {
+		return;
+	}
+	if (is_set) {
+		context.config.user_settings.SetUserSetting(index, value);
+	} else {
+		context.config.user_settings.ClearSetting(index);
+	}
+}
+
 ScopedDefaultCollation::ScopedDefaultCollation(ClientContext &context, const Value &collation_p) : context(context) {
 	if (collation_p.IsNull()) {
 		return;

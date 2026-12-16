@@ -705,6 +705,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	}
 	auto &exec_con = plan_cache ? plan_cache->connection : *fresh_connection;
 	SqlUtils::CopySessionSetting(context, *exec_con.context, "TimeZone");
+	SqlUtils::CopySessionSetting(context, *exec_con.context, "Calendar");
 	SqlUtils::CopyExpressionDepth(context, *exec_con.context);
 	// The program runs under the view's creation-time collation; GenerateRefreshSQL plans under it too.
 	ScopedDefaultCollation creation_collation(*exec_con.context, probe_meta.GetRefreshCollation(vn, context));
@@ -1450,6 +1451,14 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
 		return false;
 	}
+	// #383: a view computed under other zone rules or Calendar refreshes even without source changes.
+	if (metadata.ZoneRulesChanged(view_name, context)) {
+		return false;
+	}
+	// An interrupted rebuild leaves its marker set, and the empty refresh would report success without recovering.
+	if (!metadata.GetZoneRulesVersion(view_name).IsNull() && metadata.RefreshInProgress(view_name)) {
+		return false;
+	}
 	const bool full_refresh = metadata.GetViewType(view_name) == RefreshType::FULL_REFRESH;
 	if (full_refresh) {
 		if (!full_refresh_plan) {
@@ -1477,6 +1486,7 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 			return false;
 		}
 		SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
+		SqlUtils::CopySessionSetting(context, *con.context, "Calendar");
 		ScopedDefaultCollation creation_collation(*con.context, metadata.GetRefreshCollation(view_name, context));
 		ScopedViewSearchPath binding_path(*con.context, metadata.GetCreationSearchPath(view_name));
 		if (ReadFullRefreshPlanSignature(con, metadata, view_name, target.view_catalog_name) != *full_refresh_plan) {
@@ -1708,6 +1718,8 @@ static PipelineSkipCandidates ReadPipelineSkipCandidates(ClientContext &context,
 	    " AND v.refresh_in_progress IS FALSE AND v.pending_after_hook IS NOT TRUE"
 	    " AND v.distinct_aux_meta_json IS NULL AND v.count_distinct_aux_meta_json IS NULL"
 	    " AND v.aggregate_decomposition_json IS NULL AND v.semi_anti_aux_meta_json IS NULL"
+	    // #383: a view with a zone rules token takes the regular refresh path, which checks the token.
+	    " AND v.zone_rules_version IS NULL"
 	    // Hooks can run arbitrary SQL and alter another node's refresh metadata mid-pipeline.
 	    " AND NOT EXISTS (SELECT 1 FROM " +
 	    location.Table(openivm::REFRESH_HOOKS_TABLE) + ")");
@@ -1835,6 +1847,7 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 	OPENIVM_DEBUG_PRINT("[UPSERT] RefreshViewsLocked START\n");
 	Connection con(*context.db.get());
 	SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
+	SqlUtils::CopySessionSetting(context, *con.context, "Calendar");
 	SqlUtils::CopyDefaultCollation(context, *con.context);
 	// The pipeline preflight binds each stored query on this connection.
 	SqlUtils::CopyExpressionDepth(context, *con.context);
@@ -1996,7 +2009,7 @@ struct MaterializedViewNames {
 static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connection &metadata_con,
                                                const RefreshTarget &target, bool shapes_are_exact,
                                                MaterializedViewNames &view_names, Value &creation_collation,
-                                               Value &creation_search_path) {
+                                               Value &creation_search_path, Value &calendar) {
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &view_name = target.view_name;
 	RefreshMetadata metadata(metadata_con, &context);
@@ -2004,6 +2017,13 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	auto view_record = metadata.LoadView(view_name);
 	creation_collation = metadata.GetRefreshCollation(view_name, context);
 	creation_search_path = metadata.GetCreationSearchPath(view_name);
+	// #383: a view with a zone rules token is compiled under the caller's Calendar. Read it once, so the program's
+	// guard and the pin that holds it until the view's last statement name the same value.
+	openivm::CompileFacts facts;
+	if (!metadata.GetZoneRulesVersion(view_name).IsNull()) {
+		calendar = Value(CurrentCalendar(context));
+		facts.zone_calendar = calendar.ToString();
+	}
 	auto sources = metadata.GetDeltaSources(view_name);
 	auto &lock_state = TransactionalMVLockState::Get(context);
 	DeltaActivityResult conservative_activity;
@@ -2044,7 +2064,6 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	// (compile_only). The program runs right away in the caller's transaction, so the delta shapes it sees now are
 	// exact facts for join pruning, except for sources written earlier in the program: materialized views, and all
 	// sources after a refresh hook. Only joins use shapes.
-	openivm::CompileFacts facts;
 	facts.compile_only = true;
 	if (shapes_are_exact && has_join) {
 		RefreshMetadata record_reader(metadata_con);
@@ -2281,14 +2300,16 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 			hook_before = true;
 		}
 		if (hook_mode != "replace") {
-			Value creation_collation, creation_search_path;
+			// #383: a view with a zone rules token keeps the Calendar it was compiled under until its last statement,
+			// so a concurrent SET GLOBAL can't move it after the guard has passed.
+			Value creation_collation, creation_search_path, calendar;
 			auto node_program = BuildTransactionalRefreshViewSQL(context, metadata_con, entry, !hook_before, view_names,
-			                                                     creation_collation, creation_search_path);
+			                                                     creation_collation, creation_search_path, calendar);
 			string toggle;
 			if (hook_before || !caller_collation.is_set || caller_collation.value != creation_collation.ToString() ||
-			    !creation_search_path.IsNull()) {
-				auto id = TransactionalMVLockState::Get(context).AddCollationSwitch(creation_collation.ToString(),
-				                                                                    std::move(creation_search_path));
+			    !creation_search_path.IsNull() || !calendar.IsNull()) {
+				auto id = TransactionalMVLockState::Get(context).AddCollationSwitch(
+				    creation_collation.ToString(), std::move(creation_search_path), std::move(calendar));
 				toggle = "SET SESSION " + string(REFRESH_COLLATION_SETTING) + " = " + to_string(id) + ";\n";
 			}
 			program += toggle + node_program + '\n' + toggle;

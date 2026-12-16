@@ -40,6 +40,13 @@ Note: **`ORDER BY` + `LIMIT k`** (top-k) is now supported — see the partial-re
 |---|---|
 | `RANDOM()`, `UUID()`, `NOW()` (when evaluated per-row), any function with `FunctionStability::VOLATILE` or `NON_DETERMINISTIC` | Result depends on evaluation time, so the MV snapshot cannot equal a fresh recompute. Detected throughout the bound plan, including aggregate arguments and filters, HAVING, join predicates, and sort expressions. |
 | Non-additive scalar expression above an aggregate that references aggregate output (e.g. `CASE WHEN SUM(x) > 1000 THEN 'big' ELSE 'small' END`, string concat of aggregate results) | Can't sum deltas of the scalar, can't pass through either (value depends on merged aggregate state). The compiler triggers group-recompute for any non-summable non-key column — see below. |
+| `getvariable('name')` | DuckDB replaces the call with the variable's value while binding, so a later `SET VARIABLE` would not reach the stored SQL. A view that reads a session variable stays on full refresh with its original SQL. A refresh that runs on its own connection (an autocommit `PRAGMA refresh`) reads that connection's variables, so an unset variable reads as NULL there. A native `BEGIN; PRAGMA refresh(...); COMMIT;` runs the original SQL in the caller's session and sees the caller's `SET VARIABLE` value, so the same view can compute different results in the two modes. |
+
+### `timezone()` with a constant zone
+
+`timezone('US/Pacific', ts)` and `ts AT TIME ZONE 'US/Pacific'` on a date or timestamp are maintained incrementally. The result depends on the zone rules shipped with DuckDB's ICU extension and on the `Calendar` setting, so the view records both as its zone rules token. A refresh under another token recomputes the view once and publishes only the rows that changed. A zone read from a column, a variable or `current_setting()`, a conversion whose input reads no column (DuckDB folds it while binding), a conversion inside a view or macro body, and `TIME WITH TIME ZONE` stay on full refresh with the original SQL.
+
+The token and the program's guard describe DuckDB's ICU. On a Spark target the refresh replaces the backing rows from the source tables, and the generated INSERT still calls DuckDB's two-argument `timezone(zone, value)`, which stock Spark 3.5 does not provide. Run that program on Spark only with an adapter or a UDF of that name and signature, or the refill statement fails after the DELETE has run.
 
 ## Constructs that trigger partial recompute (not full refresh, but not full incremental either)
 

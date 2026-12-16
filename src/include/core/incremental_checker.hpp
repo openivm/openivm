@@ -7,6 +7,21 @@
 namespace duckdb {
 
 bool IsVolatileExpression(const Expression &expr);
+// ICU's timezone(zone, value) with a constant zone and a date or timestamp value (also AT TIME ZONE). Its result
+// depends on the zone's rules and the session Calendar, which views record as a zone rules token (#383).
+bool IsConstantZoneTimezoneExpression(const Expression &expr);
+// The zone rules token: ICU's rules (they ship with DuckDB's ICU extension) and the session Calendar. Loads ICU if
+// needed and throws if it cannot.
+// The session's Calendar, read after ICU is loaded; throws when ICU is missing or the setting reads empty.
+string CurrentCalendar(ClientContext &context);
+string CurrentZoneRulesVersion(ClientContext &context, const string &calendar = "");
+// A statement (without a terminator) that fails unless the token where it runs equals `expected`. It returns no
+// rows and leaves no session variable behind. With `stored_lookup_sql` (a scalar subquery reading the view's stored
+// token) it also fails when that token is no longer `stored_expected`, which means the view was rebuilt under other
+// rules. With `in_progress_lookup_sql` (a scalar subquery reading the view's refresh_in_progress marker) it also
+// fails while an earlier refresh is marked interrupted, so a program that applies a delta cannot run before recovery.
+string ZoneRulesGuardSQL(const string &expected, const string &stored_lookup_sql = "",
+                         const string &stored_expected = "", const string &in_progress_lookup_sql = "");
 
 // Aggregates whose stored value cannot be patched from a delta, even an insert-only one: ARG_MIN/ARG_MAX
 // ties and ANY_VALUE's choice depend on the base table's scan order. Affected groups are always recomputed.
@@ -57,6 +72,8 @@ struct PlanAnalysis {
 	bool found_positional_join = false;
 	bool found_sample = false;
 	bool found_window = false;
+	// #383: a constant-zone timezone(); the view records the zone rules token.
+	bool found_constant_zone_timezone = false;
 	bool found_count_distinct = false;   // COUNT(DISTINCT x) — handled via group-recompute
 	bool found_grouping_sets = false;    // ROLLUP/CUBE/GROUPING SETS — handled via RECOMPUTE
 	bool found_nested_aggregate = false; // outer aggregate over inner aggregate (CTE re-agg); COUNT(*) in outer is

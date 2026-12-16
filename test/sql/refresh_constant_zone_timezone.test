@@ -1,0 +1,512 @@
+# name: test/sql/refresh_constant_zone_timezone.test
+# description: #383: timezone() with a constant zone is maintained incrementally. The result does not depend on the session TimeZone, and a change of Calendar or zone rules recomputes the view once
+# group: [sql]
+
+require openivm
+
+require icu
+
+statement ok
+SET TimeZone = 'Europe/Amsterdam';
+
+statement ok
+CREATE TABLE czt(id INTEGER, ts TIMESTAMP, tz TIMESTAMPTZ, d DATE, zone VARCHAR, t TIMETZ);
+
+# 2026-03-08 and 2026-11-01 are the US daylight saving changes, so rows on both sides of each are covered.
+statement ok
+INSERT INTO czt
+SELECT i, TIMESTAMP '2026-03-07 22:00:00' + INTERVAL (i) HOUR,
+       TIMESTAMPTZ '2026-10-31 22:00:00+00' + INTERVAL (i) HOUR,
+       DATE '2026-03-01' + i::INTEGER, CASE WHEN i % 2 = 0 THEN 'US/Pacific' ELSE 'Asia/Kolkata' END, TIMETZ '10:00:00+05'
+FROM range(48) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW czt_utc AS SELECT id, timezone('UTC', timezone('US/Pacific', ts)) AS x FROM czt;
+
+statement ok
+CREATE MATERIALIZED VIEW czt_at AS SELECT id, (ts AT TIME ZONE 'US/Pacific') AT TIME ZONE 'UTC' AS x FROM czt;
+
+statement ok
+CREATE MATERIALIZED VIEW czt_day AS
+SELECT date_trunc('DAY', timezone('US/Pacific', tz)) AS day, count(*) AS n FROM czt GROUP BY 1;
+
+statement ok
+CREATE MATERIALIZED VIEW czt_date AS SELECT id, timezone('UTC', timezone('US/Pacific', d)) AS x FROM czt;
+
+# A downstream view, to check what a zone rules change publishes.
+statement ok
+CREATE MATERIALIZED VIEW czt_down AS SELECT date_trunc('DAY', x) AS day, count(*) AS n FROM czt_utc GROUP BY 1;
+
+# A zone from a column, and TIME WITH TIME ZONE (whose offset depends on the current date), stay on full refresh.
+statement ok
+CREATE MATERIALIZED VIEW czt_colzone AS SELECT id, timezone(zone, ts) AS x FROM czt;
+
+statement ok
+CREATE MATERIALIZED VIEW czt_timetz AS SELECT id, timezone('US/Pacific', t) AS x FROM czt;
+
+query ITT
+SELECT view_sql_name, type = 3, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_name LIKE 'czt_%' ORDER BY 1;
+----
+czt_at	false	true
+czt_colzone	true	false
+czt_date	false	true
+czt_day	false	true
+czt_down	false	true
+czt_timetz	true	false
+czt_utc	false	true
+
+# The zone rules token (ICU's rules and the Calendar) is recorded only where a constant-zone timezone() is used.
+query TT
+SELECT view_sql_name, zone_rules_version IS NOT DISTINCT FROM
+    'icu/' || (SELECT library_version FROM pragma_version()) || '/gregorian'
+FROM openivm_views WHERE view_sql_name IN ('czt_utc', 'czt_down', 'czt_colzone') ORDER BY 1;
+----
+czt_colzone	false
+czt_down	false
+czt_utc	true
+
+statement ok
+INSERT INTO czt
+SELECT 100 + i, TIMESTAMP '2026-11-01 00:30:00' + INTERVAL (i * 30) MINUTE,
+       TIMESTAMPTZ '2026-03-08 09:00:00+00' + INTERVAL (i * 30) MINUTE,
+       DATE '2026-11-01', 'US/Pacific', TIMETZ '10:00:00+05'
+FROM range(8) r(i);
+
+statement ok
+DELETE FROM czt WHERE id IN (3, 4, 5);
+
+statement ok
+UPDATE czt SET ts = ts + INTERVAL 5 HOUR, tz = tz + INTERVAL 5 HOUR WHERE id = 10;
+
+# Refresh from a session in another time zone: with a constant zone the session TimeZone doesn't matter.
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+
+statement ok
+PRAGMA refresh('czt_utc');
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_utc EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt EXCEPT ALL SELECT id, x FROM czt_utc)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('czt_at');
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_at EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt EXCEPT ALL SELECT id, x FROM czt_at)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('czt_day');
+
+query I
+SELECT count(*) FROM (
+    (SELECT day, n FROM czt_day EXCEPT ALL SELECT date_trunc('DAY', timezone('US/Pacific', tz)), count(*) FROM czt GROUP BY 1)
+    UNION ALL
+    (SELECT date_trunc('DAY', timezone('US/Pacific', tz)), count(*) FROM czt GROUP BY 1 EXCEPT ALL SELECT day, n FROM czt_day)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('czt_date');
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_date EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt EXCEPT ALL SELECT id, x FROM czt_date)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('czt_down');
+
+query I
+SELECT count(*) FROM (
+    (SELECT day, n FROM czt_down EXCEPT ALL SELECT date_trunc('DAY', x), count(*) FROM czt_utc GROUP BY 1)
+    UNION ALL
+    (SELECT date_trunc('DAY', x), count(*) FROM czt_utc GROUP BY 1 EXCEPT ALL SELECT day, n FROM czt_down)
+);
+----
+0
+
+query I
+SELECT count(*) FROM czt_utc;
+----
+53
+
+# Another Calendar changes the results. The next refresh recomputes czt_utc with no source changes, records the
+# new token and publishes the rows that moved, so the downstream view retracts the old days and adds the new ones.
+statement ok
+CREATE TABLE czt_utc_before AS SELECT id, x FROM czt_utc;
+
+statement ok
+CREATE TABLE czt_down_before AS SELECT day, n FROM czt_down;
+
+statement ok
+SET Calendar = 'buddhist';
+
+statement ok
+PRAGMA refresh('czt_utc');
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_utc EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt EXCEPT ALL SELECT id, x FROM czt_utc)
+);
+----
+0
+
+query I
+SELECT zone_rules_version = 'icu/' || (SELECT library_version FROM pragma_version()) || '/buddhist' FROM openivm_views
+WHERE view_sql_name = 'czt_utc';
+----
+true
+
+query I
+SELECT count(*) FROM (SELECT id, x FROM czt_utc EXCEPT ALL SELECT id, x FROM czt_utc_before);
+----
+53
+
+statement ok
+PRAGMA refresh('czt_down');
+
+query I
+SELECT count(*) FROM (
+    (SELECT day, n FROM czt_down EXCEPT ALL SELECT date_trunc('DAY', x), count(*) FROM czt_utc GROUP BY 1)
+    UNION ALL
+    (SELECT date_trunc('DAY', x), count(*) FROM czt_utc GROUP BY 1 EXCEPT ALL SELECT day, n FROM czt_down)
+);
+----
+0
+
+query II
+SELECT
+    (SELECT count(*) FROM (SELECT day, n FROM czt_down_before EXCEPT ALL SELECT day, n FROM czt_down)) > 0,
+    (SELECT count(*) FROM (SELECT day, n FROM czt_down EXCEPT ALL SELECT day, n FROM czt_down_before)) > 0;
+----
+true	true
+
+# A refresh in the caller's transaction checks the token too, and commits the recompute and the new token together.
+# The guard leaves a caller's variable of the same name as it was.
+statement ok
+SET Calendar = 'gregorian';
+
+statement ok
+SET VARIABLE openivm_zone_rules_guard = 42;
+
+statement ok
+SET VARIABLE openivm_zone_guard_internal = 43;
+
+statement ok
+BEGIN;
+PRAGMA refresh('czt_utc');
+COMMIT;
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_utc EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt EXCEPT ALL SELECT id, x FROM czt_utc)
+);
+----
+0
+
+query I
+SELECT zone_rules_version = 'icu/' || (SELECT library_version FROM pragma_version()) || '/gregorian' FROM openivm_views
+WHERE view_sql_name = 'czt_utc';
+----
+true
+
+query II
+SELECT getvariable('openivm_zone_rules_guard'), getvariable('openivm_zone_guard_internal');
+----
+42	43
+
+statement ok
+PRAGMA refresh('czt_down');
+
+query I
+SELECT count(*) FROM (
+    (SELECT day, n FROM czt_down EXCEPT ALL SELECT date_trunc('DAY', x), count(*) FROM czt_utc GROUP BY 1)
+    UNION ALL
+    (SELECT date_trunc('DAY', x), count(*) FROM czt_utc GROUP BY 1 EXCEPT ALL SELECT day, n FROM czt_down)
+);
+----
+0
+
+# A refresh in the caller's transaction leaves the caller's Calendar scope alone: an inherited Calendar stays
+# inherited, so a later SET GLOBAL still reaches this connection.
+statement ok
+RESET Calendar;
+
+statement ok
+SET GLOBAL Calendar = 'gregorian';
+
+statement ok
+INSERT INTO czt (id, ts) VALUES (900, TIMESTAMP '2026-03-08 09:30:00');
+
+statement ok
+BEGIN;
+PRAGMA refresh('czt_utc');
+COMMIT;
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_utc EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt EXCEPT ALL SELECT id, x FROM czt_utc)
+);
+----
+0
+
+statement ok
+SET GLOBAL Calendar = 'buddhist';
+
+query I
+SELECT current_setting('Calendar');
+----
+buddhist
+
+statement ok
+SET GLOBAL Calendar = 'gregorian';
+
+# The token describes DuckDB's ICU. On a Spark target the stored token is unchanged, yet the program replaces the
+# backing rows from czt itself, not from its delta.
+query II
+SELECT count(*) FILTER (WHERE sql LIKE 'DELETE FROM %openivm_data%' AND sql NOT LIKE '%WHERE%'),
+       count(*) FILTER (WHERE sql LIKE 'INSERT INTO %openivm_data%' AND sql LIKE '%`main`.`czt`%'
+                        AND sql NOT LIKE '%openivm_delta_czt%')
+FROM openivm_compile_with_facts('czt_date', '{"target_dialect":"spark","compile_only":true}');
+----
+1	1
+
+# An unchanged token keeps a DuckDB target on the delta path: with a pending insert, the program reads the source
+# delta into the view's delta and does not rebuild the backing rows.
+statement ok
+INSERT INTO czt (id, d) VALUES (901, DATE '2026-03-09');
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%FROM%openivm_delta_czt%' AND sql LIKE '%INSERT INTO%openivm_delta___openivm_mv%'),
+       count(*) FILTER (WHERE sql LIKE 'DELETE FROM %openivm_data%' AND sql NOT LIKE '%WHERE%')
+FROM openivm_compile_with_facts('czt_date', '{"target_dialect":"duckdb","compile_only":true}');
+----
+1	0
+
+statement ok
+PRAGMA refresh('czt_date');
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_date EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt EXCEPT ALL SELECT id, x FROM czt_date)
+);
+----
+0
+
+# The guard writes no session variable: after the refreshes above, none is left behind.
+query I
+SELECT count(*) FROM duckdb_variables() WHERE name LIKE 'openivm_zone_guard_%' AND name <> 'openivm_zone_guard_internal';
+----
+0
+
+# The program checks the view's stored token, not only the Calendar. A program compiled before the view was rebuilt
+# under another Calendar then fails, where the old Calendar alone would let it pass.
+query II
+SELECT count(*) FILTER (WHERE sql LIKE 'SET VARIABLE openivm_zone_guard_%'
+                        AND sql LIKE '%zone_rules_version FROM%openivm_views%IS DISTINCT FROM%'),
+       count(*) FILTER (WHERE sql LIKE 'RESET VARIABLE openivm_zone_guard_%')
+FROM openivm_compile_with_facts('czt_date', '{"target_dialect":"duckdb","compile_only":true}');
+----
+1	1
+
+# An exported program that applies a delta refuses to run while an earlier refresh is marked interrupted (it checks the
+# marker before it sets its own). The recovery program compiled while the marker is set has no such check.
+query I
+SELECT count(*) FILTER (WHERE sql LIKE 'SET VARIABLE openivm_zone_guard_%' AND sql LIKE '%refresh_in_progress FROM%IS TRUE%')
+FROM openivm_compile_with_facts('czt_date', '{"target_dialect":"duckdb","compile_only":true}');
+----
+1
+
+statement ok
+UPDATE openivm_views SET refresh_in_progress = true WHERE view_sql_name = 'czt_date';
+
+query I
+SELECT count(*) FILTER (WHERE sql LIKE 'SET VARIABLE openivm_zone_guard_%' AND sql LIKE '%refresh_in_progress FROM%IS TRUE%')
+FROM openivm_compile_with_facts('czt_date', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0
+
+statement ok
+UPDATE openivm_views SET refresh_in_progress = false WHERE view_sql_name = 'czt_date';
+
+# A zone read from a session variable is bound to its value when the view is created, so a change of the variable
+# would not reach the stored SQL. Such a view stays on full refresh and keeps its original SQL. (A refresh reads the
+# variable on its own connection, so what it computes depends on that connection's variables.)
+statement ok
+SET VARIABLE czt_zone = 'UTC';
+
+statement ok
+CREATE MATERIALIZED VIEW czt_var AS SELECT id, timezone(getvariable('czt_zone'), tz) AS x FROM czt;
+
+query II
+SELECT type = 3, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_name = 'czt_var';
+----
+true	false
+
+# current_setting() is session state too: a zone read from it is bound when the view is created. The view stays on
+# full refresh with its original SQL.
+statement ok
+CREATE MATERIALIZED VIEW czt_cs AS SELECT id, timezone(current_setting('TimeZone'), tz) AS x FROM czt;
+
+query II
+SELECT type = 3, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_name = 'czt_cs';
+----
+true	false
+
+# The zone can hide in a view the query reads. The text of this query holds no timezone() call, yet the bound plan has
+# one with a constant zone whose origin cannot be proven, so the view stays on full refresh with its original SQL.
+statement ok
+CREATE VIEW czt_cv AS SELECT id, timezone(current_setting('TimeZone'), tz) AS x FROM czt;
+
+statement ok
+CREATE MATERIALIZED VIEW czt_cvm AS SELECT * FROM czt_cv;
+
+query II
+SELECT type = 3, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_name = 'czt_cvm';
+----
+true	false
+
+# A constant subquery that converts a time stamp must not freeze the creation Calendar's value, which a rebuild under
+# another Calendar would not recompute, so the two columns would disagree. A conversion with no row input stays on full
+# refresh with its original SQL, and the rebuild below recomputes both columns.
+statement ok
+CREATE MATERIALIZED VIEW czt_sub AS
+SELECT id, timezone('UTC', tz) AS x, k.y
+FROM czt CROSS JOIN (SELECT timezone('UTC', TIMESTAMPTZ '2026-10-31 22:00:00+00') AS y) k;
+
+query II
+SELECT type = 3, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_name = 'czt_sub';
+----
+true	false
+
+# DuckDB also folds a conversion with a constant input while binding, here inside date_trunc, so the bound plan holds
+# only a literal. The view stays on full refresh and recomputes under a new Calendar.
+statement ok
+CREATE MATERIALIZED VIEW czt_fold AS
+SELECT id, timezone('UTC', tz) AS x,
+       date_trunc('day', timezone('UTC', TIMESTAMPTZ '2026-10-31 22:00:00+00')) AS y
+FROM czt;
+
+query II
+SELECT type = 3, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_name = 'czt_fold';
+----
+true	false
+
+# A naive-to-zoned cast reads the session TimeZone. With a constant zone it is folded while binding too.
+statement ok
+CREATE MATERIALIZED VIEW czt_naive AS
+SELECT id, timezone('UTC', TIMESTAMP '2026-10-31 22:00:00'::TIMESTAMPTZ) AS x FROM czt;
+
+query II
+SELECT type = 3, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_name = 'czt_naive';
+----
+true	false
+
+statement ok
+SET Calendar = 'buddhist';
+
+statement ok
+PRAGMA refresh('czt_sub');
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x, y FROM czt_sub EXCEPT ALL
+     SELECT id, timezone('UTC', tz), (SELECT timezone('UTC', TIMESTAMPTZ '2026-10-31 22:00:00+00')) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', tz), (SELECT timezone('UTC', TIMESTAMPTZ '2026-10-31 22:00:00+00')) FROM czt
+     EXCEPT ALL SELECT id, x, y FROM czt_sub)
+);
+----
+0
+
+statement ok
+SET Calendar = 'gregorian';
+
+# An interrupted refresh leaves its recovery marker set. With no source changes the empty-refresh shortcut must not
+# skip the view, or the refresh reports success while the marker (and a half-applied rebuild) stays.
+statement ok
+PRAGMA refresh('czt_date');
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_date EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt EXCEPT ALL SELECT id, x FROM czt_date)
+);
+----
+0
+
+statement ok
+UPDATE openivm_views SET refresh_in_progress = true WHERE view_sql_name = 'czt_date';
+
+statement ok
+PRAGMA refresh('czt_date');
+
+query I
+SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'czt_date';
+----
+false
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_date EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt EXCEPT ALL SELECT id, x FROM czt_date)
+);
+----
+0
+
+# A CREATE in the caller's transaction pins the Calendar it was planned under for all of its steps, and leaves the
+# caller's setting as it found it.
+statement ok
+SET Calendar = 'gregorian';
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE MATERIALIZED VIEW czt_tx AS SELECT id, timezone('UTC', timezone('US/Pacific', ts)) AS x FROM czt;
+
+statement ok
+COMMIT;
+
+query II
+SELECT current_setting('Calendar'),
+       zone_rules_version = 'icu/' || (SELECT library_version FROM pragma_version()) || '/gregorian'
+FROM openivm_views WHERE view_sql_name = 'czt_tx';
+----
+gregorian	true
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_tx EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt EXCEPT ALL SELECT id, x FROM czt_tx)
+);
+----
+0

@@ -47,6 +47,8 @@ public:
 	bool append_projection_delta = false; // Internal upsert decision, never supplied by the caller.
 	bool running_window_incremental = false;
 	bool emit_spark_hints = false;
+	// The Calendar the caller pinned for this program (#383). Empty means the context's current Calendar.
+	string zone_calendar;
 
 	// Per-source delta shape and RELY FK declarations supplied by the caller.
 	// Compile-time facts only; the compile path may not see source catalog

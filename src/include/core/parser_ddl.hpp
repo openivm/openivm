@@ -21,6 +21,9 @@ static constexpr const char *OPENIVM_DDL_PROFILE_RECORD_PREFIX = "openivm_profil
 static constexpr const char *OPENIVM_DDL_PROFILE_TABLE_PREFIX = "openivm_profile_table:";
 // The default_collation a CREATE program was planned under; its executors pin it instead of the live default.
 static constexpr const char *OPENIVM_DDL_COLLATION_PREFIX = "openivm_creation_collation:";
+// The Calendar a CREATE with a constant-zone timezone() was planned under (#383); the caller-transaction program pins
+// it over every step, so the zone guard and the population query read the same value.
+static constexpr const char *OPENIVM_DDL_CALENDAR_PREFIX = "openivm_creation_calendar:";
 static constexpr const char *OPENIVM_DDL_CREATE_DELTA_FROM_DATA_PREFIX = "openivm_create_delta_from_data:";
 static constexpr const char *OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX = "openivm_snapshot_publication:";
 static constexpr const char *OPENIVM_DDL_RECLASSIFICATION_PUBLISH = "openivm_reclassification_publish";
@@ -115,8 +118,11 @@ bool HasDropExecutor(CatalogType type);
 string BuildDropStatement(const DropInfo &drop_info);
 // The collation a program's OPENIVM_DDL_COLLATION_PREFIX entry records; NULL when it has none.
 Value ProgramCreationCollation(const vector<Value> &parameters);
+// The Calendar a program's OPENIVM_DDL_CALENDAR_PREFIX entry records; NULL when it has none.
+Value ProgramCreationCalendar(const vector<Value> &parameters);
 unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, const string &program,
-                                                 const Value &creation_collation = Value());
+                                                 const Value &creation_collation = Value(),
+                                                 const Value &creation_calendar = Value());
 unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, TableIndex bind_index,
                                                  const string &program, bool staged);
 TableFunction DropEntryFunction(CatalogType type);

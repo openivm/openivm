@@ -670,6 +670,18 @@ void InlineMaterializedCteRefs(ClientContext &context, Binder &binder, unique_pt
 // never be folded.
 // ===========================================================================
 
+// A constant-zone timezone() depends on the Calendar. Folding it would freeze the creation Calendar's result into the
+// stored SQL, which a rebuild under another Calendar would not recompute (#383).
+static bool ContainsConstantZoneTimezone(const Expression &expr) {
+	if (IsConstantZoneTimezoneExpression(expr)) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(
+	    expr, [&](const Expression &child) { found = found || ContainsConstantZoneTimezone(child); });
+	return found;
+}
+
 // Fold a (constant) expression to a Value. CASE is evaluated lazily: only the
 // taken branch is folded, so an untaken branch that is itself non-foldable — the
 // scalar-subquery guard's `error(...)` THEN branch — is never inspected.
@@ -687,7 +699,7 @@ static bool TryFoldConstExpr(ClientContext &context, Expression &expr, Value &re
 		}
 		return TryFoldConstExpr(context, *case_expr.ElseExpression(), result);
 	}
-	if (expr.IsVolatile() || !expr.IsFoldable()) {
+	if (expr.IsVolatile() || !expr.IsFoldable() || ContainsConstantZoneTimezone(expr)) {
 		return false;
 	}
 	return ExpressionExecutor::TryEvaluateScalar(context, expr, result);

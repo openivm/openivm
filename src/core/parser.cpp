@@ -1366,7 +1366,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (refresh_type == RefreshType::SIMPLE_PROJECTION && !target_is_ducklake && !metadata_spans_databases &&
 		    !replaced_shared_storage && replaced_sources.size() == 1 && facts.source_table_info.size() == 1 &&
 		    facts.source_occurrences.size() == 1 && time_travel_pins.Empty() && top_k_suffix.empty() &&
-		    output_names.size() == visible_output_count && metadata.GetViewQuery(view_name) == original_view_query &&
+		    // #383: rows kept from before carry no zone rules token, so a constant-zone timezone() rebuilds.
+		    !analysis.found_constant_zone_timezone && output_names.size() == visible_output_count &&
+		    metadata.GetViewQuery(view_name) == original_view_query &&
 		    std::all_of(facts.plan_nodes_post_order.begin(), facts.plan_nodes_post_order.end(), [](const auto &node) {
 			    auto type = node->type;
 			    return type == LogicalOperatorType::LOGICAL_CREATE_TABLE ||
@@ -1762,6 +1764,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    original_has_table_function && (refresh_type == RefreshType::FULL_REFRESH || lpts_fallback)
 	        ? SearchPathSetting::GetSetting(context)
 	        : Value();
+	// #383: record the zone rules token a constant-zone timezone() was computed with.
+	// Read once: the token, the guard and the pin on the CREATE program all name the same Calendar.
+	const auto zone_calendar = analysis.found_constant_zone_timezone ? CurrentCalendar(context) : string();
+	auto zone_rules_version =
+	    analysis.found_constant_zone_timezone ? CurrentZoneRulesVersion(context, zone_calendar) : string();
 	string full_refresh_plan;
 	if (refresh_type == RefreshType::FULL_REFRESH && view_query == original_view_query && !target_is_ducklake &&
 	    metadata_location.IsNative() && StringUtil::CIEquals(metadata_location.catalog, view_target_catalog)) {
@@ -1790,7 +1797,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    "having_predicate, group_recompute_affected_mode, "
 	    "group_recompute_source_occurrences_json, has_full_outer, "
 	    "full_outer_join_cols, internal_schema, default_collation, reclassification_query, classification_version, "
-	    "full_refresh_plan, full_refresh_reason, creation_search_path) "
+	    "full_refresh_plan, full_refresh_reason, creation_search_path, zone_rules_version) "
 	    "values ('" +
 	    SqlUtils::EscapeSingleQuotes(view_name) + "', '" + SqlUtils::EscapeSingleQuotes(sql_view_name) + "', '" +
 	    SqlUtils::EscapeSingleQuotes(view_target_catalog) + "', '" + SqlUtils::EscapeSingleQuotes(view_target_schema) +
@@ -1808,7 +1815,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    (refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString() : "null") +
 	    ", " + full_refresh_plan_sql + ", " +
 	    (refresh_type == RefreshType::FULL_REFRESH ? Value(view_model.full_refresh_reason).ToSQLString() : "null") +
-	    ", " + creation_search_path.ToSQLString() + ")";
+	    ", " + creation_search_path.ToSQLString() + ", " + optional_text(zone_rules_version) + ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {
 		metadata_ddl.push_back(statement);
@@ -2160,6 +2167,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			}
 			emit_initial_ctas("create table " + initial_load_target + " as " + initial_query);
 		}
+	}
+	if (!zone_rules_version.empty() && !spark_schema_only) {
+		// #383: the rows above were bound under the session's rules and Calendar, which must match the token.
+		ddl.push_back(ZoneRulesGuardSQL(zone_rules_version));
 	}
 	if (staged_cross_catalog_replace) {
 		// DuckDB cannot make the DuckLake objects and native metadata atomic
@@ -2596,6 +2607,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_PREFIX) ||
 		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_RECORD_PREFIX) ||
 		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_TABLE_PREFIX) ||
+		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_CALENDAR_PREFIX) ||
 		    ddl[i] == OPENIVM_DDL_RECLASSIFICATION_PUBLISH) {
 			continue;
 		}
@@ -2688,6 +2700,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	result.parameters.push_back(Value(string(OPENIVM_DDL_PROFILE_TABLE_PREFIX) +
 	                                  SqlUtils::FullName(default_db, default_schema, openivm::PROFILE_TABLE)));
 	result.parameters.push_back(Value(string(OPENIVM_DDL_COLLATION_PREFIX) + creation_collation));
+	if (!zone_rules_version.empty()) {
+		// #383: the Calendar that the zone rules token above was computed under.
+		result.parameters.push_back(Value(string(OPENIVM_DDL_CALENDAR_PREFIX) + zone_calendar));
+	}
 	for (auto &q : ddl) {
 		result.parameters.push_back(Value(q));
 	}
@@ -3366,7 +3382,8 @@ void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement 
 			auto program =
 			    RenderTransactionalDDL(input.context, get.parameters, info.metadata_catalog, info.metadata_schema);
 			statement.plan =
-			    BindLifecycleProgram(input.context, input.binder, program, ProgramCreationCollation(get.parameters));
+			    BindLifecycleProgram(input.context, input.binder, program, ProgramCreationCollation(get.parameters),
+			                         ProgramCreationCalendar(get.parameters));
 			return;
 		}
 	}

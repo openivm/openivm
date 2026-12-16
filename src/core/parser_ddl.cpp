@@ -403,6 +403,7 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 	auto &db = DatabaseInstance::GetDatabase(context);
 	auto conn = make_uniq<Connection>(db);
 	SqlUtils::CopySessionSetting(context, *conn->context, "TimeZone");
+	SqlUtils::CopySessionSetting(context, *conn->context, "Calendar");
 	SqlUtils::CopyDefaultCollation(context, *conn->context);
 	SqlUtils::CopySessionSetting(context, *conn->context, "openivm_spark_expression_markers");
 	// Programs run under the caller's collation; a CREATE program pins the one its planning recorded (below).
@@ -535,6 +536,10 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 		}
 		if (StringUtil::StartsWith(q, OPENIVM_DDL_PROFILE_TABLE_PREFIX)) {
 			profiler.SetProfileTable(q.substr(strlen(OPENIVM_DDL_PROFILE_TABLE_PREFIX)));
+			continue;
+		}
+		if (StringUtil::StartsWith(q, OPENIVM_DDL_CALENDAR_PREFIX)) {
+			// The executor connection already holds a session copy of the caller's Calendar.
 			continue;
 		}
 		if (StringUtil::StartsWith(q, OPENIVM_DDL_COLLATION_PREFIX)) {
@@ -1168,9 +1173,11 @@ struct LifecycleSourceState : public GlobalSourceState {
 
 class PhysicalLifecycleProgram : public PhysicalOperator {
 public:
-	PhysicalLifecycleProgram(PhysicalPlan &physical_plan, string program, bool staged, Value creation_collation)
+	PhysicalLifecycleProgram(PhysicalPlan &physical_plan, string program, bool staged, Value creation_collation,
+	                         Value creation_calendar)
 	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, {LogicalType::BOOLEAN}, 1),
-	      program(std::move(program)), staged(staged), creation_collation(std::move(creation_collation)) {
+	      program(std::move(program)), staged(staged), creation_collation(std::move(creation_collation)),
+	      creation_calendar(std::move(creation_calendar)) {
 	}
 
 	bool IsSource() const override {
@@ -1212,6 +1219,9 @@ public:
 				MetadataLocator::ConcurrentCommit(client, "concurrent_commit_before_create");
 			}
 			ScopedDefaultCollation program_collation(client, creation_collation);
+			// #383: the Calendar the zone guard was planned under holds until the last step, so the population query
+			// cannot bind under a Calendar another connection set in between.
+			ScopedSessionCalendar program_calendar(client, creation_calendar);
 			ParserOptions options = SqlUtils::BuiltinParserOptions(client);
 			options.extensions = nullptr;
 			Parser parser(options);
@@ -1302,18 +1312,19 @@ private:
 	const string program;
 	const bool staged;
 	const Value creation_collation;
+	const Value creation_calendar;
 };
 
 class LogicalLifecycleProgram : public LogicalExtensionOperator {
 public:
 	LogicalLifecycleProgram(TableIndex table_index, string program, bool staged = false,
-	                        Value creation_collation = Value())
+	                        Value creation_collation = Value(), Value creation_calendar = Value())
 	    : table_index(table_index), program(std::move(program)), staged(staged),
-	      creation_collation(std::move(creation_collation)) {
+	      creation_collation(std::move(creation_collation)), creation_calendar(std::move(creation_calendar)) {
 	}
 
 	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
-		return planner.Make<PhysicalLifecycleProgram>(program, staged, creation_collation);
+		return planner.Make<PhysicalLifecycleProgram>(program, staged, creation_collation, creation_calendar);
 	}
 
 	vector<ColumnBinding> GetColumnBindings() override {
@@ -1347,6 +1358,7 @@ private:
 	const string program;
 	const bool staged;
 	const Value creation_collation;
+	const Value creation_calendar;
 };
 
 } // namespace
@@ -1361,14 +1373,25 @@ Value ProgramCreationCollation(const vector<Value> &parameters) {
 	return Value();
 }
 
+Value ProgramCreationCalendar(const vector<Value> &parameters) {
+	for (auto &parameter : parameters) {
+		auto entry = parameter.ToString();
+		if (StringUtil::StartsWith(entry, OPENIVM_DDL_CALENDAR_PREFIX)) {
+			return Value(entry.substr(strlen(OPENIVM_DDL_CALENDAR_PREFIX)));
+		}
+	}
+	return Value();
+}
+
 unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, const string &program,
-                                                 const Value &creation_collation) {
+                                                 const Value &creation_collation, const Value &creation_calendar) {
 	// The native driver binds this one lifecycle after preceding user statements
 	// execute. Its generated SQL is still unbound: later steps may use objects
 	// created by earlier steps. Never pre-bind the entire program here.
 	binder.GetStatementProperties().always_require_rebind = true;
 	OPENIVM_DEBUG_PRINT("[LIFECYCLE] Prepared deferred caller-transaction program\n");
-	return make_uniq<LogicalLifecycleProgram>(binder.GenerateTableIndex(), program, false, creation_collation);
+	return make_uniq<LogicalLifecycleProgram>(binder.GenerateTableIndex(), program, false, creation_collation,
+	                                          creation_calendar);
 }
 
 unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, TableIndex bind_index,
@@ -1665,6 +1688,7 @@ string RenderTransactionalDDL(ClientContext &context, const vector<Value> &param
 		auto statement = parameter.GetValue<string>();
 		if (statement.empty() || StringUtil::StartsWith(statement, OPENIVM_DDL_CLEANUP_PREFIX) ||
 		    StringUtil::StartsWith(statement, OPENIVM_DDL_PROFILE_TABLE_PREFIX) ||
+		    StringUtil::StartsWith(statement, OPENIVM_DDL_CALENDAR_PREFIX) ||
 		    StringUtil::StartsWith(statement, OPENIVM_DDL_COLLATION_PREFIX)) {
 			continue;
 		}

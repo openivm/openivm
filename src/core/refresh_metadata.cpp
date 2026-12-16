@@ -1,6 +1,7 @@
 #include "core/metadata_json.hpp"
 #include "core/refresh_metadata.hpp"
 
+#include "core/incremental_checker.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/parser_create_mv_helpers.hpp"
 #include "core/parser_ddl.hpp"
@@ -816,6 +817,25 @@ Value RefreshMetadata::ReadViewValue(const string &view_name, const string &colu
 	return result->HasError() || result->RowCount() == 0 ? Value() : result->Collection().GetValue(0, 0);
 }
 
+Value RefreshMetadata::ReadViewValueChecked(const string &view_name, const string &column) {
+	if (auto cached = CachedValue(view_name, column)) {
+		return *cached;
+	}
+	auto result = con.Query("SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::VIEWS_TABLE) +
+	                        " WHERE " + ViewKeyPredicate(view_name));
+	if (result->HasError()) {
+		const auto error = result->GetError();
+		// A registry created before this column existed has no such column.
+		if (StringUtil::Contains(error, "not found in FROM clause") ||
+		    StringUtil::Contains(error, "Referenced column")) {
+			return Value();
+		}
+		throw InvalidInputException("Could not read IVM metadata column '%s' for materialized view '%s': %s", column,
+		                            KeyDisplayName(view_name), error);
+	}
+	return result->RowCount() == 0 ? Value() : result->Collection().GetValue(0, 0);
+}
+
 string RefreshMetadata::ReadViewString(const string &view_name, const string &column) {
 	return StringOr(ReadViewValue(view_name, column), "");
 }
@@ -1370,6 +1390,20 @@ Value RefreshMetadata::GetDefaultCollation(const string &view_name) {
 		return GetWindowCreationCollation(view_name);
 	}
 	return collation;
+}
+
+Value RefreshMetadata::GetZoneRulesVersion(const string &view_name) {
+	return ReadViewValueChecked(view_name, "zone_rules_version");
+}
+
+bool RefreshMetadata::ZoneRulesChanged(const string &view_name, ClientContext &context) {
+	auto recorded = GetZoneRulesVersion(view_name);
+	return !recorded.IsNull() && recorded.ToString() != CurrentZoneRulesVersion(context);
+}
+
+bool RefreshMetadata::RefreshInProgress(const string &view_name) {
+	auto marker = ReadViewValueChecked(view_name, "refresh_in_progress");
+	return !marker.IsNull() && marker.GetValue<bool>();
 }
 
 Value RefreshMetadata::GetRefreshCollation(const string &view_name, ClientContext &caller) {

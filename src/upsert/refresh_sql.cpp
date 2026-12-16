@@ -299,16 +299,26 @@ string SparkPortableRefreshSQL(string sql) {
 }
 
 void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to) {
+	if (&from == &to) {
+		// Copying onto the caller would turn inherited settings such as Calendar into session overrides.
+		return;
+	}
 	// Per-call compile context (target dialect, compile_only, cascade hints) is
 	// carried by CompileFacts — see compile_facts.hpp. Only the remaining
 	// session-scoped planning settings and TimeZone (which can be folded into
 	// the plan) still need to be mirrored onto the fresh planning connection.
 	static const char *PLANNING_SETTINGS[] = {
-	    "openivm_adaptive_refresh",        "openivm_cost_decay",
-	    "openivm_skip_empty_deltas",       "openivm_fk_pruning",
-	    "openivm_ducklake_nterm",          "openivm_regular_nterm",
-	    "openivm_regular_nterm_left",      "TimeZone",
-	    "openivm_late_append_window_trim", "openivm_spark_expression_markers",
+	    "openivm_adaptive_refresh",
+	    "openivm_cost_decay",
+	    "openivm_skip_empty_deltas",
+	    "openivm_fk_pruning",
+	    "openivm_ducklake_nterm",
+	    "openivm_regular_nterm",
+	    "openivm_regular_nterm_left",
+	    "TimeZone",
+	    "Calendar",
+	    "openivm_late_append_window_trim",
+	    "openivm_spark_expression_markers",
 	    OPENIVM_SPARK_SCHEMA_ONLY_SETTING,
 	};
 	for (auto setting_name : PLANNING_SETTINGS) {
@@ -813,6 +823,16 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
 	auto creation_search_path = metadata.GetCreationSearchPath(view_name);
 	ScopedDefaultCollation metadata_collation(*con.context, owned_connection ? Value() : creation_collation);
+	// #383: results of a constant-zone timezone() computed under other zone rules or another Calendar are recomputed
+	// once. The recompute publishes only the rows that differ, so downstream views see an ordinary delta. This holds
+	// for a program compiled for the caller's transaction too, which commits the recompute and the token together.
+	const auto stored_zone_rules = metadata.GetZoneRulesVersion(view_name);
+	const auto zone_rules =
+	    stored_zone_rules.IsNull() ? string() : CurrentZoneRulesVersion(context, active_facts.zone_calendar);
+	// The token and guard describe DuckDB's ICU. Another engine applies its own zone rules, so a view with a token
+	// is recomputed in full whenever the refresh runs on a non-DuckDB target.
+	const bool zone_rules_changed =
+	    !stored_zone_rules.IsNull() && (!duckdb_target || stored_zone_rules.ToString() != zone_rules);
 	RowIdentity row_identity {Settings::Get<DefaultCollationSetting>(planning_context), target_dialect};
 	auto delta_metadata_tables =
 	    duckdb_target ? RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE) : vector<string>();
@@ -1036,7 +1056,12 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		                        private_native_refresh, row_identity, previous);
 		return snapshot + refresh_sql + publish + (private_native_refresh ? "" : "DROP TABLE " + previous + ";\n");
 	};
-	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true) {
+	// A program compiled while the view is marked interrupted is its recovery, so only other programs refuse to run
+	// while the marker is set.
+	bool compiled_while_interrupted = false;
+	// `program_sets_marker`: the program journals refresh_in_progress itself, after its guard. Other programs run
+	// after the executor set the marker, so the marker cannot be checked in the guard.
+	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true, bool program_sets_marker = false) {
 		if (!duckdb_target && ContainsDuckDBOnlySyntax(refresh_sql, target_dialect)) {
 			throw InternalException("OpenIVM emitted DuckDB-only syntax into a %s program for '%s'",
 			                        SqlDialectToString(target_dialect), RefreshMetadata::KeyDisplayName(view_name));
@@ -1047,6 +1072,19 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			if (target_dialect == SqlDialect::SPARK) {
 				refresh_sql = SparkPortableRefreshSQL(std::move(refresh_sql));
 			}
+		}
+		if (duckdb_target && !stored_zone_rules.IsNull()) {
+			// #383: an exported or replayed program fails under other zone rules or another Calendar.
+			const auto stored_lookup = "(SELECT zone_rules_version FROM " + views_metadata_table + " WHERE " +
+			                           RefreshMetadata::ViewKeyPredicate(view_name, "view_name", target_dialect) + ")";
+			const auto in_progress_lookup =
+			    compiled_while_interrupted || !program_sets_marker
+			        ? string()
+			        : "(SELECT refresh_in_progress FROM " + views_metadata_table + " WHERE " +
+			              RefreshMetadata::ViewKeyPredicate(view_name, "view_name", target_dialect) + ")";
+			refresh_sql =
+			    ZoneRulesGuardSQL(zone_rules, stored_lookup, stored_zone_rules.ToString(), in_progress_lookup) + ";\n" +
+			    refresh_sql;
 		}
 		if (view_time_travel_pins.Empty() || duckdb_target) {
 			return refresh_sql;
@@ -1242,6 +1280,15 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	};
 	// Recompute the whole view, separating legacy storage before writing to it. Recovery clears the
 	// interruption marker once the recomputed state and its watermarks have both committed.
+	// #383: record the zone rules token a recompute used, so the next refresh is incremental again.
+	auto zone_rules_sql = [&]() -> string {
+		if (!zone_rules_changed) {
+			return "";
+		}
+		return "UPDATE " + views_metadata_table +
+		       " SET zone_rules_version = " + DialectQuoteString(zone_rules, target_dialect) + " WHERE " +
+		       RefreshMetadata::ViewKeyPredicate(view_name, "view_name", target_dialect) + ";\n";
+	};
 	auto build_full_recompute = [&](bool recovering) {
 		auto source_sql = view_query_sql;
 		auto aux_rebuild = rebuild_aux_state(source_sql);
@@ -1266,9 +1313,12 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		                                      shared_storage ? data_table : string());
 		if (cross_system && out_pre_meta && out_post_meta) {
 			*out_pre_meta = in_progress_sql(true);
-			*out_post_meta += in_progress_sql(false);
-		} else if (recovering) {
-			query += "\n" + in_progress_sql(false);
+			*out_post_meta += zone_rules_sql() + in_progress_sql(false);
+		} else {
+			query += zone_rules_sql();
+			if (recovering) {
+				query += "\n" + in_progress_sql(false);
+			}
 		}
 		return split_storage_sql + query;
 	};
@@ -1280,6 +1330,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		bool interrupted = !flag_result->HasError() && flag_result->RowCount() > 0 &&
 		                   !flag_result->Collection().GetValue(0, 0).IsNull() &&
 		                   flag_result->Collection().GetValue(0, 0).GetValue<bool>();
+		compiled_while_interrupted = interrupted;
 		if (interrupted) {
 			Printer::Print("Warning: recovering '" + RefreshMetadata::KeyDisplayName(view_name) +
 			               "' from interrupted refresh via full recompute.");
@@ -1357,6 +1408,10 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		    planning_context, view_query_sql, view_name,
 		    refresh_delta_activity ? *refresh_delta_activity : local_delta_activity, creation_search_path);
 		con.Rollback();
+		if (zone_rules_changed) {
+			// #383: the rules change forces a full recompute; record it in the history as one.
+			cost_estimate.strategy_label = "full";
+		}
 		if (out_adaptive_estimate) {
 			*out_adaptive_estimate = cost_estimate;
 		}
@@ -1373,7 +1428,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	bool has_downstream = metadata.HasDownstreamViews(view_name, false);
 	bool full_recompute_needs_cascade_delta = has_downstream || active_facts.force_view_delta_cascade;
 	bool use_full_recompute = force_full_refresh || metadata_requires_full_refresh ||
-	                          view_query_type == RefreshType::FULL_REFRESH || adaptive_recompute;
+	                          view_query_type == RefreshType::FULL_REFRESH || adaptive_recompute || zone_rules_changed;
 	RefreshMetadata::SemiAntiAuxMeta semi_anti_meta;
 	// The empty-refresh probe already found the aux state current for a direct refresh. A compiled
 	// program (transaction, pipeline) runs in the caller's transaction, where an earlier full refresh
@@ -2850,7 +2905,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	// remove only rows consumed by all views. Cross-catalog cleanup remains deferred
 	// until commit by BuildDeltaCleanupSQL.
 	string meta_post_sql = update_timestamp_query + snapshot_update_query + "\n" + delete_from_delta_table_query +
-	                       scalar_outputs_metadata_sql + distinct_collations_metadata_sql +
+	                       scalar_outputs_metadata_sql + distinct_collations_metadata_sql + zone_rules_sql() +
 	                       (direct_native_refresh ? "" : in_progress_sql(false));
 	OPENIVM_DEBUG_PRINT("[UPSERT] Source delta cleanup follows consumer watermark updates for '%s'\n",
 	                    view_name.c_str());
@@ -2872,7 +2927,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		if (target_dialect == SqlDialect::SPARK) {
 			data_sql = SparkPortableRefreshSQL(data_sql);
 		}
-		return finalize_refresh_sql(split_metadata ? data_sql : meta_pre_sql + data_sql + meta_post_sql, false);
+		return finalize_refresh_sql(split_metadata ? data_sql : meta_pre_sql + data_sql + meta_post_sql, false,
+		                            !split_metadata && !direct_native_refresh);
 	};
 	string clean_query = build_program(upsert_query);
 	if (!fallback_upsert_query.empty()) {
