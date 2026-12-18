@@ -94,9 +94,10 @@ static void TestInternalSchemaReopen(const string &path) {
 		               "WHERE view_sql_name='after_reopen' AND coalesce(internal_schema,'')='')=1 "
 		               "AND (SELECT count(*) FROM \"Control.Space\".openivm_views "
 		               "WHERE view_sql_name='original' AND internal_schema='Internal Space')=1 "
-		               "AND (SELECT count(*) FROM duckdb_tables() t JOIN \"Control.Space\".openivm_views v "
+		               // A new projection's openivm_data_* relation is a view over its shared publication table.
+		               "AND (SELECT count(*) FROM information_schema.tables t JOIN \"Control.Space\".openivm_views v "
 		               "ON t.table_name='openivm_data_' || v.view_name "
-		               "WHERE v.view_sql_name='after_reopen' AND t.schema_name='Source.Space')=1 "
+		               "WHERE v.view_sql_name='after_reopen' AND t.table_schema='Source.Space')=1 "
 		               "AND (SELECT count(*) FROM duckdb_tables() t JOIN \"Control.Space\".openivm_views v "
 		               "ON t.table_name='openivm_data_' || v.view_name "
 		               "WHERE v.view_sql_name='original' AND t.schema_name='Internal Space')=1 "

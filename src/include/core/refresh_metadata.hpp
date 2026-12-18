@@ -60,7 +60,7 @@ public:
 	}
 
 	// Reads `view_name`'s record through this connection and serves later reads of that view from it.
-	// Returns null (reads keep going to SQL) when the view is not registered or the record is unreadable.
+	// Returns null (reads keep going to SQL) when the view is not registered; throws when the read fails.
 	shared_ptr<const ViewRecord> LoadView(const string &view_name);
 	// Serve reads of the record's view from `record` (read earlier in the same refresh); null clears it.
 	void UseView(shared_ptr<const ViewRecord> record);
@@ -134,6 +134,8 @@ public:
 
 	// Check if the view uses MIN/MAX aggregates (requires group-recompute).
 	bool HasMinMax(const string &view_name);
+	// Whether a refresh of the view stopped after it may have changed the view's data. Always a live read.
+	bool IsRefreshInProgress(const string &view_name);
 
 	// Check if the view involves a LEFT/RIGHT JOIN.
 	bool HasLeftJoin(const string &view_name);
@@ -233,6 +235,9 @@ public:
 	Value GetDefaultCollation(const string &view_name);
 	// The collation a refresh plans and runs under: the creation collation, else (older views) the caller's.
 	Value GetRefreshCollation(const string &view_name, ClientContext &caller);
+	// The TimeZone the view was created under, which its refreshes plan and run under; NULL for a view created
+	// before it was recorded, which refreshes under the caller's TimeZone.
+	Value GetCreationTimeZone(const string &view_name);
 	StoredViewLocation GetInternalLocation(const string &view_name, const string &fallback_catalog = "",
 	                                       const string &fallback_schema = "");
 	// MV companions remain owned without consumers, across metadata locations and replay.

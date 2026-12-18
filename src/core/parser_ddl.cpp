@@ -402,12 +402,13 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 	ScopedDisabledOptimizers program_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
 	auto &db = DatabaseInstance::GetDatabase(context);
 	auto conn = make_uniq<Connection>(db);
-	SqlUtils::CopySessionSetting(context, *conn->context, "TimeZone");
+	SqlUtils::CopyTimeZone(context, *conn->context);
 	SqlUtils::CopyDefaultCollation(context, *conn->context);
 	SqlUtils::CopySessionSetting(context, *conn->context, "openivm_spark_expression_markers");
-	// Programs run under the caller's collation; a CREATE program pins the one its planning recorded (below).
+	// Programs run under the caller's collation and TimeZone; a CREATE program pins its recorded ones (below).
 	auto program_collation =
 	    make_uniq<ScopedDefaultCollation>(*conn->context, Value(Settings::Get<DefaultCollationSetting>(context)));
+	unique_ptr<ScopedTimeZone> program_timezone;
 	TransactionalMVLockState::ShareMutationOwner(context, *conn->context);
 	MutationLockGuard mutation_guard(context);
 	StagedSourceDeltaCleanup source_delta_cleanup(context);
@@ -541,6 +542,10 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 			MetadataLocator::ConcurrentCommit(context, "concurrent_commit_before_create");
 			program_collation.reset();
 			program_collation = make_uniq<ScopedDefaultCollation>(*conn->context, ProgramCreationCollation({Value(q)}));
+			continue;
+		}
+		if (StringUtil::StartsWith(q, OPENIVM_DDL_TIMEZONE_PREFIX)) {
+			program_timezone = make_uniq<ScopedTimeZone>(*conn->context, ProgramCreationTimeZone({Value(q)}));
 			continue;
 		}
 		if (StringUtil::StartsWith(q, OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX)) {
@@ -1168,9 +1173,11 @@ struct LifecycleSourceState : public GlobalSourceState {
 
 class PhysicalLifecycleProgram : public PhysicalOperator {
 public:
-	PhysicalLifecycleProgram(PhysicalPlan &physical_plan, string program, bool staged, Value creation_collation)
+	PhysicalLifecycleProgram(PhysicalPlan &physical_plan, string program, bool staged, Value creation_collation,
+	                         Value creation_timezone)
 	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, {LogicalType::BOOLEAN}, 1),
-	      program(std::move(program)), staged(staged), creation_collation(std::move(creation_collation)) {
+	      program(std::move(program)), staged(staged), creation_collation(std::move(creation_collation)),
+	      creation_timezone(std::move(creation_timezone)) {
 	}
 
 	bool IsSource() const override {
@@ -1207,11 +1214,12 @@ public:
 		try {
 			// The program plans and runs generated SQL, including the population query.
 			ScopedDisabledOptimizers program_optimizers(client, openivm::REFRESH_DISABLED_OPTIMIZERS);
-			// A CREATE program binds under the collation its planning recorded, not the live default.
+			// A CREATE program binds under the collation and TimeZone its planning recorded, not the live defaults.
 			if (!creation_collation.IsNull()) {
 				MetadataLocator::ConcurrentCommit(client, "concurrent_commit_before_create");
 			}
 			ScopedDefaultCollation program_collation(client, creation_collation);
+			ScopedTimeZone program_timezone(client, creation_timezone);
 			ParserOptions options = SqlUtils::BuiltinParserOptions(client);
 			options.extensions = nullptr;
 			Parser parser(options);
@@ -1302,18 +1310,19 @@ private:
 	const string program;
 	const bool staged;
 	const Value creation_collation;
+	const Value creation_timezone;
 };
 
 class LogicalLifecycleProgram : public LogicalExtensionOperator {
 public:
 	LogicalLifecycleProgram(TableIndex table_index, string program, bool staged = false,
-	                        Value creation_collation = Value())
+	                        Value creation_collation = Value(), Value creation_timezone = Value())
 	    : table_index(table_index), program(std::move(program)), staged(staged),
-	      creation_collation(std::move(creation_collation)) {
+	      creation_collation(std::move(creation_collation)), creation_timezone(std::move(creation_timezone)) {
 	}
 
 	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
-		return planner.Make<PhysicalLifecycleProgram>(program, staged, creation_collation);
+		return planner.Make<PhysicalLifecycleProgram>(program, staged, creation_collation, creation_timezone);
 	}
 
 	vector<ColumnBinding> GetColumnBindings() override {
@@ -1347,28 +1356,38 @@ private:
 	const string program;
 	const bool staged;
 	const Value creation_collation;
+	const Value creation_timezone;
 };
 
 } // namespace
 
-Value ProgramCreationCollation(const vector<Value> &parameters) {
+static Value ProgramEntry(const vector<Value> &parameters, const char *prefix) {
 	for (auto &parameter : parameters) {
 		auto entry = parameter.ToString();
-		if (StringUtil::StartsWith(entry, OPENIVM_DDL_COLLATION_PREFIX)) {
-			return Value(entry.substr(strlen(OPENIVM_DDL_COLLATION_PREFIX)));
+		if (StringUtil::StartsWith(entry, prefix)) {
+			return Value(entry.substr(strlen(prefix)));
 		}
 	}
 	return Value();
 }
 
+Value ProgramCreationCollation(const vector<Value> &parameters) {
+	return ProgramEntry(parameters, OPENIVM_DDL_COLLATION_PREFIX);
+}
+
+Value ProgramCreationTimeZone(const vector<Value> &parameters) {
+	return ProgramEntry(parameters, OPENIVM_DDL_TIMEZONE_PREFIX);
+}
+
 unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, const string &program,
-                                                 const Value &creation_collation) {
+                                                 const Value &creation_collation, const Value &creation_timezone) {
 	// The native driver binds this one lifecycle after preceding user statements
 	// execute. Its generated SQL is still unbound: later steps may use objects
 	// created by earlier steps. Never pre-bind the entire program here.
 	binder.GetStatementProperties().always_require_rebind = true;
 	OPENIVM_DEBUG_PRINT("[LIFECYCLE] Prepared deferred caller-transaction program\n");
-	return make_uniq<LogicalLifecycleProgram>(binder.GenerateTableIndex(), program, false, creation_collation);
+	return make_uniq<LogicalLifecycleProgram>(binder.GenerateTableIndex(), program, false, creation_collation,
+	                                          creation_timezone);
 }
 
 unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, TableIndex bind_index,
@@ -1665,7 +1684,8 @@ string RenderTransactionalDDL(ClientContext &context, const vector<Value> &param
 		auto statement = parameter.GetValue<string>();
 		if (statement.empty() || StringUtil::StartsWith(statement, OPENIVM_DDL_CLEANUP_PREFIX) ||
 		    StringUtil::StartsWith(statement, OPENIVM_DDL_PROFILE_TABLE_PREFIX) ||
-		    StringUtil::StartsWith(statement, OPENIVM_DDL_COLLATION_PREFIX)) {
+		    StringUtil::StartsWith(statement, OPENIVM_DDL_COLLATION_PREFIX) ||
+		    StringUtil::StartsWith(statement, OPENIVM_DDL_TIMEZONE_PREFIX)) {
 			continue;
 		}
 		ProfileOperation profile_op;

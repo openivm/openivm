@@ -1,0 +1,553 @@
+# name: test/sql/creation_timezone.test
+# description: a view keeps the TimeZone it was created with, so TimeZone-dependent casts stay incremental
+# group: [sql]
+
+require openivm
+
+require parquet
+
+require icu
+
+statement ok
+SET openivm_disable_daemon = true;
+SET TimeZone = 'America/Los_Angeles';
+CREATE TABLE acct(account_id INT, eff TIMESTAMPTZ, ende TIMESTAMPTZ);
+CREATE TABLE tx(account_id INT, ts TIMESTAMP, amt INT);
+
+# 02:00 local is inside the window in Los Angeles (10:00 UTC) and outside it in Tokyo (17:00 UTC the day before).
+statement ok
+INSERT INTO acct VALUES (1, '2024-01-01 00:00:00+00', '2024-01-01 12:00:00+00'), (2, '2024-01-01 00:00:00+00', '2024-01-02 00:00:00+00');
+INSERT INTO tx VALUES (1, '2024-01-01 02:00:00', 10), (2, '2024-01-01 12:00:00', 20);
+
+# The join compares TIMESTAMP with TIMESTAMPTZ through an implicit cast that reads the TimeZone.
+statement ok
+CREATE MATERIALIZED VIEW mv_mixed AS SELECT t.account_id, t.amt FROM tx t JOIN acct a
+    ON t.account_id = a.account_id AND t.ts BETWEEN a.eff AND a.ende;
+CREATE MATERIALIZED VIEW mv_local_tz AS SELECT account_id, ts::TIMESTAMPTZ AS ts_tz FROM tx;
+CREATE MATERIALIZED VIEW mv_literal_tz AS SELECT account_id, '2024-01-15 12:00:00'::TIMESTAMPTZ AS observed_at FROM tx;
+
+query TIT
+SELECT view_sql_name, type, creation_timezone FROM openivm_views
+WHERE view_sql_name IN ('mv_mixed', 'mv_local_tz', 'mv_literal_tz') ORDER BY 1;
+----
+mv_literal_tz	2	America/Los_Angeles
+mv_local_tz	2	America/Los_Angeles
+mv_mixed	2	America/Los_Angeles
+
+# Each definition with its casts spelled in the creation TimeZone, so the result does not depend on the session.
+statement ok
+CREATE VIEW mixed_expected AS SELECT t.account_id, t.amt FROM tx t JOIN acct a
+    ON t.account_id = a.account_id AND timezone('America/Los_Angeles', t.ts) BETWEEN a.eff AND a.ende;
+CREATE VIEW local_tz_expected AS SELECT account_id, timezone('America/Los_Angeles', ts) AS ts_tz FROM tx;
+CREATE VIEW literal_tz_expected AS SELECT account_id, TIMESTAMPTZ '2024-01-15 12:00:00-08' AS observed_at FROM tx;
+
+statement ok
+INSERT INTO tx VALUES (1, '2024-01-01 03:00:00', 30), (2, '2024-01-01 15:00:00', 40), (1, '2024-01-01 20:00:00', 50);
+DELETE FROM tx WHERE amt = 20;
+PRAGMA refresh('mv_mixed');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_mixed EXCEPT ALL FROM mixed_expected)), (SELECT count(*) FROM (FROM mixed_expected EXCEPT ALL FROM mv_mixed));
+----
+0	0
+
+# A refresh from another TimeZone maintains the view as if it ran in the creation TimeZone.
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+INSERT INTO tx VALUES (1, '2024-01-01 01:00:00', 60), (2, '2024-01-01 23:00:00', 70);
+DELETE FROM tx WHERE amt = 30;
+PRAGMA refresh('mv_mixed');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_mixed EXCEPT ALL FROM mixed_expected)), (SELECT count(*) FROM (FROM mixed_expected EXCEPT ALL FROM mv_mixed));
+----
+0	0
+
+statement ok
+PRAGMA refresh('mv_local_tz');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_local_tz EXCEPT ALL FROM local_tz_expected)), (SELECT count(*) FROM (FROM local_tz_expected EXCEPT ALL FROM mv_local_tz));
+----
+0	0
+
+statement ok
+PRAGMA refresh('mv_literal_tz');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_literal_tz EXCEPT ALL FROM literal_tz_expected)), (SELECT count(*) FROM (FROM literal_tz_expected EXCEPT ALL FROM mv_literal_tz));
+----
+0	0
+
+# The refresh restored the session's own TimeZone, under which the plain definition gives another result.
+query TI
+SELECT current_setting('TimeZone'), count(*) FROM (SELECT t.account_id, t.amt FROM tx t JOIN acct a
+    ON t.account_id = a.account_id AND t.ts BETWEEN a.eff AND a.ende EXCEPT ALL SELECT * FROM mv_mixed);
+----
+Asia/Tokyo	2
+
+# A refresh inside an explicit transaction runs the program in the caller's connection under the view's TimeZone.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO tx VALUES (1, '2024-01-01 04:00:00', 80), (2, '2024-01-01 22:00:00', 90);
+PRAGMA refresh('mv_mixed');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_mixed EXCEPT ALL FROM mixed_expected)), (SELECT count(*) FROM (FROM mixed_expected EXCEPT ALL FROM mv_mixed));
+----
+0	0
+
+query T
+SELECT current_setting('TimeZone');
+----
+Asia/Tokyo
+
+statement ok
+COMMIT;
+
+# Genuinely volatile values still fall back to full refresh.
+statement ok
+CREATE MATERIALIZED VIEW mv_now AS SELECT account_id, amt FROM tx WHERE ts <= now();
+CREATE MATERIALIZED VIEW mv_random AS SELECT account_id, ts::TIMESTAMPTZ AS ts_tz FROM tx WHERE random() >= 0;
+
+query TIT
+SELECT view_sql_name, type, full_refresh_reason FROM openivm_views
+WHERE view_sql_name IN ('mv_now', 'mv_random') ORDER BY 1;
+----
+mv_now	3	non-deterministic expression (CAST(ts AS TIMESTAMP WITH TIME ZONE) <= now())
+mv_random	3	non-deterministic expression (random() >= CAST(0 AS DOUBLE))
+
+# A full refresh also runs under the creation TimeZone.
+statement ok
+SET TimeZone = 'America/Los_Angeles';
+INSERT INTO tx VALUES (3, '2024-01-01 05:00:00', 100);
+PRAGMA refresh('mv_random');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_random EXCEPT ALL SELECT account_id, timezone('Asia/Tokyo', ts) FROM tx)),
+       (SELECT count(*) FROM (SELECT account_id, timezone('Asia/Tokyo', ts) FROM tx EXCEPT ALL SELECT * FROM mv_random));
+----
+0	0
+
+# A view created before OpenIVM recorded the TimeZone refreshes under the caller's, as before.
+statement ok
+UPDATE openivm_views SET creation_timezone = NULL WHERE view_sql_name = 'mv_random';
+PRAGMA refresh('mv_random');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_random EXCEPT ALL SELECT account_id, timezone('America/Los_Angeles', ts) FROM tx)),
+       (SELECT count(*) FROM (SELECT account_id, timezone('America/Los_Angeles', ts) FROM tx EXCEPT ALL SELECT * FROM mv_random));
+----
+0	0
+
+# A projection stored before OpenIVM recorded the TimeZone holds rows of an unknown zone. Becoming incremental
+# rebuilds it under the zone it then records, instead of keeping those rows.
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+SET openivm_shared_native_publication = false;
+CREATE MATERIALIZED VIEW mv_legacy_tz AS SELECT account_id, ts::TIMESTAMPTZ AS ts_tz FROM tx;
+RESET openivm_shared_native_publication;
+UPDATE openivm_views
+SET type = 3, reclassification_query = sql_string, classification_version = 'previous', creation_timezone = NULL
+WHERE view_sql_name = 'mv_legacy_tz';
+SET TimeZone = 'America/Los_Angeles';
+INSERT INTO tx VALUES (4, '2024-01-01 06:00:00', 110);
+PRAGMA refresh_options('MEMORY', 'main', 'mv_legacy_tz');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_legacy_tz EXCEPT ALL FROM local_tz_expected)), (SELECT count(*) FROM (FROM local_tz_expected EXCEPT ALL FROM mv_legacy_tz));
+----
+0	0
+
+query ITT
+SELECT type, classification_version, creation_timezone FROM openivm_views WHERE view_sql_name = 'mv_legacy_tz';
+----
+2	NULL	America/Los_Angeles
+
+# The rebuild keeps the catalog as the refresh spelled it, and a later refresh inside a transaction still runs in it.
+statement ok
+CREATE TABLE legacy_hook_log (n INT);
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO legacy_hook_log VALUES (1)', 'replace'
+FROM openivm_views WHERE view_sql_name = 'mv_legacy_tz';
+SET openivm_skip_empty_deltas = false;
+BEGIN;
+PRAGMA refresh('mv_legacy_tz');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_legacy_tz EXCEPT ALL FROM local_tz_expected)), (SELECT count(*) FROM (FROM local_tz_expected EXCEPT ALL FROM mv_legacy_tz));
+----
+0	0
+
+query I
+SELECT count(*) FROM legacy_hook_log;
+----
+1
+
+statement ok
+ROLLBACK;
+RESET openivm_skip_empty_deltas;
+DELETE FROM openivm_refresh_hooks;
+
+query I
+SELECT count(*) FROM legacy_hook_log;
+----
+0
+
+# Autocommit hooks share one helper connection across a pipeline: each hook runs under the refreshing session's
+# TimeZone, so one hook's SET SESSION TimeZone reaches neither a later hook nor the session.
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+CREATE TABLE ph (g VARCHAR, v INT);
+INSERT INTO ph VALUES ('A', 1), ('a', 2);
+CREATE TABLE ph_log (view_name VARCHAR, session_timezone VARCHAR, logged TIMESTAMPTZ);
+CREATE VIEW ph_q AS SELECT g, SUM(v) AS s FROM ph GROUP BY g;
+CREATE MATERIALIZED VIEW ph_a AS SELECT g, SUM(v) AS s FROM ph GROUP BY g;
+CREATE MATERIALIZED VIEW ph_b AS SELECT g, SUM(v) AS s FROM ph GROUP BY g;
+
+statement ok
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'SET SESSION TimeZone = ''UTC''', 'before'
+FROM openivm_views WHERE view_sql_name = 'ph_a';
+INSERT INTO openivm_refresh_hooks SELECT view_name,
+    'INSERT INTO ph_log SELECT ''ph_b'', current_setting(''TimeZone''), TIMESTAMP ''2024-01-01 00:00:00''', 'before'
+FROM openivm_views WHERE view_sql_name = 'ph_b';
+INSERT INTO ph VALUES ('a', 10), ('A', 20);
+DELETE FROM ph WHERE v = 1;
+PRAGMA refresh_pipeline('ph_a', 'ph_b');
+
+# Midnight in Tokyo is 15:00 UTC the day before.
+query TTIT
+SELECT view_name, session_timezone, (logged = TIMESTAMPTZ '2023-12-31 15:00:00+00')::INT, current_setting('TimeZone') FROM ph_log;
+----
+ph_b	Asia/Tokyo	1	Asia/Tokyo
+
+query IIII
+SELECT (SELECT count(*) FROM (SELECT * FROM ph_a EXCEPT ALL SELECT * FROM ph_q)),
+       (SELECT count(*) FROM (SELECT * FROM ph_q EXCEPT ALL SELECT * FROM ph_a)),
+       (SELECT count(*) FROM (SELECT * FROM ph_b EXCEPT ALL SELECT * FROM ph_q)),
+       (SELECT count(*) FROM (SELECT * FROM ph_q EXCEPT ALL SELECT * FROM ph_b));
+----
+0	0	0	0
+
+# The pipeline preflight and the cost estimate bind each stored definition as its refresh does, under the view's
+# TimeZone: this definition names its source table through the setting.
+statement ok
+DELETE FROM openivm_refresh_hooks;
+SET TimeZone = 'UTC';
+CREATE TABLE "UTC" (id INT, v INT);
+INSERT INTO "UTC" VALUES (1, 10);
+CREATE MATERIALIZED VIEW mv_zone_table AS SELECT id, v FROM query_table(current_setting('TimeZone')) WHERE random() >= 0;
+
+query IT
+SELECT type, creation_timezone FROM openivm_views WHERE view_sql_name = 'mv_zone_table';
+----
+3	UTC
+
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+INSERT INTO "UTC" VALUES (2, 20), (3, 30);
+DELETE FROM "UTC" WHERE id = 1;
+PRAGMA refresh_pipeline('mv_zone_table');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_zone_table EXCEPT ALL SELECT id, v FROM "UTC")),
+       (SELECT count(*) FROM (SELECT id, v FROM "UTC" EXCEPT ALL SELECT * FROM mv_zone_table));
+----
+0	0
+
+statement ok
+PRAGMA refresh_cost('mv_zone_table');
+
+query T
+SELECT current_setting('TimeZone');
+----
+Asia/Tokyo
+
+# CREATE captures the TimeZone once: planning, the recorded metadata and the population all use it, even when another
+# connection commits SET GLOBAL TimeZone between planning and running the CREATE program. The session follows the
+# database default, and the view in another catalog runs its program on a helper connection.
+statement ok
+SET GLOBAL TimeZone = 'UTC';
+RESET TimeZone;
+ATTACH ':memory:' AS other;
+CREATE TABLE cz (id INT, ts TIMESTAMP);
+INSERT INTO cz VALUES (1, '2024-01-01 00:00:00');
+
+# The definitions with each zone spelled as an offset, so they do not read the session's settings.
+statement ok
+CREATE VIEW cz_utc AS SELECT id, to_timestamp(epoch(ts)) AS ts_tz FROM cz;
+CREATE VIEW cz_tokyo AS SELECT id, to_timestamp(epoch(ts) - 9 * 3600) AS ts_tz FROM cz;
+
+statement ok
+SET openivm_test_concurrent_sql = 'SET GLOBAL TimeZone = ''Asia/Tokyo''';
+SET openivm_test_fail_point = 'concurrent_commit_before_create';
+
+statement ok
+CREATE MATERIALIZED VIEW mv_create_zone AS SELECT id, ts::TIMESTAMPTZ AS ts_tz FROM cz;
+
+statement ok
+SET openivm_test_concurrent_sql = 'SET GLOBAL TimeZone = ''UTC''';
+
+statement ok
+CREATE MATERIALIZED VIEW other.mv_create_zone_other AS SELECT id, ts::TIMESTAMPTZ AS ts_tz FROM memory.cz;
+
+statement ok
+SET openivm_test_fail_point = '';
+RESET openivm_test_concurrent_sql;
+
+# Midnight UTC is 1704067200; midnight in Tokyo is nine hours earlier.
+query TITI
+SELECT view_sql_name, type, creation_timezone, (SELECT epoch(ts_tz)::BIGINT FROM mv_create_zone) FROM openivm_views
+WHERE view_sql_name = 'mv_create_zone'
+UNION ALL
+SELECT view_sql_name, type, creation_timezone, (SELECT epoch(ts_tz)::BIGINT FROM other.mv_create_zone_other)
+FROM other.openivm_views WHERE view_sql_name = 'mv_create_zone_other';
+----
+mv_create_zone	2	UTC	1704067200
+mv_create_zone_other	2	Asia/Tokyo	1704034800
+
+# Later deltas use the recorded zone too, so they retract the populated rows.
+statement ok
+DELETE FROM cz;
+INSERT INTO cz VALUES (2, '2024-01-01 00:00:00');
+PRAGMA refresh('mv_create_zone');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_create_zone EXCEPT ALL FROM cz_utc)), (SELECT count(*) FROM (FROM cz_utc EXCEPT ALL FROM mv_create_zone));
+----
+0	0
+
+statement ok
+PRAGMA refresh('other.mv_create_zone_other');
+
+query II
+SELECT (SELECT count(*) FROM (FROM other.mv_create_zone_other EXCEPT ALL FROM cz_tokyo)),
+       (SELECT count(*) FROM (FROM cz_tokyo EXCEPT ALL FROM other.mv_create_zone_other));
+----
+0	0
+
+# ICU reads a local time in the Calendar as well as the TimeZone. A view created under the Gregorian calendar is
+# maintained under it, whatever calendar refreshes it. Under another calendar the view records no TimeZone, so
+# these casts keep it on full refresh.
+statement ok
+SET TimeZone = 'UTC';
+CREATE TABLE cal (id INT, ts TIMESTAMP);
+CREATE VIEW cal_utc AS SELECT id, to_timestamp(epoch(ts)) AS ts_tz FROM cal;
+INSERT INTO cal VALUES (1, '2024-01-01 00:00:00');
+CREATE MATERIALIZED VIEW mv_cal_gregorian AS SELECT id, ts::TIMESTAMPTZ AS ts_tz FROM cal;
+SET Calendar = 'buddhist';
+CREATE MATERIALIZED VIEW mv_cal_buddhist AS SELECT id, ts::TIMESTAMPTZ AS ts_tz FROM cal;
+
+query TIT
+SELECT view_sql_name, type, creation_timezone FROM openivm_views WHERE view_sql_name LIKE 'mv_cal_%' ORDER BY 1;
+----
+mv_cal_buddhist	3	NULL
+mv_cal_gregorian	2	UTC
+
+statement ok
+INSERT INTO cal VALUES (2, '2024-01-01 00:00:00');
+PRAGMA refresh('mv_cal_gregorian');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_cal_gregorian EXCEPT ALL FROM cal_utc)), (SELECT count(*) FROM (FROM cal_utc EXCEPT ALL FROM mv_cal_gregorian));
+----
+0	0
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO cal VALUES (3, '2024-01-01 00:00:00');
+PRAGMA refresh('mv_cal_gregorian');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_cal_gregorian EXCEPT ALL FROM cal_utc)), (SELECT count(*) FROM (FROM cal_utc EXCEPT ALL FROM mv_cal_gregorian));
+----
+0	0
+
+query T
+SELECT current_setting('Calendar');
+----
+buddhist
+
+statement ok
+COMMIT;
+
+statement ok
+SET Calendar = 'gregorian';
+PRAGMA refresh('mv_cal_buddhist');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_cal_buddhist EXCEPT ALL FROM cal_utc)), (SELECT count(*) FROM (FROM cal_utc EXCEPT ALL FROM mv_cal_buddhist));
+----
+0	0
+
+# A refresh in the caller's transaction leaves a session that follows the database's TimeZone and Calendar
+# following them.
+statement ok
+RESET Calendar;
+RESET TimeZone;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO cal VALUES (4, '2024-01-01 00:00:00');
+PRAGMA refresh('mv_cal_gregorian');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_cal_gregorian EXCEPT ALL FROM cal_utc)), (SELECT count(*) FROM (FROM cal_utc EXCEPT ALL FROM mv_cal_gregorian));
+----
+0	0
+
+statement ok
+COMMIT;
+
+statement ok
+SET GLOBAL Calendar = 'buddhist';
+SET GLOBAL TimeZone = 'Asia/Tokyo';
+
+query TT
+SELECT current_setting('Calendar'), current_setting('TimeZone');
+----
+buddhist	Asia/Tokyo
+
+statement ok
+SET GLOBAL Calendar = 'gregorian';
+SET GLOBAL TimeZone = 'UTC';
+
+# A registry written before views recorded their TimeZone has no creation_timezone column. The empty-refresh
+# check of a native full-refresh view reads the view's TimeZone before it binds the view on the same connection.
+statement ok
+CREATE TABLE legacy_left (id INT, k INT, v INT);
+CREATE TABLE legacy_right (id INT, k INT, v INT);
+INSERT INTO legacy_left VALUES (1, 10, 4), (2, 20, 6), (3, NULL, 7);
+INSERT INTO legacy_right VALUES (1, 10, 6), (2, 10, 8), (3, NULL, 9);
+CREATE VIEW legacy_expected AS
+    SELECT l.k, median(r.v) AS med, count(*) AS n
+    FROM legacy_left l LEFT JOIN legacy_right r ON l.k IS NOT DISTINCT FROM r.k GROUP BY l.k;
+CREATE MATERIALIZED VIEW legacy_join AS
+    SELECT l.k, median(r.v) AS med, count(*) AS n
+    FROM legacy_left l LEFT JOIN legacy_right r ON l.k IS NOT DISTINCT FROM r.k GROUP BY l.k;
+
+query II
+SELECT type, full_refresh_plan IS NOT NULL FROM openivm_views WHERE view_sql_name = 'legacy_join';
+----
+3	true
+
+statement ok
+ALTER TABLE openivm_views DROP COLUMN creation_timezone;
+PRAGMA refresh('legacy_join');
+
+query II
+SELECT (SELECT count(*) FROM (FROM legacy_join EXCEPT ALL FROM legacy_expected)), (SELECT count(*) FROM (FROM legacy_expected EXCEPT ALL FROM legacy_join));
+----
+0	0
+
+statement ok
+INSERT INTO legacy_right VALUES (4, 20, 10);
+PRAGMA refresh('legacy_join');
+
+query II
+SELECT (SELECT count(*) FROM (FROM legacy_join EXCEPT ALL FROM legacy_expected)), (SELECT count(*) FROM (FROM legacy_expected EXCEPT ALL FROM legacy_join));
+----
+0	0
+
+# A rebuild that fails leaves the view in place, also when the refresh spells the catalog in another case.
+statement ok
+SET openivm_shared_native_publication = false;
+CREATE TABLE tz_case_src (ts TIMESTAMP, x INT);
+INSERT INTO tz_case_src VALUES ('2024-01-01 00:00:00', 1);
+CREATE MATERIALIZED VIEW tz_case_mv AS SELECT ts::TIMESTAMPTZ AS z, x::TINYINT AS n FROM tz_case_src;
+RESET openivm_shared_native_publication;
+UPDATE openivm_views
+SET type = 3, reclassification_query = sql_string, classification_version = 'previous', creation_timezone = NULL
+WHERE view_sql_name = 'tz_case_mv';
+INSERT INTO tz_case_src VALUES ('2024-01-02 00:00:00', 128);
+
+statement error
+PRAGMA refresh_options('MEMORY', 'main', 'tz_case_mv');
+----
+128
+
+query I
+SELECT n FROM tz_case_mv;
+----
+1
+
+# Replacing a DuckLake view is not atomic, so it is refused. Dropping and creating the view works.
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+ATTACH '{TEST_DIR}/creation_timezone_lake.db' AS tz_dl (TYPE ducklake);
+CREATE TABLE tz_dl.t (ts TIMESTAMP);
+INSERT INTO tz_dl.t VALUES ('2024-01-01 00:00:00');
+SET TimeZone = 'America/Los_Angeles';
+CREATE MATERIALIZED VIEW tz_dl.mv_lake_zone AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW tz_dl.mv_lake_zone AS SELECT ts::TIMESTAMPTZ AS z, 1 AS one FROM tz_dl.t;
+----
+would not be atomic. Drop it first: DROP MATERIALIZED VIEW
+
+statement ok
+DROP MATERIALIZED VIEW tz_dl.mv_lake_zone;
+CREATE OR REPLACE MATERIALIZED VIEW tz_dl.mv_lake_zone AS SELECT ts::TIMESTAMPTZ AS z, 1 AS one FROM tz_dl.t;
+INSERT INTO tz_dl.t VALUES ('2024-01-02 00:00:00');
+PRAGMA refresh('tz_dl.mv_lake_zone');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM tz_dl.mv_lake_zone EXCEPT ALL SELECT ts::TIMESTAMPTZ, 1 FROM tz_dl.t)),
+       (SELECT count(*) FROM (SELECT ts::TIMESTAMPTZ, 1 FROM tz_dl.t EXCEPT ALL SELECT * FROM tz_dl.mv_lake_zone));
+----
+0	0
+
+# A DuckLake rebuild records its watermarks after its load commits. A view from before the TimeZone was recorded
+# stays on full refresh there, instead of becoming incremental through the zone it would record.
+statement ok
+SET TimeZone = 'UTC';
+SET Calendar = 'buddhist';
+CREATE MATERIALIZED VIEW tz_dl.mv_lake_legacy AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
+SET Calendar = 'gregorian';
+UPDATE openivm_views SET reclassification_query = sql_string, classification_version = 'previous'
+WHERE view_sql_name = 'mv_lake_legacy';
+INSERT INTO tz_dl.t VALUES ('2024-01-03 00:00:00');
+PRAGMA refresh('tz_dl.mv_lake_legacy');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM tz_dl.mv_lake_legacy EXCEPT ALL SELECT ts::TIMESTAMPTZ FROM tz_dl.t)),
+       (SELECT count(*) FROM (SELECT ts::TIMESTAMPTZ FROM tz_dl.t EXCEPT ALL SELECT * FROM tz_dl.mv_lake_legacy));
+----
+0	0
+
+query IIT
+SELECT type, classification_version = 'previous', creation_timezone FROM openivm_views
+WHERE view_sql_name = 'mv_lake_legacy';
+----
+3	false	NULL
+
+# Reclassification reads the recorded TimeZone from the view's registry, here another schema than the caller's.
+statement ok
+SET openivm_metadata_schema = 'ivm';
+SET TimeZone = 'America/Los_Angeles';
+CREATE MATERIALIZED VIEW tz_dl.mv_lake_ivm AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
+SET TimeZone = 'UTC';
+UPDATE ivm.openivm_views SET type = 3, reclassification_query = sql_string, classification_version = 'previous'
+WHERE view_sql_name = 'mv_lake_ivm';
+PRAGMA refresh('tz_dl.mv_lake_ivm');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM tz_dl.mv_lake_ivm EXCEPT ALL SELECT timezone('America/Los_Angeles', ts) FROM tz_dl.t)),
+       (SELECT count(*) FROM (SELECT timezone('America/Los_Angeles', ts) FROM tz_dl.t EXCEPT ALL SELECT * FROM tz_dl.mv_lake_ivm));
+----
+0	0
+
+query ITT
+SELECT type, full_refresh_reason, creation_timezone FROM ivm.openivm_views WHERE view_sql_name = 'mv_lake_ivm';
+----
+2	NULL	America/Los_Angeles

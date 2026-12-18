@@ -1,0 +1,41 @@
+# name: test/sql/creation_timezone_metadata_location.test
+# description: a native view with its metadata in another database refuses CREATE OR REPLACE, which would not be atomic
+# group: [sql]
+
+require openivm
+
+require icu
+
+load {TEST_DIR}/creation_timezone_metadata_location.db
+
+statement ok
+SET openivm_disable_daemon = true;
+ATTACH '{TEST_DIR}/creation_timezone_metadata_data.db' AS data;
+ATTACH '{TEST_DIR}/creation_timezone_metadata_control.db' AS control;
+SET openivm_metadata_catalog = 'control';
+CREATE TABLE data.main.t (ts TIMESTAMP);
+INSERT INTO data.main.t VALUES ('2024-01-01 00:00:00');
+SET TimeZone = 'America/Los_Angeles';
+CREATE MATERIALIZED VIEW data.main.mv AS SELECT ts::TIMESTAMPTZ AS z FROM data.main.t;
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW data.main.mv AS SELECT ts::TIMESTAMPTZ AS z FROM data.main.t;
+----
+would not be atomic. Drop it first: DROP MATERIALIZED VIEW
+
+# Dropping and creating the view works, and CREATE OR REPLACE of a new name creates it.
+statement ok
+DROP MATERIALIZED VIEW data.main.mv;
+CREATE MATERIALIZED VIEW data.main.mv AS SELECT ts::TIMESTAMPTZ AS z, 1 AS one FROM data.main.t;
+CREATE OR REPLACE MATERIALIZED VIEW data.main.mv_new AS SELECT ts::TIMESTAMPTZ AS z FROM data.main.t;
+INSERT INTO data.main.t VALUES ('2024-01-02 00:00:00');
+PRAGMA refresh('data.main.mv');
+PRAGMA refresh('data.main.mv_new');
+
+query IIII
+SELECT (SELECT count(*) FROM (SELECT * FROM data.main.mv EXCEPT ALL SELECT ts::TIMESTAMPTZ, 1 FROM data.main.t)),
+       (SELECT count(*) FROM (SELECT ts::TIMESTAMPTZ, 1 FROM data.main.t EXCEPT ALL SELECT * FROM data.main.mv)),
+       (SELECT count(*) FROM (SELECT * FROM data.main.mv_new EXCEPT ALL SELECT ts::TIMESTAMPTZ FROM data.main.t)),
+       (SELECT count(*) FROM (SELECT ts::TIMESTAMPTZ FROM data.main.t EXCEPT ALL SELECT * FROM data.main.mv_new));
+----
+0	0	0	0

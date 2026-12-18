@@ -21,6 +21,8 @@ static constexpr const char *OPENIVM_DDL_PROFILE_RECORD_PREFIX = "openivm_profil
 static constexpr const char *OPENIVM_DDL_PROFILE_TABLE_PREFIX = "openivm_profile_table:";
 // The default_collation a CREATE program was planned under; its executors pin it instead of the live default.
 static constexpr const char *OPENIVM_DDL_COLLATION_PREFIX = "openivm_creation_collation:";
+// The TimeZone a CREATE program was planned and recorded under; its executors pin it, with the Gregorian calendar.
+static constexpr const char *OPENIVM_DDL_TIMEZONE_PREFIX = "openivm_creation_timezone:";
 static constexpr const char *OPENIVM_DDL_CREATE_DELTA_FROM_DATA_PREFIX = "openivm_create_delta_from_data:";
 static constexpr const char *OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX = "openivm_snapshot_publication:";
 static constexpr const char *OPENIVM_DDL_RECLASSIFICATION_PUBLISH = "openivm_reclassification_publish";
@@ -115,8 +117,11 @@ bool HasDropExecutor(CatalogType type);
 string BuildDropStatement(const DropInfo &drop_info);
 // The collation a program's OPENIVM_DDL_COLLATION_PREFIX entry records; NULL when it has none.
 Value ProgramCreationCollation(const vector<Value> &parameters);
+// The TimeZone a program's OPENIVM_DDL_TIMEZONE_PREFIX entry records; NULL when it has none.
+Value ProgramCreationTimeZone(const vector<Value> &parameters);
 unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, const string &program,
-                                                 const Value &creation_collation = Value());
+                                                 const Value &creation_collation = Value(),
+                                                 const Value &creation_timezone = Value());
 unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, TableIndex bind_index,
                                                  const string &program, bool staged);
 TableFunction DropEntryFunction(CatalogType type);

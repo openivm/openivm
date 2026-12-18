@@ -4,6 +4,10 @@
 
 require openivm
 
+# The statements matched below name the separate maintenance table (openivm_data_*).
+statement ok
+SET openivm_shared_native_publication = false;
+
 # Inspection must explain disabled output without creating any files.
 statement ok
 CREATE TABLE file_probe_source(k INTEGER);

@@ -314,11 +314,22 @@ unsupported; use DROP VIEW and CREATE. Snapshot advancement is performed by the
 native refresh executor; exported refresh SQL alone does not perform publication.
 The option defaults to false and does not enable snapshot publication in Spark.
 
+Users who opt in must serialize snapshot expiry, `DETACH`/`ATTACH` of the lake, and
+refreshes or creation of these views; OpenIVM does not coordinate them. While a
+parent's refresh is interrupted (after its maintenance commit, before it moves its
+pin), refreshing a child or creating a view over the parent fails with
+`Refresh '<parent>' first` before any child hook runs; refresh the parent first.
+Neither creating a view over a snapshot-published view nor refreshing a native child
+of one is supported inside an explicit transaction, whose snapshot can predate the
+parent's state.
+
 ## Limitations
 
 - **Metadata and data commit separately.** View data is published atomically in DuckLake. OpenIVM commits control
   metadata and source watermarks in a separate transaction. CREATE and `DROP VIEW` are also staged across catalogs.
   See [concurrency and operations](concurrency.md) and [metadata placement](internals/metadata-placement.md).
+- **`CREATE OR REPLACE` of an existing DuckLake view is refused.** Its data and its metadata commit separately, so a
+  replacement could stop between them. Run `DROP MATERIALIZED VIEW` and then `CREATE MATERIALIZED VIEW`.
 - **MotherDuck is unverified.** There is no integration coverage for managed DuckLake on MotherDuck; local success
   does not establish it.
 

@@ -160,7 +160,9 @@ static const vector<std::pair<string, vector<MetadataColumn>>> &MetadataTableDef
 	      {"classification_version varchar default null", ADDED},
 	      {"full_refresh_plan varchar default null", ADDED},
 	      {"full_refresh_reason varchar default null", ADDED},
-	      {"creation_search_path varchar default null", ADDED}}},
+	      {"creation_search_path varchar default null", ADDED},
+	      // The TimeZone the view was created under; NULL for views created before it was recorded.
+	      {"creation_timezone varchar default null", ADDED}}},
 	    {openivm::REFRESH_HOOKS_TABLE,
 	     {"view_name varchar primary key, hook_sql varchar not null, mode varchar not null default 'after'"}},
 	    {openivm::DELTA_TABLES_TABLE,
@@ -349,7 +351,7 @@ void InitializeMVMetadata(ClientContext &context, Connection &con, const string 
 	};
 	string probe =
 	    "SELECT v.view_sql_name, v.pending_after_hook, v.internal_schema, v.full_refresh_reason, "
-	    "v.creation_search_path, d.source_table_id, "
+	    "v.creation_search_path, v.creation_timezone, d.source_table_id, "
 	    "d.delta_schema, d.delta_table_name, h.mode, r.strategy, p.step_order, dep.edge_kind, "
 	    "cp.last_outcome, cs.sql" +
 	    string(remote ? ", v.refresh_epoch, l.owner" : ", m.query_hash") + " FROM " + table(openivm::VIEWS_TABLE) +

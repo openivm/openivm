@@ -299,17 +299,21 @@ string SparkPortableRefreshSQL(string sql) {
 }
 
 void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to) {
+	if (&from == &to) {
+		// Planning in the caller's context: copying would turn its inherited database defaults into session values.
+		return;
+	}
 	// Per-call compile context (target dialect, compile_only, cascade hints) is
 	// carried by CompileFacts — see compile_facts.hpp. Only the remaining
-	// session-scoped planning settings and TimeZone (which can be folded into
-	// the plan) still need to be mirrored onto the fresh planning connection.
+	// session-scoped planning settings, TimeZone and Calendar (which can be folded
+	// into the plan) still need to be mirrored onto the fresh planning connection.
 	static const char *PLANNING_SETTINGS[] = {
 	    "openivm_adaptive_refresh",        "openivm_cost_decay",
 	    "openivm_skip_empty_deltas",       "openivm_fk_pruning",
 	    "openivm_ducklake_nterm",          "openivm_regular_nterm",
 	    "openivm_regular_nterm_left",      "TimeZone",
 	    "openivm_late_append_window_trim", "openivm_spark_expression_markers",
-	    OPENIVM_SPARK_SCHEMA_ONLY_SETTING,
+	    OPENIVM_SPARK_SCHEMA_ONLY_SETTING, "Calendar",
 	};
 	for (auto setting_name : PLANNING_SETTINGS) {
 		SqlUtils::CopySessionSetting(from, to, setting_name);
@@ -403,13 +407,14 @@ static void AddSourceScanGuards(AstNode &node, const vector<GroupRecomputeScanGu
 
 // Whether a non-DuckDB program still holds DuckDB-only syntax: a call of the reserved openivm_neg_sign (lowered for
 // every other target before rendering), a lambda over a NestedSignedZeroSQL element (openivm_zero_<depth>), in either
-// lambda syntax, or, in a Spark program (whose every query text is the target's own rendering), a LIKE operator in
-// DuckDB's ~~ spelling, which shows that DuckDB-dialect text reached it. Only unquoted tokens count, so user literals
-// and quoted names never match.
-static bool ContainsDuckDBOnlySyntax(const string &sql, SqlDialect dialect) {
+// lambda syntax, or, in a Spark program whose every query text is the target's own rendering, a LIKE operator in
+// DuckDB's ~~ spelling, which shows that DuckDB-dialect text reached it. For the private Spark bridge, a program that
+// embeds the stored query (`embeds_stored_query`) holds that text by design, with the lowered sign check spelled ~~,
+// and the bridge translates it. Only unquoted tokens count, so user literals and quoted names never match.
+static bool ContainsDuckDBOnlySyntax(const string &sql, SqlDialect dialect, bool embeds_stored_query) {
 	static const string ELEMENT = "openivm_zero_";
 	const string sign_function = openivm::NEGATIVE_SIGN_FUNCTION;
-	const bool check_like_operators = dialect == SqlDialect::SPARK;
+	const bool check_like_operators = dialect == SqlDialect::SPARK && !embeds_stored_query;
 	if (!StringUtil::Contains(StringUtil::Lower(sql), "openivm_") &&
 	    !(check_like_operators && StringUtil::Contains(sql, "~~"))) {
 		return false;
@@ -808,11 +813,14 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	if (owned_connection) {
 		RefreshMetadata::RegisterPlanningView(planning_context, view_record);
 	}
-	// Plan (and run repair or probe queries) under the view's collation; a caller's planning context is restored.
+	// Plan (and run repair or probe queries) under the view's collation and TimeZone, restoring a caller's context.
 	auto creation_collation = metadata.GetRefreshCollation(view_name, context);
 	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
+	auto creation_timezone = metadata.GetCreationTimeZone(view_name);
+	ScopedTimeZone planning_timezone(planning_context, creation_timezone);
 	auto creation_search_path = metadata.GetCreationSearchPath(view_name);
 	ScopedDefaultCollation metadata_collation(*con.context, owned_connection ? Value() : creation_collation);
+	ScopedTimeZone metadata_timezone(*con.context, owned_connection ? Value() : creation_timezone);
 	RowIdentity row_identity {Settings::Get<DefaultCollationSetting>(planning_context), target_dialect};
 	auto delta_metadata_tables =
 	    duckdb_target ? RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE) : vector<string>();
@@ -1036,8 +1044,11 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		                        private_native_refresh, row_identity, previous);
 		return snapshot + refresh_sql + publish + (private_native_refresh ? "" : "DROP TABLE " + previous + ";\n");
 	};
-	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true) {
-		if (!duckdb_target && ContainsDuckDBOnlySyntax(refresh_sql, target_dialect)) {
+	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true, bool embeds_stored_query = false) {
+		if (!duckdb_target &&
+		    ContainsDuckDBOnlySyntax(refresh_sql, target_dialect,
+		                             embeds_stored_query &&
+		                                 SqlUtils::GetBoolSetting(context, OPENIVM_SPARK_SCHEMA_ONLY_SETTING, false))) {
 			throw InternalException("OpenIVM emitted DuckDB-only syntax into a %s program for '%s'",
 			                        SqlDialectToString(target_dialect), RefreshMetadata::KeyDisplayName(view_name));
 		}
@@ -1460,6 +1471,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	} else {
 		// Global column enumeration binds every snapshot publication view. Read only
 		// this delta table and copy its schema while the catalog transaction is live.
+		// Metadata is read first: a read the view's record cannot serve queries `con`, whose context the
+		// transaction function holds locked.
+		const auto sql_name = metadata.GetViewSQLName(view_name);
 		con.context->RunFunctionInTransaction([&]() {
 			auto &entry = SqlUtils::GetTable(*con.context, internal_catalog_name, internal_schema_name,
 			                                 SqlUtils::DeltaName(view_name));
@@ -1470,7 +1484,6 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			      std::any_of(column_types.begin(), column_types.end(),
 			                  [](const LogicalType &type) { return type.id() == LogicalTypeId::VARCHAR; })))) {
 				// DuckLake strips collations from storage. The public view preserves the bound output types.
-				auto sql_name = metadata.GetViewSQLName(view_name);
 				auto &view = Catalog::GetEntry<ViewCatalogEntry>(
 				    *con.context, QualifiedName(Identifier(view_catalog_name), Identifier(view_schema_name),
 				                                Identifier(sql_name.empty() ? view_name : sql_name)));
@@ -2872,7 +2885,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		if (target_dialect == SqlDialect::SPARK) {
 			data_sql = SparkPortableRefreshSQL(data_sql);
 		}
-		return finalize_refresh_sql(split_metadata ? data_sql : meta_pre_sql + data_sql + meta_post_sql, false);
+		// A window-partition program recomputes partitions from the stored query text.
+		return finalize_refresh_sql(split_metadata ? data_sql : meta_pre_sql + data_sql + meta_post_sql, false,
+		                            dispatch_refresh_type == RefreshType::WINDOW_PARTITION);
 	};
 	string clean_query = build_program(upsert_query);
 	if (!fallback_upsert_query.empty()) {

@@ -38,7 +38,7 @@ Note: **`ORDER BY` + `LIMIT k`** (top-k) is now supported — see the partial-re
 
 | Construct | Why |
 |---|---|
-| `RANDOM()`, `UUID()`, `NOW()` (when evaluated per-row), any function with `FunctionStability::VOLATILE` or `NON_DETERMINISTIC` | Result depends on evaluation time, so the MV snapshot cannot equal a fresh recompute. Detected throughout the bound plan, including aggregate arguments and filters, HAVING, join predicates, and sort expressions. |
+| `RANDOM()`, `UUID()`, `NOW()` (when evaluated per-row), any function with `FunctionStability::VOLATILE` or `NON_DETERMINISTIC` | Result depends on evaluation time, so the MV snapshot cannot equal a fresh recompute. Detected throughout the bound plan, including aggregate arguments and filters, HAVING, join predicates, and sort expressions. Casts between `TIMESTAMP`/`DATE` and `TIMESTAMPTZ` (including an offset-less timestamp literal) read `TimeZone` and `Calendar`; they stay incremental in views created under the Gregorian calendar, which pin both (see **TimeZone** below), and use full refresh otherwise, like other ICU functions that read the `TimeZone`. |
 | Non-additive scalar expression above an aggregate that references aggregate output (e.g. `CASE WHEN SUM(x) > 1000 THEN 'big' ELSE 'small' END`, string concat of aggregate results) | Can't sum deltas of the scalar, can't pass through either (value depends on merged aggregate state). The compiler triggers group-recompute for any non-summable non-key column — see below. |
 
 ## Constructs that trigger partial recompute (not full refresh, but not full incremental either)
@@ -64,7 +64,8 @@ Note: **`ORDER BY` + `LIMIT k`** (top-k) is now supported — see the partial-re
 - Maximum **16 tables** in a single join (`openivm::MAX_JOIN_TABLES`). `CREATE MATERIALIZED VIEW` rejects a wider join when the view would be maintained by the per-input delta join (projection, scalar and grouped aggregate MERGE strategies); group-recompute, window-partition and full-refresh views are not limited.
 - `INNER JOIN`, `CROSS JOIN`, and arbitrary-predicate joins use the inclusion-exclusion
   delta rule by default. Eligible `SIMPLE_PROJECTION` refresh SQL compiled for external
-  engines uses the regular-table N-term rule instead, and joins whose leaves are all
+  engines, and in-process refreshes with three or more changed join inputs, use the
+  regular-table N-term rule instead, and joins whose leaves are all
   DuckLake scans use [N-term telescoping](ducklake.md#n-term-telescoping-join-rule). `CROSS JOIN` is treated as a join
   without a condition. See [Inner join](operators/inner-join.md#regular-table-n-term-compilation).
 - Partial-recompute strategies for `LEFT JOIN`, `RIGHT JOIN`, `FULL OUTER JOIN` are documented in the partial-recompute table above.
@@ -173,8 +174,8 @@ and updates the aggregate. When multiple representations coexist, the selected
 representation can differ from DuckDB's input-order-dependent choice. Only
 delta-touched equivalence classes participate in ordinary incremental refresh.
 Initial load and full refresh read the same selected representatives as the aux
-state. Existing aux-state MVs must be recreated with `CREATE OR REPLACE
-MATERIALIZED VIEW` to populate the identity and representative metadata.
+state. Existing aux-state MVs must be recreated (`CREATE OR REPLACE MATERIALIZED VIEW`, or
+`DROP` and `CREATE` where replacement is refused, below) to populate the identity and representative metadata.
 
 Complex or limited DISTINCT inputs additionally persist the exact selected
 aggregate-input bag in `<candidate_count_table>_selected`. Initial load and full
@@ -269,7 +270,7 @@ other dialects.
   and MAP values), so a case-only update of a NOCASE view is applied; group, partition, join and
   DISTINCT keys follow the view's collation. Other dialects compare strings byte-wise already
   and get no such keys. To change a view's collation,
-  recreate it (`CREATE OR REPLACE`). A refresh
+  recreate it (`CREATE OR REPLACE`, or `DROP` and `CREATE` where replacement is refused, below). A refresh
   inside an explicit transaction runs each view's statements in the caller's connection
   under the view's collation and then restores the session's (through the internal, hidden
   session option `openivm_internal_refresh_collation`, which rejects any other use). The switch
@@ -281,6 +282,25 @@ other dialects.
   Published `HAVING` and `ORDER BY ... LIMIT` results use the view's creation collation.
   When a query on the MV adds expressions that use DuckDB's default collation,
   those expressions use the reading session's default.
+
+- **TimeZone.** A view records the `TimeZone` it was created under (`openivm_views.creation_timezone`).
+  Every refresh, incremental or full, plans and runs under it on every connection it uses, including
+  inside an explicit transaction (through the collation's internal switch), whatever the refreshing
+  session, the daemon or a cascade sets. Hooks run under the refreshing session's `TimeZone`. To
+  change it, recreate the view. ICU reads these casts in the `Calendar` too, so the zone is recorded,
+  and pinned with the Gregorian calendar, only for views created under that (default) calendar. A
+  view with a NULL `creation_timezone` (created under another `Calendar`, or before OpenIVM recorded
+  it) refreshes under the session's `TimeZone` and `Calendar`, and casts that read them keep it on
+  full refresh. Reclassification of an older full-refresh view records the session's `TimeZone` when
+  it rebuilds the view and keeps NULL when it keeps the storage; a DuckLake view that would be
+  incremental only under a recorded `TimeZone` stays on full refresh. `openivm_compile_with_facts`
+  plans under the recorded `TimeZone`, but an external executor must also run the program under it.
+
+- **`CREATE OR REPLACE` that would not be atomic is refused.** When a view's data is in DuckLake, or
+  its OpenIVM metadata is in another database than its data, the two commit separately, and a
+  replacement stopped between them would leave the old metadata over the new data. Replacing such an
+  existing view fails; run `DROP MATERIALIZED VIEW` and then `CREATE MATERIALIZED VIEW`. New names,
+  and native views with metadata in the same database, are created or replaced as before.
 
 - **Refresh after overlapping native writes inside an explicit transaction.** A native
   refresh that runs in the caller's transaction reports a conflict if another connection

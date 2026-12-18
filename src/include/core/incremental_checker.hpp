@@ -6,7 +6,9 @@
 
 namespace duckdb {
 
-bool IsVolatileExpression(const Expression &expr);
+// pinned_timezone: the expression is evaluated under the view's recorded TimeZone, so a cast whose only session
+// input is TimeZone (TIMESTAMP/DATE <-> TIMESTAMPTZ, or a timestamp literal without an offset) is stable.
+bool IsVolatileExpression(const Expression &expr, bool pinned_timezone = false);
 
 // Aggregates whose stored value cannot be patched from a delta, even an insert-only one: ARG_MIN/ARG_MAX
 // ties and ANY_VALUE's choice depend on the base table's scan order. Affected groups are always recomputed.
@@ -16,7 +18,7 @@ inline bool IsRecomputeOnlyAggregate(const string &name) {
 
 // A binding proof for repeatable SELECTs reading only the given native scan identities.
 string FullRefreshPlanSignature(ClientContext &context, const string &query,
-                                const case_insensitive_set_t &tracked_sources);
+                                const case_insensitive_set_t &tracked_sources, bool pinned_timezone);
 
 class Binder;
 class QueryNode;
@@ -72,7 +74,7 @@ struct PlanAnalysis {
 
 /// Add one operator's compatibility and classification metadata to the plan analysis.
 /// Tree traversal is owned by BuildCreateMVPlanFacts so analysis and lineage are collected together.
-void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &analysis);
+void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &analysis, bool pinned_timezone);
 
 /// Merge an already-analyzed materialized CTE body after its outer consumer has been analyzed.
 /// The body supplies the query shape only for a pass-through consumer; otherwise only safety facts propagate.

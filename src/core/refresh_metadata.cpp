@@ -696,16 +696,20 @@ class PlanningHelperState : public ClientContextState {};
 
 shared_ptr<const RefreshMetadata::ViewRecord> RefreshMetadata::LoadView(const string &view_name) {
 	view_record.reset();
-	// One statement for the row and its sources. canonical_plan_blob is matcher-only and can be large.
-	auto result =
-	    con.Query("SELECT COLUMNS(lambda c: c <> 'canonical_plan_blob'), (SELECT list(d ORDER BY d.table_name) FROM " +
-	              string(openivm::DELTA_TABLES_TABLE) + " d WHERE " + ViewKeyPredicate(view_name, "d.view_name") +
-	              ") AS " + RECORD_DELTAS_COLUMN + " FROM " + string(openivm::VIEWS_TABLE) + " v WHERE " +
-	              ViewKeyPredicate(view_name, "v.view_name"));
-	if (result->HasError() || result->RowCount() != 1) {
-		// Per-column reads report the specific error, or the missing view.
-		OPENIVM_DEBUG_PRINT("[METADATA] No view record for %s: %s\n", view_name.c_str(),
-		                    result->HasError() ? result->GetError().c_str() : "not registered");
+	// One statement for the row and its sources. canonical_plan_blob is matcher-only and can be large. The
+	// aggregate is named in the system catalog, which a macro of that name cannot shadow.
+	auto result = con.Query("SELECT COLUMNS(lambda c: c <> 'canonical_plan_blob'), (SELECT system.main.list(d ORDER BY "
+	                        "d.table_name) FROM " +
+	                        string(openivm::DELTA_TABLES_TABLE) + " d WHERE " +
+	                        ViewKeyPredicate(view_name, "d.view_name") + ") AS " + RECORD_DELTAS_COLUMN + " FROM " +
+	                        string(openivm::VIEWS_TABLE) + " v WHERE " + ViewKeyPredicate(view_name, "v.view_name"));
+	if (result->HasError()) {
+		// Callers check the record's sources and refresh marker; an unreadable record must not read as an empty one.
+		throw InvalidInputException("Could not read IVM metadata for materialized view '%s': %s",
+		                            KeyDisplayName(view_name), result->GetError());
+	}
+	if (result->RowCount() != 1) {
+		OPENIVM_DEBUG_PRINT("[METADATA] No view record for %s: not registered\n", view_name.c_str());
 		return nullptr;
 	}
 	auto record = make_shared_ptr<ViewRecord>();
@@ -902,6 +906,10 @@ RefreshType RefreshMetadata::ParseViewType(const string &view_name, const Value 
 		                            std::to_string(raw_type), KeyDisplayName(view_name));
 	}
 	return static_cast<RefreshType>(raw_type);
+}
+
+bool RefreshMetadata::IsRefreshInProgress(const string &view_name) {
+	return ReadViewBool(view_name, "refresh_in_progress");
 }
 
 bool RefreshMetadata::HasMinMax(const string &view_name) {
@@ -1370,6 +1378,10 @@ Value RefreshMetadata::GetDefaultCollation(const string &view_name) {
 		return GetWindowCreationCollation(view_name);
 	}
 	return collation;
+}
+
+Value RefreshMetadata::GetCreationTimeZone(const string &view_name) {
+	return ReadViewValue(view_name, "creation_timezone", true);
 }
 
 Value RefreshMetadata::GetRefreshCollation(const string &view_name, ClientContext &caller) {

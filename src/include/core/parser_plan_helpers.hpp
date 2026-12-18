@@ -32,6 +32,13 @@ TableFunction SourceColumnsFunction();
 ScalarFunction CandidateValueKeyFunction();
 // openivm_neg_sign(DOUBLE) -> BOOLEAN, the sign bit (see openivm::NEGATIVE_SIGN_FUNCTION).
 ScalarFunction NegativeSignFunction();
+// The stored view query as the Spark bridge loads it into a new view: DuckDB text it translates and runs on Spark, so
+// its zero-sign state takes Spark's forms (as in a Spark refresh program; see LowerNegativeSignWitness). With
+// `selected_input_columns`, the query reads its DISTINCT aggregate input from a maintained selection, as
+// BuildDistinctSelectedViewSQL builds it. Empty when the query has no zero-sign state.
+string SparkBridgeInitialLoadSQL(ClientContext &context, const string &view_query,
+                                 const vector<string> &selected_input_columns = {},
+                                 const vector<string> &output_columns = {});
 
 BoundColumnRefExpression *GetColumnRefThroughCasts(Expression *expr, string *cast_type = nullptr);
 bool ScanHasPrimaryKey(LogicalGet &get, const column_binding_set_t &keys);
@@ -79,6 +86,8 @@ struct CreateMVPlanFacts {
 	vector<LogicalOperator *> plan_nodes_post_order;
 	unordered_map<const LogicalOperator *, PlanPosition> positions;
 	idx_t max_table_index = 0;
+	// The view refreshes under its recorded TimeZone, so casts that only read TimeZone are stable.
+	bool pinned_timezone = false;
 	PlanAnalysis analysis;
 	unordered_map<string, SourceTableInfo> source_table_info;
 	case_insensitive_map_t<idx_t> source_name_counts;
@@ -158,7 +167,8 @@ PlanRewriteNeeds InlineCtesIfPresent(ClientContext &context, Binder &binder, uni
 string QualifyCreateSourceTable(ClientContext &context, const string &table_name, const CreateMVPlanFacts &facts,
                                 const string &current_catalog, const string &current_schema, const string &default_db,
                                 const string &default_schema);
-CreateMVPlanFacts BuildCreateMVPlanFacts(LogicalOperator *plan, const string &current_catalog);
+CreateMVPlanFacts BuildCreateMVPlanFacts(LogicalOperator *plan, const string &current_catalog,
+                                         bool pinned_timezone = false);
 bool ResolvesToOutputBinding(TableIndex table_index, ProjectionIndex column_index, TableIndex group_index,
                              size_t group_count, const CreateMVPlanFacts &facts, bool through_casts, int depth = 0);
 bool ProducesAtMostOneRow(LogicalOperator &node);

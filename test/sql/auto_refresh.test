@@ -74,8 +74,9 @@ SELECT count(*) FROM openivm_refresh_profile WHERE view_name = '__openivm_mv_6d6
 ----
 2
 
+# A projection shares its publication table: the delta table is derived from it, then loses the ordinal column.
 query I
-SELECT count(*) FROM openivm_refresh_profile WHERE view_name = '__openivm_mv_6d656d6f7279_6d61696e_6d765f70726f66696c655f70726f6a_' AND step_name = 'create_mv_mv_delta_table' AND contains(detail, 'statements=1');
+SELECT count(*) FROM openivm_refresh_profile WHERE view_name = '__openivm_mv_6d656d6f7279_6d61696e_6d765f70726f66696c655f70726f6a_' AND step_name = 'create_mv_mv_delta_table' AND contains(detail, 'statements=2');
 ----
 1
 

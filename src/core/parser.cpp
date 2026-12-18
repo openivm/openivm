@@ -270,6 +270,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Captured once for planning, the metadata row and the program's executors (OPENIVM_DDL_COLLATION_PREFIX).
 	const auto creation_collation = Settings::Get<DefaultCollationSetting>(context);
 	ScopedDefaultCollation planning_collation(context, Value(creation_collation));
+	// Refreshes run under the recorded TimeZone and Gregorian calendar, so casts reading them classify as stable.
+	// Captured once, like the collation, for planning and the program's executors (OPENIVM_DDL_TIMEZONE_PREFIX).
+	const auto creation_timezone = SessionTimeZone::CreationTimeZone(context);
+	const bool pinned_timezone = !creation_timezone.empty();
+	ScopedTimeZone planning_timezone(context, pinned_timezone ? Value(creation_timezone) : Value());
 	auto &parse_data_ref = dynamic_cast<MaterializedViewParseData &>(*parse_data);
 	auto statement = dynamic_cast<SQLStatement *>(parse_data_ref.statement.get());
 
@@ -461,6 +466,19 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		throw NotImplementedException("CREATE OR REPLACE is not supported for "
 		                              "snapshot-published materialized views");
 	}
+	if (parse_data_ref.is_replace && (target_is_ducklake || metadata_spans_databases) && !parse_data_ref.reclassify &&
+	    !metadata.GetViewQuery(view_name).empty()) {
+		// The data and the metadata commit separately here, so a replacement stopped in between would leave the old
+		// metadata over the new data.
+		throw NotImplementedException("CREATE OR REPLACE is not supported for materialized view '%s': its data is in "
+		                              "DuckLake or its OpenIVM metadata is in another database, so the replacement "
+		                              "would not be atomic. Drop it first: DROP MATERIALIZED VIEW %s; CREATE "
+		                              "MATERIALIZED VIEW %s AS ...",
+		                              sql_view_name, qvn, qvn);
+	}
+	// Read before the USE below, after which unqualified metadata reads can miss the view's registry.
+	const bool replaced_pinned_timezone =
+	    parse_data_ref.reclassify && !metadata.GetCreationTimeZone(view_name).IsNull();
 	string staged_data_table = "openivm_stage_" + view_name;
 	string staged_qdt = internal_catalog_prefix + SqlUtils::QuoteIdentifier(staged_data_table);
 	string initial_load_target = staged_cross_catalog_replace ? staged_qdt : qdt;
@@ -649,7 +667,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 
 		select_plan->ResolveOperatorTypes();
 		output_types = select_plan->types;
-		auto post_rewrite_facts = BuildCreateMVPlanFacts(select_plan.get(), current_catalog);
+		auto post_rewrite_facts = BuildCreateMVPlanFacts(select_plan.get(), current_catalog, pinned_timezone);
 		window_reads_top_k = !post_rewrite_facts.windows.empty() && WindowNeedsTopKScope(*select_plan);
 		fallback_output_types = select_planner.types;
 		if (target_is_ducklake || !top_k_order_suffix.empty() ||
@@ -693,7 +711,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// serializer, which can turn a wide query into a deep chain of generated CTEs.
 		const bool unsupported_plan =
 		    !post_rewrite_facts.analysis.incremental_compatible &&
-		    !BuildCreateMVPlanFacts(plan.get(), current_catalog).analysis.incremental_compatible;
+		    !BuildCreateMVPlanFacts(plan.get(), current_catalog, pinned_timezone).analysis.incremental_compatible;
 		const bool keep_original_sql =
 		    has_query_dependent_binding || unsupported_plan || projected_exists_exceeds_join_limit;
 		// Repeated deduplicating inputs can survive CTE compaction under remapped bindings.
@@ -805,7 +823,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		string analysis_suffix, analysis_order;
 		StripPublicationModifiers(context, analysis_query, analysis_names, analysis_suffix, analysis_order);
 	}
-	auto facts = BuildCreateMVPlanFacts(plan.get(), current_catalog);
+	auto facts = BuildCreateMVPlanFacts(plan.get(), current_catalog, pinned_timezone);
 	if (has_query_dependent_binding) {
 		facts.analysis.MarkIncompatible("query-dependent value such as CURRENT_TIMESTAMP or a session setting");
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Query-dependent binding requires full refresh\n");
@@ -873,6 +891,32 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (StringUtil::StartsWith(source.table_name, openivm::DATA_TABLE_PREFIX) &&
 		    IsSnapshotPublication(context, source.catalog_name, source.schema_name,
 		                          PublishedSourceViewName(source.table_name))) {
+			// The initial load reads the parent's publication, while this view's watermark is the lake's
+			// current snapshot. After an interrupted parent refresh those differ by maintenance changes the
+			// parent has not published, and its recovery would not repeat them for this view.
+			auto parent = PublishedSourceViewName(source.table_name);
+			if (!context.transaction.IsAutoCommit()) {
+				// The check below reads the parent's current state, which a transaction's older snapshot may predate.
+				throw NotImplementedException("CREATE MATERIALIZED VIEW over the snapshot-published materialized view "
+				                              "'%s' is not supported inside an explicit transaction",
+				                              RefreshMetadata::KeyDisplayName(parent));
+			}
+			Connection parent_con(*context.db);
+			// A source view registers with its own catalog, which can be another registry than this view's.
+			auto parent_location = StringUtil::CIEquals(source.catalog_name, internal_target_catalog)
+			                           ? metadata_location
+			                           : MetadataLocator::Resolve(context, parent_con, source.catalog_name);
+			auto interrupted =
+			    SqlUtils::QueryOrThrow(parent_con,
+			                           "SELECT 1 FROM " + parent_location.Table(openivm::VIEWS_TABLE) + " WHERE " +
+			                               RefreshMetadata::ViewKeyPredicate(parent) + " AND refresh_in_progress",
+			                           "Cannot read the refresh state of the source of '%s': %s", sql_view_name);
+			if (interrupted->RowCount() != 0) {
+				throw CatalogException("Cannot create materialized view '%s': its source materialized view '%s' has an "
+				                       "interrupted refresh. Refresh '%s' first",
+				                       sql_view_name, RefreshMetadata::KeyDisplayName(parent),
+				                       RefreshMetadata::KeyDisplayName(parent));
+			}
 			view_query = SqlUtils::ReplaceTableReferences(
 			    view_query, entry.first,
 			    SqlUtils::FullName(source.catalog_name, source.schema_name,
@@ -1386,6 +1430,21 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			    !IncrementalTableNames::IsMaintenanceTable(source.table_name) &&
 			    data.GetColumns().GetColumnNames() == output_names && data.GetTypes() == output_types;
 		}
+		auto unpinned = refresh_type != RefreshType::FULL_REFRESH && pinned_timezone && !replaced_pinned_timezone
+		                    ? BuildCreateMVPlanFacts(plan.get(), current_catalog, false).analysis
+		                    : PlanAnalysis();
+		// A DuckLake rebuild records its watermarks after its load commits, so a row committed in between would count
+		// as consumed. A view that is incremental only under a recorded TimeZone stays on full refresh there.
+		if (target_is_ducklake && !unpinned.incremental_compatible) {
+			return finish_reclassification(
+			    ", full_refresh_reason = " + Value(unpinned.incompatible_reason).ToSQLString(), true);
+		}
+		// Rows stored before the view recorded a TimeZone may come from any zone. A projection that is stable
+		// only under the recorded TimeZone is rebuilt, which computes its rows under the zone it then records.
+		if (!unpinned.incremental_compatible) {
+			OPENIVM_DEBUG_PRINT("[CREATE MV] Rebuilding %s to record its TimeZone\n", view_name.c_str());
+			reuse_storage = false;
+		}
 		if (reuse_storage) {
 			OPENIVM_DEBUG_PRINT("[CREATE MV] Reclassified %s without replacing storage (type %d)\n", view_name.c_str(),
 			                    int(refresh_type));
@@ -1772,7 +1831,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				sources.insert(SqlUtils::FullName(source.catalog_name, source.schema_name, source.table_name));
 			}
 		}
-		full_refresh_plan = FullRefreshPlanSignature(context, view_query, sources);
+		full_refresh_plan = FullRefreshPlanSignature(context, view_query, sources, pinned_timezone);
 	}
 	// Source metadata can be populated in an earlier transaction of the CREATE program.
 	auto full_refresh_plan_sql = full_refresh_plan.empty()
@@ -1790,7 +1849,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    "having_predicate, group_recompute_affected_mode, "
 	    "group_recompute_source_occurrences_json, has_full_outer, "
 	    "full_outer_join_cols, internal_schema, default_collation, reclassification_query, classification_version, "
-	    "full_refresh_plan, full_refresh_reason, creation_search_path) "
+	    "full_refresh_plan, full_refresh_reason, creation_search_path, creation_timezone) "
 	    "values ('" +
 	    SqlUtils::EscapeSingleQuotes(view_name) + "', '" + SqlUtils::EscapeSingleQuotes(sql_view_name) + "', '" +
 	    SqlUtils::EscapeSingleQuotes(view_target_catalog) + "', '" + SqlUtils::EscapeSingleQuotes(view_target_schema) +
@@ -1808,7 +1867,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    (refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString() : "null") +
 	    ", " + full_refresh_plan_sql + ", " +
 	    (refresh_type == RefreshType::FULL_REFRESH ? Value(view_model.full_refresh_reason).ToSQLString() : "null") +
-	    ", " + creation_search_path.ToSQLString() + ")";
+	    ", " + creation_search_path.ToSQLString() + ", " + optional_text(creation_timezone) + ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {
 		metadata_ddl.push_back(statement);
@@ -2114,7 +2173,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	                                   IncrementalTableNames::IsInternalColumn)) &&
 	    (refresh_type == RefreshType::FULL_REFRESH ||
 	     (refresh_type == RefreshType::SIMPLE_PROJECTION &&
-	      SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", false) && !analysis.found_left_join &&
+	      SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", true) && !analysis.found_left_join &&
 	      !analysis.found_full_outer && (!analysis.found_join || !HasDerivedProjectionJoinInput(view_query, false))));
 	const bool batch_ducklake_creation = target_is_ducklake && !parse_data_ref.is_replace;
 	if (batch_ducklake_creation) {
@@ -2137,14 +2196,29 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		                  BuildSemiAntiDataRowsSQL(get_aux_state_target(meta.aux_table), meta));
 	} else {
 		auto initial_query = time_travel_pins.StripFrom(context, view_query);
+		const bool selected_distinct = view_model.HasDistinctAux() && !view_model.distinct_aux.representative_input &&
+		                               view_model.distinct_aux.sign_columns.empty() &&
+		                               !view_model.distinct_aux.SelectionTable().empty();
+		// The bridge runs this query on Spark, which has no openivm_neg_sign.
+		string spark_query;
+		if (spark_schema_only) {
+			spark_query = SparkBridgeInitialLoadSQL(
+			    context, initial_query,
+			    selected_distinct ? view_model.distinct_aux.selected_input_columns : vector<string>(), output_names);
+		}
+		if (!spark_query.empty() && !selected_distinct) {
+			initial_query = spark_query;
+		}
 		if (view_model.HasDistinctAux() &&
 		    (view_model.distinct_aux.representative_input || !view_model.distinct_aux.sign_columns.empty())) {
 			const auto &meta = view_model.distinct_aux;
 			initial_query = UseDistinctRepresentatives(initial_query, meta, get_aux_state_target(meta.aux_table));
-		} else if (view_model.HasDistinctAux() && !view_model.distinct_aux.SelectionTable().empty()) {
+		} else if (selected_distinct) {
 			const auto &meta = view_model.distinct_aux;
-			initial_query = SqlUtils::ReplaceTableReferences(meta.selected_view_sql, "openivm_distinct_selected",
-			                                                 get_aux_state_target(meta.SelectionTable()));
+			// Without its trailing ';', which would end a schema-only CTAS before WITH NO DATA.
+			initial_query = SqlUtils::ReplaceTableReferences(
+			    SqlUtils::StripTrailingSemicolon(spark_query.empty() ? meta.selected_view_sql : spark_query),
+			    "openivm_distinct_selected", get_aux_state_target(meta.SelectionTable()));
 		}
 		if (share_native_storage) {
 			OPENIVM_DEBUG_PRINT("[CREATE MV] Shared native publication storage for %s\n", view_name.c_str());
@@ -2291,8 +2365,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			ddl.push_back("DROP TABLE IF EXISTS " + published);
 			ddl.push_back("DROP TABLE IF EXISTS " + published_delta);
 		}
-		bool snapshot_publication = target_is_ducklake && !parse_data_ref.is_replace && having_where.empty() &&
-		                            top_k_view_suffix.empty() &&
+		bool snapshot_publication = target_is_ducklake && !spark_schema_only && !parse_data_ref.is_replace &&
+		                            having_where.empty() && top_k_view_suffix.empty() &&
 		                            SqlUtils::GetBoolSetting(context, "openivm_snapshot_publication", false);
 		if (snapshot_publication) {
 			// Time travel reads within a maintenance write transaction see pending
@@ -2581,8 +2655,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 
 	OPENIVM_DEBUG_PRINT("[CREATE MV] Compiled %lu DDL queries for bind phase\n", (unsigned long)ddl.size());
 
-	bool caller_transactional_ddl = !target_is_ducklake && !metadata_spans_databases &&
-	                                (view_catalog_prefix.empty() || view_target_catalog == default_db);
+	bool caller_transactional_ddl =
+	    !target_is_ducklake && !metadata_spans_databases &&
+	    (view_catalog_prefix.empty() || StringUtil::CIEquals(view_target_catalog, default_db));
 	// The view-specific program (everything after the system tables) in execution order.
 	// Caller-transaction programs are archived exactly as rendered for execution. Staged
 	// programs keep the operations the DDL executor resolves from catalog state at
@@ -2688,6 +2763,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	result.parameters.push_back(Value(string(OPENIVM_DDL_PROFILE_TABLE_PREFIX) +
 	                                  SqlUtils::FullName(default_db, default_schema, openivm::PROFILE_TABLE)));
 	result.parameters.push_back(Value(string(OPENIVM_DDL_COLLATION_PREFIX) + creation_collation));
+	if (pinned_timezone) {
+		result.parameters.push_back(Value(string(OPENIVM_DDL_TIMEZONE_PREFIX) + creation_timezone));
+	}
 	for (auto &q : ddl) {
 		result.parameters.push_back(Value(q));
 	}
@@ -3366,7 +3444,8 @@ void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement 
 			auto program =
 			    RenderTransactionalDDL(input.context, get.parameters, info.metadata_catalog, info.metadata_schema);
 			statement.plan =
-			    BindLifecycleProgram(input.context, input.binder, program, ProgramCreationCollation(get.parameters));
+			    BindLifecycleProgram(input.context, input.binder, program, ProgramCreationCollation(get.parameters),
+			                         ProgramCreationTimeZone(get.parameters));
 			return;
 		}
 	}

@@ -163,6 +163,8 @@ public:
 	}
 	// Copy a registered extension setting to a helper connection without changing the database default.
 	static void CopySessionSetting(ClientContext &from, ClientContext &to, const string &name);
+	// Copies TimeZone and Calendar, the two settings ICU binds timestamp casts with.
+	static void CopyTimeZone(ClientContext &from, ClientContext &to);
 	// Copies max_expression_depth, a built-in setting that CopySessionSetting (extension options only) skips.
 	static void CopyExpressionDepth(ClientContext &from, ClientContext &to);
 	static void CopyDefaultCollation(ClientContext &from, ClientContext &to);
@@ -333,6 +335,42 @@ private:
 	bool applied = false;
 	string collation;
 	SessionCollation previous;
+};
+
+// A context's own TimeZone and Calendar: session values, or NULL (each then follows the database default). Without
+// ICU there are no settings to capture or restore.
+struct SessionTimeZone {
+	optional_idx setting_index;
+	Value value;
+	optional_idx calendar_index;
+	Value calendar;
+	static SessionTimeZone Capture(ClientContext &context);
+	// The TimeZone a view created now records: the current one, or empty without ICU or under a calendar other than
+	// the Gregorian one its refreshes pin with it. A cast of a calendar's local time reads both settings.
+	static string CreationTimeZone(ClientContext &context);
+	void Restore(ClientContext &context) const;
+	// Whether these session values already are the ones Pin(time_zone) sets, whatever the database defaults become.
+	bool Pins(const Value &time_zone) const;
+	// Sets `time_zone` and the Gregorian calendar at session scope, the settings a view that recorded `time_zone`
+	// is maintained under.
+	void Pin(ClientContext &context, const Value &time_zone) const;
+};
+
+// Pins a view's creation `time_zone`, with the Gregorian calendar, at session scope like ScopedDefaultCollation.
+// NULL (a view that recorded no TimeZone) pins nothing, so the context keeps its own settings. Throws when a recorded
+// TimeZone cannot be applied because ICU, which owns the setting, is not loaded.
+class ScopedTimeZone {
+public:
+	ScopedTimeZone(ClientContext &context, const Value &time_zone);
+	~ScopedTimeZone();
+	ScopedTimeZone(const ScopedTimeZone &) = delete;
+	ScopedTimeZone &operator=(const ScopedTimeZone &) = delete;
+
+private:
+	ClientContext &context;
+	bool applied = false;
+	Value time_zone;
+	SessionTimeZone previous;
 };
 
 } // namespace duckdb

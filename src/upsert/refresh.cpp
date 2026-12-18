@@ -63,6 +63,51 @@ static string DisplayViewName(RefreshMetadata &metadata, const string &view_sche
 	return (view_schema_name.empty() ? string("main") : view_schema_name) + "." + metadata.GetViewSQLName(view_key);
 }
 
+// Refuses a child refresh while a snapshot-published source view has an interrupted refresh: its maintenance
+// history runs past its pin, and consuming it would skip changes the parent's recovery does not repeat. The state is
+// read as committed, so an explicit-transaction caller program, whose snapshot may predate it, is refused.
+// `views_table` is the child's registry; a source view registers with its own catalog, possibly another registry.
+static void RequireRecoveredSnapshotSources(ClientContext &context, Connection &con, const RefreshTarget &target,
+                                            const RefreshMetadata::ViewRecord &record, const string &views_table,
+                                            const string &display_name, bool caller_program = false) {
+	for (auto &source : record.deltas) {
+		auto table = source.find("table_name");
+		if (table == source.end() || table->second.IsNull() ||
+		    !StringUtil::StartsWith(table->second.ToString(), openivm::DATA_TABLE_PREFIX)) {
+			continue;
+		}
+		auto parent = table->second.ToString().substr(strlen(openivm::DATA_TABLE_PREFIX));
+		auto location = ResolveDuckLakeSourceLocation(con, target, table->second.ToString());
+		if (!IsSnapshotPublication(*con.context, location.catalog_name, location.schema_name, parent)) {
+			continue;
+		}
+		auto parent_name = RefreshMetadata::KeyDisplayName(parent);
+		// A native child refreshed on a helper connection would commit its hooks outside the caller's transaction.
+		if (!context.transaction.IsAutoCommit() &&
+		    (caller_program || !RefreshMetadata(con).IsDuckLakeCatalog(target.view_catalog_name))) {
+			throw NotImplementedException("Refreshing materialized view '%s' over the snapshot-published materialized "
+			                              "view '%s' is not supported inside an explicit transaction",
+			                              display_name, parent_name);
+		}
+		auto catalog = source.find("source_catalog");
+		const bool same_registry = catalog == source.end() || catalog->second.IsNull() ||
+		                           StringUtil::CIEquals(catalog->second.ToString(), target.view_catalog_name);
+		auto parent_views_table =
+		    same_registry
+		        ? views_table
+		        : MetadataLocator::Resolve(context, con, catalog->second.ToString()).Table(openivm::VIEWS_TABLE);
+		auto state = SqlUtils::QueryOrThrow(con,
+		                                    "SELECT 1 FROM " + parent_views_table + " WHERE " +
+		                                        RefreshMetadata::ViewKeyPredicate(parent) + " AND refresh_in_progress",
+		                                    "Could not read the refresh state of the source of '%s': %s", display_name);
+		if (state->RowCount() != 0) {
+			throw CatalogException("Cannot refresh materialized view '%s': its source materialized view '%s' has an "
+			                       "interrupted refresh. Refresh '%s' first",
+			                       display_name, parent_name, parent_name);
+		}
+	}
+}
+
 // Another client committed a DuckLake source change while a refresh attempt read it. The
 // attempt left nothing a retry cannot repair: native data rolled back, and DuckLake data
 // committed without watermarks keeps the view marked for recomputation.
@@ -204,6 +249,8 @@ static bool TryReclassifyView(ClientContext &context, Connection &metadata_con, 
 	replacement.context->config.user_settings = context.config.user_settings;
 	Settings::Set<DefaultCollationSetting>(*replacement.context, SetScope::SESSION,
 	                                       metadata.GetRefreshCollation(record.view_name, context));
+	// A view without a recorded TimeZone is recreated under, and then records, the caller's.
+	ScopedTimeZone creation_timezone(*replacement.context, metadata.GetCreationTimeZone(record.view_name));
 	auto target = SqlUtils::FullName(catalog, schema, metadata.GetViewSQLName(record.view_name));
 	auto query = record.view.find("reclassification_query");
 	auto original = query == record.view.end() || query->second.IsNull() ? metadata.GetViewQuery(record.view_name)
@@ -268,10 +315,13 @@ static string ReadFullRefreshPlanSignature(Connection &con, RefreshMetadata &met
 		    RefreshMetadata::SourceTableName(source.table_name, source.catalog_name, source.schema_name));
 		tracked_sources.insert(SqlUtils::FullName(source.catalog_name, source.schema_name, name));
 	}
+	// Read before the transaction function: a value the view's record does not hold (a column an older
+	// registry lacks) is read with a query on `con`, whose context the function holds locked.
+	const auto query = metadata.GetViewQuery(view_name);
+	const bool pinned_timezone = !metadata.GetCreationTimeZone(view_name).IsNull();
 	string signature;
-	con.context->RunFunctionInTransaction([&]() {
-		signature = FullRefreshPlanSignature(*con.context, metadata.GetViewQuery(view_name), tracked_sources);
-	});
+	con.context->RunFunctionInTransaction(
+	    [&]() { signature = FullRefreshPlanSignature(*con.context, query, tracked_sources, pinned_timezone); });
 	return signature;
 }
 
@@ -592,6 +642,12 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	const string display_name = DisplayViewName(probe_meta, view_schema_name, vn);
 	// Before anything reads source deltas, including the empty-delta shortcut below.
 	auto source_pins = PinDuckLakeSources(probe_con, probe_meta, target);
+	// After the pin: a source view marks its refresh before it commits maintenance changes, so every such commit
+	// the pin includes is visible here. One made after the pin fails the source check, and the retry reads the marker.
+	if (view_record) {
+		RequireRecoveredSnapshotSources(context, probe_con, target, *view_record,
+		                                metadata_location.Table(openivm::VIEWS_TABLE), display_name);
+	}
 	bool was_interrupted = false;
 	int64_t refresh_epoch = 0;
 	if (split_protocol) {
@@ -609,6 +665,12 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		}
 		OPENIVM_DEBUG_PRINT("[REFRESH] Split metadata protocol for %s (native data=%d, interrupted=%d)\n", vn.c_str(),
 		                    split_native, was_interrupted);
+	}
+	if (!split_protocol && cross_system && view_record) {
+		// Every cross-system recompute journals the marker, also with default metadata placement.
+		auto marker = view_record->view.find("refresh_in_progress");
+		was_interrupted =
+		    marker != view_record->view.end() && !marker->second.IsNull() && marker->second.GetValue<bool>();
 	}
 	DeltaActivityResult delta_activity;
 	DeltaActivityResult *precomputed_delta_activity = nullptr;
@@ -704,10 +766,11 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		fresh_connection.emplace(*context.db);
 	}
 	auto &exec_con = plan_cache ? plan_cache->connection : *fresh_connection;
-	SqlUtils::CopySessionSetting(context, *exec_con.context, "TimeZone");
+	SqlUtils::CopyTimeZone(context, *exec_con.context);
 	SqlUtils::CopyExpressionDepth(context, *exec_con.context);
-	// The program runs under the view's creation-time collation; GenerateRefreshSQL plans under it too.
+	// The program runs under the view's creation-time collation and TimeZone; GenerateRefreshSQL plans under them too.
 	ScopedDefaultCollation creation_collation(*exec_con.context, probe_meta.GetRefreshCollation(vn, context));
+	ScopedTimeZone creation_timezone(*exec_con.context, probe_meta.GetCreationTimeZone(vn));
 	TransactionalMVLockState::ShareMutationOwner(context, *exec_con.context);
 	RefreshMetadata::UseCatalog(context, exec_con, view_catalog_name);
 	ScopedViewSearchPath search_path(*exec_con.context, probe_meta.GetCreationSearchPath(vn));
@@ -1113,11 +1176,19 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			                    SqlUtils::ReplaceAllOccurrences(error, vn, probe_meta.GetViewSQLName(vn)));
 		}
 		if (!after_hook.empty()) {
-			// Hooks are user SQL: they run under the caller's collation, not the view's.
+			// Hooks are user SQL: they run under the caller's collation, TimeZone and Calendar, not the view's.
 			ScopedDefaultCollation hook_collation(*exec_con.context,
 			                                      Value(Settings::Get<DefaultCollationSetting>(context)));
-			SqlUtils::QueryOrThrow<InvalidInputException>(exec_con, after_hook, "after-hook for '%s' failed: %s",
-			                                              display_name);
+			auto view_timezone = SessionTimeZone::Capture(*exec_con.context);
+			SessionTimeZone::Capture(context).Restore(*exec_con.context);
+			try {
+				SqlUtils::QueryOrThrow<InvalidInputException>(exec_con, after_hook, "after-hook for '%s' failed: %s",
+				                                              display_name);
+			} catch (...) {
+				view_timezone.Restore(*exec_con.context);
+				throw;
+			}
+			view_timezone.Restore(*exec_con.context);
 		}
 
 		// Transactional DuckLake reads all happened before this point, so verify before
@@ -1161,7 +1232,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			tx_open = false;
 			archive_handled = !cross_system;
 		}
-		if (split_protocol) {
+		if (cross_system) {
 			MetadataLocator::FailPoint(context, "after_data_commit");
 		}
 		InjectConcurrentCommit(context, "concurrent_commit_after_data", attempt);
@@ -1476,8 +1547,9 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 		if (full_refresh_plan->empty()) {
 			return false;
 		}
-		SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
+		SqlUtils::CopyTimeZone(context, *con.context);
 		ScopedDefaultCollation creation_collation(*con.context, metadata.GetRefreshCollation(view_name, context));
+		ScopedTimeZone creation_timezone(*con.context, metadata.GetCreationTimeZone(view_name));
 		ScopedViewSearchPath binding_path(*con.context, metadata.GetCreationSearchPath(view_name));
 		if (ReadFullRefreshPlanSignature(con, metadata, view_name, target.view_catalog_name) != *full_refresh_plan) {
 			return false;
@@ -1585,20 +1657,30 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	// Check for refresh hooks (custom SQL to run before/after/instead of IVM)
 	string hook_sql;
 	string hook_mode;
-	// Hooks are user SQL under the caller's collation, re-pinned for each so one hook's SET reaches no other.
-	// A failing hook fails the refresh: before/replace hooks leave the view unchanged, and a
+	// Hooks are user SQL under the caller's collation and TimeZone, re-pinned for each so one hook's SET reaches no
+	// other. A failing hook fails the refresh: before/replace hooks leave the view unchanged, and a
 	// staged after-hook stays pending so the next refresh retries it.
 	auto run_hook = [&]() {
 		Value collation(Settings::Get<DefaultCollationSetting>(context));
+		auto time_zone = SessionTimeZone::Capture(context);
 		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
+		time_zone.Restore(*con.context);
 		auto result = con.Query(hook_sql);
 		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
+		time_zone.Restore(*con.context);
 		if (result->HasError()) {
 			throw InvalidInputException("%s-hook for '%s' failed: %s", hook_mode, display_name(), result->GetError());
 		}
 	};
 	ReadRefreshHook(con, view_name, hook_sql, hook_mode);
 	bool has_refresh_hook = !hook_sql.empty();
+	if (has_refresh_hook) {
+		// Before any hook runs or is staged. RefreshViewAttempt repeats the check after it pins the sources.
+		auto view_record = RefreshMetadata(con).LoadView(view_name);
+		if (view_record) {
+			RequireRecoveredSnapshotSources(context, con, target, *view_record, openivm::VIEWS_TABLE, display_name());
+		}
+	}
 
 	bool pending_after_hook = false;
 	bool staged_after_hook = hook_mode == "after" && has_refresh_hook &&
@@ -1627,8 +1709,9 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	if (has_refresh_hook && !pending_after_hook) {
 		lease.Require(display_name());
 	}
-	bool skip_current_node =
-	    has_refresh_hook && !pending_after_hook && TrySkipEmptyRefresh(context, metadata, con, target, nullptr);
+	// An interrupted view must recompute even without pending deltas, or its marker stays set.
+	bool skip_current_node = has_refresh_hook && !pending_after_hook && !metadata.IsRefreshInProgress(view_name) &&
+	                         TrySkipEmptyRefresh(context, metadata, con, target, nullptr);
 	if (!skip_current_node) {
 		if (!hook_sql.empty() && hook_mode == "before") {
 			run_hook();
@@ -1776,6 +1859,7 @@ struct PipelineBinding {
 	string sql_name;
 	string query;
 	Value search_path;
+	Value time_zone;
 };
 
 static void BindPipelineViews(Connection &con, RefreshMetadata &metadata, const MetadataLocation &metadata_location,
@@ -1786,7 +1870,8 @@ static void BindPipelineViews(Connection &con, RefreshMetadata &metadata, const 
 		keys.emplace_back(node);
 	}
 	auto rows =
-	    con.Query("SELECT view_name, view_catalog, view_schema, view_sql_name, sql_string, creation_search_path FROM " +
+	    con.Query("SELECT view_name, view_catalog, view_schema, view_sql_name, sql_string, creation_search_path, "
+	              "creation_timezone FROM " +
 	                  metadata_location.Table(openivm::VIEWS_TABLE) +
 	                  " WHERE view_name COLLATE \"binary\" IN (SELECT unnest($1::VARCHAR[]))",
 	              Value::LIST(LogicalType::VARCHAR, std::move(keys)));
@@ -1804,7 +1889,8 @@ static void BindPipelineViews(Connection &con, RefreshMetadata &metadata, const 
 			}
 			bindings.emplace(row.GetValue(0).ToString(),
 			                 PipelineBinding {StringValue::Get(catalog), StringValue::Get(schema),
-			                                  StringValue::Get(name), StringValue::Get(query), row.GetValue(5)});
+			                                  StringValue::Get(name), StringValue::Get(query), row.GetValue(5),
+			                                  row.GetValue(6)});
 		}
 	}
 	rows.reset();
@@ -1820,10 +1906,13 @@ static void BindPipelineViews(Connection &con, RefreshMetadata &metadata, const 
 			binding.schema = std::move(location.schema_name);
 			binding.sql_name = metadata.GetViewSQLName(node);
 			binding.query = metadata.GetViewQuery(node, binding.search_path);
+			binding.time_zone = metadata.GetCreationTimeZone(node);
 		}
 		auto display_name = binding.schema + "." + binding.sql_name;
 		{
+			// A stored definition binds as its refresh will: under the view's search path and TimeZone.
 			ScopedViewSearchPath binding_path(*con.context, binding.search_path);
+			ScopedTimeZone binding_timezone(*con.context, binding.time_zone);
 			BindQueryOrThrow(con, binding.query, display_name);
 		}
 		BindQueryOrThrow(con, "SELECT * FROM " + SqlUtils::FullName(binding.catalog, binding.schema, binding.sql_name),
@@ -1834,7 +1923,7 @@ static void BindPipelineViews(Connection &con, RefreshMetadata &metadata, const 
 static void RefreshViewsLocked(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
 	OPENIVM_DEBUG_PRINT("[UPSERT] RefreshViewsLocked START\n");
 	Connection con(*context.db.get());
-	SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
+	SqlUtils::CopyTimeZone(context, *con.context);
 	SqlUtils::CopyDefaultCollation(context, *con.context);
 	// The pipeline preflight binds each stored query on this connection.
 	SqlUtils::CopyExpressionDepth(context, *con.context);
@@ -1849,7 +1938,8 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 	auto pipeline_metadata_location = RefreshMetadata::UseCatalog(context, con, target.view_catalog_name);
 	// Only external data catalogs need a separate native metadata transaction.
 	auto metadata_catalog = SqlUtils::RequireCurrentDatabase(con, "OpenIVM could not resolve metadata catalog: %s");
-	target.cross_system = !target.view_catalog_name.empty() && metadata_catalog != target.view_catalog_name;
+	target.cross_system =
+	    !target.view_catalog_name.empty() && !StringUtil::CIEquals(metadata_catalog, target.view_catalog_name);
 
 	RefreshMetadata metadata(con);
 	if (!pipeline && parameters.values.size() > 1) {
@@ -1996,14 +2086,19 @@ struct MaterializedViewNames {
 static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connection &metadata_con,
                                                const RefreshTarget &target, bool shapes_are_exact,
                                                MaterializedViewNames &view_names, Value &creation_collation,
-                                               Value &creation_search_path) {
+                                               Value &creation_search_path, Value &creation_timezone) {
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &view_name = target.view_name;
 	RefreshMetadata metadata(metadata_con, &context);
 	// The same single read GenerateRefreshSQL would make, shared with it and serving the collation.
 	auto view_record = metadata.LoadView(view_name);
+	if (view_record) {
+		RequireRecoveredSnapshotSources(context, metadata_con, target, *view_record, openivm::VIEWS_TABLE,
+		                                DisplayViewName(metadata, view_schema_name, view_name), true);
+	}
 	creation_collation = metadata.GetRefreshCollation(view_name, context);
 	creation_search_path = metadata.GetCreationSearchPath(view_name);
+	creation_timezone = metadata.GetCreationTimeZone(view_name);
 	auto sources = metadata.GetDeltaSources(view_name);
 	auto &lock_state = TransactionalMVLockState::Get(context);
 	DeltaActivityResult conservative_activity;
@@ -2224,7 +2319,8 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 	if (!target.view_catalog_name.empty()) {
 		auto current_database = SqlUtils::CurrentDatabase(metadata_con);
 		target.cross_system =
-		    target.cross_system || (!current_database.empty() && current_database != target.view_catalog_name);
+		    target.cross_system ||
+		    (!current_database.empty() && !StringUtil::CIEquals(current_database, target.view_catalog_name));
 	}
 	{
 		// The staged cross-catalog path below commits outside the caller's transaction.
@@ -2251,8 +2347,9 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 	RefreshMetadata metadata(metadata_con);
 	auto refresh_order = RefreshOrder(context, metadata_con, metadata, parameters, pipeline, target);
 
-	// Switch to each view's collation as its statements execute: a hook or concurrent SET GLOBAL may have moved it.
+	// Switch to each view's collation and TimeZone as its statements run: a hook or SET GLOBAL may have moved them.
 	auto caller_collation = SessionCollation::Capture(context);
+	auto caller_timezone = SessionTimeZone::Capture(context);
 	string program;
 	unordered_set<string> seen;
 	vector<RefreshTarget> ordered_nodes;
@@ -2276,19 +2373,27 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		string hook_sql;
 		string hook_mode;
 		ReadRefreshHook(metadata_con, node, hook_sql, hook_mode);
+		auto view_record = hook_mode == "replace" ? RefreshMetadata(metadata_con).LoadView(node) : nullptr;
+		if (view_record) {
+			// A replaced refresh is not compiled, so check its sources here.
+			RequireRecoveredSnapshotSources(context, metadata_con, entry, *view_record, openivm::VIEWS_TABLE,
+			                                DisplayViewName(metadata, entry.view_schema_name, node), true);
+		}
 		if (!hook_sql.empty() && hook_mode == "before") {
 			program += hook_sql + ";\n";
 			hook_before = true;
 		}
 		if (hook_mode != "replace") {
-			Value creation_collation, creation_search_path;
-			auto node_program = BuildTransactionalRefreshViewSQL(context, metadata_con, entry, !hook_before, view_names,
-			                                                     creation_collation, creation_search_path);
+			Value creation_collation, creation_search_path, creation_timezone;
+			auto node_program =
+			    BuildTransactionalRefreshViewSQL(context, metadata_con, entry, !hook_before, view_names,
+			                                     creation_collation, creation_search_path, creation_timezone);
 			string toggle;
 			if (hook_before || !caller_collation.is_set || caller_collation.value != creation_collation.ToString() ||
-			    !creation_search_path.IsNull()) {
-				auto id = TransactionalMVLockState::Get(context).AddCollationSwitch(creation_collation.ToString(),
-				                                                                    std::move(creation_search_path));
+			    !creation_search_path.IsNull() ||
+			    (!creation_timezone.IsNull() && !caller_timezone.Pins(creation_timezone))) {
+				auto id = TransactionalMVLockState::Get(context).AddCollationSwitch(
+				    creation_collation.ToString(), std::move(creation_search_path), std::move(creation_timezone));
 				toggle = "SET SESSION " + string(REFRESH_COLLATION_SETTING) + " = " + to_string(id) + ";\n";
 			}
 			program += toggle + node_program + '\n' + toggle;

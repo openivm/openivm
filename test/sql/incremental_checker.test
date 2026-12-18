@@ -214,7 +214,8 @@ SELECT count(*) FROM (
 ----
 0
 
-# Full-refresh fallback must preserve a sort value that is absent from the output.
+# Full-refresh fallback must preserve a sort value that is absent from the output. The views read CURRENT_DATE
+# in their creation TimeZone (Kiritimati), also when refreshed from Honolulu; the plain views spell it out.
 statement ok
 SET TimeZone='Pacific/Kiritimati';
 
@@ -228,7 +229,8 @@ statement ok
 CREATE VIEW expected_hidden_date_order AS
     SELECT k FROM t_hidden_order GROUP BY k
     ORDER BY CASE WHEN DATE_DIFF('day', (CURRENT_TIMESTAMP AT TIME ZONE 'Pacific/Honolulu')::DATE,
-                                 CURRENT_DATE)=0 THEN SUM(v) ELSE -SUM(v) END DESC, k LIMIT 2;
+                                 (CURRENT_TIMESTAMP AT TIME ZONE 'Pacific/Kiritimati')::DATE)=0
+                  THEN SUM(v) ELSE -SUM(v) END DESC, k LIMIT 2;
 
 statement ok
 CREATE MATERIALIZED VIEW mv_hidden_date_order AS
@@ -240,7 +242,8 @@ statement ok
 CREATE VIEW expected_hidden_date_percent AS
     SELECT k FROM t_hidden_order GROUP BY k
     ORDER BY CASE WHEN DATE_DIFF('day', (CURRENT_TIMESTAMP AT TIME ZONE 'Pacific/Honolulu')::DATE,
-                                 CURRENT_DATE)=0 THEN SUM(v) ELSE -SUM(v) END DESC, k LIMIT 67 PERCENT;
+                                 (CURRENT_TIMESTAMP AT TIME ZONE 'Pacific/Kiritimati')::DATE)=0
+                  THEN SUM(v) ELSE -SUM(v) END DESC, k LIMIT 67 PERCENT;
 
 statement ok
 CREATE MATERIALIZED VIEW mv_hidden_date_percent AS
@@ -295,13 +298,13 @@ PRAGMA refresh('mv_hidden_date_percent');
 query I
 SELECT k FROM mv_hidden_date_order;
 ----
-4
+3
 1
 
 query I
 SELECT k FROM mv_hidden_date_percent;
 ----
-4
+3
 1
 
 query I
@@ -352,7 +355,7 @@ SELECT type FROM openivm_views WHERE view_sql_name = 'mv_macro_default_now';
 statement ok
 SET TimeZone='UTC';
 
-# Without an explicit offset the timestamp depends on the session's time zone.
+# Without an explicit offset the timestamp depends on the TimeZone, which the view pins at creation.
 statement ok
 CREATE MATERIALIZED VIEW mv_timestamp_local AS
     SELECT x, '2024-01-15 12:00:00'::TIMESTAMPTZ AS observed_at FROM t3;
@@ -360,7 +363,7 @@ CREATE MATERIALIZED VIEW mv_timestamp_local AS
 query I
 SELECT type FROM openivm_views WHERE view_sql_name = 'mv_timestamp_local';
 ----
-3
+2
 
 # An explicit stable value remains incremental too.
 statement ok
@@ -465,11 +468,12 @@ SELECT bool_and(observed_at <> '2024-01-15 12:00:00'::TIMESTAMPTZ) FROM mv_times
 ----
 true
 
+# The refresh reads the local timestamp in the view's creation TimeZone (UTC), not the session's.
 statement ok
 PRAGMA refresh('mv_timestamp_local');
 
 query I
-WITH expected AS (SELECT x, '2024-01-15 12:00:00'::TIMESTAMPTZ AS observed_at FROM t3)
+WITH expected AS (SELECT x, TIMESTAMPTZ '2024-01-15 12:00:00+00' AS observed_at FROM t3)
 SELECT count(*) FROM (
     (SELECT * FROM mv_timestamp_local EXCEPT ALL SELECT * FROM expected)
     UNION ALL

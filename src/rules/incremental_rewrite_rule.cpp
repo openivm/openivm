@@ -258,7 +258,8 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	auto output_names = window_partition_keys
 	                        ? key_columns
 	                        : PrepareOutputNames(optimized_plan.get(), planner_names, preserve_dollar_names);
-	auto delta_model = BuildRefreshDeltaViewModel(input, optimized_plan.get(), output_names);
+	auto delta_model = BuildRefreshDeltaViewModel(input, optimized_plan.get(), output_names,
+	                                              !metadata.GetCreationTimeZone(view).IsNull());
 	LogDeltaModelSummary(delta_model);
 
 	// Join delta compilation uses input.optimizer.binder, which may not have been advanced by the local optimizer.

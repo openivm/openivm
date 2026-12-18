@@ -144,9 +144,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     LogicalType::BOOLEAN, off},
 	    {"openivm_ducklake_nterm", "use N-term telescoping for DuckLake joins (vs 2^N-1 inclusion-exclusion)",
 	     LogicalType::BOOLEAN, on},
-	    {"openivm_regular_nterm", "use N-term telescoping for compile-only regular inner joins", LogicalType::BOOLEAN,
-	     on},
-	    {"openivm_regular_nterm_left", "extend compile-only N-term telescoping to LEFT-join projection views",
+	    {"openivm_regular_nterm",
+	     "use N-term telescoping for regular projection joins: compile-only programs, and native refreshes with three "
+	     "or more changed inputs",
+	     LogicalType::BOOLEAN, on},
+	    {"openivm_regular_nterm_left", "extend regular N-term telescoping to LEFT-join projection views",
 	     LogicalType::BOOLEAN, on},
 	    {"openivm_fk_pruning", "prune inclusion-exclusion join terms using FK constraints", LogicalType::BOOLEAN, on},
 	    {"openivm_emit_spark_hints", "emit Spark optimizer hints in target_dialect=spark compiled refresh SQL",
@@ -187,8 +189,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     Value::BIGINT(31)},
 	    {"openivm_snapshot_publication", "publish unordered DuckLake materialized views through retained snapshots",
 	     LogicalType::BOOLEAN, off},
-	    {"openivm_shared_native_publication", "share storage for unordered native projection materialized views",
-	     LogicalType::BOOLEAN, off},
+	    {"openivm_shared_native_publication",
+	     "publish new unordered native projection materialized views from their maintenance table instead of a "
+	     "second physical copy; false keeps the copy",
+	     LogicalType::BOOLEAN, on},
 	    {openivm::INTERNAL_SCHEMA_SETTING,
 	     "schema for OpenIVM internal maintenance tables within each data catalog; empty keeps them beside the "
 	     "materialized view and its sources",
@@ -330,7 +334,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	{
 		// Internal: hidden like debug options, session-only; the callback rejects unregistered ids.
 		ExtensionOption refresh_collation("internal: a transactional refresh program switches to a view's "
-		                                  "default_collation and back",
+		                                  "default_collation and TimeZone and back",
 		                                  LogicalType::UBIGINT, RefreshCollationSetting, Value(), SetScope::SESSION,
 		                                  /*is_debug_p=*/true, /*is_deprecated_p=*/false);
 		refresh_collation.supports_global = false;

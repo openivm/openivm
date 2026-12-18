@@ -195,7 +195,7 @@ public:
 	//! the refresh optimizer overrides until that transaction ends.
 	void DisableRefreshOptimizers(ClientContext &context, bool disable_row_group_pruner = false);
 	//! Bracket a view's refresh statements with a switch that pins its creation-time binding settings.
-	idx_t AddCollationSwitch(string collation, Value search_path = Value());
+	idx_t AddCollationSwitch(string collation, Value search_path = Value(), Value time_zone = Value());
 	//! False when `id` is unknown or already switched back.
 	bool ToggleCollation(idx_t id);
 	void DeferUnusedSourceDeltaCleanup(const RefreshMetadata::DeltaSource &source);
@@ -254,6 +254,8 @@ private:
 		SessionCollation caller;
 		Value search_path;
 		unique_ptr<ScopedViewSearchPath> bound_path;
+		Value time_zone;
+		SessionTimeZone caller_time_zone;
 	};
 	vector<CollationSwitch> collation_switches;
 	idx_t next_collation_switch = 0;

@@ -38,7 +38,7 @@ private:
 
 // Refresh-time model for dispatch and join planning. The persisted storage type lives in DeltaCompileContext.
 DeltaViewModel BuildRefreshDeltaViewModel(OptimizerExtensionInput &input, LogicalOperator *optimized_plan,
-                                          const vector<string> &output_names);
+                                          const vector<string> &output_names, bool pinned_timezone);
 
 void LogDeltaModelSummary(const DeltaViewModel &model);
 

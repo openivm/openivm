@@ -1738,7 +1738,7 @@ SELECT COUNT(*) FROM pipeline_hook_controller.main.review_hook_log;
 ----
 1
 
-# Replacement keeps the published DuckLake table identity and snapshot history.
+# Replacing a DuckLake view is refused, and its consumers keep reading it.
 
 statement ok
 CREATE TABLE dl.publish_source(k INTEGER,v INTEGER);
@@ -1776,8 +1776,10 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_parent EXCEPT ALL SELECT 
 ----
 0	0
 
-statement ok
+statement error
 CREATE OR REPLACE MATERIALIZED VIEW dl.publish_parent AS SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>20;
+----
+would not be atomic
 
 statement ok
 SET openivm_cascade_refresh='upstream';
@@ -1786,56 +1788,8 @@ statement ok
 PRAGMA refresh_pipeline('publish_child');
 
 query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_parent EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>20)),
-       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>20 EXCEPT ALL SELECT * FROM dl.publish_parent));
-----
-0	0
-
-query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_child EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>20)),
-       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>20 EXCEPT ALL SELECT * FROM dl.publish_child));
-----
-0	0
-
-statement ok
-CREATE OR REPLACE MATERIALIZED VIEW dl.publish_parent AS SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING COUNT(*)>0;
-
-statement ok
-SET openivm_cascade_refresh='upstream';
-
-statement ok
-PRAGMA refresh_pipeline('publish_child');
-
-query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_parent EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING COUNT(*)>0)),
-       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING COUNT(*)>0 EXCEPT ALL SELECT * FROM dl.publish_parent));
-----
-0	0
-
-query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_child EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING COUNT(*)>0)),
-       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING COUNT(*)>0 EXCEPT ALL SELECT * FROM dl.publish_child));
-----
-0	0
-
-statement ok
-CREATE OR REPLACE MATERIALIZED VIEW dl.publish_parent AS SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k ;
-
-statement ok
-SET openivm_cascade_refresh='upstream';
-
-statement ok
-PRAGMA refresh_pipeline('publish_child');
-
-query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_parent EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k )),
-       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k  EXCEPT ALL SELECT * FROM dl.publish_parent));
-----
-0	0
-
-query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_child EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k )),
-       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k  EXCEPT ALL SELECT * FROM dl.publish_child));
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_child EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>10)),
+       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>10 EXCEPT ALL SELECT * FROM dl.publish_child));
 ----
 0	0
 
@@ -1857,98 +1811,8 @@ statement ok
 PRAGMA refresh_pipeline('publish_lagging');
 
 query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_lagging EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k)),
-       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k EXCEPT ALL SELECT * FROM dl.publish_lagging));
-----
-0	0
-
-statement ok
-CREATE MATERIALIZED VIEW dl.publish_top AS SELECT k,v FROM dl.publish_source ORDER BY v DESC,k LIMIT 2;
-
-statement ok
-CREATE MATERIALIZED VIEW dl.publish_top_child AS SELECT * FROM dl.publish_top;
-
-statement ok
-CREATE OR REPLACE MATERIALIZED VIEW dl.publish_top AS SELECT k,v FROM dl.publish_source ORDER BY v DESC,k LIMIT 1;
-
-statement ok
-PRAGMA refresh_pipeline('publish_top_child');
-
-query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_top EXCEPT ALL SELECT * FROM (SELECT k,v FROM dl.publish_source ORDER BY v DESC,k LIMIT 1) expected)),
-       (SELECT COUNT(*) FROM (SELECT * FROM (SELECT k,v FROM dl.publish_source ORDER BY v DESC,k LIMIT 1) expected EXCEPT ALL SELECT * FROM dl.publish_top));
-----
-0	0
-
-query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_top_child EXCEPT ALL SELECT * FROM (SELECT k,v FROM dl.publish_source ORDER BY v DESC,k LIMIT 1) expected)),
-       (SELECT COUNT(*) FROM (SELECT * FROM (SELECT k,v FROM dl.publish_source ORDER BY v DESC,k LIMIT 1) expected EXCEPT ALL SELECT * FROM dl.publish_top_child));
-----
-0	0
-
-statement ok
-CREATE OR REPLACE MATERIALIZED VIEW dl.publish_top AS SELECT k,v FROM dl.publish_source ORDER BY v DESC,k;
-
-statement ok
-PRAGMA refresh_pipeline('publish_top_child');
-
-query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_top EXCEPT ALL SELECT * FROM (SELECT k,v FROM dl.publish_source ORDER BY v DESC,k) expected)),
-       (SELECT COUNT(*) FROM (SELECT * FROM (SELECT k,v FROM dl.publish_source ORDER BY v DESC,k) expected EXCEPT ALL SELECT * FROM dl.publish_top));
-----
-0	0
-
-query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_top_child EXCEPT ALL SELECT * FROM (SELECT k,v FROM dl.publish_source ORDER BY v DESC,k) expected)),
-       (SELECT COUNT(*) FROM (SELECT * FROM (SELECT k,v FROM dl.publish_source ORDER BY v DESC,k) expected EXCEPT ALL SELECT * FROM dl.publish_top_child));
-----
-0	0
-
-# Parent wrapper changes never demote the child to full refresh.
-query I
-SELECT type FROM openivm_views WHERE view_name='__openivm_mv_646c_6d61696e_7075626c6973685f6368696c64_';
-----
-2
-
-query I
-SELECT type FROM openivm_views WHERE view_name='__openivm_mv_646c_6d61696e_7075626c6973685f746f705f6368696c64_';
-----
-2
-
-# Reject an incompatible parent schema before staged replacement changes state.
-statement error
-CREATE OR REPLACE MATERIALIZED VIEW dl.publish_parent AS SELECT k,SUM(v) v,COUNT(*) n FROM dl.publish_source GROUP BY k;
-----
-Cannot change the visible schema
-
-query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_parent EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k)),
-       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k EXCEPT ALL SELECT * FROM dl.publish_parent));
-----
-0	0
-
-# Without consumers, replacement may change the published schema.
-statement ok
-CREATE MATERIALIZED VIEW dl.publish_leaf AS SELECT k FROM dl.publish_source;
-
-statement ok
-CREATE OR REPLACE MATERIALIZED VIEW dl.publish_leaf AS SELECT k,v FROM dl.publish_source;
-
-statement ok
-INSERT INTO dl.publish_source VALUES(NULL,NULL),(4,12),(4,12);
-
-statement ok
-UPDATE dl.publish_source SET v=v+1 WHERE k=4;
-
-statement ok
-DELETE FROM dl.publish_source WHERE k=4 AND v=13;
-
-statement ok
-PRAGMA refresh_pipeline('publish_leaf');
-
-query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_leaf EXCEPT ALL SELECT k,v FROM dl.publish_source)),
-       (SELECT COUNT(*) FROM (SELECT k,v FROM dl.publish_source EXCEPT ALL SELECT * FROM dl.publish_leaf));
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_lagging EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>10)),
+       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>10 EXCEPT ALL SELECT * FROM dl.publish_lagging));
 ----
 0	0
 
@@ -2038,150 +1902,6 @@ DROP VIEW dl.r2_lake_p CASCADE;
 
 statement ok
 DROP TABLE dl.r2_lake_t;
-
-# Stable ordering survives a hidden sort-type change while consumers lag.
-statement ok
-SET openivm_cascade_refresh='off';
-
-statement ok
-CREATE TABLE dl.ordinal_t(k INTEGER,v INTEGER);
-
-statement ok
-INSERT INTO dl.ordinal_t VALUES(1,2000000000),(1,2000000000),(2,20),(3,30);
-
-statement ok
-CREATE MATERIALIZED VIEW dl.ordinal_p AS SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) DESC,k LIMIT 2;
-
-statement ok
-CREATE MATERIALIZED VIEW dl.ordinal_c AS SELECT * FROM dl.ordinal_p LIMIT 1;
-
-statement ok
-CREATE MATERIALIZED VIEW dl.ordinal_lag AS SELECT * FROM dl.ordinal_p;
-
-query I
-SELECT count(*) FROM openivm_views WHERE view_name IN ('__openivm_mv_646c_6d61696e_6f7264696e616c5f70_','__openivm_mv_646c_6d61696e_6f7264696e616c5f63_','__openivm_mv_646c_6d61696e_6f7264696e616c5f6c6167_') AND type=3;
-----
-0
-
-query T
-SELECT list(k) FROM dl.ordinal_p;
-----
-[1, 3]
-
-statement ok
-INSERT INTO dl.ordinal_t VALUES(2,2000000000),(2,2000000000);
-
-statement ok
-UPDATE dl.ordinal_t SET v=v+1 WHERE k=3;
-
-statement ok
-DELETE FROM dl.ordinal_t WHERE k=2 AND v=2000000000;
-
-statement ok
-INSERT INTO dl.ordinal_t VALUES(2,2000000000),(2,2000000000);
-
-statement ok
-PRAGMA refresh('ordinal_p');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_p EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) DESC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) DESC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_p));
-----
-0
-
-statement ok
-CREATE OR REPLACE MATERIALIZED VIEW dl.ordinal_p AS SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2;
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_p EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_p));
-----
-0
-
-query T
-SELECT list(k) FROM dl.ordinal_p;
-----
-[2, 3]
-
-statement ok
-PRAGMA refresh('ordinal_c');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_c EXCEPT ALL SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) q LIMIT 1) expected) UNION ALL (SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) q LIMIT 1) expected EXCEPT ALL SELECT * FROM dl.ordinal_c));
-----
-0
-
-statement ok
-PRAGMA refresh('ordinal_lag');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_lag EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_lag));
-----
-0
-
-query T
-SELECT list(k) FROM dl.ordinal_lag;
-----
-[2, 3]
-
-statement ok
-DELETE FROM dl.ordinal_t;
-
-statement ok
-SET openivm_cascade_refresh='both';
-
-statement ok
-PRAGMA refresh_pipeline('ordinal_c','ordinal_lag');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_p EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_p));
-----
-0
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_lag EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_lag));
-----
-0
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_c EXCEPT ALL SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) q LIMIT 1) expected) UNION ALL (SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) q LIMIT 1) expected EXCEPT ALL SELECT * FROM dl.ordinal_c));
-----
-0
-
-statement ok
-INSERT INTO dl.ordinal_t VALUES(1,7),(2,NULL),(3,4);
-
-statement ok
-PRAGMA refresh_pipeline('ordinal_c','ordinal_lag');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_p EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_p));
-----
-0
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_lag EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_lag));
-----
-0
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_c EXCEPT ALL SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) q LIMIT 1) expected) UNION ALL (SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) q LIMIT 1) expected EXCEPT ALL SELECT * FROM dl.ordinal_c));
-----
-0
-
-query T
-SELECT list(k) FROM dl.ordinal_p;
-----
-[3, 1]
-
-query T
-SELECT list(k) FROM dl.ordinal_c;
-----
-[3]
-
-statement ok
-DROP VIEW dl.ordinal_p CASCADE;
-
-statement ok
-DROP TABLE dl.ordinal_t;
 
 # Mark-style diamond: all sources change before one run with overlapping targets.
 statement ok
@@ -2525,7 +2245,10 @@ CREATE MATERIALIZED VIEW dl.other_observation.schema_summary AS
 SELECT k,SUM(v) total FROM dl.observation.schema_sales GROUP BY k;
 
 statement ok
-CREATE OR REPLACE MATERIALIZED VIEW dl.other_observation.schema_summary AS
+DROP MATERIALIZED VIEW dl.other_observation.schema_summary;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.other_observation.schema_summary AS
 SELECT k,SUM(v)+100 total FROM dl.observation.schema_sales GROUP BY k;
 
 query ITT

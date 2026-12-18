@@ -47,12 +47,13 @@ DeltaPlanFragment DeltaCompiler::Compile(unique_ptr<LogicalOperator> &plan, Logi
 }
 
 DeltaViewModel BuildRefreshDeltaViewModel(OptimizerExtensionInput &input, LogicalOperator *optimized_plan,
-                                          const vector<string> &output_names) {
+                                          const vector<string> &output_names, bool pinned_timezone) {
 	// TODO: Store/cache the create-time DeltaViewModel and reuse it here. For now refresh planning rebuilds the IR
 	// from the optimized view plan so the recursive rewriter can consume one coherent node model.
 	auto facts = BuildCreateMVPlanFacts(
 	    optimized_plan,
-	    ClientData::Get(input.context).catalog_search_path->GetDefault().GetCatalog().GetIdentifierName());
+	    ClientData::Get(input.context).catalog_search_path->GetDefault().GetCatalog().GetIdentifierName(),
+	    pinned_timezone);
 	DeltaViewModelInput model_input;
 	model_input.facts = &facts;
 	model_input.output_names = &output_names;

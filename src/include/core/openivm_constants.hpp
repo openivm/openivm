@@ -110,6 +110,9 @@ constexpr const char *TEMP_TABLE_PREFIX = "openivm_old_";
 
 // Limits
 static constexpr idx_t MAX_JOIN_TABLES = 16;
+// Changed join leaves from which a native projection refresh telescopes (one term per changed leaf) instead of
+// expanding inclusion-exclusion (one term per non-empty subset of them).
+static constexpr idx_t REGULAR_NTERM_NATIVE_MIN_CHANGED = 3;
 
 // Data-dependent optimizers disabled when planning a view query into a delta-maintenance template.
 // column_lifetime is structural/data-independent and stays enabled.

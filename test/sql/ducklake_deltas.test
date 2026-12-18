@@ -820,69 +820,11 @@ CREATE TABLE openivm_compiled_statements (view_name varchar, operation varchar, 
 statement ok
 INSERT INTO openivm_compiled_statements SELECT * FROM arch_lake_backup;
 
-# A staged DuckLake replacement cannot be cleaned up once it committed: if its archive
-# write fails, CREATE OR REPLACE reports that it committed instead of succeeding.
-statement ok
-DROP TABLE openivm_compiled_statements;
-
-statement ok
-CREATE TABLE openivm_compiled_statements (view_name varchar, operation varchar, version integer, stmt_order integer,
-    sql varchar CHECK (operation <> 'create'), primary key (view_name, operation, version, stmt_order));
-
+# Replacing a DuckLake view is refused, so it cannot commit without its archive.
 statement error
-CREATE OR REPLACE MATERIALIZED VIEW dl.mv_arch_lake AS SELECT grp, SUM(val) AS total FROM dl.arch_lake GROUP BY grp;
-----
-committed, but OpenIVM could not archive its compiled SQL
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.mv_arch_lake EXCEPT ALL SELECT grp, SUM(val) FROM dl.arch_lake GROUP BY grp)),
-       (SELECT count(*) FROM (SELECT grp, SUM(val) FROM dl.arch_lake GROUP BY grp EXCEPT ALL SELECT * FROM dl.mv_arch_lake));
-----
-0	0
-
-statement ok
-DROP TABLE openivm_compiled_statements;
-
-statement ok
-CREATE TABLE openivm_compiled_statements (view_name varchar, operation varchar, version integer, stmt_order integer,
-    sql varchar, primary key (view_name, operation, version, stmt_order));
-
-statement ok
-INSERT INTO openivm_compiled_statements SELECT * FROM arch_lake_backup;
-
-# A successful replacement continues the CREATE history of the same view.
-statement ok
 CREATE OR REPLACE MATERIALIZED VIEW dl.mv_arch_lake AS SELECT grp, SUM(val) AS total, COUNT(*) AS cnt FROM dl.arch_lake GROUP BY grp;
-
-statement ok
-INSERT INTO dl.arch_lake VALUES (5, 'A', 1);
-
-statement ok
-PRAGMA refresh('mv_arch_lake');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.mv_arch_lake EXCEPT ALL SELECT grp, SUM(val), COUNT(*) FROM dl.arch_lake GROUP BY grp)),
-       (SELECT count(*) FROM (SELECT grp, SUM(val), COUNT(*) FROM dl.arch_lake GROUP BY grp EXCEPT ALL SELECT * FROM dl.mv_arch_lake));
 ----
-0	0
-
-query III
-SELECT operation, max(version), arg_max(last_outcome, version)
-FROM openivm_compiled_programs WHERE view_sql_name = 'mv_arch_lake' GROUP BY operation ORDER BY operation;
-----
-create	2	committed
-refresh	2	committed
-
-# The replacement's archive holds the delta-table replacements that ran.
-query II
-SELECT count(*) FILTER (WHERE starts_with(s.sql, '--') OR starts_with(s.sql, 'openivm_')),
-       count(*) FILTER (WHERE starts_with(s.sql, 'create or replace table ')
-           AND contains(s.sql, 'openivm_delta_')
-           AND ends_with(s.sql, 'openivm_multiplicity INTEGER DEFAULT 1, openivm_timestamp TIMESTAMP DEFAULT make_timestamp(epoch_us(now())))'))
-FROM openivm_compiled_statements s JOIN openivm_compiled_programs p USING (view_name, operation, version)
-WHERE p.view_sql_name = 'mv_arch_lake' AND p.operation = 'create' AND p.version = 2;
-----
-0	2
+would not be atomic
 
 # A refresh that fails after its DuckLake data statements started has an unknown
 # outcome: statements outside one transaction may already have committed.

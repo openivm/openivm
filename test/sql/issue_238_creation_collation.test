@@ -1323,7 +1323,7 @@ WHERE sql LIKE '%g COLLATE%' OR sql LIKE '%unhex(%' OR sql LIKE '%openivm_intern
 
 query T
 SELECT count(*) > 0 FROM openivm_compile_with_facts('n2', '{"target_dialect":"duckdb","compile_only":true}')
-WHERE sql LIKE '%g COLLATE%' OR sql LIKE '%unhex(%' OR sql LIKE '%openivm_internal_value_key%';
+WHERE sql LIKE '%g COLLATE%' OR sql LIKE '%(g) COLLATE "binary"%' OR sql LIKE '%unhex(%' OR sql LIKE '%openivm_internal_value_key%';
 ----
 true
 

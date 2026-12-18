@@ -1615,7 +1615,7 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 	resolved.view_catalog_name = location.catalog_name;
 	resolved.view_schema_name = location.schema_name;
 	resolved.view_name = key;
-	resolved.cross_system = resolved.view_catalog_name != SqlUtils::CurrentDatabase(con);
+	resolved.cross_system = !StringUtil::CIEquals(resolved.view_catalog_name, SqlUtils::CurrentDatabase(con));
 	return resolved;
 }
 
@@ -1626,7 +1626,8 @@ RefreshTarget RefreshTarget::ForView(Connection &con, const string &node) const 
 	result.view_name = node;
 	result.view_catalog_name = location.catalog_name;
 	result.view_schema_name = location.schema_name;
-	result.cross_system = !location.catalog_name.empty() && !current.empty() && location.catalog_name != current;
+	result.cross_system =
+	    !location.catalog_name.empty() && !current.empty() && !StringUtil::CIEquals(location.catalog_name, current);
 	return result;
 }
 

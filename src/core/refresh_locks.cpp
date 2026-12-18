@@ -770,10 +770,14 @@ void TransactionalMVLockState::DisableRefreshOptimizers(ClientContext &context, 
 	    make_uniq<ScopedDisabledOptimizers>(context, RefreshExecutionDisabledOptimizers(disable_row_group_pruner));
 }
 
-idx_t TransactionalMVLockState::AddCollationSwitch(string collation, Value search_path) {
+idx_t TransactionalMVLockState::AddCollationSwitch(string collation, Value search_path, Value time_zone) {
 	lock_guard<mutex> guard(state_lock);
-	collation_switches.push_back(
-	    {next_collation_switch, std::move(collation), false, {}, std::move(search_path), nullptr});
+	collation_switches.emplace_back();
+	auto &entry = collation_switches.back();
+	entry.id = next_collation_switch;
+	entry.collation = std::move(collation);
+	entry.search_path = std::move(search_path);
+	entry.time_zone = std::move(time_zone);
 	return next_collation_switch++;
 }
 
@@ -790,9 +794,14 @@ bool TransactionalMVLockState::ToggleCollation(idx_t id) {
 			if (!it->search_path.IsNull()) {
 				it->bound_path = make_uniq<ScopedViewSearchPath>(owner, it->search_path);
 			}
+			it->caller_time_zone = SessionTimeZone::Capture(owner);
+			if (!it->time_zone.IsNull()) {
+				it->caller_time_zone.Pin(owner, it->time_zone);
+			}
 			OPENIVM_DEBUG_PRINT("[COLLATION] Refresh program switched to '%s'\n", it->collation.c_str());
 		} else {
 			it->caller.Restore(owner);
+			it->caller_time_zone.Restore(owner);
 			collation_switches.erase(it);
 		}
 		return true;
@@ -807,6 +816,7 @@ void TransactionalMVLockState::RestorePendingCollation() {
 		if (entry.switched) {
 			OPENIVM_DEBUG_PRINT("[COLLATION] Restoring the caller's default_collation after an interrupted refresh\n");
 			entry.caller.Restore(owner);
+			entry.caller_time_zone.Restore(owner);
 			break;
 		}
 	}

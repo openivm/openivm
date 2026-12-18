@@ -158,8 +158,22 @@ INSERT INTO transition_share_b VALUES (30, 3);
 statement ok
 INSERT INTO transition_share_c VALUES (300, 30);
 
+# All three inputs changed, so a native refresh would telescope. Keep inclusion-exclusion: its
+# transition guards are what this checks.
+statement ok
+SET openivm_regular_nterm=false;
+
 statement ok
 PRAGMA refresh('transition_share_mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM transition_share_mv EXCEPT ALL SELECT a.id, b.id, c.id FROM transition_share_a a LEFT JOIN transition_share_b b ON b.aid = a.id LEFT JOIN transition_share_c c ON c.bid = b.id)),
+       (SELECT count(*) FROM (SELECT a.id, b.id, c.id FROM transition_share_a a LEFT JOIN transition_share_b b ON b.aid = a.id LEFT JOIN transition_share_c c ON c.bid = b.id EXCEPT ALL SELECT * FROM transition_share_mv));
+----
+0	0
+
+statement ok
+SET openivm_regular_nterm=true;
 
 query I
 SELECT len(regexp_extract_all(content, 'current_count'))

@@ -758,6 +758,8 @@ string RefreshCostQuery(ClientContext &context, const FunctionParameters &parame
 		throw ParserException("View '" + view_name + "' not found in IVM metadata");
 	}
 	auto delta_activity = BuildDeltaActivityResult(metadata, con, resolved, metadata.GetDeltaTables(view_name));
+	// The estimate binds the stored query as a refresh plans it, under the view's TimeZone.
+	ScopedTimeZone planning_timezone(*con.context, metadata.GetCreationTimeZone(view_name));
 	RefreshCostEstimate estimate;
 	con.context->RunFunctionInTransaction([&]() {
 		estimate = EstimateViewRefreshCost(*con.context, view_query, view_name, delta_activity, creation_search_path);

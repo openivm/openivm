@@ -4,6 +4,10 @@
 
 require openivm
 
+# The statements matched below name the separate maintenance table (openivm_data_*).
+statement ok
+SET openivm_shared_native_publication = false;
+
 statement ok
 SET openivm_files_path='__TEST_DIR__';
 

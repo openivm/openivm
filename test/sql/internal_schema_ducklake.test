@@ -29,7 +29,7 @@ SET openivm_internal_schema = 'Lake Internal';
 statement ok
 SET openivm_cascade_refresh = 'off';
 
-# A DuckLake MV can consume native sources. Replacement must clean the removed
+# A DuckLake MV can consume native sources. Recreating it over another source cleans the removed
 # native physical delta without moving either metadata or lake backing objects.
 statement ok
 CREATE TABLE main.replace_a(i INTEGER);
@@ -44,7 +44,8 @@ statement ok
 CREATE MATERIALIZED VIEW native_source_consumer AS SELECT * FROM main.replace_a;
 
 statement ok
-CREATE OR REPLACE MATERIALIZED VIEW dl.main.replaced_native_source AS SELECT * FROM main.replace_b;
+DROP MATERIALIZED VIEW dl.main.replaced_native_source;
+CREATE MATERIALIZED VIEW dl.main.replaced_native_source AS SELECT * FROM main.replace_b;
 
 query I
 SELECT count(*) FROM duckdb_tables() WHERE database_name='internal_schema_host'
@@ -86,9 +87,10 @@ UNION ALL (SELECT * FROM main.replace_b EXCEPT ALL SELECT * FROM native_source_c
 
 statement ok
 DROP VIEW native_source_consumer;
-CREATE OR REPLACE MATERIALIZED VIEW dl.main.replaced_native_source AS SELECT * FROM main.replace_a;
+DROP MATERIALIZED VIEW dl.main.replaced_native_source;
+CREATE MATERIALIZED VIEW dl.main.replaced_native_source AS SELECT * FROM main.replace_a;
 
-# The staged lake replacement removes the last owner of the native b delta.
+# Dropping the lake view removes the last owner of the native b delta.
 query I
 SELECT count(*) FROM duckdb_tables() WHERE database_name='internal_schema_host'
 AND schema_name='Lake Internal' AND table_name='openivm_delta_6d61696e_replace_b';
@@ -191,12 +193,15 @@ SELECT count(*) FROM ((SELECT * FROM dl."Other Schema"."Quoted MV" EXCEPT ALL SE
 ----
 0
 
-# Replacement preserves the existing internal schema after a setting change.
-statement ok
-SET openivm_internal_schema = 'Elsewhere';
+# Replacing a DuckLake view is refused; dropping and creating it keeps the internal schema setting.
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW dl.s1.totals AS SELECT grp, SUM(amount) AS total, COUNT(*) AS cnt FROM dl.s1.items WHERE amount > 1 GROUP BY grp;
+----
+would not be atomic
 
 statement ok
-CREATE OR REPLACE MATERIALIZED VIEW dl.s1.totals AS SELECT grp, SUM(amount) AS total, COUNT(*) AS cnt FROM dl.s1.items WHERE amount > 1 GROUP BY grp;
+DROP MATERIALIZED VIEW dl.s1.totals;
+CREATE MATERIALIZED VIEW dl.s1.totals AS SELECT grp, SUM(amount) AS total, COUNT(*) AS cnt FROM dl.s1.items WHERE amount > 1 GROUP BY grp;
 
 query T
 SELECT internal_schema FROM internal_schema_host."Control Space".openivm_views WHERE view_sql_name = 'totals' AND view_schema = 's1';
@@ -306,7 +311,8 @@ PRAGMA refresh('dl.s1.counted');
 while source deltas are pending
 
 statement ok
-CREATE OR REPLACE MATERIALIZED VIEW dl.s1.counted AS SELECT grp, COUNT(DISTINCT amount) AS n FROM dl.s1.items GROUP BY grp;
+DROP MATERIALIZED VIEW dl.s1.counted;
+CREATE MATERIALIZED VIEW dl.s1.counted AS SELECT grp, COUNT(DISTINCT amount) AS n FROM dl.s1.items GROUP BY grp;
 
 query I
 SELECT count(*) FROM ((SELECT * FROM dl.s1.counted EXCEPT ALL SELECT grp, COUNT(DISTINCT amount) FROM dl.s1.items GROUP BY grp) UNION ALL (SELECT grp, COUNT(DISTINCT amount) FROM dl.s1.items GROUP BY grp EXCEPT ALL SELECT * FROM dl.s1.counted));
@@ -317,7 +323,8 @@ statement ok
 SET openivm_skip_empty_deltas = true;
 
 statement ok
-CREATE OR REPLACE MATERIALIZED VIEW dl.s1.counted AS SELECT grp, COUNT(*) AS n FROM dl.s1.items GROUP BY grp;
+DROP MATERIALIZED VIEW dl.s1.counted;
+CREATE MATERIALIZED VIEW dl.s1.counted AS SELECT grp, COUNT(*) AS n FROM dl.s1.items GROUP BY grp;
 
 query I
 SELECT count(*) FROM duckdb_tables() t JOIN internal_schema_host."Control Space".openivm_views v ON t.table_name = 'openivm_aux_' || v.view_name WHERE v.view_sql_name = 'counted';

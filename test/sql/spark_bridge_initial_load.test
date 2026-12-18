@@ -1,0 +1,118 @@
+# name: test/sql/spark_bridge_initial_load.test
+# description: The initial load the Spark bridge runs on Spark holds no DuckDB-only zero-sign state
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_files_path='{TEST_DIR}';
+
+# The bridge creates each view in a private schema-only DuckDB, reads the data table's CTAS query from the compiled
+# creation file and runs it on Spark to load the view, hidden columns included. Spark has no openivm_neg_sign and
+# maintains no nested zero-sign state, so that query takes the forms of a Spark refresh program. The stored query
+# keeps DuckDB's, which each compilation lowers for its own target.
+statement ok
+SET SESSION openivm_spark_schema_only = true;
+
+statement ok
+CREATE TABLE sbil_src(id BIGINT, g INTEGER, d DOUBLE, k DOUBLE[], st STRUCT(x DOUBLE), ts TIMESTAMP);
+
+# TPC-DI's trades model: a DISTINCT over window functions with a floating DISTINCT column.
+statement ok
+CREATE MATERIALIZED VIEW sbil_dwin AS
+WITH s1 AS (SELECT DISTINCT id, g, d, min(ts) OVER (PARTITION BY id) AS first_ts, max(ts) OVER (PARTITION BY id) AS last_ts
+            FROM sbil_src)
+SELECT * FROM s1;
+
+statement ok
+CREATE MATERIALIZED VIEW sbil_dist AS SELECT DISTINCT g, d FROM sbil_src;
+
+statement ok
+CREATE MATERIALIZED VIEW sbil_agg AS SELECT d, count(*) AS n FROM sbil_src GROUP BY d;
+
+statement ok
+CREATE MATERIALIZED VIEW sbil_nested AS SELECT DISTINCT k, st FROM sbil_src;
+
+# A grouped view over a maintained DISTINCT selection loads from that selection.
+statement ok
+SET openivm_distinct_aux_state = true;
+
+statement ok
+CREATE MATERIALIZED VIEW sbil_sel AS
+SELECT [g::DOUBLE] AS k, SUM(id) AS s FROM (SELECT DISTINCT g, id FROM sbil_src ORDER BY g, id LIMIT 10) d GROUP BY [g::DOUBLE];
+
+statement ok
+RESET openivm_distinct_aux_state;
+
+# A view without zero-sign state keeps its query as rendered at creation.
+statement ok
+CREATE MATERIALIZED VIEW sbil_plain AS SELECT DISTINCT id, g FROM sbil_src;
+
+statement ok
+CREATE VIEW sbil_initial_load AS
+SELECT v.view_sql_name AS view,
+       regexp_extract(f.content, 'create table \S+ as (.*?) WITH NO DATA;', 1, 's') AS query,
+       v.sql_string AS stored
+FROM openivm_views v
+JOIN read_text('{TEST_DIR}/openivm_compiled_queries_*.sql') f
+  ON ends_with(f.filename, 'openivm_compiled_queries_' || v.view_name || '.sql')
+WHERE starts_with(v.view_sql_name, 'sbil_');
+
+query ITTTT
+SELECT view,
+       query <> '' AND NOT regexp_matches(query, 'openivm_neg_sign|openivm_zero_|list_transform|struct_extract|signbit'),
+       regexp_matches(query, 'CAST\(\w+ AS VARCHAR\) ~~ CAST\(''-%'' AS VARCHAR\)'),
+       contains(stored, 'openivm_neg_sign'),
+       query = stored
+FROM sbil_initial_load ORDER BY view;
+----
+sbil_agg	true	true	true	false
+sbil_dist	true	true	true	false
+sbil_dwin	true	true	true	false
+sbil_nested	true	false	true	false
+sbil_plain	true	false	false	true
+sbil_sel	true	false	true	false
+
+query I
+SELECT regexp_matches(query, 'FROM\s+\S+_selected\b') FROM sbil_initial_load WHERE view = 'sbil_sel';
+----
+true
+
+# The data table bound from that query has every hidden column of the stored query.
+query TTT
+SELECT v.view_sql_name, c.column_name, c.data_type
+FROM openivm_views v JOIN duckdb_columns() c ON c.table_name = 'openivm_data_' || v.view_name
+WHERE starts_with(v.view_sql_name, 'sbil_') AND starts_with(c.column_name, 'openivm_')
+ORDER BY ALL;
+----
+sbil_agg	openivm_group_sign_count_0	BIGINT
+sbil_dist	openivm_distinct_count	BIGINT
+sbil_dist	openivm_group_sign_count_1	BIGINT
+sbil_dwin	openivm_group_sign_count_2	BIGINT
+sbil_nested	openivm_distinct_count	BIGINT
+sbil_nested	openivm_group_neg_zero_count_0	BIGINT
+sbil_nested	openivm_group_neg_zero_count_1	BIGINT
+sbil_nested	openivm_group_pos_zero_count_0	BIGINT
+sbil_nested	openivm_group_pos_zero_count_1	BIGINT
+sbil_plain	openivm_distinct_count	BIGINT
+sbil_sel	openivm_count_star	BIGINT
+sbil_sel	openivm_group_neg_zero_count_0	BIGINT
+sbil_sel	openivm_group_pos_zero_count_0	BIGINT
+sbil_sel	openivm_nonnull_sum_count_1	BIGINT
+
+# The Spark programs of these views compile and carry no DuckDB-only state either.
+foreach view agg dist dwin nested plain sel
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, 'openivm_neg_sign|openivm_zero_'))
+FROM openivm_compile_with_facts('sbil_{view}', '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}');
+----
+true
+
+endloop
+
+query I
+SELECT any_value(refresh_type_name)
+FROM openivm_compile_with_facts('sbil_dwin', '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}');
+----
+WINDOW_PARTITION

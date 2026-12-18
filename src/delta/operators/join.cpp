@@ -320,6 +320,14 @@ static bool IsDuckLakeScan(const LogicalOperator &op) {
 	return get.function.GetName().GetIdentifierName() == "ducklake_scan" && get.function.function_info;
 }
 
+static bool ContainsDuckLakeScan(const LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		return op.Cast<LogicalGet>().function.GetName().GetIdentifierName() == "ducklake_scan";
+	}
+	return std::any_of(op.children.begin(), op.children.end(),
+	                   [](const unique_ptr<LogicalOperator> &child) { return ContainsDuckLakeScan(*child); });
+}
+
 struct JoinPlanFacts {
 	vector<JoinLeafInfo> leaves;
 	vector<JoinLeafInfo> ducklake_leaves;
@@ -1589,16 +1597,13 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
     DeltaOperatorInput input, ClientContext &context, Binder &binder, const vector<JoinLeafInfo> &leaves,
     bool has_left_join, const vector<ColumnBinding> &existing_multiplicity_bindings,
     vector<TransitioningKeyCTEDefinition> &transition_ctes, const vector<vector<DeltaJoinKeyProbe>> &key_probes,
-    DeltaSourceCache &source_cache, bool &has_negative_term) {
+    DeltaSourceCache &source_cache, const DeltaStatus &delta_status, const vector<JoinProbeSource> &leaf_refs,
+    bool &has_negative_term) {
 	size_t N = leaves.size();
 	vector<unique_ptr<LogicalOperator>> terms;
 
-	// Detect delta status for all leaves (single query per table: total + delete count).
-	// Used by both FK pruning and empty-delta skipping.
-	vector<JoinProbeSource> leaf_refs(N);
+	// delta_status and leaf_refs come from the caller's DetectDeltaStatus, for FK pruning and empty-delta skipping.
 	auto compile_facts = openivm::CompileFactsContextSlot::Get(context);
-	DeltaStatus delta_status = DetectDeltaStatus(input.context.metadata_con, input.context.view, leaves, source_cache,
-	                                             leaf_refs, compile_facts);
 	uint64_t total_terms = (1ULL << N) - 1;
 	bool compile_only = compile_facts.compile_only;
 	// Compile-only output depends only on the view and the caller's facts (#242): constant leaves and declared
@@ -1672,6 +1677,8 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 			RefreshMetadata::UseSameLocation(*input.context.metadata_con.context, *key_probe_con);
 			probe_collation = make_uniq<ScopedDefaultCollation>(*key_probe_con->context,
 			                                                    Value(Settings::Get<DefaultCollationSetting>(context)));
+			// Key expressions can cast through TIMESTAMPTZ; probe them in the TimeZone the program plans under.
+			SqlUtils::CopyTimeZone(context, *key_probe_con->context);
 		}
 	}
 
@@ -2026,20 +2033,46 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	// Equality probes between leaf columns, shared by FK detection and key-domain pruning. The DuckLake path only
 	// traces bare scan leaves.
 	auto key_probes = BuildJoinKeyProbes(input.plan.get(), leaves, !all_ducklake);
-	bool regular_nterm_base = !all_ducklake && compile_facts.compile_only &&
-	                          input.context.model.type == RefreshType::SIMPLE_PROJECTION &&
-	                          SqlUtils::GetBoolSetting(context, "openivm_regular_nterm", true);
+	bool regular_nterm_allowed = !all_ducklake && input.context.model.type == RefreshType::SIMPLE_PROJECTION &&
+	                             SqlUtils::GetBoolSetting(context, "openivm_regular_nterm", true);
+	bool regular_nterm_base = regular_nterm_allowed && compile_facts.compile_only;
+	// Source watermarks and delta tables are read once per compile, not once per term and leaf.
+	DeltaSourceCache source_cache;
+	// Each leaf's pending-delta status too, shared by the native cutoff and inclusion-exclusion.
+	DeltaStatus delta_status = {0, 0, 0, 0};
+	vector<JoinProbeSource> probe_sources(N);
+	if (!all_ducklake) {
+		delta_status = DetectDeltaStatus(input.context.metadata_con, input.context.view, leaves, source_cache,
+		                                 probe_sources, compile_facts);
+	}
+	// A native refresh knows which deltas are pending: inclusion-exclusion builds 2^k - 1 terms for k changed leaves,
+	// telescoping k. Below the cutoff inclusion-exclusion keeps its FK and key-domain pruning. A DuckLake leaf, even
+	// under a projected join, always looks changed; openivm_ducklake_nterm=false keeps it on inclusion-exclusion.
+	bool native_nterm = false;
+	if (regular_nterm_allowed && !compile_facts.compile_only && N >= openivm::REGULAR_NTERM_NATIVE_MIN_CHANGED &&
+	    SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) &&
+	    std::none_of(leaves.begin(), leaves.end(),
+	                 [](const JoinLeafInfo &l) { return ContainsDuckLakeScan(*l.node); })) {
+		auto changed_mask = ((1ULL << N) - 1) & ~delta_status.empty_mask;
+		if (std::bitset<64>(changed_mask).count() >= openivm::REGULAR_NTERM_NATIVE_MIN_CHANGED) {
+			native_nterm = true;
+			unchanged_mask = delta_status.empty_mask;
+		}
+	}
 	bool regular_nterm;
 	if (has_left_join) {
 		// One-sided outer-join telescoping demotes only the join whose NULL-supplying
 		// side carries that term's delta (see BuildRegularJoinTerms). FULL OUTER shapes and
 		// the inclusion-exclusion FK-pruning path are out of scope; NULL-padded row
 		// correctness is completed by BuildLeftJoinProjectionRefresh in the upsert layer.
-		regular_nterm = regular_nterm_base && join_facts.only_inner_or_one_sided_outer_joins &&
+		regular_nterm = (regular_nterm_base || native_nterm) && join_facts.only_inner_or_one_sided_outer_joins &&
 		                SqlUtils::GetBoolSetting(context, "openivm_regular_nterm_left", true);
 	} else {
-		regular_nterm = regular_nterm_base && join_facts.only_inner_joins &&
-		                RegularNtermPreservesFKPruning(context, compile_facts, leaves, key_probes);
+		// Native inclusion-exclusion applies FK pruning only when one leaf changed, so nothing is lost above the
+		// cutoff.
+		regular_nterm = join_facts.only_inner_joins &&
+		                (native_nterm || (regular_nterm_base &&
+		                                  RegularNtermPreservesFKPruning(context, compile_facts, leaves, key_probes)));
 	}
 	regular_nterm = regular_nterm && std::all_of(leaves.begin(), leaves.end(), SupportsRegularNtermLeaf);
 	LogDeltaOperatorStrategy(input, all_ducklake    ? DeltaOperatorStrategy::JOIN_DUCKLAKE_N_TERM
@@ -2048,8 +2081,6 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 
 	vector<TransitioningKeyCTEDefinition> transition_ctes;
 	vector<unique_ptr<LogicalOperator>> terms;
-	// Source watermarks and delta tables are read once per compile, not once per term and leaf.
-	DeltaSourceCache source_cache;
 	bool has_negative_term = false;
 	if (all_ducklake) {
 		TransitionKeyCTEIndexes transition_cte_indexes;
@@ -2079,7 +2110,7 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	} else {
 		terms = BuildInclusionExclusionTerms(input, context, binder, leaves, has_left_join,
 		                                     join_facts.existing_multiplicity_bindings, transition_ctes, key_probes,
-		                                     source_cache, has_negative_term);
+		                                     source_cache, delta_status, probe_sources, has_negative_term);
 	}
 
 	// 4. UNION ALL

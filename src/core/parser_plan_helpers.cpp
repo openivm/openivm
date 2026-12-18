@@ -1363,6 +1363,28 @@ static string RenderPlanSQL(ClientContext &context, unique_ptr<LogicalOperator> 
 	return SqlUtils::StripTrailingSemicolon(AstToCteList(*ast, SqlDialect::DUCKDB)->ToQuery(true, columns));
 }
 
+string SparkBridgeInitialLoadSQL(ClientContext &context, const string &view_query,
+                                 const vector<string> &selected_input_columns, const vector<string> &output_columns) {
+	if (!StringUtil::Contains(view_query, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX) &&
+	    !StringUtil::Contains(view_query, openivm::NEGATIVE_SIGN_FUNCTION)) {
+		return "";
+	}
+	auto statement = SqlUtils::TryParseSelect(view_query);
+	if (!statement) {
+		throw InternalException("The stored view query is not a single SELECT");
+	}
+	Planner planner(context);
+	planner.CreatePlan(std::move(statement));
+	NeutralizeNestedZeroCounts(*planner.plan, IdentifiersToStrings(planner.names));
+	LowerNegativeSignWitness(context, *planner.plan, SqlDialect::SPARK);
+	if (selected_input_columns.empty()) {
+		return RenderPlanSQL(context, planner.plan, {});
+	}
+	auto ast = LogicalPlanToAst(context, planner.plan, SqlDialect::DUCKDB, {},
+	                            CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
+	return BuildDistinctSelectedViewSQL(*ast, selected_input_columns, output_columns);
+}
+
 // Compress paths as we go, including on long chains of join keys.
 static ColumnBinding FindBindingParent(column_binding_map_t<ColumnBinding> &parents, ColumnBinding key) {
 	parents.emplace(key, key);
@@ -1478,7 +1500,7 @@ static void CollectCreateMVPlanFacts(LogicalOperator *op, const string &current_
 		                       input->Cast<LogicalCTERef>().cte_index == internal_delim_cte;
 	}
 	if (!internal_delim_dedup) {
-		AnalyzePlanOperator(*op, analysis);
+		AnalyzePlanOperator(*op, analysis, facts.pinned_timezone);
 	}
 	auto *logical_join = dynamic_cast<LogicalJoin *>(op);
 	if (logical_join && (logical_join->join_type == JoinType::LEFT || logical_join->join_type == JoinType::RIGHT ||
@@ -2814,9 +2836,10 @@ bool IsRedundantDistinctOverGroupKeys(LogicalOperator &node) {
 	return true;
 }
 
-CreateMVPlanFacts BuildCreateMVPlanFacts(LogicalOperator *plan, const string &current_catalog) {
+CreateMVPlanFacts BuildCreateMVPlanFacts(LogicalOperator *plan, const string &current_catalog, bool pinned_timezone) {
 	CreateMVPlanFacts facts;
 	facts.root = plan;
+	facts.pinned_timezone = pinned_timezone;
 	auto spine = ViewOutputSpine(plan, /*include_distinct=*/true);
 	facts.output_projection = spine.projections.empty() ? nullptr : spine.projections.front();
 	LogicalOperator *top = plan;

@@ -276,7 +276,37 @@ static optional<bool> TimestampLiteralVolatility(const BoundFunctionExpression &
 	return {};
 }
 
-bool IsVolatileExpression(const Expression &expr) {
+static bool IsLocalTimestampType(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_SEC:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool IsTimestampTZType(const LogicalType &type) {
+	return type.id() == LogicalTypeId::TIMESTAMP_TZ || type.id() == LogicalTypeId::TIMESTAMP_TZ_NS;
+}
+
+// ICU binds these casts to the session TimeZone, which lowers them to CONSISTENT_WITHIN_QUERY. A cast of the
+// result of now() or another volatile child is still volatile through that child.
+static bool IsTimeZoneCast(const BoundFunctionExpression &cast) {
+	if (!BoundCastExpression::IsCast(cast) ||
+	    cast.Function().GetStability() != FunctionStability::CONSISTENT_WITHIN_QUERY) {
+		return false;
+	}
+	auto source = BoundCastExpression::SourceType(cast);
+	auto &target = BoundCastExpression::TargetType(cast);
+	return (IsLocalTimestampType(source) && IsTimestampTZType(target)) ||
+	       (IsTimestampTZType(source) && IsLocalTimestampType(target));
+}
+
+bool IsVolatileExpression(const Expression &expr, bool pinned_timezone) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
 	}
@@ -288,12 +318,20 @@ bool IsVolatileExpression(const Expression &expr) {
 		return false;
 	}
 	if (auto timestamp_volatility = TimestampLiteralVolatility(bound)) {
-		return *timestamp_volatility;
+		return *timestamp_volatility && !pinned_timezone;
+	}
+	if (pinned_timezone && IsTimeZoneCast(bound)) {
+		return false;
 	}
 	return function.GetStability() != FunctionStability::CONSISTENT && !IsSparkExpressionMarker(bound);
 }
 
-static bool HasStableTrackedInputs(LogicalOperator &op, const case_insensitive_set_t &tracked_sources) {
+static bool HasVolatileExpression(unique_ptr<Expression> &root, bool pinned_timezone) {
+	return AnyExpression(root, [&](const Expression &expr) { return IsVolatileExpression(expr, pinned_timezone); });
+}
+
+static bool HasStableTrackedInputs(LogicalOperator &op, const case_insensitive_set_t &tracked_sources,
+                                   bool pinned_timezone) {
 	// Even seeded samples can depend on physical row groups. Secure views can
 	// depend on privileges outside the captured inputs.
 	if (op.type == LogicalOperatorType::LOGICAL_SAMPLE || op.type == LogicalOperatorType::LOGICAL_SECURE_VIEW) {
@@ -310,14 +348,15 @@ static bool HasStableTrackedInputs(LogicalOperator &op, const case_insensitive_s
 	}
 	bool stable = true;
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) {
-		stable = stable && !(*root)->RequiresRebind() && !AnyExpression(*root, IsVolatileExpression);
+		stable = stable && !(*root)->RequiresRebind() && !HasVolatileExpression(*root, pinned_timezone);
 	});
-	return stable && std::all_of(op.children.begin(), op.children.end(),
-	                             [&](const auto &child) { return HasStableTrackedInputs(*child, tracked_sources); });
+	return stable && std::all_of(op.children.begin(), op.children.end(), [&](const auto &child) {
+		       return HasStableTrackedInputs(*child, tracked_sources, pinned_timezone);
+	       });
 }
 
 string FullRefreshPlanSignature(ClientContext &context, const string &query,
-                                const case_insensitive_set_t &tracked_sources) {
+                                const case_insensitive_set_t &tracked_sources, bool pinned_timezone) {
 	if (tracked_sources.empty()) {
 		return "";
 	}
@@ -338,7 +377,8 @@ string FullRefreshPlanSignature(ClientContext &context, const string &query,
 		});
 		planner.CreatePlan(std::move(statement));
 		if (!uses_builtin_functions || planner.properties.always_require_rebind ||
-		    !HasStableTrackedInputs(*planner.plan, tracked_sources) || !LogicalSubtreeIsRepeatable(*planner.plan)) {
+		    !HasStableTrackedInputs(*planner.plan, tracked_sources, pinned_timezone) ||
+		    !LogicalSubtreeIsRepeatable(*planner.plan)) {
 			return "";
 		}
 		MemoryStream stream;
@@ -393,11 +433,11 @@ static bool PlanAnalysis::*const SHAPE_FACTS[] = {&PlanAnalysis::found_aggregati
                                                   &PlanAnalysis::found_grouping_sets,
                                                   &PlanAnalysis::found_nested_aggregate};
 
-void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &result) {
+void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &result, bool pinned_timezone) {
 	auto *node = &op;
 	// Join predicates and sort keys are stored outside op.expressions.
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) {
-		if (AnyExpression(*root, IsVolatileExpression)) {
+		if (HasVolatileExpression(*root, pinned_timezone)) {
 			auto text = (*root)->ToString();
 			result.MarkIncompatible("non-deterministic expression " +
 			                        (text.size() > 80 ? text.substr(0, 77) + "..." : text));

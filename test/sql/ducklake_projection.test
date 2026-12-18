@@ -1423,11 +1423,12 @@ SET SESSION default_collation = 'nocase';
 statement ok
 CREATE MATERIALIZED VIEW dl.binary_output_child AS SELECT * FROM dl.binary_output_projection WHERE id > 0;
 
-# Snapshot-published views cannot be replaced, so replace a view published as a table.
+# A view published as a table, dropped and created again with another definition.
 statement ok
 SET openivm_snapshot_publication = false;
 CREATE MATERIALIZED VIEW dl.binary_output_replaced AS SELECT id, n FROM dl.binary_output_source;
-CREATE OR REPLACE MATERIALIZED VIEW dl.binary_output_replaced AS
+DROP MATERIALIZED VIEW dl.binary_output_replaced;
+CREATE MATERIALIZED VIEW dl.binary_output_replaced AS
 SELECT k COLLATE "binary" AS k,SUM(n) AS total FROM dl.binary_output_source GROUP BY k COLLATE "binary";
 SET openivm_snapshot_publication = true;
 

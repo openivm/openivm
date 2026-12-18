@@ -4,6 +4,9 @@
 
 require openivm
 
+# Backing relations are counted through information_schema.tables: a projection's openivm_data_* relation is a
+# view over its shared publication table.
+
 require parquet
 
 statement ok
@@ -34,7 +37,7 @@ ROLLBACK;
 query IIII
 SELECT
     (SELECT count(*) FROM duckdb_views() WHERE view_name = 'lifecycle_create_mv'),
-    (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_data___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f6372656174655f6d76_'),
+    (SELECT count(*) FROM information_schema.tables WHERE table_name = 'openivm_data___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f6372656174655f6d76_'),
     (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_delta___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f6372656174655f6d76_'),
     (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_views');
 ----
@@ -141,7 +144,7 @@ ROLLBACK;
 query III
 SELECT
     (SELECT count(*) FROM duckdb_views() WHERE view_name = 'lifecycle_drop_mv'),
-    (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_data___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f64726f705f6d76_'),
+    (SELECT count(*) FROM information_schema.tables WHERE table_name = 'openivm_data___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f64726f705f6d76_'),
     (SELECT count(*) FROM openivm_views WHERE view_name = '__openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f64726f705f6d76_');
 ----
 1	1	1
@@ -199,7 +202,7 @@ query IIIIIII
 SELECT
     (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'lifecycle_same_tx_cascade_src'),
     (SELECT count(*) FROM duckdb_views() WHERE view_name = 'lifecycle_same_tx_cascade_mv'),
-    (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_data___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f73616d655f74785f636173636164655f6d76_'),
+    (SELECT count(*) FROM information_schema.tables WHERE table_name = 'openivm_data___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f73616d655f74785f636173636164655f6d76_'),
     (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_delta___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f73616d655f74785f636173636164655f6d76_'),
     (SELECT count(*) FROM openivm_views WHERE view_name = '__openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f73616d655f74785f636173636164655f6d76_'),
     (SELECT count(*) FROM openivm_delta_tables WHERE view_name = '__openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f73616d655f74785f636173636164655f6d76_'),
@@ -232,7 +235,7 @@ query IIII
 SELECT
     (SELECT count(*) FROM lifecycle_same_tx_cascade_rollback_src),
     (SELECT count(*) FROM duckdb_views() WHERE view_name = 'lifecycle_same_tx_cascade_rollback_mv'),
-    (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_data___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f73616d655f74785f636173636164655f726f6c6c6261636b5f6d76_'),
+    (SELECT count(*) FROM information_schema.tables WHERE table_name = 'openivm_data___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f73616d655f74785f636173636164655f726f6c6c6261636b5f6d76_'),
     (SELECT count(*) FROM openivm_views WHERE view_name = '__openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f73616d655f74785f636173636164655f726f6c6c6261636b5f6d76_');
 ----
 1	0	0	0
@@ -585,7 +588,7 @@ query III
 SELECT
     (SELECT count(*) FROM duckdb_views() WHERE schema_name = 'main'
         AND view_name = 'lifecycle_drop_collision_mv'),
-    (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_data___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f64726f705f636f6c6c6973696f6e5f6d76_'),
+    (SELECT count(*) FROM information_schema.tables WHERE table_name = 'openivm_data___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f64726f705f636f6c6c6973696f6e5f6d76_'),
     (SELECT count(*) FROM openivm_views WHERE view_name = '__openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f64726f705f636f6c6c6973696f6e5f6d76_');
 ----
 1	1	1
@@ -946,7 +949,7 @@ COMMIT;
 query IIIII
 SELECT
     (SELECT count(*) FROM duckdb_views() WHERE view_name = 'lifecycle_same_tx_drop_mv'),
-    (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_data___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f73616d655f74785f64726f705f6d76_'),
+    (SELECT count(*) FROM information_schema.tables WHERE table_name = 'openivm_data___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f73616d655f74785f64726f705f6d76_'),
     (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_delta___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f73616d655f74785f64726f705f6d76_'),
     (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_delta_lifecycle_same_tx_drop_src'),
     (SELECT count(*) FROM openivm_views WHERE view_name = '__openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f73616d655f74785f64726f705f6d76_');
@@ -997,7 +1000,7 @@ SELECT count(*) FROM (
 query III
 SELECT
     (SELECT count(*) FROM openivm_views WHERE view_name = '__openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f65786163745f64726f705f6d76_'),
-    (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_data___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f65786163745f64726f705f6d76_'),
+    (SELECT count(*) FROM information_schema.tables WHERE table_name = 'openivm_data___openivm_mv_6f70656e69766d5f7472616e73616374696f6e616c5f6c6966656379636c65_6d61696e_6c6966656379636c655f65786163745f64726f705f6d76_'),
     (SELECT count(*) FROM duckdb_views()
      WHERE schema_name = 'lifecycle_spoof' AND view_name = 'lifecycle_exact_drop_mv');
 ----
@@ -1298,7 +1301,7 @@ statement error
 CREATE OR REPLACE MATERIALIZED VIEW lifecycle_dl.replace_mv AS
 SELECT id, CAST(txt AS INTEGER) AS v FROM lifecycle_dl.replace_src;
 ----
-Could not convert
+would not be atomic
 
 query II
 SELECT id, v FROM lifecycle_dl.replace_mv;
@@ -1313,7 +1316,10 @@ WHERE database_name = 'lifecycle_dl'
 0
 
 statement ok
-CREATE OR REPLACE MATERIALIZED VIEW lifecycle_dl.replace_mv AS
+DROP MATERIALIZED VIEW lifecycle_dl.replace_mv;
+
+statement ok
+CREATE MATERIALIZED VIEW lifecycle_dl.replace_mv AS
 SELECT id, length(txt) AS v FROM lifecycle_dl.replace_src;
 
 statement ok

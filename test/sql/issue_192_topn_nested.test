@@ -1369,8 +1369,9 @@ SELECT (SELECT count(*) FROM (FROM topk_legacy_zero_mv EXCEPT ALL FROM topk_lega
 ----
 0	0
 
+# The recomputation subtracts the view's current rows, which a projection keeps in its shared publication table.
 query I
-SELECT bool_or(contains(sql, 'topk_legacy_zero_src') AND contains(sql, 'openivm_data_')
+SELECT bool_or(contains(sql, 'topk_legacy_zero_src') AND contains(sql, 'openivm_visible_')
                AND contains(sql, 'UNION ALL') AND NOT contains(sql, 'openivm_delta_topk_legacy_zero_src'))
 FROM openivm_compiled_statements
 WHERE operation = 'refresh'
@@ -1408,7 +1409,7 @@ SELECT (SELECT count(*) FROM (FROM topk_unordered_number_mv EXCEPT ALL FROM topk
 0	0
 
 query I
-SELECT bool_or(contains(sql, 'topk_unordered_number_src') AND contains(sql, 'openivm_data_')
+SELECT bool_or(contains(sql, 'topk_unordered_number_src') AND contains(sql, 'openivm_visible_')
                AND contains(sql, 'UNION ALL') AND NOT contains(sql, 'openivm_delta_topk_unordered_number_src'))
 FROM openivm_compiled_statements
 WHERE operation = 'refresh'
@@ -1481,7 +1482,7 @@ SELECT (SELECT count(*) FROM (FROM topk_window_peer_{order_key}_mv EXCEPT ALL FR
 query I
 SELECT CASE WHEN '{order_key}' = 'id'
            THEN bool_or(contains(sql, 'openivm_delta_topk_window_peer_src') AND contains(sql, 'UNION ALL'))
-           ELSE bool_or(contains(sql, 'topk_window_peer_src') AND contains(sql, 'openivm_data_')
+           ELSE bool_or(contains(sql, 'topk_window_peer_src') AND contains(sql, 'openivm_visible_')
                         AND contains(sql, 'UNION ALL') AND NOT contains(sql, 'openivm_delta_topk_window_peer_src'))
        END
 FROM openivm_compiled_statements
