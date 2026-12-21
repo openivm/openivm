@@ -6,8 +6,8 @@ Based on the [OpenIVM paper](https://dl.acm.org/doi/10.1145/3626246.3654743) (SI
 
 ## Quick start
 
-This is the first release of OpenIVM, under the [MIT license](LICENSE). We have extensively tested and
-[benchmarked](https://github.com/openivm/ivm-bench) it. We're still learning how OpenIVM behaves on production workloads, but if you’d like to try it on one of your pipelines and have any question or problem, feel free to email me at ilaria@cwi.nl. We aim to publish a bug-fix release by the end of 2026; in the meantime, [issues and feature requests](https://github.com/openivm/openivm/issues) are welcome.
+OpenIVM [0.2.0](https://github.com/openivm/openivm/releases/tag/v0.2.0) is out, under the [MIT license](LICENSE). We have extensively tested and
+[benchmarked](https://github.com/openivm/ivm-bench) it. We're still learning how OpenIVM behaves on production workloads, but if you’d like to try it on one of your pipelines and have any question or problem, feel free to email me at ilaria@cwi.nl. The next bug-fix release is planned for February 2027; in the meantime, [issues and feature requests](https://github.com/openivm/openivm/issues) are welcome.
 
 Install and load OpenIVM in DuckDB v2.0.1.
 You can also build OpenIVM yourself by following the [source build guide](docs/build/building.md).
