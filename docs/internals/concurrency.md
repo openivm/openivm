@@ -88,6 +88,12 @@ in its own short transaction under the gate; view planning and initial materiali
 are not serialized by it. Inside an explicit transaction this setup instead stays part
 of the caller transaction and rolls back with it.
 
+The source delta is committed early on purpose. A write to the source that starts during a
+long initial load waits for the CREATE and must then capture its rows, but its snapshot
+predates the CREATE's commit. If the delta were created in the CREATE's own transaction,
+that write would fail with a conflict. The early commit only publishes an empty table,
+which a failed CREATE removes again.
+
 When a refresh consumes native source deltas stored in another attached DuckDB
 database, their cleanup is deferred until the caller transaction commits
 (`TransactionalMVLockState::DeferDeltaCleanup`). Rollback discards it. If the deferred
