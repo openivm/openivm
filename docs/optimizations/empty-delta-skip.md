@@ -106,8 +106,9 @@ SET openivm_skip_empty_deltas = false;  -- disable: always run the refresh pipel
 - A `FULL_REFRESH` view has a refresh hook or needs interrupted-refresh recovery
 - `openivm_refresh_mode` is set to `'full'`
 - The view's auxiliary state needs repair
-- The refresh runs inside an explicit transaction (`BEGIN ... COMMIT`): the refresh program is
-  compiled conservatively over all registered sources
+- Inside an explicit transaction (`BEGIN ... COMMIT`), a `FULL_REFRESH` view or a view with a DuckLake
+  source. Other views are skipped when that transaction, including its own uncommitted writes, sees no
+  pending change
 - Compile-only callers such as `openivm_compile_with_facts`
 - `openivm_skip_empty_deltas` is set to `false`
 

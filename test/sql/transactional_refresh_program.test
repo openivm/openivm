@@ -290,3 +290,56 @@ COMMIT;
 
 statement ok
 RESET openivm_skip_empty_deltas;
+
+# The upsert is chosen from the deltas the transaction sees, its own uncommitted rows included: an insert-only
+# change skips the step that deletes rows from the view, a change with a delete runs it.
+statement ok
+SET openivm_archive_compiled_sql = true;
+
+statement ok
+CREATE TABLE facts_src(id INT, v INT);
+
+statement ok
+INSERT INTO facts_src SELECT i, i FROM range(5) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW facts_mv AS SELECT id, v FROM facts_src WHERE v > 1;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO facts_src VALUES (10, 10), (11, 11);
+
+statement ok
+PRAGMA refresh('facts_mv');
+
+statement ok
+DELETE FROM facts_src WHERE id IN (3, 10);
+
+statement ok
+PRAGMA refresh('facts_mv');
+
+query II
+SELECT * FROM facts_mv ORDER BY id;
+----
+2	2
+4	4
+11	11
+
+# One row per refresh: the insert-only one, then the one with a delete.
+query I
+SELECT bool_or(contains(sql, 'openivm_delete_net'))
+FROM openivm_compiled_statements JOIN openivm_views USING (view_name)
+WHERE view_sql_name = 'facts_mv' AND operation = 'refresh' GROUP BY version ORDER BY version;
+----
+0
+1
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM facts_mv;
+----
+3

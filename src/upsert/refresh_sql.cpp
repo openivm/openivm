@@ -217,11 +217,12 @@ string SparkPortableRefreshSQL(string sql) {
 					following++;
 				}
 				// The DuckDB binder qualifies builtins and compiler markers with its private catalog.
-				const bool native_function =
-				    parts.size() == 3 && StringUtil::CIEquals(parts[0], "system") &&
-				    StringUtil::CIEquals(parts[1], "main") && following < sql.size() && sql[following] == '(' &&
-				    std::all_of(parts.back().begin(), parts.back().end(),
-				                [](unsigned char ch) { return std::isalnum(ch) || ch == '_'; });
+				const bool native_function = parts.size() == 3 && StringUtil::CIEquals(parts[0], "system") &&
+				                             StringUtil::CIEquals(parts[1], "main") && following < sql.size() &&
+				                             sql[following] == '(' &&
+				                             std::all_of(
+				                                 parts.back().begin(), parts.back().end(),
+				                                 [](unsigned char ch) { return std::isalnum(ch) || ch == '_'; });
 				const auto portable =
 				    native_function ? parts.back() : StringUtil::Join(parts, parts.size(), ".", [](const string &part) {
 					    return DialectQuoteIdent(part, SqlDialect::SPARK);
@@ -1550,7 +1551,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	// The semi/anti upsert has no insert-only fast path; skip classifying the batch.
 	DeltaFastPathFlags fast_paths;
 	if (view_query_type == RefreshType::SEMI_ANTI_RECOMPUTE) {
-		fast_paths.active_delta_table_names = refresh_delta_activity && !active_facts.compile_only
+		fast_paths.active_delta_table_names = refresh_delta_activity && active_facts.KnowsDeltaActivity()
 		                                          ? refresh_delta_activity->active_delta_table_names
 		                                          : delta_table_names;
 	} else {
@@ -1664,8 +1665,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		ApplyGroupRecomputeSourceOccurrences(delta_specs, metadata.GetGroupRecomputeSourceOccurrences(view_name));
 		bool has_source_deletes =
 		    fast_paths.retracts_on_insert ||
-		    (active_facts.compile_only ? !active_facts.assume_insert_only
-		                               : !refresh_delta_activity || refresh_delta_activity->any_has_deletes);
+		    (!active_facts.KnowsDeltaActivity() ? !active_facts.assume_insert_only
+		                                        : !refresh_delta_activity || refresh_delta_activity->any_has_deletes);
 		OPENIVM_DEBUG_PRINT("[UPSERT] GROUP_RECOMPUTE (%zu group cols, %zu sources, affected_mode=%s)\n", keys.size(),
 		                    delta_specs.size(), GroupRecomputeAffectedModeName(affected_mode));
 		return CompileGroupRecompute(*con.context, view_name, view_query_sql, keys, delta_specs,
@@ -2066,7 +2067,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		upsert_query = BuildWindowPartitionRefresh(
 		    metadata, con, target, view_query_sql, delta_table_names, column_names, column_types, data_table,
 		    delta_ts_filter, internal_catalog_prefix, has_join,
-		    active_facts.compile_only ? nullptr : refresh_delta_activity, !context.transaction.IsAutoCommit(),
+		    active_facts.KnowsDeltaActivity() ? refresh_delta_activity : nullptr, !context.transaction.IsAutoCommit(),
 		    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix, publication_scope,
 		    !cross_system && !active_facts.compile_only && duckdb_target ? views_metadata_table : string(),
 		    row_identity, render_window_partition_keys);
@@ -2192,9 +2193,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			}
 			bool skip_empty = SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true);
 			// Whether a leaf has rows to apply, from the delta activity this refresh already read.
-			// A compile-only program runs later, possibly in another transaction: every leaf may change.
+			// A program that runs later, possibly in another transaction, may see any leaf change.
 			auto leaf_changed = [&](const string &key) {
-				if (active_facts.compile_only) {
+				if (!active_facts.KnowsDeltaActivity()) {
 					return true;
 				}
 				if (refresh_delta_activity) {

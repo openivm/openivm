@@ -1995,24 +1995,26 @@ static void RefreshViewsLocked(ClientContext &context, const vector<Value> &argu
 	}
 }
 
-// The delta shape (UNCHANGED, INSERT_ONLY or MIXED) of a native source's rows at or after `watermark`, as the caller's
-// transaction sees them including its uncommitted rows; "" when unreadable.
-static string CallerTransactionDeltaShape(ClientContext &context, const RefreshMetadata::DeltaSource &source,
-                                          const Value &watermark) {
+// Counts a native source's rows at or after `watermark`, as the caller's transaction sees them including its
+// uncommitted rows; not ok when unreadable.
+static RefreshMetadata::DeltaChangeStats CallerTransactionDeltaStats(ClientContext &context,
+                                                                     const RefreshMetadata::DeltaSource &source,
+                                                                     const Value &watermark) {
+	RefreshMetadata::DeltaChangeStats stats;
 	if (watermark.IsNull()) {
-		return "";
+		return stats;
 	}
 	auto since = watermark.DefaultCastAs(LogicalType::TIMESTAMP).GetValue<timestamp_t>();
 	auto delta = SqlUtils::TryGetTable(context, source.catalog_name, source.delta_schema_name, source.delta_table_name);
 	if (!delta || !delta->IsDuckTable() || !delta->ColumnExists(Identifier(openivm::TIMESTAMP_COL)) ||
 	    !delta->ColumnExists(Identifier(openivm::MULTIPLICITY_COL))) {
-		return "";
+		return stats;
 	}
 	auto &timestamp_column = delta->GetColumn(Identifier(openivm::TIMESTAMP_COL));
 	auto &multiplicity_column = delta->GetColumn(Identifier(openivm::MULTIPLICITY_COL));
 	if (timestamp_column.Type().id() != LogicalTypeId::TIMESTAMP ||
 	    multiplicity_column.Type().id() != LogicalTypeId::INTEGER) {
-		return "";
+		return stats;
 	}
 	vector<StorageIndex> column_ids = {StorageIndex(timestamp_column.StorageOid()),
 	                                   StorageIndex(multiplicity_column.StorageOid())};
@@ -2025,7 +2027,6 @@ static string CallerTransactionDeltaShape(ClientContext &context, const RefreshM
 	storage.InitializeScan(context, transaction, scan, column_ids, &filters);
 	DataChunk rows;
 	rows.Initialize(Allocator::Get(context), {LogicalType::TIMESTAMP, LogicalType::INTEGER});
-	bool changed = false;
 	while (true) {
 		rows.Reset();
 		storage.Scan(transaction, rows, scan);
@@ -2043,19 +2044,20 @@ static string CallerTransactionDeltaShape(ClientContext &context, const RefreshM
 			if (!timestamps.validity.RowIsValid(ts) || timestamp_data[ts] < since) {
 				continue;
 			}
+			stats.total++;
 			if (!multiplicities.validity.RowIsValid(mul) || multiplicity_data[mul] < 0) {
-				return "MIXED";
+				stats.deletes++;
 			}
-			changed = true;
 		}
 	}
-	return changed ? "INSERT_ONLY" : "UNCHANGED";
+	stats.ok = true;
+	return stats;
 }
 
-// CallerTransactionDeltaShape of each source, in order. DuckLake sources have no delta table and get "".
-static vector<string> CallerTransactionDeltaShapes(ClientContext &context,
-                                                   const vector<RefreshMetadata::DeltaSource> &sources,
-                                                   const RefreshMetadata::ViewRecord &record) {
+// CallerTransactionDeltaStats of each native source. DuckLake sources have no delta table and are left out.
+static DeltaStatsBySource CallerTransactionDeltaStats(ClientContext &context,
+                                                      const vector<RefreshMetadata::DeltaSource> &sources,
+                                                      const RefreshMetadata::ViewRecord &record) {
 	// Like SourcePredicate, a delta row without a source catalog or schema matches the source's.
 	auto watermark = [&](const RefreshMetadata::DeltaSource &source) {
 		for (auto &row : record.deltas) {
@@ -2073,13 +2075,13 @@ static vector<string> CallerTransactionDeltaShapes(ClientContext &context,
 		}
 		return Value();
 	};
-	vector<string> shapes;
+	DeltaStatsBySource stats;
 	for (auto &source : sources) {
-		shapes.push_back(StringUtil::CIEquals(source.catalog_type, "ducklake")
-		                     ? string()
-		                     : CallerTransactionDeltaShape(context, source, watermark(source)));
+		if (!StringUtil::CIEquals(source.catalog_type, "ducklake")) {
+			stats[source.table_name] = CallerTransactionDeltaStats(context, source, watermark(source));
+		}
 	}
-	return shapes;
+	return stats;
 }
 
 // Whether the caller's transaction sees no pending change for a view, so its refresh and its hooks do not run. The
@@ -2099,9 +2101,13 @@ static bool CanSkipTransactionalRefresh(ClientContext &context, RefreshMetadata 
 			return false;
 		}
 	}
-	auto shapes = CallerTransactionDeltaShapes(context, metadata.GetDeltaSources(view_name), record);
-	if (shapes.empty() ||
-	    !std::all_of(shapes.begin(), shapes.end(), [](const string &shape) { return shape == "UNCHANGED"; })) {
+	auto sources = metadata.GetDeltaSources(view_name);
+	auto stats = CallerTransactionDeltaStats(context, sources, record);
+	if (sources.empty() ||
+	    !std::all_of(sources.begin(), sources.end(), [&](const RefreshMetadata::DeltaSource &source) {
+		    auto entry = stats.find(source.table_name);
+		    return entry != stats.end() && entry->second.ok && entry->second.total == 0;
+	    })) {
 		return false;
 	}
 	auto aux_target =
@@ -2160,31 +2166,35 @@ static ProgramStep BuildTransactionalRefreshStep(ClientContext &context, Connect
 	OPENIVM_DEBUG_PRINT("[REFRESH] Checked %zu DuckLake sources in the caller transaction for %s\n",
 	                    conservative_activity.sources.size(), view_name.c_str());
 
-	// The planning connection cannot see transaction-local deltas, so the join rule compiles without reading them
-	// (compile_only). Every earlier step has finished and this one runs right away, so the delta shapes the caller's
-	// transaction sees now are exact facts for join pruning. Only joins use shapes.
+	// The planning connection cannot see transaction-local deltas, so nothing may read them through it (compile_only).
+	// Every earlier step has finished and this one runs right away, so what the caller's transaction sees now is exact:
+	// the shapes prune join terms, and the activity selects the upsert as in a native refresh. A full refresh uses
+	// neither.
 	openivm::CompileFacts facts;
 	facts.compile_only = true;
-	if (has_join) {
-		RefreshMetadata record_reader(metadata_con);
-		auto record = record_reader.LoadView(view_name);
-		// A full refresh has no join terms.
-		if (record && (record_reader.GetViewType(view_name) == RefreshType::FULL_REFRESH ||
-		               StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode", ""), "full"))) {
-			record.reset();
-		}
-		if (record) {
-			auto shapes = CallerTransactionDeltaShapes(context, sources, *record);
-			for (idx_t i = 0; i < sources.size(); i++) {
-				auto &source = sources[i];
-				auto key = RefreshMetadata::SourceTableName(source.table_name, source.catalog_name, source.schema_name);
-				auto table = StringUtil::CIStartsWith(key, openivm::DELTA_PREFIX)
-				                 ? key.substr(string(openivm::DELTA_PREFIX).size())
-				                 : key;
-				if (!shapes[i].empty() && !StringUtil::CIStartsWith(table, "openivm_")) {
-					facts.delta_shape[SqlUtils::FullName(source.catalog_name, source.schema_name, table)] = shapes[i];
-				}
+	auto delta_activity = std::move(conservative_activity);
+	if (view_record && metadata.GetViewType(view_name) != RefreshType::FULL_REFRESH &&
+	    !StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode", ""), "full")) {
+		auto stats = CallerTransactionDeltaStats(context, sources, *view_record);
+		for (auto &source : sources) {
+			auto entry = stats.find(source.table_name);
+			if (entry == stats.end() || !entry->second.ok) {
+				continue;
 			}
+			auto key = RefreshMetadata::SourceTableName(source.table_name, source.catalog_name, source.schema_name);
+			auto table = StringUtil::CIStartsWith(key, openivm::DELTA_PREFIX)
+			                 ? key.substr(string(openivm::DELTA_PREFIX).size())
+			                 : key;
+			if (!StringUtil::CIStartsWith(table, "openivm_")) {
+				auto shape = !entry->second.total ? "UNCHANGED" : entry->second.deletes ? "MIXED" : "INSERT_ONLY";
+				facts.delta_shape[SqlUtils::FullName(source.catalog_name, source.schema_name, table)] = shape;
+			}
+		}
+		// A DuckLake source has no countable delta here, so such a view keeps the conservative activity.
+		if (stats.size() == sources.size()) {
+			delta_activity =
+			    BuildDeltaActivityResult(metadata, metadata_con, target, metadata.GetDeltaTables(view_name), &stats);
+			facts.exact_delta_activity = true;
 		}
 		OPENIVM_DEBUG_PRINT("[REFRESH] Read %zu caller-transaction delta shapes for %s\n", facts.delta_shape.size(),
 		                    view_name.c_str());
@@ -2192,8 +2202,8 @@ static ProgramStep BuildTransactionalRefreshStep(ClientContext &context, Connect
 	ScopedDisabledOptimizers disabled_optimizers(context, openivm::TEMPLATE_DATA_DEPENDENT_OPTIMIZERS);
 	vector<string> deferred_cleanup;
 	bool disable_row_group_pruner = false;
-	auto program = GenerateRefreshSQL(context, target, nullptr, nullptr, nullptr, &conservative_activity, nullptr,
-	                                  &facts, &metadata_con, nullptr, true, &deferred_cleanup, view_record,
+	auto program = GenerateRefreshSQL(context, target, nullptr, nullptr, nullptr, &delta_activity, nullptr, &facts,
+	                                  &metadata_con, nullptr, true, &deferred_cleanup, view_record,
 	                                  /*guard_nonfinite_repair=*/false, &disable_row_group_pruner);
 	step.disabled_optimizers = RefreshExecutionDisabledOptimizers(disable_row_group_pruner);
 	lock_state.DeferDeltaCleanup(std::move(deferred_cleanup));

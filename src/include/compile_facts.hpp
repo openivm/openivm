@@ -36,6 +36,9 @@ public:
 	// ParseFactsJson ignores unknown/extra fields (including schema_version), so older writers work.
 	SqlDialect target_dialect = SqlDialect::DUCKDB; // required when parsed from JSON
 	bool compile_only = false;                      // default false
+	// Internal, never parsed from JSON: under compile_only, the refresh's delta activity was read in the transaction
+	// that runs the program, right before it runs, so the upsert may rely on it as a native refresh does.
+	bool exact_delta_activity = false;
 	bool force_view_delta_cascade = false;
 
 	// Set true ONLY when an external classifier has PROVEN, from the actual change
@@ -44,6 +47,9 @@ public:
 	// re-enables the insert-only fast paths that compile_only otherwise disables.
 	// Defaults false — conservative.
 	bool assume_insert_only = false;
+	bool KnowsDeltaActivity() const {
+		return !compile_only || exact_delta_activity;
+	}
 	bool append_projection_delta = false; // Internal upsert decision, never supplied by the caller.
 	bool running_window_incremental = false;
 	bool emit_spark_hints = false;

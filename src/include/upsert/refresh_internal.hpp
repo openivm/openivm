@@ -306,8 +306,14 @@ DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMeta
                                              const vector<string> &delta_table_names,
                                              const DeltaActivityResult *precomputed_delta_activity = nullptr,
                                              const openivm::CompileFacts *facts = nullptr);
+// Change stats by openivm_delta_tables table_name.
+using DeltaStatsBySource = unordered_map<string, RefreshMetadata::DeltaChangeStats>;
+
+// Native deltas are counted on `con` unless the caller already counted them: `known_stats` then holds every native
+// source, and one it lacks counts as unverified.
 DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
-                                             const vector<string> &delta_table_names);
+                                             const vector<string> &delta_table_names,
+                                             optional_ptr<const DeltaStatsBySource> known_stats = nullptr);
 DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, Connection &con, const string &view_name,
                                                     const string &table_name, const string &catalog_name,
                                                     const string &schema_name, int64_t last_snapshot_id,

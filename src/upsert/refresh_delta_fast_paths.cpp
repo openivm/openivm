@@ -205,7 +205,8 @@ static bool IsInsertOnlyDeltaSummary(const DeltaActivityResult &summary, const v
 }
 
 DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
-                                             const vector<string> &delta_table_names) {
+                                             const vector<string> &delta_table_names,
+                                             optional_ptr<const DeltaStatsBySource> known_stats) {
 	const auto &view_name = target.view_name;
 	DeltaActivityResult summary;
 	summary.has_join = metadata.HasJoin(view_name);
@@ -222,7 +223,15 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 			                             last_update.IsNull() ? "" : last_update.ToString());
 		}
 	}
-	auto standard_stats = metadata.GetStandardDeltaChangeStats(standard_deltas);
+	vector<RefreshMetadata::DeltaChangeStats> standard_stats;
+	if (known_stats) {
+		for (auto &source : standard_sources) {
+			auto entry = known_stats->find(source.delta_table_name);
+			standard_stats.push_back(entry == known_stats->end() ? RefreshMetadata::DeltaChangeStats() : entry->second);
+		}
+	} else {
+		standard_stats = metadata.GetStandardDeltaChangeStats(standard_deltas);
+	}
 	idx_t standard_index = 0;
 	for (auto &dt : delta_table_names) {
 		if (metadata.IsDuckLakeTable(view_name, dt)) {
@@ -246,7 +255,7 @@ DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMeta
                                              const openivm::CompileFacts *facts) {
 	const auto &view_name = target.view_name;
 	DeltaFastPathFlags flags;
-	if (facts && facts->compile_only) {
+	if (facts && !facts->KnowsDeltaActivity()) {
 		// compile_only sees empty tables and cannot detect insert-only itself, so the insert-only fast paths
 		// run only when an external classifier has PROVEN this batch is append-only. Without that flag we keep
 		// the conservative all-delta SQL.
