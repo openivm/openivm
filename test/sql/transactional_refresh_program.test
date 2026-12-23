@@ -236,3 +236,57 @@ query II
 SELECT * FROM turn_child;
 ----
 1124	3
+
+# Without a pending change in the caller's transaction, a view and its hook are skipped, as in autocommit.
+statement ok
+CREATE TABLE skip_log(i INT);
+
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql = 'INSERT INTO skip_log VALUES (1)';
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('turn_parent');
+
+query I
+SELECT count(*) FROM skip_log;
+----
+0
+
+statement ok
+INSERT INTO turn_src VALUES (0, 1);
+
+statement ok
+PRAGMA refresh('turn_parent');
+
+query II
+SELECT (SELECT count(*) FROM skip_log), (SELECT total FROM turn_child);
+----
+1	1125
+
+statement ok
+PRAGMA refresh('turn_parent');
+
+query I
+SELECT count(*) FROM skip_log;
+----
+1
+
+statement ok
+SET openivm_skip_empty_deltas = false;
+
+statement ok
+PRAGMA refresh('turn_parent');
+
+query II
+SELECT (SELECT count(*) FROM skip_log), (SELECT total FROM turn_child);
+----
+2	1125
+
+statement ok
+COMMIT;
+
+statement ok
+RESET openivm_skip_empty_deltas;

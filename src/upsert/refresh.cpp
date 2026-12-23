@@ -2052,6 +2052,63 @@ static string CallerTransactionDeltaShape(ClientContext &context, const RefreshM
 	return changed ? "INSERT_ONLY" : "UNCHANGED";
 }
 
+// CallerTransactionDeltaShape of each source, in order. DuckLake sources have no delta table and get "".
+static vector<string> CallerTransactionDeltaShapes(ClientContext &context,
+                                                   const vector<RefreshMetadata::DeltaSource> &sources,
+                                                   const RefreshMetadata::ViewRecord &record) {
+	// Like SourcePredicate, a delta row without a source catalog or schema matches the source's.
+	auto watermark = [&](const RefreshMetadata::DeltaSource &source) {
+		for (auto &row : record.deltas) {
+			auto field = [&](const char *name) {
+				auto entry = row.find(name);
+				return entry == row.end() ? Value() : entry->second;
+			};
+			auto catalog = field("source_catalog");
+			auto schema = field("source_schema");
+			if (field("table_name").ToString() == source.table_name &&
+			    (catalog.IsNull() || StringUtil::CIEquals(catalog.ToString(), source.catalog_name)) &&
+			    (schema.IsNull() || StringUtil::CIEquals(schema.ToString(), source.schema_name))) {
+				return field("last_update");
+			}
+		}
+		return Value();
+	};
+	vector<string> shapes;
+	for (auto &source : sources) {
+		shapes.push_back(StringUtil::CIEquals(source.catalog_type, "ducklake")
+		                     ? string()
+		                     : CallerTransactionDeltaShape(context, source, watermark(source)));
+	}
+	return shapes;
+}
+
+// Whether the caller's transaction sees no pending change for a view, so its refresh and its hooks do not run. The
+// counterpart of TrySkipEmptyRefresh. A full refresh or a DuckLake source is never skipped: neither can be proven
+// unchanged here.
+static bool CanSkipTransactionalRefresh(ClientContext &context, RefreshMetadata &metadata, Connection &metadata_con,
+                                        const RefreshTarget &target, const RefreshMetadata::ViewRecord &record) {
+	const auto &view_name = target.view_name;
+	if (!SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) ||
+	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full") ||
+	    metadata.GetViewType(view_name) == RefreshType::FULL_REFRESH) {
+		return false;
+	}
+	for (auto marker : {"refresh_in_progress", "pending_after_hook"}) {
+		auto entry = record.view.find(marker);
+		if (entry != record.view.end() && !entry->second.IsNull() && entry->second.GetValue<bool>()) {
+			return false;
+		}
+	}
+	auto shapes = CallerTransactionDeltaShapes(context, metadata.GetDeltaSources(view_name), record);
+	if (shapes.empty() ||
+	    !std::all_of(shapes.begin(), shapes.end(), [](const string &shape) { return shape == "UNCHANGED"; })) {
+		return false;
+	}
+	auto aux_target =
+	    ResolveAuxCatalogTarget(metadata, metadata_con, view_name, target.view_catalog_name, target.view_schema_name);
+	return !metadata.AuxStateNeedsRepair(view_name, aux_target.catalog_name, aux_target.schema_name);
+}
+
 static ProgramStep BuildTransactionalRefreshStep(ClientContext &context, Connection &metadata_con,
                                                  const RefreshTarget &target) {
 	const auto &view_schema_name = target.view_schema_name;
@@ -2117,37 +2174,15 @@ static ProgramStep BuildTransactionalRefreshStep(ClientContext &context, Connect
 			record.reset();
 		}
 		if (record) {
-			// Like SourcePredicate, a delta row without a source catalog or schema matches the source's.
-			auto watermark = [&](const RefreshMetadata::DeltaSource &source) {
-				for (auto &row : record->deltas) {
-					auto field = [&](const char *name) {
-						auto entry = row.find(name);
-						return entry == row.end() ? Value() : entry->second;
-					};
-					auto catalog = field("source_catalog");
-					auto schema = field("source_schema");
-					if (field("table_name").ToString() == source.table_name &&
-					    (catalog.IsNull() || StringUtil::CIEquals(catalog.ToString(), source.catalog_name)) &&
-					    (schema.IsNull() || StringUtil::CIEquals(schema.ToString(), source.schema_name))) {
-						return field("last_update");
-					}
-				}
-				return Value();
-			};
-			for (auto &source : sources) {
-				if (StringUtil::CIEquals(source.catalog_type, "ducklake")) {
-					continue;
-				}
+			auto shapes = CallerTransactionDeltaShapes(context, sources, *record);
+			for (idx_t i = 0; i < sources.size(); i++) {
+				auto &source = sources[i];
 				auto key = RefreshMetadata::SourceTableName(source.table_name, source.catalog_name, source.schema_name);
 				auto table = StringUtil::CIStartsWith(key, openivm::DELTA_PREFIX)
 				                 ? key.substr(string(openivm::DELTA_PREFIX).size())
 				                 : key;
-				if (StringUtil::CIStartsWith(table, "openivm_")) {
-					continue;
-				}
-				auto shape = CallerTransactionDeltaShape(context, source, watermark(source));
-				if (!shape.empty()) {
-					facts.delta_shape[SqlUtils::FullName(source.catalog_name, source.schema_name, table)] = shape;
+				if (!shapes[i].empty() && !StringUtil::CIStartsWith(table, "openivm_")) {
+					facts.delta_shape[SqlUtils::FullName(source.catalog_name, source.schema_name, table)] = shapes[i];
 				}
 			}
 		}
@@ -2233,6 +2268,47 @@ static ProgramStep BuildTransactionalRefreshStep(ClientContext &context, Connect
 	return step;
 }
 
+// The steps of one view, built when its turn comes: earlier views and hooks of the program may have changed the
+// metadata and the deltas.
+static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context, const shared_ptr<Connection> &metadata_con,
+                                                   const RefreshTarget &target) {
+	RefreshMetadata metadata(*metadata_con);
+	metadata.SnapshotTransaction(context);
+	ScopedDisabledOptimizers optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
+	vector<ProgramStep> steps;
+	auto view_record = metadata.LoadView(target.view_name);
+	if (view_record) {
+		// Before the skip and any hook. BuildTransactionalRefreshStep repeats the check after a before-hook.
+		RequireRecoveredSnapshotSources(context, *metadata_con, target, *view_record, openivm::VIEWS_TABLE,
+		                                DisplayViewName(metadata, target.view_schema_name, target.view_name), true);
+		if (CanSkipTransactionalRefresh(context, metadata, *metadata_con, target, *view_record)) {
+			OPENIVM_DEBUG_PRINT("[REFRESH] No pending changes in the caller transaction for %s\n",
+			                    target.view_name.c_str());
+			return steps;
+		}
+	}
+	ProgramStep hook;
+	string hook_mode;
+	ReadRefreshHook(*metadata_con, target.view_name, hook.sql, hook_mode);
+	hook.user_sql = true;
+	if (hook.sql.empty() || hook_mode == "after") {
+		steps.push_back(BuildTransactionalRefreshStep(context, *metadata_con, target));
+	}
+	if (!hook.sql.empty()) {
+		steps.push_back(std::move(hook));
+	}
+	if (hook_mode == "before") {
+		ProgramStep refresh;
+		refresh.expand = [metadata_con, target](ClientContext &client) {
+			RefreshMetadata(*metadata_con).SnapshotTransaction(client);
+			ScopedDisabledOptimizers optimizers(client, openivm::REFRESH_DISABLED_OPTIMIZERS);
+			return vector<ProgramStep> {BuildTransactionalRefreshStep(client, *metadata_con, target)};
+		};
+		steps.push_back(std::move(refresh));
+	}
+	return steps;
+}
+
 static TransactionProgram CompileTransactionalRefresh(ClientContext &context, const vector<Value> &arguments,
                                                       bool pipeline) {
 	// Shared with the steps that compile a view when its turn comes.
@@ -2291,12 +2367,6 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 	auto refresh_order = RefreshOrder(context, metadata_con, metadata, arguments, pipeline, target);
 
 	TransactionProgram program;
-	auto add_hook = [&](string hook_sql) {
-		ProgramStep step;
-		step.sql = std::move(hook_sql);
-		step.user_sql = true;
-		program.steps.push_back(std::move(step));
-	};
 	unordered_set<string> seen;
 	vector<RefreshTarget> ordered_nodes;
 	for (auto &node : refresh_order) {
@@ -2313,32 +2383,11 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 	}
 
 	for (auto &entry : ordered_nodes) {
-		auto &node = entry.view_name;
-		string hook_sql;
-		string hook_mode;
-		ReadRefreshHook(metadata_con, node, hook_sql, hook_mode);
-		auto view_record = hook_mode == "replace" ? RefreshMetadata(metadata_con).LoadView(node) : nullptr;
-		if (view_record) {
-			// A replaced refresh is not compiled, so check its sources here.
-			RequireRecoveredSnapshotSources(context, metadata_con, entry, *view_record, openivm::VIEWS_TABLE,
-			                                DisplayViewName(metadata, entry.view_schema_name, node), true);
-		}
-		if (!hook_sql.empty() && hook_mode == "before") {
-			add_hook(hook_sql);
-		}
-		if (hook_mode != "replace") {
-			ProgramStep step;
-			step.compile = [shared_con, entry](ClientContext &client) {
-				// Earlier views and hooks of this program may have changed the metadata and the deltas.
-				RefreshMetadata(*shared_con).SnapshotTransaction(client);
-				ScopedDisabledOptimizers optimizers(client, openivm::REFRESH_DISABLED_OPTIMIZERS);
-				return BuildTransactionalRefreshStep(client, *shared_con, entry);
-			};
-			program.steps.push_back(std::move(step));
-		}
-		if (!hook_sql.empty() && (hook_mode == "after" || hook_mode == "replace")) {
-			add_hook(hook_sql);
-		}
+		ProgramStep step;
+		step.expand = [shared_con, entry](ClientContext &client) {
+			return ExpandTransactionalNode(client, shared_con, entry);
+		};
+		program.steps.push_back(std::move(step));
 	}
 	return program;
 }

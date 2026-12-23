@@ -21,8 +21,9 @@ struct ProgramStep {
 	Value search_path;
 	// Comma-separated optimizers disabled while the step is planned and runs.
 	string disabled_optimizers;
-	// When set, builds the step to run once the previous steps finished, so it can depend on what they wrote.
-	std::function<ProgramStep(ClientContext &context)> compile;
+	// When set, builds the steps to run in place of this one once the previous steps finished, so they can depend on
+	// what those wrote.
+	std::function<vector<ProgramStep>(ClientContext &context)> expand;
 };
 
 struct TransactionProgram {

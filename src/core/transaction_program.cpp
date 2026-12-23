@@ -139,9 +139,7 @@ private:
 		auto program = compile(client);
 		state.metrics = make_uniq<ProgramMetricsScope>(client);
 		try {
-			for (auto &step : program.steps) {
-				RunStep(client, state, step.compile ? step.compile(client) : step);
-			}
+			RunSteps(client, state, program.steps);
 		} catch (std::exception &ex) {
 			auto described = program.describe_error ? program.describe_error(ex.what()) : string();
 			// A binder error leaves a transaction usable under some invalidation policies. Once a statement wrote,
@@ -155,6 +153,16 @@ private:
 			throw;
 		}
 		state.metrics.reset();
+	}
+
+	static void RunSteps(ClientContext &client, ProgramSourceState &state, const vector<ProgramStep> &steps) {
+		for (auto &step : steps) {
+			if (step.expand) {
+				RunSteps(client, state, step.expand(client));
+			} else {
+				RunStep(client, state, step);
+			}
+		}
 	}
 
 	static void RunStep(ClientContext &client, ProgramSourceState &state, const ProgramStep &step) {
