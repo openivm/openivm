@@ -682,34 +682,10 @@ static bool HasPendingDeltaRows(RefreshMetadata &metadata, Connection &con, cons
 	return !stats.ok || stats.total > 0;
 }
 
-static void RequireNoPendingAuxRepairDeltas(RefreshMetadata &metadata, Connection &con, const string &view_name,
-                                            const vector<string> &delta_tables, const string &aux_table,
-                                            const string &view_catalog_name, const string &view_schema_name) {
-	for (auto &delta_table : delta_tables) {
-		if (HasPendingDeltaRows(metadata, con, view_name, delta_table, view_catalog_name, view_schema_name)) {
-			throw CatalogException("Cannot repair auxiliary state table '" + aux_table + "' for materialized view '" +
-			                       view_name +
-			                       "' while source deltas are pending. Recreate the "
-			                       "view or restore the aux table.");
-		}
-	}
-}
-
-template <class BuildSQL>
-static void EnsureAuxState(RefreshMetadata &metadata, Connection &con, const string &view_name, const string &aux_table,
-                           const vector<string> &expected_columns, const string &internal_catalog_name,
-                           const string &internal_schema_name, const vector<string> &pending_delta_tables,
-                           const string &view_catalog_name, const string &view_schema_name, const BuildSQL &build_sql) {
-	if (metadata.TableColumnsMatch(internal_catalog_name, internal_schema_name, aux_table, expected_columns)) {
-		return;
-	}
-	RequireNoPendingAuxRepairDeltas(metadata, con, view_name, pending_delta_tables, aux_table, view_catalog_name,
-	                                view_schema_name);
-	auto result = con.Query(build_sql());
-	if (result->HasError()) {
-		throw CatalogException("Could not repair auxiliary state table '" + aux_table + "' for materialized view '" +
-		                       view_name + "': " + result->GetError());
-	}
+static bool SameColumnNames(const vector<string> &left, const vector<string> &right) {
+	return left.size() == right.size() &&
+	       std::equal(left.begin(), left.end(), right.begin(),
+	                  [](const string &a, const string &b) { return StringUtil::CIEquals(a, b); });
 }
 
 } // namespace
@@ -1077,17 +1053,43 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		return ResolveSourceTableSQL(metadata, target, aux_source_key(source), source);
 	};
 	// Rebuilds auxiliary state from its sources when its columns no longer match the metadata.
-	auto ensure_aux_state = [&](const string &aux_table, const vector<string> &expected_columns,
-	                            const vector<string> &sources, const std::function<string()> &build_sql) {
-		if (active_facts.compile_only) {
+	// In a caller's transaction the rebuild is part of the program, so that it commits or rolls back with the refresh.
+	string aux_repair_sql;
+	auto aux_columns_match = [&](const string &aux_table, const vector<string> &expected_columns) {
+		if (!caller_transaction) {
+			return metadata.TableColumnsMatch(internal_catalog_name, internal_schema_name, aux_table, expected_columns);
+		}
+		auto entry = SqlUtils::TryGetTable(context, internal_catalog_name, internal_schema_name, aux_table);
+		return entry && SameColumnNames(entry->GetColumns().GetColumnNames(), expected_columns);
+	};
+	auto ensure_aux_state = [&](const string &aux_table, const vector<string> &expected_columns, const string &source,
+	                            const std::function<string()> &build_sql) {
+		const bool portable_program = active_facts.compile_only && !caller_transaction;
+		if (portable_program || aux_columns_match(aux_table, expected_columns)) {
 			return;
 		}
-		vector<string> source_keys;
-		for (auto &source : sources) {
-			source_keys.push_back(aux_source_key(source));
+		auto source_key = aux_source_key(source);
+		// The planning connection cannot see the caller's own deltas; the activity was read in its transaction.
+		const bool pending =
+		    caller_transaction && !metadata.IsDuckLakeTable(view_name, source_key)
+		        ? VectorContains(precomputed_delta_activity->active_delta_table_names, source_key)
+		        : HasPendingDeltaRows(metadata, con, view_name, source_key, view_catalog_name, view_schema_name);
+		if (pending) {
+			throw CatalogException("Cannot repair auxiliary state table '" + aux_table + "' for materialized view '" +
+			                       view_name +
+			                       "' while source deltas are pending. Recreate the "
+			                       "view or restore the aux table.");
 		}
-		EnsureAuxState(metadata, con, view_name, aux_table, expected_columns, internal_catalog_name,
-		               internal_schema_name, source_keys, view_catalog_name, view_schema_name, build_sql);
+		OPENIVM_DEBUG_PRINT("[UPSERT] Rebuilding auxiliary state %s\n", aux_table.c_str());
+		if (caller_transaction) {
+			aux_repair_sql += build_sql() + ";\n";
+			return;
+		}
+		auto result = con.Query(build_sql());
+		if (result->HasError()) {
+			throw CatalogException("Could not repair auxiliary state table '" + aux_table +
+			                       "' for materialized view '" + view_name + "': " + result->GetError());
+		}
 	};
 	auto check_distinct_identity = [&](const RefreshMetadata::DistinctAuxMeta &meta) {
 		if (!meta.SelectionTable().empty() && meta.selected_view_sql.empty()) {
@@ -2041,7 +2043,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		RefreshMetadata::FilteredGroupCountAuxMeta aux_meta;
 		if (metadata.GetFilteredGroupCountAuxMeta(view_name, aux_meta)) {
 			ensure_aux_state(aux_meta.aux_table, RefreshMetadata::ExpectedFilteredGroupCountAuxColumns(aux_meta),
-			                 {aux_meta.source}, [&]() { return build_filtered_group_count_aux(aux_meta); });
+			                 aux_meta.source, [&]() { return build_filtered_group_count_aux(aux_meta); });
 			auto source_input = resolve_tracked_source(aux_meta.source);
 			upsert_query = CompileFilteredGroupCount(view_name, aux_meta, source_input, internal_catalog_prefix);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Compiling SIMPLE_AGGREGATE "
@@ -2080,7 +2082,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			                            RefreshMetadata::KeyDisplayName(view_name));
 		}
 		ensure_aux_state(aux_meta.aux_table, RefreshMetadata::ExpectedCountDistinctAuxColumns(aux_meta),
-		                 {aux_meta.source}, [&]() { return build_count_distinct_aux(aux_meta); });
+		                 aux_meta.source, [&]() { return build_count_distinct_aux(aux_meta); });
 		auto source_input = resolve_tracked_source(aux_meta.source);
 		string count_star_col =
 		    VectorContains(column_names, openivm::COUNT_STAR_COL) ? string(openivm::COUNT_STAR_COL) : string();
@@ -2104,7 +2106,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				    RefreshMetadata::ViewKeyPredicate(view_name, "view_name", target_dialect) + ";\n";
 			}
 			ensure_aux_state(
-			    aux_meta.aux_table, RefreshMetadata::ExpectedDistinctAuxColumns(aux_meta), {aux_meta.source}, [&]() {
+			    aux_meta.aux_table, RefreshMetadata::ExpectedDistinctAuxColumns(aux_meta), aux_meta.source, [&]() {
 				    // Counts can be reconstructed, but the previously chosen
 				    // representative cannot be inferred from today's row order.
 				    if (aux_meta.representative_input || !aux_meta.sign_columns.empty()) {
@@ -2115,9 +2117,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				    }
 				    return build_distinct_aux(aux_meta);
 			    });
-			if (!active_facts.compile_only && !aux_meta.SelectionTable().empty() &&
-			    !metadata.TableColumnsMatch(internal_catalog_name, internal_schema_name, aux_meta.SelectionTable(),
-			                                aux_meta.selected_input_columns)) {
+			if ((caller_transaction || !active_facts.compile_only) && !aux_meta.SelectionTable().empty() &&
+			    !aux_columns_match(aux_meta.SelectionTable(), aux_meta.selected_input_columns)) {
 				throw CatalogException(
 				    "Maintained DISTINCT selection is missing or incompatible; restore the selection "
 				    "table or recreate the materialized view");
@@ -2877,8 +2878,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		*out_post_meta = meta_post_sql;
 	}
 	auto build_program = [&](const string &upsert) {
-		string data_sql = split_storage_sql + transient_delta_preamble + pre_companion + delta_query + "\n" +
-		                  companion_query + "\n" + upsert + "\n" + post_companion + publication_sql +
+		string data_sql = split_storage_sql + aux_repair_sql + transient_delta_preamble + pre_companion + delta_query +
+		                  "\n" + companion_query + "\n" + upsert + "\n" + post_companion + publication_sql +
 		                  compact_delta_view_query + delete_from_view_query + "\n";
 		if (use_full_recompute) {
 			data_sql = publish_shared_full_refresh(std::move(data_sql));

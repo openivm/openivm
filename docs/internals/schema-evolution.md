@@ -50,6 +50,8 @@ Some optimized refresh paths maintain auxiliary state tables, such as `openivm_d
 
 Repair is only allowed when no source deltas are pending. If deltas are pending, OpenIVM raises an error and asks you to recreate the view or restore the aux table. This prevents rebuilding aux state from a source table that no longer matches the MV's unprocessed delta cursor.
 
+In an explicit transaction the rebuild is part of the refresh: it sees the transaction's own changes, which count as pending deltas, and a rollback takes it back.
+
 DISTINCT state that retains a representative cannot be rebuilt independently of
 the materialized aggregate, even when no source deltas are pending. Current row
 order can choose a different SQL-equal value, so rebuilding only that state would
