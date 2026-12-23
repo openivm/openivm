@@ -697,7 +697,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
                           Connection *metadata_connection, ProjectionDeleteRetryPlan *delete_retry_plan,
                           bool write_query_file, vector<string> *deferred_cleanup,
                           shared_ptr<const RefreshMetadata::ViewRecord> view_record, bool guard_nonfinite_repair,
-                          bool *disable_row_group_pruner, bool reuse_execution_connection) {
+                          bool *disable_row_group_pruner) {
 	const auto &view_catalog_name = target.view_catalog_name;
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &view_name = target.view_name;
@@ -922,7 +922,6 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	// never visible to anyone. Reusable programs keep the runtime check and the marker.
 	bool direct_native_refresh = !facts_in && owned_connection && !active_facts.compile_only && !cross_system &&
 	                             !target_is_ducklake && duckdb_target;
-	bool private_native_refresh = direct_native_refresh && !reuse_execution_connection;
 	string publication_sql;
 	vector<string> publication_columns;
 	vector<LogicalType> publication_types;
@@ -1003,7 +1002,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			publication_sql = BuildPublishViewSQL(
 			    view_name, publication_prefix, publication_source_query, publication_columns, publication_types,
 			    target_is_ducklake, delta_metadata_table, {}, "", target_dialect, "", "", delta_metadata_tables,
-			    publication_consumers_absent, private_native_refresh, row_identity);
+			    publication_consumers_absent, direct_native_refresh, row_identity);
 		}
 	}
 	auto publish_shared_full_refresh = [&](string refresh_sql) {
@@ -1018,11 +1017,10 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		// the visible bag before and after the shared table is updated.
 		auto previous = SqlUtils::QuoteIdentifier("openivm_publish_previous_" + view_name);
 		auto snapshot = "CREATE TEMP TABLE " + previous + " AS SELECT * FROM " + data_table + ";\n";
-		auto publish =
-		    BuildPublishViewSQL(view_name, publication_prefix, "", publication_columns, publication_types, false,
-		                        delta_metadata_table, {}, "", SqlDialect::DUCKDB, "", "", delta_metadata_tables, false,
-		                        private_native_refresh, row_identity, previous);
-		return snapshot + refresh_sql + publish + (private_native_refresh ? "" : "DROP TABLE " + previous + ";\n");
+		auto publish = BuildPublishViewSQL(view_name, publication_prefix, "", publication_columns, publication_types,
+		                                   false, delta_metadata_table, {}, "", SqlDialect::DUCKDB, "", "",
+		                                   delta_metadata_tables, false, direct_native_refresh, row_identity, previous);
+		return snapshot + refresh_sql + publish + (direct_native_refresh ? "" : "DROP TABLE " + previous + ";\n");
 	};
 	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true, bool embeds_stored_query = false) {
 		if (!duckdb_target &&
@@ -2857,7 +2855,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			    view_name, publication_prefix, publication_source_query, publication_columns, publication_types,
 			    target_is_ducklake, delta_metadata_table, scope_columns, "", target_dialect, appended_projection_rows,
 			    retained_publication_scope.rows, delta_metadata_tables, publication_consumers_absent,
-			    private_native_refresh, row_identity);
+			    direct_native_refresh, row_identity);
 		}
 		publication_sql += retained_publication_scope.cleanup_sql;
 	}

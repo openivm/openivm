@@ -26,18 +26,9 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/prepared_statement.hpp"
-#include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/settings.hpp"
-#include "duckdb/main/table_description.hpp"
-#include "duckdb/parser/expression/cast_expression.hpp"
-#include "duckdb/parser/expression/columnref_expression.hpp"
-#include "duckdb/parser/expression/comparison_expression.hpp"
-#include "duckdb/parser/expression/constant_expression.hpp"
-#include "duckdb/parser/expression/parameter_expression.hpp"
-#include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
-#include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_error_context.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/extension_statement.hpp"
@@ -51,7 +42,6 @@
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include <chrono>
-#include <list>
 
 namespace duckdb {
 
@@ -326,282 +316,6 @@ static string ReadFullRefreshPlanSignature(Connection &con, RefreshMetadata &met
 	return signature;
 }
 
-class RefreshPlanCachePrepareException : public Exception {
-public:
-	explicit RefreshPlanCachePrepareException(const string &message) : Exception(ExceptionType::EXECUTOR, message) {
-	}
-};
-
-class RefreshPlanCache : public ClientContextState {
-public:
-	explicit RefreshPlanCache(ClientContext &caller) : connection(*caller.db), caller(caller) {
-	}
-
-	Connection connection;
-
-	unique_ptr<QueryResult> Execute(const string &statement, const string &sql, vector<Value> &parameters,
-	                                const string &catalog, const string &view_name, RefreshMetadata &metadata,
-	                                MVProfiler &profiler, optional_ptr<TableDescription> append_target = nullptr) {
-		auto start = std::chrono::steady_clock::now();
-		auto entry =
-		    std::find_if(entries.begin(), entries.end(), [&](const Entry &cached) { return cached.sql == sql; });
-		// In a large pipeline, short statements repeatedly pass through before the expensive
-		// definitions. Keep those large plans resident instead of evicting purely by recency.
-		if (entry == entries.end() && entries.size() == MAX_CACHED_PLANS) {
-			for (auto it = entries.begin(); it != entries.end();) {
-				if (StringUtil::CIEquals(it->catalog, catalog) &&
-				    !CurrentCatalogs(it->prepared->GetStatementProperties(), catalog, it->read_only)) {
-					it = entries.erase(it);
-				} else {
-					++it;
-				}
-			}
-			if (entries.size() == MAX_CACHED_PLANS && sql.size() <= SmallestPlan()->sql.size()) {
-				return connection.Query(statement);
-			}
-		}
-		auto settings = connection.Query("SELECT list([name, value] ORDER BY name) FROM duckdb_settings()");
-		if (settings->HasError()) {
-			return std::move(settings);
-		}
-		auto environment = settings->Collection().GetValue(0, 0);
-		if (entry != entries.end()) {
-			if (Value::NotDistinctFrom(environment, entry->environment) &&
-			    CurrentCatalogs(entry->prepared->GetStatementProperties(), catalog, bool(append_target))) {
-				entries.splice(entries.begin(), entries, entry);
-				profiler.AddStep("refresh_plan_cache_hit", start);
-				return Run(parameters, append_target);
-			}
-			entries.erase(entry);
-		}
-
-		// The same proof used by the empty full-refresh check rejects untracked scans,
-		// external functions, and expressions whose bindings depend on the query.
-		if (ReadFullRefreshPlanSignature(connection, metadata, view_name, catalog).empty()) {
-			profiler.AddStep("refresh_plan_cache_bypass", start, "view binding is not repeatable");
-			return connection.Query(statement);
-		}
-		unique_ptr<PreparedStatement> prepared;
-		{
-			// Optimized DuckDB PREPARE deliberately replans table scans because
-			// optimizers can embed facts about current data. Use its generic plan.
-			auto &context = *connection.context;
-			auto &settings = context.config.user_settings;
-			auto saved = settings.IsSet(EnableOptimizerSetting::SettingIndex)
-			                 ? Value::BOOLEAN(Settings::Get<EnableOptimizerSetting>(context))
-			                 : Value();
-			Settings::Set<EnableOptimizerSetting>(context, SetScope::SESSION, Value::BOOLEAN(false));
-			try {
-				const bool fail_prepare = MetadataLocator::TestPoint(caller, "refresh_cache_prepare_error");
-				prepared = connection.Prepare(
-				    fail_prepare ? "SELECT __openivm_missing_prepare_test_column FROM range(1)" : sql);
-			} catch (...) {
-				RestoreOptimizer(settings, saved);
-				throw;
-			}
-			RestoreOptimizer(settings, saved);
-		}
-		if (prepared->HasError()) {
-			auto &error = prepared->GetErrorObject();
-			if (error.Type() == ExceptionType::PARSER || error.Type() == ExceptionType::BINDER ||
-			    error.Type() == ExceptionType::NOT_IMPLEMENTED) {
-				// PREPARE errors invalidate the active DuckDB transaction. Retry only after
-				// rolling back every earlier statement in this attempt.
-				throw RefreshPlanCachePrepareException(error.RawMessage());
-			}
-			return make_uniq<QueryResult>(error);
-		}
-		auto &properties = prepared->GetStatementProperties();
-		if (!properties.bound_all_parameters || properties.always_require_rebind ||
-		    properties.parameter_count != parameters.size() ||
-		    !CurrentCatalogs(properties, catalog, bool(append_target))) {
-			profiler.AddStep("refresh_plan_cache_bypass", start, "DuckDB did not produce a reusable native plan");
-			return connection.Query(statement);
-		}
-		// Bound both the number of retained physical plans and the size of SQL keys.
-		if (entries.size() == MAX_CACHED_PLANS) {
-			entries.erase(SmallestPlan());
-		}
-		entries.push_front({catalog, sql, std::move(environment), std::move(prepared), bool(append_target)});
-		profiler.AddStep("refresh_plan_cache_prepare", start);
-		return Run(parameters, append_target);
-	}
-
-private:
-	ClientContext &caller;
-	static constexpr idx_t MAX_CACHED_PLANS = 4;
-	struct Entry {
-		string catalog;
-		string sql;
-		Value environment;
-		unique_ptr<PreparedStatement> prepared;
-		bool read_only;
-	};
-	std::list<Entry> entries;
-
-	std::list<Entry>::iterator SmallestPlan() {
-		return std::min_element(entries.begin(), entries.end(),
-		                        [](const Entry &a, const Entry &b) { return a.sql.size() < b.sql.size(); });
-	}
-
-	static void RestoreOptimizer(LocalUserSettings &settings, const Value &saved) {
-		if (saved.IsNull()) {
-			settings.ClearSetting(EnableOptimizerSetting::SettingIndex);
-		} else {
-			settings.SetUserSetting(EnableOptimizerSetting::SettingIndex, saved);
-		}
-	}
-
-	bool CurrentCatalogs(const StatementProperties &properties, const string &catalog, bool read_only) {
-		if (properties.read_databases.empty() || properties.modified_databases.empty() != read_only) {
-			return false;
-		}
-		const auto current = [&](const Identifier &name, const StatementProperties::CatalogIdentity &identity) {
-			return StringUtil::CIEquals(name.GetIdentifierName(), catalog) &&
-			       CheckCatalogIdentity(*connection.context, name, identity);
-		};
-		bool valid = true;
-		connection.context->RunFunctionInTransaction([&] {
-			for (auto &read : properties.read_databases) {
-				valid = valid && current(read.first, read.second);
-			}
-			for (auto &write : properties.modified_databases) {
-				valid = valid && current(write.first, write.second.identity);
-			}
-		});
-		return valid;
-	}
-
-	unique_ptr<QueryResult> Run(vector<Value> &parameters, optional_ptr<TableDescription> append_target) {
-		auto result = entries.front().prepared->Execute(parameters);
-		if (result->HasError()) {
-			entries.pop_front();
-		} else if (append_target) {
-			auto rows = result->TakeCollection();
-			connection.Append(*append_target, *rows);
-		}
-		return result;
-	}
-};
-
-static constexpr idx_t MAX_REFRESH_CACHE_SQL_BYTES = idx_t {4} * 1024 * 1024;
-
-static bool CacheableFullRefreshInsert(const string &statement, const string &view_name) {
-	constexpr char prefix[] = "INSERT INTO ";
-	constexpr idx_t prefix_length = sizeof(prefix) - 1;
-	if (statement.size() > MAX_REFRESH_CACHE_SQL_BYTES ||
-	    !StringUtil::CIEquals(statement.substr(0, prefix_length), prefix)) {
-		return false;
-	}
-	idx_t end = 0;
-	auto target = SqlUtils::ReadQualifiedIdentifier(statement, prefix_length, end);
-	return !target.empty() && (StringUtil::CIEquals(target.back(), IncrementalTableNames::DataTableName(view_name)) ||
-	                           StringUtil::CIEquals(target.back(), PublishedViewName(view_name)));
-}
-
-static unique_ptr<ParameterExpression> RefreshPlanParameter(idx_t number) {
-	auto parameter = make_uniq<ParameterExpression>();
-	parameter->IdentifierMutable() = Identifier(to_string(number));
-	return parameter;
-}
-
-static bool ReplaceRefreshWatermark(ParsedExpression &expression, const vector<Value> &watermarks,
-                                    vector<Value> &parameters) {
-	if (expression.GetExpressionClass() != ExpressionClass::COMPARISON) {
-		return false;
-	}
-	auto &comparison = expression.Cast<ComparisonExpression>();
-	if (comparison.Left().GetExpressionClass() != ExpressionClass::COLUMN_REF ||
-	    !StringUtil::CIEquals(comparison.Left().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(),
-	                          openivm::TIMESTAMP_COL) ||
-	    comparison.Right().GetExpressionClass() != ExpressionClass::CAST) {
-		return false;
-	}
-	auto &cast = comparison.RightMutable()->Cast<CastExpression>();
-	auto target = cast.TargetType().ToString();
-	if ((!StringUtil::CIEquals(target, "TIMESTAMP") && !StringUtil::CIEquals(target, "TIMESTAMP_US")) ||
-	    cast.IsTryCast() || cast.Child().GetExpressionClass() != ExpressionClass::CONSTANT) {
-		return false;
-	}
-	auto cutoff =
-	    cast.Child().Cast<ConstantExpression>().GetLiteral().ToValue().DefaultTryCastAs(LogicalType::TIMESTAMP);
-	if (!cutoff || std::none_of(watermarks.begin(), watermarks.end(),
-	                            [&](const Value &watermark) { return Value::NotDistinctFrom(*cutoff, watermark); })) {
-		return false;
-	}
-	// Number scan predicates independently, even when two inputs share a watermark.
-	parameters.push_back(std::move(*cutoff));
-	cast.ChildMutable() = RefreshPlanParameter(parameters.size());
-	return true;
-}
-
-// The original SQL is retained for fallback and archival. Only the delta-producing INSERT
-// can use a template. Its input watermark and output timestamp are bound for each execution.
-static string ParameterizeRefreshDelta(Connection &con, const string &statement, const string &view_name,
-                                       const vector<Value> &watermarks, vector<Value> &parameters,
-                                       unique_ptr<TableDescription> &append_target) {
-	auto &context = *con.context;
-	if (statement.size() > MAX_REFRESH_CACHE_SQL_BYTES || statement.find("INSERT INTO ") == string::npos ||
-	    std::none_of(watermarks.begin(), watermarks.end(),
-	                 [&](const Value &watermark) { return statement.find(watermark.ToString()) != string::npos; })) {
-		return {};
-	}
-	Parser parser(SqlUtils::BuiltinParserOptions(context));
-	try {
-		parser.ParseQuery(statement);
-	} catch (const ParserException &) {
-		return {};
-	}
-	if (parser.statements.size() != 1 || parser.statements.front()->type != StatementType::INSERT_STATEMENT ||
-	    !parser.statements.front()->named_param_map.empty()) {
-		return {};
-	}
-	auto &insert = *parser.statements.front()->Cast<InsertStatement>().node;
-	auto &target = insert.qualified_name;
-	if (!StringUtil::CIEquals(target.Name().GetIdentifierName(), SqlUtils::DeltaName(view_name)) ||
-	    !insert.select_statement || insert.select_statement->node->type != QueryNodeType::SELECT_NODE ||
-	    std::find(insert.columns.begin(), insert.columns.end(), Identifier(openivm::TIMESTAMP_COL)) !=
-	        insert.columns.end()) {
-		return {};
-	}
-	vector<Value> bound_watermarks;
-	std::function<void(unique_ptr<ParsedExpression> &)> visit = [&](unique_ptr<ParsedExpression> &expression) {
-		if (!ReplaceRefreshWatermark(*expression, watermarks, bound_watermarks)) {
-			ParsedExpressionIterator::EnumerateChildren(*expression, visit);
-		}
-	};
-	ParsedExpressionIterator::EnumerateQueryNodeChildren(insert, visit);
-	if (bound_watermarks.empty()) {
-		return {};
-	}
-	// DuckDB binds INSERT defaults even when all columns are supplied. Prepare the input
-	// SELECT and pass its rows through DuckDB's existing INSERT appender in this transaction.
-	auto description = con.TableInfo(target.Catalog(), target.Schema(), target.Name());
-	auto &select = insert.select_statement->node->Cast<SelectNode>();
-	Identifier timestamp_column(openivm::TIMESTAMP_COL);
-	if (!description || description->readonly || !select.cte_map.map.empty() ||
-	    description->columns.size() != insert.columns.size() + 1) {
-		return {};
-	}
-	for (idx_t i = 0; i < insert.columns.size(); i++) {
-		if (description->columns[i].Name() != insert.columns[i] || description->columns[i].Generated()) {
-			return {};
-		}
-	}
-	auto &column = description->columns.back();
-	if (column.Name() != timestamp_column || column.Type() != LogicalType::TIMESTAMP || !column.HasDefaultValue() ||
-	    column.DefaultValue().ToString() != openivm::UTC_NOW_SQL) {
-		return {};
-	}
-	select.cte_map = std::move(insert.cte_map);
-	bound_watermarks.push_back(Value::TIMESTAMP(MetaTransaction::Get(context).GetCurrentTransactionStartTimestamp()));
-	select.select_list.push_back(
-	    make_uniq<CastExpression>(LogicalType::TIMESTAMP, RefreshPlanParameter(bound_watermarks.size())));
-	parameters = std::move(bound_watermarks);
-	append_target = std::move(description);
-	return insert.select_statement->ToString();
-}
-
 // The strategy the refresh history records: "full" when openivm_refresh_mode = 'full' or the adaptive cost model picked
 // full recompute, otherwise the label of the selected strategy.
 static string ExecutedStrategy(ClientContext &context, const RefreshCostEstimate &estimate) {
@@ -628,8 +342,7 @@ static string RefreshErrorMessage(string error, const string &display_name, cons
 // When openivm_adaptive_refresh is on, also computes a cost estimate before execution
 // and records execution history for the learned cost model.
 static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &target, bool skip_empty_refresh,
-                               const string &after_hook, idx_t attempt, bool allow_reclassification,
-                               bool allow_plan_cache) {
+                               const string &after_hook, idx_t attempt, bool allow_reclassification) {
 	const auto &view_catalog_name = target.view_catalog_name;
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &vn = target.view_name;
@@ -762,33 +475,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	// Connection destructor, which can leak uncommitted writes into the WAL under some
 	// failure modes (e.g. rebinding errors thrown by Query itself, not reported as
 	// HasError()). Rollback-then-throw keeps the WAL clean and leaves the DB valid.
-	shared_ptr<RefreshPlanCache> plan_cache;
-	vector<Value> plan_watermarks;
-	if (allow_plan_cache && !cross_system && allow_reclassification && view_record &&
-	    SqlUtils::GetBoolSetting(context, "openivm_cache_refresh_plans", false)) {
-		auto type = probe_meta.GetViewType(vn);
-		if (precomputed_delta_activity &&
-		    (type == RefreshType::SIMPLE_PROJECTION || type == RefreshType::SIMPLE_AGGREGATE ||
-		     type == RefreshType::AGGREGATE_GROUP || type == RefreshType::AGGREGATE_HAVING) &&
-		    std::all_of(precomputed_delta_activity->sources.begin(), precomputed_delta_activity->sources.end(),
-		                [&](const DeltaActivityResult::Source &source) {
-			                return !source.ducklake && source.ok && !source.requires_full_refresh &&
-			                       !source.last_update.IsNull() &&
-			                       StringUtil::CIEquals(source.catalog_name, view_catalog_name);
-		                })) {
-			for (auto &source : precomputed_delta_activity->sources) {
-				plan_watermarks.push_back(source.last_update);
-			}
-		}
-		if (!plan_watermarks.empty() || (!previous_plan.IsNull() && !probe_meta.HasDownstreamViews(vn))) {
-			plan_cache = context.registered_state->GetOrCreate<RefreshPlanCache>("openivm_refresh_plan_cache", context);
-		}
-	}
-	optional<Connection> fresh_connection;
-	if (!plan_cache) {
-		fresh_connection.emplace(*context.db);
-	}
-	auto &exec_con = plan_cache ? plan_cache->connection : *fresh_connection;
+	Connection exec_con(*context.db);
 	SqlUtils::CopyTimeZone(context, *exec_con.context);
 	SqlUtils::CopyExpressionDepth(context, *exec_con.context);
 	// The program runs under the view's creation-time collation and TimeZone; GenerateRefreshSQL plans under them too.
@@ -867,7 +554,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		                       precomputed_delta_activity, adaptive_refresh ? &cost_estimate : nullptr,
 		                       /*facts=*/nullptr, /*metadata_connection=*/nullptr, &delete_retry_plan,
 		                       /*write_query_file=*/true, collect_cleanup ? &deferred_cleanup : nullptr, view_record,
-		                       /*guard_nonfinite_repair=*/true, &disable_row_group_pruner, bool(plan_cache));
+		                       /*guard_nonfinite_repair=*/true, &disable_row_group_pruner);
 		// The ranked rowid program is compiled with the primary one, before refresh_in_progress is set.
 		// It only runs when DuckLake reports that the exhaustive tuple delete removed more rows than the
 		// negative delta requested, and defers the same cleanup, so it never writes outside the data
@@ -1001,8 +688,8 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			}
 			bool fail_data_statement = !fail_data_point.empty();
 			bool guarded_repair = program.find(NONFINITE_REPAIR_MARKER) != string::npos;
-			bool split_program = plan_cache || profiler.Enabled() || (retry_plan && retry_plan->IsActive()) ||
-			                     lease.Active() || crash_after_view_delta || fail_data_statement;
+			bool split_program = profiler.Enabled() || (retry_plan && retry_plan->IsActive()) || lease.Active() ||
+			                     crash_after_view_delta || fail_data_statement;
 			if (!split_program && !guarded_repair) {
 				executed_statement_count++;
 				return exec_con.Query(program);
@@ -1073,21 +760,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 				}
 				auto stmt_start = std::chrono::steady_clock::now();
 				const auto &statement = statements[stmt_idx];
-				string delta_template;
-				vector<Value> parameters;
-				unique_ptr<TableDescription> append_target;
-				if (plan_cache && !plan_watermarks.empty()) {
-					delta_template =
-					    ParameterizeRefreshDelta(exec_con, statement, vn, plan_watermarks, parameters, append_target);
-				}
-				if (plan_cache && (!delta_template.empty() ||
-				                   (!previous_plan.IsNull() && CacheableFullRefreshInsert(statement, vn)))) {
-					program_result =
-					    plan_cache->Execute(statement, delta_template.empty() ? statement : delta_template, parameters,
-					                        view_catalog_name, vn, probe_meta, profiler, append_target.get());
-				} else {
-					program_result = exec_con.Query(statement);
-				}
+				program_result = exec_con.Query(statement);
 				if (profiler.Enabled()) {
 					profiler.AddStep("execute_refresh_sql_stmt", stmt_start,
 					                 "statement=" + to_string(stmt_idx + 1) + "/" + to_string(statements.size()) +
@@ -1412,9 +1085,6 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		profiler.AddTotal();
 		profiler.Flush();
 		return;
-	} catch (const RefreshPlanCachePrepareException &) {
-		rollback_open_transaction();
-		throw;
 	} catch (SimulatedCrashException &) {
 		// A crashed process loses its open transaction and runs no compensation; the
 		// interruption marker and any lease remain for recovery to handle.
@@ -1476,15 +1146,11 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 
 static void RefreshViewSerialized(ClientContext &context, const RefreshTarget &target, bool skip_empty_refresh,
                                   const string &after_hook, bool allow_reclassification) {
-	bool allow_plan_cache = true;
 	idx_t attempt = 0;
 	while (true) {
 		try {
-			RefreshViewAttempt(context, target, skip_empty_refresh, after_hook, attempt, allow_reclassification,
-			                   allow_plan_cache);
+			RefreshViewAttempt(context, target, skip_empty_refresh, after_hook, attempt, allow_reclassification);
 			return;
-		} catch (const RefreshPlanCachePrepareException &) {
-			allow_plan_cache = false;
 		} catch (ConcurrentSourceChangeException &ex) {
 			if (++attempt >= MAX_CONCURRENT_SOURCE_ATTEMPTS) {
 				ErrorData error(ex);
@@ -2514,7 +2180,7 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 	if (context.transaction.IsAutoCommit()) {
 		MutationLockGuard mutation_guard(context);
 		// TODO: Run autocommit refreshes through EXECUTE_REFRESH_FUNCTION too. This helper executor still owns what the
-		// transactional compiler lacks: exact delta facts, cost-based choice, plan cache, repair, reclassification,
+		// transactional compiler lacks: exact delta facts, cost-based choice, repair, reclassification,
 		// history and conflict retries. It runs in the pragma's preprocessing transaction, on its own connections.
 		RefreshViewsLocked(context, parameters.values, pipeline);
 		return "SELECT true AS Success";

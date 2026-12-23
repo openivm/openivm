@@ -342,8 +342,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
                           ProjectionDeleteRetryPlan *delete_retry_plan = nullptr, bool write_query_file = true,
                           vector<string> *deferred_cleanup = nullptr,
                           shared_ptr<const RefreshMetadata::ViewRecord> view_record = nullptr,
-                          bool guard_nonfinite_repair = false, bool *disable_row_group_pruner = nullptr,
-                          bool reuse_execution_connection = false);
+                          bool guard_nonfinite_repair = false, bool *disable_row_group_pruner = nullptr);
 
 } // namespace duckdb
 
