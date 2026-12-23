@@ -581,12 +581,12 @@ void TransactionalMVLockState::VerifySourceSnapshot(const string &catalog, const
 }
 
 void TransactionalMVLockState::VerifyRefreshSourceSnapshot(const string &catalog, const string &schema,
-                                                           const string &table, bool hook_may_write) {
+                                                           const string &table) {
 	auto sql_name = SqlUtils::FullName(catalog, schema, table);
 	auto source = StringUtil::Lower(sql_name);
 	{
 		lock_guard<mutex> guard(state_lock);
-		if (!hook_may_write && !source_write_admissions.count(source)) {
+		if (!source_write_admissions.count(source)) {
 			return;
 		}
 	}

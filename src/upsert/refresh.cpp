@@ -2052,40 +2052,8 @@ static string CallerTransactionDeltaShape(ClientContext &context, const RefreshM
 	return changed ? "INSERT_ONLY" : "UNCHANGED";
 }
 
-// Materialized-view names, read once per transactional refresh program: an earlier node writes such a source's deltas,
-// so its shape is never read in advance. Like FindViewKey, a view without a recorded catalog matches any catalog.
-struct MaterializedViewNames {
-	bool loaded = false;
-	bool readable = false;
-	unordered_set<string> keys;
-
-	static string Key(const string &catalog, const string &schema, const string &name) {
-		return StringUtil::Lower(catalog) + '\0' + StringUtil::Lower(schema) + '\0' + StringUtil::Lower(name);
-	}
-	bool Load(Connection &con) {
-		if (!loaded) {
-			loaded = true;
-			auto result = con.Query("SELECT COALESCE(view_catalog, ''), COALESCE(view_schema, 'main'), "
-			                        "COALESCE(view_sql_name, view_name) FROM " +
-			                        string(openivm::VIEWS_TABLE));
-			readable = !result->HasError();
-			if (readable) {
-				for (auto &row : result->Collection().Rows()) {
-					keys.insert(
-					    Key(row.GetValue(0).ToString(), row.GetValue(1).ToString(), row.GetValue(2).ToString()));
-				}
-			}
-		}
-		return readable;
-	}
-	bool Contains(const string &catalog, const string &schema, const string &name) const {
-		return keys.count(Key(catalog, schema, name)) || keys.count(Key("", schema, name));
-	}
-};
-
 static ProgramStep BuildTransactionalRefreshStep(ClientContext &context, Connection &metadata_con,
-                                                 const RefreshTarget &target, bool shapes_are_exact,
-                                                 MaterializedViewNames &view_names) {
+                                                 const RefreshTarget &target) {
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &view_name = target.view_name;
 	RefreshMetadata metadata(metadata_con, &context);
@@ -2114,7 +2082,7 @@ static ProgramStep BuildTransactionalRefreshStep(ClientContext &context, Connect
 			const auto &schema = source.schema_name.empty() ? view_schema_name : source.schema_name;
 			auto table =
 			    BaseTableNameFromDeltaKey(RefreshMetadata::SourceTableName(source.table_name, catalog, schema));
-			lock_state.VerifyRefreshSourceSnapshot(catalog, schema, table, !shapes_are_exact);
+			lock_state.VerifyRefreshSourceSnapshot(catalog, schema, table);
 			continue;
 		}
 		auto loc = ResolveDuckLakeSourceLocation(metadata_con, target, source.table_name);
@@ -2136,12 +2104,11 @@ static ProgramStep BuildTransactionalRefreshStep(ClientContext &context, Connect
 	                    conservative_activity.sources.size(), view_name.c_str());
 
 	// The planning connection cannot see transaction-local deltas, so the join rule compiles without reading them
-	// (compile_only). The program runs right away in the caller's transaction, so the delta shapes it sees now are
-	// exact facts for join pruning, except for sources written earlier in the program: materialized views, and all
-	// sources after a refresh hook. Only joins use shapes.
+	// (compile_only). Every earlier step has finished and this one runs right away, so the delta shapes the caller's
+	// transaction sees now are exact facts for join pruning. Only joins use shapes.
 	openivm::CompileFacts facts;
 	facts.compile_only = true;
-	if (shapes_are_exact && has_join) {
+	if (has_join) {
 		RefreshMetadata record_reader(metadata_con);
 		auto record = record_reader.LoadView(view_name);
 		// A full refresh has no join terms.
@@ -2149,7 +2116,7 @@ static ProgramStep BuildTransactionalRefreshStep(ClientContext &context, Connect
 		               StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode", ""), "full"))) {
 			record.reset();
 		}
-		if (record && view_names.Load(metadata_con)) {
+		if (record) {
 			// Like SourcePredicate, a delta row without a source catalog or schema matches the source's.
 			auto watermark = [&](const RefreshMetadata::DeltaSource &source) {
 				for (auto &row : record->deltas) {
@@ -2175,8 +2142,7 @@ static ProgramStep BuildTransactionalRefreshStep(ClientContext &context, Connect
 				auto table = StringUtil::CIStartsWith(key, openivm::DELTA_PREFIX)
 				                 ? key.substr(string(openivm::DELTA_PREFIX).size())
 				                 : key;
-				if (StringUtil::CIStartsWith(table, "openivm_") ||
-				    view_names.Contains(source.catalog_name, source.schema_name, table)) {
+				if (StringUtil::CIStartsWith(table, "openivm_")) {
 					continue;
 				}
 				auto shape = CallerTransactionDeltaShape(context, source, watermark(source));
@@ -2269,7 +2235,9 @@ static ProgramStep BuildTransactionalRefreshStep(ClientContext &context, Connect
 
 static TransactionProgram CompileTransactionalRefresh(ClientContext &context, const vector<Value> &arguments,
                                                       bool pipeline) {
-	Connection metadata_con(*context.db);
+	// Shared with the steps that compile a view when its turn comes.
+	auto shared_con = make_shared_ptr<Connection>(*context.db);
+	auto &metadata_con = *shared_con;
 	SqlUtils::CopyDefaultCollation(context, *metadata_con.context);
 	RefreshMetadata::UseCatalog(
 	    context, metadata_con,
@@ -2344,8 +2312,6 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 		}
 	}
 
-	bool hook_before = false; // shapes read now hold only for nodes before any hook
-	MaterializedViewNames view_names;
 	for (auto &entry : ordered_nodes) {
 		auto &node = entry.view_name;
 		string hook_sql;
@@ -2359,15 +2325,19 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 		}
 		if (!hook_sql.empty() && hook_mode == "before") {
 			add_hook(hook_sql);
-			hook_before = true;
 		}
 		if (hook_mode != "replace") {
-			program.steps.push_back(
-			    BuildTransactionalRefreshStep(context, metadata_con, entry, !hook_before, view_names));
+			ProgramStep step;
+			step.compile = [shared_con, entry](ClientContext &client) {
+				// Earlier views and hooks of this program may have changed the metadata and the deltas.
+				RefreshMetadata(*shared_con).SnapshotTransaction(client);
+				ScopedDisabledOptimizers optimizers(client, openivm::REFRESH_DISABLED_OPTIMIZERS);
+				return BuildTransactionalRefreshStep(client, *shared_con, entry);
+			};
+			program.steps.push_back(std::move(step));
 		}
 		if (!hook_sql.empty() && (hook_mode == "after" || hook_mode == "replace")) {
 			add_hook(hook_sql);
-			hook_before = true;
 		}
 	}
 	return program;

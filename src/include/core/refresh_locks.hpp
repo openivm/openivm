@@ -185,8 +185,7 @@ public:
 	                             const string &planned_delta);
 	void AcquireSourcePublicationLock(const string &catalog, const string &schema, const string &table);
 	void VerifySourceSnapshot(const string &catalog, const string &schema, const string &table);
-	void VerifyRefreshSourceSnapshot(const string &catalog, const string &schema, const string &table,
-	                                 bool hook_may_write);
+	void VerifyRefreshSourceSnapshot(const string &catalog, const string &schema, const string &table);
 	vector<unique_ptr<SourceAdmissionGuard>> TakeSourcePublicationLocks();
 	void RestoreSourcePublicationLocks(vector<unique_ptr<SourceAdmissionGuard>> locks);
 	void DeferDeltaCleanup(vector<string> statements);

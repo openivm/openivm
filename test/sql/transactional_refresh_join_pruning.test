@@ -116,8 +116,8 @@ SELECT (SELECT count(*) FROM (SELECT * FROM txn_proj EXCEPT ALL
 ----
 0	0
 
-# A before-hook runs inside the refresh program and may change a source after the shapes are read, so a node
-# behind a hook is compiled without them. Here the hook inserts into tc, which has no other pending change, rows
+# A before-hook runs inside the refresh program and may change a source, so the view behind it is compiled, and its
+# shapes are read, only after the hook ran. Here the hook inserts into tc, which has no other pending change, rows
 # whose ids match existing ta.v values: had tc been pruned as unchanged, the MV would miss their join rows.
 statement ok
 INSERT INTO openivm_refresh_hooks
@@ -193,7 +193,7 @@ SELECT (SELECT count(*) FROM (SELECT * FROM txn_fk EXCEPT ALL
 0	0
 
 # A downstream view over a view refreshed earlier in the same program: its source delta is written by that earlier
-# node, so it is never pruned from the shape read before the program runs.
+# node, so its shape is read only after that node finished.
 statement ok
 CREATE MATERIALIZED VIEW txn_down AS SELECT txn_agg.k, txn_agg.s, tb.v FROM txn_agg JOIN tb ON txn_agg.k = tb.id;
 

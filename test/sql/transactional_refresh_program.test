@@ -190,3 +190,49 @@ statement error
 SELECT * FROM openivm_execute_refresh(false, [NULL]);
 ----
 does not accept NULL arguments
+
+# Each view is compiled when its turn comes: here an after-hook of the parent already refreshes the child, and the
+# program's own refresh of the child then starts from the watermark and the deltas the hook left.
+statement ok
+CREATE TABLE turn_src(k INT, v INT);
+
+statement ok
+INSERT INTO turn_src SELECT i % 3, i FROM range(9) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW turn_parent AS SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW turn_child AS SELECT SUM(s) AS total, COUNT(*) AS groups FROM turn_parent;
+
+statement ok
+INSERT INTO openivm_refresh_hooks
+SELECT view_name, 'PRAGMA refresh(''turn_child'')', 'after' FROM openivm_views WHERE view_sql_name = 'turn_parent';
+
+statement ok
+SET openivm_cascade_refresh = 'downstream';
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO turn_src VALUES (0, 100), (7, 1000);
+
+statement ok
+DELETE FROM turn_src WHERE k = 1;
+
+statement ok
+PRAGMA refresh('turn_parent');
+
+query II
+SELECT * FROM turn_child;
+----
+1124	3
+
+statement ok
+COMMIT;
+
+query II
+SELECT * FROM turn_child;
+----
+1124	3

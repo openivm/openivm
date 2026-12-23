@@ -140,7 +140,7 @@ private:
 		state.metrics = make_uniq<ProgramMetricsScope>(client);
 		try {
 			for (auto &step : program.steps) {
-				RunStep(client, state, step);
+				RunStep(client, state, step.compile ? step.compile(client) : step);
 			}
 		} catch (std::exception &ex) {
 			auto described = program.describe_error ? program.describe_error(ex.what()) : string();
