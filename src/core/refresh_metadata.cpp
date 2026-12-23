@@ -8,6 +8,7 @@
 #include "core/refresh_locks.hpp"
 #include "core/sql_utils.hpp"
 #include "core/published_view.hpp"
+#include "core/transaction_program.hpp"
 #include "duckdb/common/encryption_state.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
@@ -700,6 +701,7 @@ constexpr const char *PLANNING_HELPER_STATE = "openivm_planning_helper";
 class PlanningViewState : public ClientContextState {
 public:
 	shared_ptr<const RefreshMetadata::ViewRecord> record;
+	optional_ptr<Connection> connection;
 };
 
 class PlanningHelperState : public ClientContextState {};
@@ -761,8 +763,33 @@ void RefreshMetadata::UseView(shared_ptr<const ViewRecord> record) {
 	view_record = std::move(record);
 }
 
-void RefreshMetadata::RegisterPlanningView(ClientContext &context, shared_ptr<const ViewRecord> record) {
-	context.registered_state->GetOrCreate<PlanningViewState>(PLANNING_VIEW_STATE)->record = std::move(record);
+RefreshMetadata::PlanningScope::PlanningScope(ClientContext &context, Connection &con,
+                                              shared_ptr<const ViewRecord> record)
+    : context(context) {
+	auto state = context.registered_state->GetOrCreate<PlanningViewState>(PLANNING_VIEW_STATE);
+	state->record = std::move(record);
+	// A refresh that plans on its own metadata connection cannot also query it while it plans.
+	if (con.context.get() != &context) {
+		state->connection = con;
+	}
+}
+
+RefreshMetadata::PlanningScope::~PlanningScope() {
+	context.registered_state->Remove(PLANNING_VIEW_STATE);
+}
+
+Connection &RefreshMetadata::PlanningConnection(ClientContext &context, const string &view_catalog,
+                                                unique_ptr<Connection> &owned) {
+	auto state = context.registered_state->Get<PlanningViewState>(PLANNING_VIEW_STATE);
+	if (state && state->connection) {
+		return *state->connection;
+	}
+	owned = make_uniq<Connection>(*context.db);
+	UseCatalog(context, *owned, view_catalog);
+	if (TransactionMayHoldMetadata(context)) {
+		RefreshMetadata(*owned).SnapshotTransaction(context);
+	}
+	return *owned;
 }
 
 shared_ptr<const RefreshMetadata::ViewRecord> RefreshMetadata::PlanningView(ClientContext &context,
@@ -775,7 +802,7 @@ shared_ptr<const RefreshMetadata::ViewRecord> RefreshMetadata::PlanningView(Clie
 }
 
 bool RefreshMetadata::TransactionMayHoldMetadata(ClientContext &context) {
-	return !context.transaction.IsAutoCommit() &&
+	return (!context.transaction.IsAutoCommit() || RunsTransactionProgram(context)) &&
 	       !context.registered_state->Get<PlanningHelperState>(PLANNING_HELPER_STATE);
 }
 

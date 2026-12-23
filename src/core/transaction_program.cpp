@@ -6,11 +6,15 @@
 #include "core/parser_ddl.hpp"
 #include "core/scoped_optimizer_settings.hpp"
 #include "core/sql_utils.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/execution/executor.hpp"
 #include "duckdb/execution/operator/set/physical_recursive_cte.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_config.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/main/prepared_statement.hpp"
+#include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/valid_checker.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parallel/event.hpp"
@@ -33,8 +37,8 @@ namespace {
 // it does not order the mutation sinks inside its children.
 class PhysicalProgramSink : public PhysicalOperator {
 public:
-	explicit PhysicalProgramSink(PhysicalPlan &physical_plan)
-	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, {}, 1) {
+	PhysicalProgramSink(PhysicalPlan &physical_plan, optional_ptr<ColumnDataCollection> rows)
+	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, {}, 1), rows(rows) {
 	}
 
 	bool IsSink() const override {
@@ -42,8 +46,17 @@ public:
 	}
 
 	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override {
+		if (rows) {
+			lock_guard<mutex> guard(rows_lock);
+			rows->Append(chunk);
+		}
 		return SinkResultType::NEED_MORE_INPUT;
 	}
+
+private:
+	// Where the statement's rows go; without it they are discarded.
+	mutable optional_ptr<ColumnDataCollection> rows;
+	mutable mutex rows_lock;
 };
 
 // The statements are not in the query profiler's initial physical tree. Keep
@@ -65,6 +78,28 @@ private:
 	vector<string> settings;
 };
 
+// In autocommit a hook runs like a session of its own that starts with the caller's settings: what it sets or uses does
+// not reach the caller or a later hook. Inside an explicit transaction it is part of the caller's session.
+class HookSessionScope {
+public:
+	explicit HookSessionScope(ClientContext &context) : context(context), settings(context.config.user_settings) {
+		auto &current = ClientData::Get(context).catalog_search_path;
+		auto copy = make_uniq<CatalogSearchPath>(context, current->GetSetPaths());
+		search_path = std::move(current);
+		current = std::move(copy);
+	}
+
+	~HookSessionScope() {
+		context.config.user_settings = settings;
+		ClientData::Get(context).catalog_search_path = std::move(search_path);
+	}
+
+private:
+	ClientContext &context;
+	LocalUserSettings settings;
+	unique_ptr<CatalogSearchPath> search_path;
+};
+
 struct StatementPipelines {
 	PipelineBuildState build_state;
 	shared_ptr<MetaPipeline> root;
@@ -72,13 +107,18 @@ struct StatementPipelines {
 
 // The executor keeps references to a statement's recursive CTEs until the enclosing query's end tears it down,
 // after the pipeline that owns the source state is gone. Like a prepared statement's plan, these plans outlive it.
+struct ProgramSourceState;
+
 struct ProgramStatementState : public ClientContextState {
+	//! The program that is running, for queries made while it compiles a step.
+	optional_ptr<ProgramSourceState> running;
 	vector<unique_ptr<PhysicalPlan>> plans;
 	//! Replaces the error of the statement: the executor reports the first error a task raised, not the one the
 	//! program throws for it.
 	ErrorData described_error;
 
 	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
+		running = nullptr;
 		plans.clear();
 		if (error && error->HasError() && described_error.HasError()) {
 			*error = described_error;
@@ -149,6 +189,7 @@ private:
 		// survives.
 		auto program = compile(client);
 		state.metrics = make_uniq<ProgramMetricsScope>(client);
+		GetStatementState(client).running = &state;
 		try {
 			RunSteps(client, state, program.steps);
 		} catch (std::exception &ex) {
@@ -168,31 +209,42 @@ private:
 			}
 			throw;
 		}
+		GetStatementState(client).running = nullptr;
 		state.metrics.reset();
 	}
 
 	static void RunSteps(ClientContext &client, ProgramSourceState &state, const vector<ProgramStep> &steps) {
 		for (auto &step : steps) {
-			if (step.expand) {
-				RunSteps(client, state, step.expand(client));
-				continue;
-			}
+			vector<ProgramStep> expanded;
 			try {
-				RunStep(client, state, step);
+				if (step.expand) {
+					expanded = step.expand(client);
+				} else {
+					RunStep(client, state, step);
+				}
 			} catch (std::exception &ex) {
 				ErrorData error(ex);
 				// An interrupt or an internal error is not about the step.
-				if (step.describe_error && error.Type() != ExceptionType::INTERRUPT &&
-				    error.Type() != ExceptionType::INTERNAL && !Exception::InvalidatesDatabase(error.Type())) {
-					GetStatementState(client).described_error =
-					    ErrorData(error.Type(), step.describe_error(error.RawMessage()));
+				const bool describe = step.describe_error && error.Type() != ExceptionType::INTERRUPT &&
+				                      error.Type() != ExceptionType::INTERNAL &&
+				                      !Exception::InvalidatesDatabase(error.Type());
+				auto message = describe ? step.describe_error(error.RawMessage()) : error.RawMessage();
+				auto note = step.failed ? step.failed(client) : string();
+				if (describe || !note.empty()) {
+					GetStatementState(client).described_error = ErrorData(error.Type(), message + note);
 				}
 				throw;
 			}
+			// Outside the try block: an error of an expanded step is described by that step.
+			RunSteps(client, state, expanded);
 		}
 	}
 
 	static void RunStep(ClientContext &client, ProgramSourceState &state, const ProgramStep &step) {
+		unique_ptr<HookSessionScope> session;
+		if (step.user_sql && client.transaction.IsAutoCommit()) {
+			session = make_uniq<HookSessionScope>(client);
+		}
 		ScopedDisabledOptimizers optimizers(client, step.disabled_optimizers);
 		ScopedDefaultCollation collation(client, step.collation);
 		ScopedTimeZone time_zone(client, step.time_zone);
@@ -226,18 +278,27 @@ private:
 				drop_parser.ParseQuery(BuildDropStatement(*statement->Cast<DropStatement>().info));
 				statement = std::move(drop_parser.statements[0]);
 			}
-			if (!step.statement_finished) {
-				RunStatement(client, state, std::move(statement));
-				continue;
-			}
-			auto sql = statement->ToString();
+			auto sql = step.statement_finished ? statement->ToString() : string();
 			auto start = std::chrono::steady_clock::now();
-			RunStatement(client, state, std::move(statement));
-			step.statement_finished(sql, start);
+			auto flags = RunStatement(client, state, std::move(statement), step.flag_column);
+			if (flags) {
+				*step.flag = false;
+				for (auto &row : flags->Rows()) {
+					auto value = row.GetValue(0);
+					*step.flag |= !value.IsNull() && BooleanValue::Get(value);
+				}
+			}
+			if (step.statement_finished) {
+				step.statement_finished(sql, start);
+			}
 		}
 	}
 
-	static void RunStatement(ClientContext &client, ProgramSourceState &state, unique_ptr<SQLStatement> statement) {
+public:
+	// Returns the statement's rows when it returns a single column named result_column, or when that is "*".
+	static unique_ptr<ColumnDataCollection> RunStatement(ClientContext &client, ProgramSourceState &state,
+	                                                     unique_ptr<SQLStatement> statement,
+	                                                     const string &result_column = string()) {
 		auto fail_point = "program_statement_" + to_string(state.statements.size() + 1);
 		if (MetadataLocator::TestPoint(client, fail_point)) {
 			throw IOException("openivm_test_fail_point '%s'", fail_point);
@@ -247,13 +308,31 @@ private:
 		// CREATE SCHEMA/TABLE, replacement and DROP dependencies are now visible
 		// in the caller's transaction, without a second connection or executor.
 		Planner planner(client);
+		// A view can use $name parameters, which read the session's variables. As for any statement, DuckDB fills them
+		// in, and rejects one without a value.
+		PreparedStatementData parameters(statement->type);
+		if (!statement->named_param_map.empty()) {
+			const identifier_map_t<BoundParameterData> no_values;
+			PreparedStatement::VerifyParameters(no_values, statement->named_param_map, &client);
+			parameters.unbound_statement = statement->Copy();
+			parameters.properties.parameter_count = statement->named_param_map.size();
+		}
 		planner.CreatePlan(std::move(statement));
+		if (parameters.unbound_statement) {
+			parameters.value_map = planner.value_map;
+			parameters.Bind(client, {});
+		}
 		for (auto &entry : planner.properties.modified_databases) {
 			auto &database = Catalog::GetCatalog(client, Identifier(entry.first)).GetAttached();
 			if (database.IsReadOnly()) {
 				throw InvalidInputException("Cannot execute OpenIVM writes on read-only database '%s'", entry.first);
 			}
 			MetaTransaction::Get(client).ModifyDatabase(database, entry.second.modifications);
+		}
+		unique_ptr<ColumnDataCollection> rows;
+		if (result_column == "*" || (!result_column.empty() && planner.names.size() == 1 &&
+		                             planner.names[0].GetIdentifierName() == result_column)) {
+			rows = make_uniq<ColumnDataCollection>(client, planner.types);
 		}
 		auto logical = std::move(planner.plan);
 		// Run the maintenance optimizer extensions even when the caller disables
@@ -270,7 +349,7 @@ private:
 		PhysicalPlanGenerator physical_planner(client);
 		plans.push_back(physical_planner.Plan(std::move(logical)));
 		auto &plan = *plans.back();
-		auto &sink = plan.Make<PhysicalProgramSink>();
+		auto &sink = plan.Make<PhysicalProgramSink>(rows.get());
 		pipelines.root = make_shared_ptr<MetaPipeline>(executor, pipelines.build_state, &sink);
 		pipelines.root->Build(plan.Root());
 		vector<shared_ptr<MetaPipeline>> meta_pipelines;
@@ -302,8 +381,10 @@ private:
 			}
 		}
 		OPENIVM_DEBUG_PRINT("[PROGRAM] Executed caller-transaction statement %zu\n", state.statements.size());
+		return rows;
 	}
 
+private:
 	const ProgramCompiler compile;
 };
 
@@ -355,6 +436,23 @@ unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex ta
 	// created by earlier ones. Never pre-bind the entire program here.
 	binder.GetStatementProperties().always_require_rebind = true;
 	return make_uniq<LogicalTransactionProgram>(table_index, std::move(compile));
+}
+
+bool RunsTransactionProgram(ClientContext &context) {
+	return bool(GetStatementState(context).running);
+}
+
+unique_ptr<ColumnDataCollection> QueryTransactionProgram(ClientContext &context, const string &sql) {
+	auto running = GetStatementState(context).running;
+	if (!running) {
+		throw InternalException("OpenIVM can only query a transaction program while it runs");
+	}
+	auto options = SqlUtils::BuiltinParserOptions(context);
+	options.extensions = nullptr;
+	Parser parser(options);
+	parser.ParseQuery(sql);
+	D_ASSERT(parser.statements.size() == 1);
+	return PhysicalTransactionProgram::RunStatement(context, *running, std::move(parser.statements[0]), "*");
 }
 
 } // namespace duckdb

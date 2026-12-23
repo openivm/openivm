@@ -44,11 +44,12 @@ static duckdb::unique_ptr<FunctionData> ComputeDeltaBind(ClientContext &context,
 	string view_name = StringValue::Get(input.inputs[2]);
 	OPENIVM_DEBUG_PRINT("View to be incrementally maintained: %s \n", view_name.c_str());
 
-	Connection con(*context.db);
+	unique_ptr<Connection> owned_connection;
+	auto &con = RefreshMetadata::PlanningConnection(context, view_catalog_name, owned_connection);
 	Value creation_search_path;
 	auto stored = IncrementalRewriteRule::LoadStoredViewStatement(
-	    context, con, view_catalog_name, view_name,
-	    "IVM: materialized view '" + view_name + "' not found or its definition is missing", creation_search_path);
+	    context, con, view_name, "IVM: materialized view '" + view_name + "' not found or its definition is missing",
+	    creation_search_path);
 	Planner planner(context);
 	{
 		ScopedViewSearchPath binding_path(context, creation_search_path);
@@ -136,7 +137,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "optimize the finished incremental plan using current delta statistics", LogicalType::BOOLEAN, on},
 	    // Per-optimization flags
 	    {"openivm_skip_empty_deltas", "skip refresh or join terms when deltas are empty", LogicalType::BOOLEAN, on},
-	    {"openivm_pipeline_preflight", "bind selected refresh_pipeline views before starting the refresh",
+	    {"openivm_pipeline_preflight",
+	     "bind selected refresh_pipeline views before starting a refresh that writes several databases",
 	     LogicalType::BOOLEAN, on},
 	    {"openivm_compact_deltas", "compact raw delta rows into net logical Z-set deltas before refresh",
 	     LogicalType::BOOLEAN, on},

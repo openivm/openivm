@@ -255,7 +255,7 @@ DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMeta
                                              const openivm::CompileFacts *facts) {
 	const auto &view_name = target.view_name;
 	DeltaFastPathFlags flags;
-	if (facts && !facts->KnowsDeltaActivity()) {
+	if (facts && facts->compile_only) {
 		// compile_only sees empty tables and cannot detect insert-only itself, so the insert-only fast paths
 		// run only when an external classifier has PROVEN this batch is append-only. Without that flag we keep
 		// the conservative all-delta SQL.

@@ -306,8 +306,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 			       " d WHERE " + equality + ");\n";
 		}
 	}
-	if (!shared_storage && !direct_native_refresh) {
-		// A private refresh connection discards its temporary stages when it closes.
+	if (!shared_storage) {
 		sql += "DROP TABLE " + changes + ";\nDROP TABLE " + next + ";\n";
 	}
 	if (write_delta) {

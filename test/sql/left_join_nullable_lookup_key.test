@@ -4,6 +4,10 @@
 
 require openivm
 
+# The tests below compare rowids, which a checkpoint at commit renumbers when it compacts deleted rows.
+statement ok
+SET debug_skip_checkpoint_on_commit = true;
+
 statement ok
 SET openivm_files_path='__TEST_DIR__';
 

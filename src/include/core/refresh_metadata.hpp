@@ -69,10 +69,23 @@ public:
 	// (anything but the volatile columns) must call this first. Writes emitted as refresh program text
 	// (watermark and DuckLake checkpoint UPDATEs) are exempt: they run after the attempt's last read.
 	void InvalidateView();
-	// Make `record` available to the optimizer rules planning ComputeDelta on `context` (a helper
-	// connection OpenIVM owns for one refresh), and look it up there.
-	static void RegisterPlanningView(ClientContext &context, shared_ptr<const ViewRecord> record);
+	// While it lives, the optimizer rules planning ComputeDelta on `context` read the metadata of the refresh that
+	// plans it: its view record, and its connection for everything else.
+	class PlanningScope {
+	public:
+		PlanningScope(ClientContext &context, Connection &con, shared_ptr<const ViewRecord> record);
+		~PlanningScope();
+		PlanningScope(const PlanningScope &) = delete;
+		PlanningScope &operator=(const PlanningScope &) = delete;
+
+	private:
+		ClientContext &context;
+	};
 	static shared_ptr<const ViewRecord> PlanningView(ClientContext &context, const string &view_name);
+	// A connection that reads `view_catalog`'s metadata as `context` sees it: the one of the refresh being planned on
+	// `context`, else a new one kept in `owned`.
+	static Connection &PlanningConnection(ClientContext &context, const string &view_catalog,
+	                                      unique_ptr<Connection> &owned);
 	// Whether the transaction of `context` can hold metadata changes a fresh helper connection cannot see.
 	// A helper connection OpenIVM opened to plan a refresh only reads committed metadata.
 	static bool TransactionMayHoldMetadata(ClientContext &context);

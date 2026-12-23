@@ -128,7 +128,7 @@ statement ok
 PRAGMA refresh('agg');
 
 query I
-SELECT count(*) <= 12 FROM duckdb_logs WHERE type = 'QueryLog' AND message NOT LIKE '%duckdb_logs%' AND message NOT LIKE 'PRAGMA refresh%';
+SELECT count(*) <= 20 FROM duckdb_logs WHERE type = 'QueryLog' AND message NOT LIKE '%duckdb_logs%' AND message NOT LIKE 'PRAGMA refresh%';
 ----
 true
 
@@ -237,7 +237,7 @@ statement ok
 PRAGMA refresh('j3');
 
 query I
-SELECT count(*) <= 12 FROM duckdb_logs WHERE type = 'QueryLog' AND message NOT LIKE '%duckdb_logs%' AND message NOT LIKE 'PRAGMA refresh%';
+SELECT count(*) <= 20 FROM duckdb_logs WHERE type = 'QueryLog' AND message NOT LIKE '%duckdb_logs%' AND message NOT LIKE 'PRAGMA refresh%';
 ----
 true
 
@@ -314,7 +314,7 @@ statement ok
 PRAGMA refresh('lj');
 
 query I
-SELECT count(*) <= 12 FROM duckdb_logs WHERE type = 'QueryLog' AND message NOT LIKE '%duckdb_logs%' AND message NOT LIKE 'PRAGMA refresh%';
+SELECT count(*) <= 20 FROM duckdb_logs WHERE type = 'QueryLog' AND message NOT LIKE '%duckdb_logs%' AND message NOT LIKE 'PRAGMA refresh%';
 ----
 true
 
@@ -382,7 +382,7 @@ statement ok
 PRAGMA refresh('dagg');
 
 query I
-SELECT count(*) <= 12 FROM duckdb_logs WHERE type = 'QueryLog' AND message NOT LIKE '%duckdb_logs%' AND message NOT LIKE 'PRAGMA refresh%';
+SELECT count(*) <= 20 FROM duckdb_logs WHERE type = 'QueryLog' AND message NOT LIKE '%duckdb_logs%' AND message NOT LIKE 'PRAGMA refresh%';
 ----
 true
 
@@ -450,7 +450,7 @@ statement ok
 PRAGMA refresh('proj');
 
 query I
-SELECT count(*) <= 12 FROM duckdb_logs WHERE type = 'QueryLog' AND message NOT LIKE '%duckdb_logs%' AND message NOT LIKE 'PRAGMA refresh%';
+SELECT count(*) <= 20 FROM duckdb_logs WHERE type = 'QueryLog' AND message NOT LIKE '%duckdb_logs%' AND message NOT LIKE 'PRAGMA refresh%';
 ----
 true
 

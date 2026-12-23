@@ -16,7 +16,7 @@ The check runs **after** upstream cascade refreshes, so upstream views have a ch
 populate delta tables before the check. Skipping a view does not stop the cascade:
 downstream views are still visited and each skips itself when its own deltas are empty.
 
-An autocommit `refresh_pipeline` reads native candidates together and checks
+A staged `refresh_pipeline` (see [pipelines](../refresh/pipelines.md)) reads native candidates together and checks
 each input after its upstream views run. A view can skip when every delta has
 zero stored rows or native storage statistics put all retained rows below that
 view's watermark. If storage cannot prove the delta is empty, the normal

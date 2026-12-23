@@ -97,16 +97,11 @@ static unique_ptr<LogicalOperator> BuildWindowPartitionKeyPlan(Binder &binder, u
 }
 
 unique_ptr<SQLStatement> IncrementalRewriteRule::LoadStoredViewStatement(ClientContext &context, Connection &con,
-                                                                         const string &view_catalog, const string &view,
+                                                                         const string &view,
                                                                          const string &missing_error,
                                                                          Value &search_path) {
-	RefreshMetadata::UseCatalog(context, con, view_catalog);
 	RefreshMetadata metadata(con);
-	if (RefreshMetadata::TransactionMayHoldMetadata(context)) {
-		metadata.SnapshotTransaction(context);
-	} else {
-		metadata.UseView(RefreshMetadata::PlanningView(context, view));
-	}
+	metadata.UseView(RefreshMetadata::PlanningView(context, view));
 	auto view_query = metadata.GetViewQuery(view, search_path);
 	if (view_query.empty()) {
 		throw Exception(ExceptionType::CATALOG, missing_error);
@@ -149,12 +144,13 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	bool window_partition_keys = marker->parameters.size() > 3 && StringValue::Get(marker->parameters[3]) ==
 	                                                                  openivm::COMPUTE_DELTA_WINDOW_PARTITION_KEYS;
 
-	Connection con(*input.context.db);
+	unique_ptr<Connection> owned_connection;
+	auto &con = RefreshMetadata::PlanningConnection(input.context, view_catalog, owned_connection);
 	Planner planner(input.context);
 	OPENIVM_DEBUG_PRINT("[REWRITE] About to CreatePlan for view query\n");
 	Value creation_search_path;
-	auto stored = LoadStoredViewStatement(input.context, con, view_catalog, view,
-	                                      "IVM: missing view definition for '" + view + "'", creation_search_path);
+	auto stored = LoadStoredViewStatement(input.context, con, view, "IVM: missing view definition for '" + view + "'",
+	                                      creation_search_path);
 	RefreshMetadata metadata(con);
 	metadata.UseView(RefreshMetadata::PlanningView(input.context, view));
 	{

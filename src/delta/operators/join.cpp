@@ -31,6 +31,8 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
 
+#include "core/transaction_program.hpp"
+
 #include <algorithm>
 #include <bitset>
 #include <tuple>
@@ -54,8 +56,12 @@ static string BuildPushedFilterSQL(ClientContext &context, LogicalGet &get, cons
 	return StringUtil::Join(renderer.ScanFiltersToSql(get, alias + "."), " AND ");
 }
 
+static string DeltaJoinProbeSQL(const string &relation_sql) {
+	return "SELECT EXISTS(SELECT 1 FROM " + relation_sql + " LIMIT 1)";
+}
+
 bool DeltaJoinProbeExists(Connection &con, const string &relation_sql, const char *label) {
-	auto sql = "SELECT EXISTS(SELECT 1 FROM " + relation_sql + " LIMIT 1)";
+	auto sql = DeltaJoinProbeSQL(relation_sql);
 	OPENIVM_DEBUG_PRINT("[%s] Key probe SQL: %s\n", label, sql.c_str());
 	auto result = con.Query(sql);
 	if (result->HasError() || result->RowCount() == 0 || result->Collection().GetValue(0, 0).IsNull()) {
@@ -76,22 +82,26 @@ static string DeltaKeysSQL(ClientContext &context, const JoinProbeSource &ref, c
 }
 
 // Whether delta_ref's pending keys meet other_ref's pending delta keys (other_is_delta) or its current base rows.
-static bool DeltaKeyHasMatch(Connection &con, const JoinProbeSource &delta_ref, const string &delta_column,
-                             const JoinProbeSource &other_ref, const string &other_column, bool other_is_delta) {
-	string relation =
-	    DeltaKeysSQL(*con.context, delta_ref, delta_column, "openivm_delta") + " openivm_delta_keys JOIN ";
+// Without a connection the probe runs in the transaction program that is compiling this join.
+static bool DeltaKeyHasMatch(ClientContext &context, optional_ptr<Connection> con, const JoinProbeSource &delta_ref,
+                             const string &delta_column, const JoinProbeSource &other_ref, const string &other_column,
+                             bool other_is_delta) {
+	string relation = DeltaKeysSQL(context, delta_ref, delta_column, "openivm_delta") + " openivm_delta_keys JOIN ";
 	if (other_is_delta) {
-		relation += DeltaKeysSQL(*con.context, other_ref, other_column, "openivm_other") +
+		relation += DeltaKeysSQL(context, other_ref, other_column, "openivm_other") +
 		            " openivm_other_keys ON openivm_delta_keys.openivm_key = openivm_other_keys.openivm_key";
 	} else {
 		auto table = other_ref.get->GetTable();
-		auto filter = BuildPushedFilterSQL(*con.context, *other_ref.get, "openivm_other");
+		auto filter = BuildPushedFilterSQL(context, *other_ref.get, "openivm_other");
 		relation +=
 		    SqlUtils::FullName(table->ParentCatalog().GetName(), table->schema.name, table->name) +
 		    " openivm_other ON openivm_delta_keys.openivm_key = " + QualifyColumn("openivm_other", other_column) +
 		    (filter.empty() ? "" : " WHERE " + filter);
 	}
-	return DeltaJoinProbeExists(con, relation, "DeltaJoin");
+	if (con) {
+		return DeltaJoinProbeExists(*con, relation, "DeltaJoin");
+	}
+	return BooleanValue::Get(QueryTransactionProgram(context, DeltaJoinProbeSQL(relation))->GetRows().GetValue(0, 0));
 }
 
 static column_binding_set_t RenumberBindings(const vector<ColumnBinding> &bindings,
@@ -972,12 +982,13 @@ bool FactsProveSourceUnchanged(const openivm::CompileFacts &facts, TableCatalogE
 /// refresh's delta activity (CompileFacts::delta_activity) when it already counted that source.
 /// Returns both insert_only_mask (no deletes) and empty_mask (no rows at all).
 /// Also records each catalog leaf's watermark and physical delta in probe_sources for key-domain probes.
-static DeltaStatus DetectDeltaStatus(Connection &con, const string &view_name, const vector<JoinLeafInfo> &leaves,
-                                     DeltaSourceCache &cache, vector<JoinProbeSource> &probe_sources,
-                                     const openivm::CompileFacts &facts) {
+static DeltaStatus DetectDeltaStatus(ClientContext &context, Connection &con, const string &view_name,
+                                     const vector<JoinLeafInfo> &leaves, DeltaSourceCache &cache,
+                                     vector<JoinProbeSource> &probe_sources, const openivm::CompileFacts &facts) {
 	DeltaStatus status = {0, 0, 0, 0};
 	// Compile-only plans run later against deltas this compiler cannot see.
 	const bool compile_only = facts.compile_only;
+	const bool in_program = RunsTransactionProgram(context);
 
 	for (size_t i = 0; i < leaves.size(); i++) {
 		LogicalGet *get = GetLeafScan(leaves[i]);
@@ -1018,6 +1029,9 @@ static DeltaStatus DetectDeltaStatus(Connection &con, const string &view_name, c
 			OPENIVM_DEBUG_PRINT("[DeltaJoin] Leaf %zu (%s) reuses refresh delta activity: %lld rows, %lld deletes\n", i,
 			                    table_ref->name.c_str(), static_cast<long long>(total_count),
 			                    static_cast<long long>(delete_count));
+		} else if (in_program) {
+			// Only the transaction itself can count this delta, and the refresh did not: assume it changed.
+			continue;
 		} else {
 			// Get last_update timestamp for this view+table pair
 			auto &watermark = LoadDeltaWatermark(con, view_name, *table_ref, cache);
@@ -1661,6 +1675,7 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 	bool key_domain_probe_enabled =
 	    !compile_only && skip_empty_enabled && !has_left_join &&
 	    (non_empty_leaf_count == 1 || all_non_empty_deltas_are_tiny); // mull-ignore: cxx_eq_to_ne
+	const bool probe_in_program = RunsTransactionProgram(context);
 	unique_ptr<Connection> key_probe_con;
 	unique_ptr<ScopedDefaultCollation> probe_collation;
 	uint64_t raw_delta_key_mask = 0;
@@ -1671,7 +1686,7 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 				raw_delta_key_mask |= 1ULL << i;
 			}
 		}
-		if (raw_delta_key_mask) {
+		if (raw_delta_key_mask && !probe_in_program) {
 			key_probe_con = make_uniq<Connection>(*context.db);
 			// Probe committed watermarks in the metadata schema the compiler selected.
 			RefreshMetadata::UseSameLocation(*input.context.metadata_con.context, *key_probe_con);
@@ -1701,7 +1716,7 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 			continue;
 		}
 		bool key_domain_empty = false;
-		if (key_probe_con) {
+		if (raw_delta_key_mask) {
 			// The <= mutant indexes one past key_probes and leaf_refs.
 			// mull-ignore-next: cxx_lt_to_le
 			for (size_t i = 0; i < N && !key_domain_empty; i++) {
@@ -1719,8 +1734,8 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 					                       i > probe.other_leaf)) { // mull-ignore: cxx_gt_to_ge,cxx_gt_to_le
 						continue;
 					}
-					if (!DeltaKeyHasMatch(*key_probe_con, leaf_refs[i], probe.delta_column, leaf_refs[probe.other_leaf],
-					                      probe.other_column, other_is_delta)) {
+					if (!DeltaKeyHasMatch(context, key_probe_con.get(), leaf_refs[i], probe.delta_column,
+					                      leaf_refs[probe.other_leaf], probe.other_column, other_is_delta)) {
 						key_domain_empty = true;
 						break;
 					}
@@ -2035,14 +2050,16 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	auto key_probes = BuildJoinKeyProbes(input.plan.get(), leaves, !all_ducklake);
 	bool regular_nterm_allowed = !all_ducklake && input.context.model.type == RefreshType::SIMPLE_PROJECTION &&
 	                             SqlUtils::GetBoolSetting(context, "openivm_regular_nterm", true);
-	bool regular_nterm_base = regular_nterm_allowed && compile_facts.compile_only;
+	// A program in the caller's transaction is compile_only when it cannot count a DuckLake input. That is no template,
+	// so the rule for native refreshes below applies.
+	bool regular_nterm_base = regular_nterm_allowed && compile_facts.compile_only && !RunsTransactionProgram(context);
 	// Source watermarks and delta tables are read once per compile, not once per term and leaf.
 	DeltaSourceCache source_cache;
 	// Each leaf's pending-delta status too, shared by the native cutoff and inclusion-exclusion.
 	DeltaStatus delta_status = {0, 0, 0, 0};
 	vector<JoinProbeSource> probe_sources(N);
 	if (!all_ducklake) {
-		delta_status = DetectDeltaStatus(input.context.metadata_con, input.context.view, leaves, source_cache,
+		delta_status = DetectDeltaStatus(context, input.context.metadata_con, input.context.view, leaves, source_cache,
 		                                 probe_sources, compile_facts);
 	}
 	// A native refresh knows which deltas are pending: inclusion-exclusion builds 2^k - 1 terms for k changed leaves,

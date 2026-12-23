@@ -43,18 +43,22 @@ The examples below register hooks by selecting the key this way. A hook row whos
   descendants) runs its own hook exactly as if it had been refreshed by name, including the
   empty-delta skip above.
 - **Errors:** a failing hook fails the refresh with an error, in `PRAGMA refresh`,
-  `PRAGMA refresh_pipeline`, and for cascaded views. A failing `before` or `replace` hook leaves
-  that view unchanged. Views of the same autocommit cascade that refreshed earlier stay
-  committed, and views after the failing one are not refreshed.
+  `PRAGMA refresh_pipeline`, and for cascaded views. The whole refresh rolls back: every view of
+  the cascade and everything its hooks wrote. Only a staged refresh (see below) commits view by
+  view, so views it refreshed before the error stay refreshed.
 - **After-hooks:** when every write of the hook binds to the MV's own catalog, the hook runs in
   the refresh transaction; if it fails, the refresh rolls back. DuckLake MVs, hooks that write
   to another database, and scripts whose write targets cannot be resolved before execution run
   after the refresh commits. OpenIVM records `openivm_views.pending_after_hook` and retries the
-  hook on the next refresh until it succeeds, even when no input changes remain. A crash after
+  hook on the next refresh until it succeeds, even when no input changes remain. Such a hook makes
+  the whole autocommit cascade staged, because DuckDB cannot write two databases in one
+  transaction. A crash after
   the hook commits but before the flag is cleared can repeat the hook, so use idempotent SQL.
-- **Explicit transactions:** inside `BEGIN ... COMMIT`, hooks run as steps of the refresh and
-  commit or roll back with the caller's transaction. Such a hook cannot contain `BEGIN`,
-  `COMMIT` or `ROLLBACK`.
+- **Before- and replace-hooks** run in the refresh transaction too, unless they write to another
+  database, which also makes an autocommit cascade staged.
+- **Transactions:** hooks run as steps of the refresh, in autocommit and inside `BEGIN ... COMMIT`,
+  and cannot contain `BEGIN`, `COMMIT` or `ROLLBACK`. In autocommit, a `SET` in a hook ends with
+  that hook; inside an explicit transaction it changes the caller's session.
 - **Collation:** a view's own statements run under the `default_collation` it was created with
   (see [limitations](limitations.md#other-limitations)). Hooks are user SQL and always run under
   the refreshing session's collation, in every mode, in autocommit and inside explicit

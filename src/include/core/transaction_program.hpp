@@ -24,8 +24,14 @@ struct ProgramStep {
 	string disabled_optimizers;
 	// Rephrases an error of the step for the user; its type stays.
 	std::function<string(const string &error)> describe_error;
+	// Called when the step failed, before the transaction rolls back. Returns text to append to the error.
+	std::function<string(ClientContext &context)> failed;
 	// Called after each statement of generated SQL with its text and the time it started.
 	std::function<void(const string &sql, std::chrono::steady_clock::time_point start)> statement_finished;
+	// When a statement of the step returns a single boolean column named flag_column, flag records whether any of its
+	// rows is true. A later step can decide on it in `expand`.
+	string flag_column;
+	shared_ptr<bool> flag;
 	// When set, builds the steps to run in place of this one once the previous steps finished, so they can depend on
 	// what those wrote.
 	std::function<vector<ProgramStep>(ClientContext &context)> expand;
@@ -47,6 +53,13 @@ using ProgramCompiler = std::function<TransactionProgram(ClientContext &context)
 // planned and executed on the active executor: no second connection, no second transaction. A failing
 // statement ends that transaction once an earlier one wrote.
 unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex table_index, ProgramCompiler compile);
+
+// Whether the context is running a program, so that compiling a step can read with QueryTransactionProgram.
+bool RunsTransactionProgram(ClientContext &context);
+
+// Runs a query between two statements of the running program and returns its rows. It sees everything the transaction
+// sees, uncommitted rows included. An error ends the program: the executor they share cannot continue after one.
+unique_ptr<ColumnDataCollection> QueryTransactionProgram(ClientContext &context, const string &sql);
 
 } // namespace duckdb
 

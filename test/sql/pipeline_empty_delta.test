@@ -42,12 +42,12 @@ SELECT count(*) FROM duckdb_logs l JOIN openivm_views v ON contains(l.message, v
 WHERE l.type = 'QueryLog' AND v.view_sql_name IN ('child', 'grandchild')
 AND contains(l.message, 'FROM openivm_views WHERE view_name COLLATE "binary" = ');
 ----
-0
+2
 
 query I
 SELECT count(*) FROM openivm_refresh_profile
 JOIN openivm_views USING (view_name)
-WHERE step_name = 'pipeline_empty_delta' AND view_sql_name IN ('child', 'grandchild');
+WHERE step_name = 'check_empty_delta' AND detail = 'no pending source changes' AND view_sql_name IN ('child', 'grandchild');
 ----
 2
 
@@ -92,7 +92,7 @@ PRAGMA refresh_pipeline('joined');
 
 query I
 SELECT count(*) FROM openivm_refresh_profile JOIN openivm_views USING (view_name)
-WHERE step_name = 'pipeline_empty_delta' AND view_sql_name = 'joined';
+WHERE step_name = 'check_empty_delta' AND detail = 'no pending source changes' AND view_sql_name = 'joined';
 ----
 1
 

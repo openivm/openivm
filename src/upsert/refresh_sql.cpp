@@ -735,7 +735,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 
 	const bool caller_transaction = metadata_connection != nullptr;
 	// The program is a template that someone else runs later. One compiled for a caller's transaction is compile_only
-	// too, because the planning connection cannot see that transaction, but it runs right away and only once.
+	// too when not every pending change could be counted in it, but it runs right away and only once.
 	const bool portable_program = active_facts.compile_only && !caller_transaction;
 	unique_ptr<Connection> owned_connection;
 	if (!metadata_connection) {
@@ -749,7 +749,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		// Its planning transactions only read committed metadata: no caller snapshot to copy.
 		RefreshMetadata::MarkPlanningHelper(planning_context);
 	}
-	PropagateRefreshPlanningSettings(context, planning_context);
+	// Also when the caller's context plans: parts of the program are bound on the metadata connection.
+	PropagateRefreshPlanningSettings(context, *con.context);
 	// Mirror the active CompileFacts onto the inner connection's ClientContext
 	// so the optimizer rules invoked via `Optimizer(*con.context)` below
 	// (cost estimator + main IVM rewriter) see the same facts as the outer
@@ -790,9 +791,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	} else {
 		view_record = metadata.LoadView(view_name);
 	}
-	if (owned_connection) {
-		RefreshMetadata::RegisterPlanningView(planning_context, view_record);
-	}
+	RefreshMetadata::PlanningScope planning_scope(planning_context, con, view_record);
 	// Plan (and run repair or probe queries) under the view's collation and TimeZone, restoring a caller's context.
 	auto creation_collation = metadata.GetRefreshCollation(view_name, context);
 	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
@@ -920,8 +919,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	// A direct native refresh executes this program at once, under the mutation gate and in one
 	// transaction. Publication consumers can then be read now, and the interruption marker is
 	// never visible to anyone. Reusable programs keep the runtime check and the marker.
-	bool direct_native_refresh = !facts_in && owned_connection && !active_facts.compile_only && !cross_system &&
-	                             !target_is_ducklake && duckdb_target;
+	const bool direct_native_refresh = (caller_transaction || (!facts_in && !active_facts.compile_only)) &&
+	                                   !cross_system && !target_is_ducklake && duckdb_target;
 	string publication_sql;
 	vector<string> publication_columns;
 	vector<LogicalType> publication_types;
@@ -1020,7 +1019,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		auto publish = BuildPublishViewSQL(view_name, publication_prefix, "", publication_columns, publication_types,
 		                                   false, delta_metadata_table, {}, "", SqlDialect::DUCKDB, "", "",
 		                                   delta_metadata_tables, false, direct_native_refresh, row_identity, previous);
-		return snapshot + refresh_sql + publish + (direct_native_refresh ? "" : "DROP TABLE " + previous + ";\n");
+		return snapshot + refresh_sql + publish + "DROP TABLE " + previous + ";\n";
 	};
 	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true, bool embeds_stored_query = false) {
 		if (!duckdb_target &&
@@ -1392,17 +1391,17 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	// The empty-refresh probe already found the aux state current for a direct refresh. A compiled
 	// program (transaction, pipeline) runs in the caller's transaction, where an earlier full refresh
 	// may have renamed the aux state aside: it looks for the state in the caller's own catalog.
+	const bool compiled_program = active_facts.compile_only || caller_transaction;
 	auto missing_in_caller = [&](const string &table) {
 		return !table.empty() && !SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY, internal_catalog_name,
 		                                                internal_schema_name, table);
 	};
 	if (view_query_type == RefreshType::SEMI_ANTI_RECOMPUTE &&
-	    (active_facts.compile_only ? duckdb_target : !precomputed_delta_activity) &&
+	    (compiled_program ? duckdb_target : !precomputed_delta_activity) &&
 	    metadata.GetSemiAntiAuxMeta(view_name, semi_anti_meta) &&
-	    (active_facts.compile_only
-	         ? missing_in_caller(semi_anti_meta.aux_table) ||
-	               missing_in_caller(RefreshMetadata::SemiAntiRightStatsTable(semi_anti_meta))
-	         : metadata.AuxStateNeedsRepair(view_name, internal_catalog_name, internal_schema_name))) {
+	    (compiled_program ? missing_in_caller(semi_anti_meta.aux_table) ||
+	                            missing_in_caller(RefreshMetadata::SemiAntiRightStatsTable(semi_anti_meta))
+	                      : metadata.AuxStateNeedsRepair(view_name, internal_catalog_name, internal_schema_name))) {
 		semi_anti_aux_stale = true;
 		use_full_recompute = true;
 	}
@@ -1553,7 +1552,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	// The semi/anti upsert has no insert-only fast path; skip classifying the batch.
 	DeltaFastPathFlags fast_paths;
 	if (view_query_type == RefreshType::SEMI_ANTI_RECOMPUTE) {
-		fast_paths.active_delta_table_names = refresh_delta_activity && active_facts.KnowsDeltaActivity()
+		fast_paths.active_delta_table_names = refresh_delta_activity && !active_facts.compile_only
 		                                          ? refresh_delta_activity->active_delta_table_names
 		                                          : delta_table_names;
 	} else {
@@ -1667,8 +1666,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		ApplyGroupRecomputeSourceOccurrences(delta_specs, metadata.GetGroupRecomputeSourceOccurrences(view_name));
 		bool has_source_deletes =
 		    fast_paths.retracts_on_insert ||
-		    (!active_facts.KnowsDeltaActivity() ? !active_facts.assume_insert_only
-		                                        : !refresh_delta_activity || refresh_delta_activity->any_has_deletes);
+		    (active_facts.compile_only ? !active_facts.assume_insert_only
+		                               : !refresh_delta_activity || refresh_delta_activity->any_has_deletes);
 		OPENIVM_DEBUG_PRINT("[UPSERT] GROUP_RECOMPUTE (%zu group cols, %zu sources, affected_mode=%s)\n", keys.size(),
 		                    delta_specs.size(), GroupRecomputeAffectedModeName(affected_mode));
 		return CompileGroupRecompute(*con.context, view_name, view_query_sql, keys, delta_specs,
@@ -2069,7 +2068,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		upsert_query = BuildWindowPartitionRefresh(
 		    metadata, con, target, view_query_sql, delta_table_names, column_names, column_types, data_table,
 		    delta_ts_filter, internal_catalog_prefix, has_join,
-		    active_facts.KnowsDeltaActivity() ? refresh_delta_activity : nullptr, caller_transaction,
+		    !active_facts.compile_only ? refresh_delta_activity : nullptr, caller_transaction,
 		    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix, publication_scope,
 		    !cross_system && !portable_program && duckdb_target ? views_metadata_table : string(), row_identity,
 		    render_window_partition_keys);
@@ -2196,7 +2195,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			// Whether a leaf has rows to apply, from the delta activity this refresh already read.
 			// A program that runs later, possibly in another transaction, may see any leaf change.
 			auto leaf_changed = [&](const string &key) {
-				if (!active_facts.KnowsDeltaActivity()) {
+				if (active_facts.compile_only) {
 					return true;
 				}
 				if (refresh_delta_activity) {
@@ -2322,7 +2321,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			}
 			upsert_query =
 			    CompileSemiAntiRecompute(view_name, aux_meta, left_input, right_input, internal_catalog_prefix,
-			                             target_is_ducklake, has_right_delta, active_facts.compile_only, aux_identity);
+			                             target_is_ducklake, has_right_delta, compiled_program, aux_identity);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: SEMI_ANTI_RECOMPUTE (%s, %zu left cols)\n",
 			                    SEMI_ANTI_JOIN_TYPE_NAMES[static_cast<idx_t>(aux_meta.join_type)],
 			                    aux_meta.left_cols.size());
@@ -2704,7 +2703,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	string snapshot_update_query;
 	// A native refresh advances every source's watermark in one statement: one statement per source
 	// costs as much as a small refresh when a view reads many sources.
-	bool batch_watermarks = !cross_system && !active_facts.compile_only && duckdb_target &&
+	bool batch_watermarks = !cross_system && !active_facts.compile_only && !caller_transaction && duckdb_target &&
 	                        StringUtil::CIEquals(metadata_location.catalog_type, "duckdb");
 	vector<string> watermark_rows;
 	OPENIVM_DEBUG_PRINT("[UPSERT] Building refresh metadata for %zu sources from one metadata snapshot\n",

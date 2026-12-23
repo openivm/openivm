@@ -17,23 +17,24 @@ waits behind an active mutation and refreshes once it acquires the gate.
 
 ## Snapshot isolation
 
-Autocommit refresh executes through a locked helper connection. A native refresh
-with metadata in the view's own catalog can execute its generated program in the
-caller's explicit transaction. Its planning helper reads a copy of the metadata
-visible to the caller, so transaction-local DML and MV lifecycle changes remain
-visible and atomic. Cross-system refreshes that execute on helper connections read
-committed changes. The mutation gate prevents another tracked writer or refresh
-from changing OpenIVM state while the refresh is active. When refresh runs in the
-caller's transaction, DuckDB snapshot isolation ensures:
+A native refresh with metadata in the view's own catalog executes its generated program
+in the caller's transaction, in autocommit and inside `BEGIN ... COMMIT`. `PRAGMA refresh`
+becomes one query over `openivm_execute_refresh`, whose operator compiles and runs the
+statements of every selected view one after the other, so a cascade commits or rolls back
+as a whole. A planning helper connection reads a copy of the metadata visible to the
+caller, so transaction-local DML and MV lifecycle changes remain visible and atomic.
+Staged refreshes, which write more than one database, execute on helper connections and
+read committed changes. The mutation gate prevents another tracked writer or refresh
+from changing OpenIVM state while the refresh is active. It is taken before the
+transaction first touches the database, so a refresh that waited sees what it waited for.
+When refresh runs in the caller's transaction, DuckDB snapshot isolation ensures:
 
 - The refresh reads a consistent snapshot of base tables and delta tables
 - The refresh sees transaction-local changes made before it runs
 - Non-OpenIVM activity cannot change the refresh's visible snapshot
 
-Autocommit refresh uses the locked helper connection because DuckDB's query-pragma preprocessing ends the caller's
-transaction before the generated program runs; this stays until refresh has a native operator. Inside an explicit
-transaction, OpenIVM can't rely on precomputed delta activity, so it compiles conservatively (for example without
-empty-delta skipping).
+Each view is compiled when its turn comes. Its pending changes are counted in the same transaction, so the plan
+can rely on them. A DuckLake input cannot be counted there and is assumed to have changed.
 
 For DuckLake tables, the snapshot is determined by the `DuckLakeFunctionInfo::snapshot_id`
 bound at plan time. `AT VERSION` pinning reads exactly the state at that snapshot.
@@ -44,7 +45,7 @@ Each `(view, base_table)` pair tracks two timestamps in `openivm_delta_tables`:
 
 | Column | Set to | Used by |
 |---|---|---|
-| `last_update` | `MAX(openivm_timestamp) + 1µs` over rows visible in the refresh snapshot. An explicit transaction keeps the previous cursor if it sees no newer rows. An autocommit refresh with an empty delta table uses the current UTC time (`make_timestamp(epoch_us(now()))`). | The base-delta scan filter on the *next* refresh: `openivm_timestamp >= last_update`. |
+| `last_update` | `MAX(openivm_timestamp) + 1µs` over rows visible in the refresh snapshot. A refresh in the caller's transaction keeps the previous cursor if it sees no newer rows. A staged refresh with an empty delta table uses the current UTC time (`make_timestamp(epoch_us(now()))`). | The base-delta scan filter on the *next* refresh: `openivm_timestamp >= last_update`. |
 | `last_refresh_ts` | Current UTC time at refresh-transaction start. | Filtering `openivm_delta_<view>` companion rows from chained refreshes (companion rows carry refresh-time timestamps, not base-row timestamps, so they need a separate cursor). |
 
 `last_update` is anchored to `MAX(base_ts)+1µs` rather than `now()` to make the cursor race-safe. The naive `now()` approach has a subtle bug:

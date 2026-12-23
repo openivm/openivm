@@ -259,7 +259,7 @@ SELECT COUNT(*) FROM hook_log;
 0
 
 # ============================================================
-# A failing before-hook on a cascaded child aborts that child
+# A failing before-hook on a cascaded child aborts the whole cascade
 # ============================================================
 
 statement ok
@@ -282,10 +282,10 @@ PRAGMA refresh('p');
 ----
 issue 33 c before failure
 
-# The parent committed before its child failed.
+# The parent's refresh and its hook roll back with the child's.
 query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM p EXCEPT ALL SELECT * FROM p_expected)),
-       (SELECT COUNT(*) FROM (SELECT * FROM p_expected EXCEPT ALL SELECT * FROM p));
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM p EXCEPT ALL SELECT * FROM p_snapshot)),
+       (SELECT COUNT(*) FROM (SELECT * FROM p_snapshot EXCEPT ALL SELECT * FROM p));
 ----
 0	0
 
@@ -302,12 +302,12 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM g EXCEPT ALL SELECT * FROM g_snapsho
 0	0
 
 query I
-SELECT msg FROM hook_log;
+SELECT COUNT(*) FROM hook_log;
 ----
-p before
+0
 
 # ============================================================
-# A failing after-hook on a cascaded child rolls that child back
+# A failing after-hook on a cascaded child rolls the whole cascade back
 # ============================================================
 
 statement ok
@@ -323,6 +323,17 @@ statement error
 PRAGMA refresh('p');
 ----
 issue 33 c after failure
+
+query II
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM p EXCEPT ALL SELECT * FROM p_snapshot)),
+       (SELECT COUNT(*) FROM (SELECT * FROM p_snapshot EXCEPT ALL SELECT * FROM p));
+----
+0	0
+
+query I
+SELECT COUNT(*) FROM hook_log;
+----
+0
 
 query II
 SELECT (SELECT COUNT(*) FROM (SELECT * FROM c EXCEPT ALL SELECT * FROM c_snapshot)),

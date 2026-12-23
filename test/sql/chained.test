@@ -2039,7 +2039,7 @@ DROP TABLE pipe_drop_src;
 statement error
 PRAGMA refresh_pipeline('pipe_a','pipe_drop_mv');
 ----
-cannot bind materialized view
+refresh of 'main.pipe_drop_mv' failed: Table with name pipe_drop_src does not exist
 
 query T
 SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM memory.main.pipe_log;
@@ -2110,7 +2110,7 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_tail EXCEPT ALL SELECT id,v+w A
 ----
 0	0
 
-# A failed parent hook stops the run; retry consumes the still-pending descendants.
+# A failed parent hook rolls the whole run back; a retry refreshes every view.
 
 statement ok
 DELETE FROM memory.main.pipe_log;
@@ -2129,14 +2129,14 @@ PRAGMA refresh_pipeline('pipe_tail');
 ----
 pipeline test hook failure
 
-query T
-SELECT string_agg(name, ',' ORDER BY seq) FROM memory.main.pipe_log;
+query I
+SELECT count(*) FROM memory.main.pipe_log;
 ----
-pipe_a
+0
 
 query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_a EXCEPT ALL SELECT id,SUM(amount) AS v FROM pipe_src_a GROUP BY id)),
-       (SELECT COUNT(*) FROM (SELECT id,SUM(amount) AS v FROM pipe_src_a GROUP BY id EXCEPT ALL SELECT * FROM pipe_a));
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_a EXCEPT ALL SELECT id,SUM(amount) AS v FROM pipe_src_a WHERE amount <> 31 GROUP BY id)),
+       (SELECT COUNT(*) FROM (SELECT id,SUM(amount) AS v FROM pipe_src_a WHERE amount <> 31 GROUP BY id EXCEPT ALL SELECT * FROM pipe_a));
 ----
 0	0
 
@@ -2152,7 +2152,7 @@ PRAGMA refresh_pipeline('pipe_tail');
 query T
 SELECT string_agg(name, ',' ORDER BY seq) FROM memory.main.pipe_log;
 ----
-pipe_b,pipe_c,pipe_z,pipe_tail
+pipe_a,pipe_b,pipe_c,pipe_z,pipe_tail
 
 query II
 SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_a EXCEPT ALL SELECT id,SUM(amount) AS v FROM pipe_src_a GROUP BY id)),
@@ -4495,7 +4495,7 @@ SELECT count(*) FROM((SELECT * FROM published_mixed_zero_child EXCEPT ALL SELECT
 
 endloop
 
-# A missing parameter must abort pipeline preflight before an upstream view commits.
+# A missing parameter must abort the pipeline without a refreshed upstream view.
 statement ok
 CREATE TABLE pipeline_parameter_source(i INT);
 INSERT INTO pipeline_parameter_source VALUES (1);
@@ -4512,13 +4512,15 @@ ORDER BY view_sql_name;
 pipeline_parameter_child	3
 pipeline_parameter_parent	2
 
+# The refresh runs in the caller's session, so it reads the variable there.
 statement ok
 INSERT INTO pipeline_parameter_source VALUES (2);
+RESET VARIABLE pipeline_parameter;
 
 statement error
 PRAGMA refresh_pipeline('pipeline_parameter_parent', 'pipeline_parameter_child');
 ----
-refresh_pipeline: cannot bind materialized view 'main.pipeline_parameter_child': Invalid Input Error: Values were not provided for the following parameters: pipeline_parameter
+IVM refresh of 'main.pipeline_parameter_child' failed: Values were not provided for the following parameters: pipeline_parameter
 
 query I
 SELECT count(*) FROM (
@@ -4529,7 +4531,7 @@ SELECT count(*) FROM (
 ----
 0
 
-# Callers can opt out of the autocommit preflight and accept partial progress on a later error.
+# Without the preflight the parent refreshes first; its refresh rolls back when the child fails.
 statement ok
 SET openivm_pipeline_preflight = false;
 
@@ -4538,8 +4540,11 @@ PRAGMA refresh_pipeline('pipeline_parameter_parent', 'pipeline_parameter_child')
 ----
 pipeline_parameter
 
-query II
-SELECT (SELECT count(*) FROM (FROM pipeline_parameter_parent EXCEPT ALL FROM pipeline_parameter_source)),
-       (SELECT count(*) FROM (FROM pipeline_parameter_source EXCEPT ALL FROM pipeline_parameter_parent));
+query I
+SELECT count(*) FROM (
+    (FROM pipeline_parameter_parent EXCEPT ALL SELECT 1 AS i)
+    UNION ALL
+    (SELECT 1 AS i EXCEPT ALL FROM pipeline_parameter_parent)
+);
 ----
-0	0
+0
