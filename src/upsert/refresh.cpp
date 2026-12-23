@@ -8,6 +8,7 @@
 #include "core/openivm_extension.hpp"
 #include "core/parser.hpp"
 #include "core/parser_ddl.hpp"
+#include "core/metadata_rows.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/published_view.hpp"
 #include "rules/column_hider.hpp"
@@ -1257,11 +1258,10 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 
 // Custom SQL to run before/after/instead of IVM; both outputs stay empty without a hook.
 static void ReadRefreshHook(Connection &con, const string &view_name, string &hook_sql, string &hook_mode) {
-	auto rows = con.Query("SELECT hook_sql, mode FROM openivm_refresh_hooks WHERE " +
-	                      RefreshMetadata::ViewKeyPredicate(view_name));
-	if (!rows->HasError() && rows->RowCount() > 0) {
-		hook_sql = rows->Collection().GetValue(0, 0).ToString();
-		hook_mode = StringUtil::Lower(rows->Collection().GetValue(1, 0).ToString());
+	auto hooks = ReadMetadata(con, {"openivm_refresh_hooks", {"hook_sql", "mode"}, {{"view_name", view_name}}});
+	if (!hooks.rows.empty()) {
+		hook_sql = hooks.rows[0][0].ToString();
+		hook_mode = StringUtil::Lower(hooks.rows[0][1].ToString());
 	}
 }
 
@@ -2222,13 +2222,10 @@ static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context,
 // in the transaction, where a write to another database fails the whole refresh.
 static bool HooksNeedStaging(ClientContext &context, TransactionalMetadata &session,
                              const vector<RefreshTarget> &nodes) {
-	auto rows = session.con.Query("SELECT view_name, hook_sql, mode FROM openivm_refresh_hooks");
-	if (rows->HasError()) {
-		return false;
-	}
+	auto stored = ReadMetadata(session.con, {"openivm_refresh_hooks", {"view_name", "hook_sql", "mode"}, {}});
 	unordered_map<string, pair<string, string>> hooks;
-	for (auto &row : rows->Collection().Rows()) {
-		hooks[row.GetValue(0).ToString()] = {row.GetValue(1).ToString(), StringUtil::Lower(row.GetValue(2).ToString())};
+	for (auto &row : stored.rows) {
+		hooks[row[0].ToString()] = {row[1].ToString(), StringUtil::Lower(row[2].ToString())};
 	}
 	unique_ptr<Connection> hook_con;
 	for (auto &node : nodes) {

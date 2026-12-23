@@ -42,7 +42,7 @@ SELECT count(*) FROM duckdb_logs l JOIN openivm_views v ON contains(l.message, v
 WHERE l.type = 'QueryLog' AND v.view_sql_name IN ('child', 'grandchild')
 AND contains(l.message, 'FROM openivm_views WHERE view_name COLLATE "binary" = ');
 ----
-2
+0
 
 query I
 SELECT count(*) FROM openivm_refresh_profile

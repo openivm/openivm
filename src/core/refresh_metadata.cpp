@@ -1,4 +1,5 @@
 #include "core/metadata_json.hpp"
+#include "core/metadata_rows.hpp"
 #include "core/refresh_metadata.hpp"
 
 #include "core/openivm_debug.hpp"
@@ -503,31 +504,18 @@ void RefreshMetadata::SnapshotTransaction(ClientContext &context) {
 			                       "Cannot snapshot transaction metadata: %s");
 			continue;
 		}
-		vector<StorageIndex> column_ids;
+		vector<string> names;
 		vector<string> columns;
 		for (auto &column : entry->GetColumns().Physical()) {
-			column_ids.emplace_back(column.StorageOid());
+			names.push_back(column.Name().GetIdentifierName());
 			columns.push_back(SqlUtils::QuoteIdentifier(column.Name()) + " " + column.Type().ToString());
 		}
 		SqlUtils::QueryOrThrow(con,
 		                       "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(name) + " (" +
 		                           StringUtil::Join(columns, ", ") + ")",
 		                       "Cannot snapshot transaction metadata: %s");
-		auto &transaction = DuckTransaction::Get(context, entry->catalog);
-		auto &storage = entry->GetStorage();
-		TableScanState scan;
-		storage.InitializeScan(context, transaction, scan, column_ids);
-		DataChunk rows;
-		rows.Initialize(Allocator::Get(context), entry->GetTypes());
 		Appender appender(con, TEMP_CATALOG, DEFAULT_SCHEMA, name);
-		while (true) {
-			rows.Reset();
-			storage.Scan(transaction, rows, scan);
-			if (rows.size() == 0) {
-				break;
-			}
-			appender.AppendDataChunk(rows);
-		}
+		ScanNativeTable(context, *entry, names, nullptr, [&](DataChunk &rows) { appender.AppendDataChunk(rows); });
 		appender.Close();
 	}
 	OPENIVM_DEBUG_PRINT("[METADATA] Snapshotted caller transaction in %s\n", catalog.c_str());
@@ -565,13 +553,9 @@ unordered_map<string, QualifiedName> RefreshMetadata::GetPublicViewNames(const v
 }
 
 string RefreshMetadata::FindViewKey(const string &catalog, const string &schema, const string &name, bool strict) {
-	auto result = con.Query(
-	    "SELECT view_name FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
-	    SqlUtils::IdentifierEqualsSQL("COALESCE(view_sql_name, view_name)", Value(name).ToSQLString()) + " AND " +
-	    SqlUtils::IdentifierEqualsSQL("COALESCE(view_catalog, " + Value(catalog).ToSQLString() + ")",
-	                                  Value(catalog).ToSQLString()) +
-	    " AND " + SqlUtils::IdentifierEqualsSQL("COALESCE(view_schema, 'main')", Value(schema).ToSQLString()));
-	if (result->HasError()) {
+	auto views =
+	    ReadMetadata(con, {openivm::VIEWS_TABLE, {"view_name", "view_sql_name", "view_catalog", "view_schema"}, {}});
+	if (views.error.HasError()) {
 		if (!strict) {
 			return "";
 		}
@@ -581,15 +565,22 @@ string RefreshMetadata::FindViewKey(const string &catalog, const string &schema,
 		                   Identifier(openivm::VIEWS_TABLE))) {
 			return "";
 		}
-		result->ThrowError();
+		views.error.Throw();
 	}
-	if (!result->RowCount()) {
-		return "";
+	string key;
+	for (auto &view : views.rows) {
+		auto stored_key = view[0].ToString();
+		if (!StringUtil::CIEquals(StringOr(view[1], stored_key), name) ||
+		    !StringUtil::CIEquals(StringOr(view[2], catalog), catalog) ||
+		    !StringUtil::CIEquals(StringOr(view[3], DEFAULT_SCHEMA), schema)) {
+			continue;
+		}
+		if (!key.empty()) {
+			throw CatalogException("Ambiguous materialized view '%s'", SqlUtils::FullName(catalog, schema, name));
+		}
+		key = std::move(stored_key);
 	}
-	if (result->RowCount() != 1) {
-		throw CatalogException("Ambiguous materialized view '%s'", SqlUtils::FullName(catalog, schema, name));
-	}
-	return result->Collection().GetValue(0, 0).ToString();
+	return key;
 }
 
 // Returns the lowercase hex encoding of the lowercased identifier's bytes.
@@ -647,9 +638,8 @@ string RefreshMetadata::AllocateViewKey(const string &catalog, const string &sch
 
 string RefreshMetadata::ResolveViewName(const string &view_name, const string &catalog, const string &schema) {
 	// Public names resolve by location; internal graph edges already contain storage keys.
-	auto exact =
-	    con.Query("SELECT view_name FROM " + string(openivm::VIEWS_TABLE) + " WHERE " + ViewKeyPredicate(view_name));
-	if (exact->HasError()) {
+	auto views = ReadMetadata(con, {openivm::VIEWS_TABLE, {"view_name", "view_sql_name"}, {}});
+	if (views.error.HasError()) {
 		return view_name;
 	}
 	if (!catalog.empty() && !schema.empty()) {
@@ -658,23 +648,27 @@ string RefreshMetadata::ResolveViewName(const string &view_name, const string &c
 			return preferred;
 		}
 	}
-	auto matches =
-	    con.Query("SELECT view_name FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
-	              SqlUtils::IdentifierEqualsSQL("COALESCE(view_sql_name, view_name)", Value(view_name).ToSQLString()));
-	if (!matches->HasError() && matches->RowCount() > 1) {
-		throw CatalogException("Ambiguous materialized view '%s'; use catalog.schema.view", view_name);
+	string key;
+	for (auto &view : views.rows) {
+		auto stored_key = view[0].ToString();
+		if (!StringUtil::CIEquals(StringOr(view[1], stored_key), view_name)) {
+			continue;
+		}
+		if (!key.empty()) {
+			throw CatalogException("Ambiguous materialized view '%s'; use catalog.schema.view", view_name);
+		}
+		key = std::move(stored_key);
 	}
-	if (!matches->HasError() && matches->RowCount() == 1) {
-		return matches->Collection().GetValue(0, 0).ToString();
-	}
-	return exact->RowCount() == 1 ? exact->Collection().GetValue(0, 0).ToString() : view_name;
+	return key.empty() ? view_name : key;
 }
 
 bool RefreshMetadata::IsBaseTable(const string &table_name) {
-	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
-	    con, "SELECT 1 FROM " + string(openivm::VIEWS_TABLE) + " WHERE " + ViewKeyPredicate(table_name),
-	    "Could not read IVM metadata table '%s' for '%s': %s", openivm::VIEWS_TABLE, table_name);
-	return result->RowCount() == 0;
+	auto views = ReadMetadata(con, {openivm::VIEWS_TABLE, {"view_name"}, {{"view_name", table_name}}});
+	if (views.error.HasError()) {
+		throw InvalidInputException("Could not read IVM metadata table '%s' for '%s': %s", openivm::VIEWS_TABLE,
+		                            table_name, views.error.Message());
+	}
+	return views.rows.empty();
 }
 
 namespace {
@@ -694,7 +688,6 @@ bool IsVolatileDeltaColumn(const string &column) {
 	return StringUtil::CIEquals(column, "pending_row_estimate") || StringUtil::CIEquals(column, "pending_estimate_ts");
 }
 
-constexpr const char *RECORD_DELTAS_COLUMN = "openivm_record_deltas";
 constexpr const char *PLANNING_VIEW_STATE = "openivm_planning_view";
 constexpr const char *PLANNING_HELPER_STATE = "openivm_planning_helper";
 
@@ -710,42 +703,40 @@ class PlanningHelperState : public ClientContextState {};
 
 shared_ptr<const RefreshMetadata::ViewRecord> RefreshMetadata::LoadView(const string &view_name) {
 	view_record.reset();
-	// One statement for the row and its sources. canonical_plan_blob is matcher-only and can be large. The
-	// aggregate is named in the system catalog, which a macro of that name cannot shadow.
-	auto result = con.Query("SELECT COLUMNS(lambda c: c <> 'canonical_plan_blob'), (SELECT system.main.list(d ORDER BY "
-	                        "d.table_name) FROM " +
-	                        string(openivm::DELTA_TABLES_TABLE) + " d WHERE " +
-	                        ViewKeyPredicate(view_name, "d.view_name") + ") AS " + RECORD_DELTAS_COLUMN + " FROM " +
-	                        string(openivm::VIEWS_TABLE) + " v WHERE " + ViewKeyPredicate(view_name, "v.view_name"));
-	if (result->HasError()) {
-		// Callers check the record's sources and refresh marker; an unreadable record must not read as an empty one.
-		throw InvalidInputException("Could not read IVM metadata for materialized view '%s': %s",
-		                            KeyDisplayName(view_name), result->GetError());
+	// canonical_plan_blob is matcher-only and can be large.
+	auto read = ReadMetadata(con, vector<MetadataRead> {
+	                                  {openivm::VIEWS_TABLE, {}, {{"view_name", view_name}}, "canonical_plan_blob"},
+	                                  {openivm::DELTA_TABLES_TABLE, {}, {{"view_name", view_name}}},
+	                              });
+	for (auto &table : read) {
+		if (table.error.HasError()) {
+			// Callers check the record's sources and refresh marker; an unreadable record must not read as an empty
+			// one.
+			throw InvalidInputException("Could not read IVM metadata for materialized view '%s': %s",
+			                            KeyDisplayName(view_name), table.error.Message());
+		}
 	}
-	if (result->RowCount() != 1) {
+	if (read[0].rows.size() != 1) {
 		OPENIVM_DEBUG_PRINT("[METADATA] No view record for %s: not registered\n", view_name.c_str());
 		return nullptr;
 	}
+	auto to_map = [](const MetadataRows &table, vector<Value> &values) {
+		case_insensitive_map_t<Value> row;
+		for (idx_t column = 0; column < table.names.size(); column++) {
+			row[table.names[column]] = std::move(values[column]);
+		}
+		return row;
+	};
 	auto record = make_shared_ptr<ViewRecord>();
 	record->view_name = view_name;
-	// One materialization for the row: Collection().GetValue rescans the result per call.
-	auto rows = result->Collection().GetRows();
-	auto &row = rows[0];
-	for (idx_t column = 0; column + 1 < result->ColumnCount(); column++) {
-		record->view[result->ColumnName(column).GetIdentifierName()] = row.GetValue(column);
+	record->view = to_map(read[0], read[0].rows[0]);
+	for (auto &row : read[1].rows) {
+		record->deltas.push_back(to_map(read[1], row));
 	}
-	auto deltas = row.GetValue(result->ColumnCount() - 1);
-	if (!deltas.IsNull()) {
-		for (auto &delta : ListValue::GetChildren(deltas)) {
-			auto &fields = StructType::GetChildTypes(delta.type());
-			auto &values = StructValue::GetChildren(delta);
-			case_insensitive_map_t<Value> row;
-			for (idx_t field = 0; field < fields.size(); field++) {
-				row[fields[field].first.GetIdentifierName()] = values[field];
-			}
-			record->deltas.push_back(std::move(row));
-		}
-	}
+	std::sort(record->deltas.begin(), record->deltas.end(),
+	          [](const case_insensitive_map_t<Value> &a, const case_insensitive_map_t<Value> &b) {
+		          return a.at("table_name").ToString() < b.at("table_name").ToString();
+	          });
 	OPENIVM_DEBUG_PRINT("[METADATA] Loaded view record for %s (%zu columns, %zu sources)\n", view_name.c_str(),
 	                    record->view.size(), record->deltas.size());
 	view_record = std::move(record);
@@ -850,13 +841,12 @@ Value RefreshMetadata::ReadViewValue(const string &view_name, const string &colu
 	if (auto cached = CachedValue(view_name, column)) {
 		return *cached;
 	}
-	auto result = con.Query("SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::VIEWS_TABLE) +
-	                        " WHERE " + ViewKeyPredicate(view_name));
-	if (result->HasError() && !optional_column) {
+	auto view = ReadMetadata(con, {openivm::VIEWS_TABLE, {column}, {{"view_name", view_name}}});
+	if (view.error.HasError() && !optional_column) {
 		throw InvalidInputException("Could not read IVM metadata column '%s' for materialized view '%s': %s", column,
-		                            KeyDisplayName(view_name), result->GetError());
+		                            KeyDisplayName(view_name), view.error.Message());
 	}
-	return result->HasError() || result->RowCount() == 0 ? Value() : result->Collection().GetValue(0, 0);
+	return view.rows.empty() ? Value() : view.rows[0][0];
 }
 
 string RefreshMetadata::ReadViewString(const string &view_name, const string &column) {
@@ -872,13 +862,14 @@ Value RefreshMetadata::ReadDeltaValue(const string &view_name, const string &tab
 	if (auto cached = CachedValue(view_name, column, &table_name)) {
 		return *cached;
 	}
-	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
-	    con,
-	    "SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
-	        DeltaSourceKeyPredicate(view_name, table_name),
-	    "Could not read IVM metadata column '%s' for materialized view '%s' and table '%s': %s", column,
-	    KeyDisplayName(view_name), table_name);
-	return result->RowCount() == 0 ? Value() : result->Collection().GetValue(0, 0);
+	auto source = ReadMetadata(
+	    con, {openivm::DELTA_TABLES_TABLE, {column}, {{"view_name", view_name}, {"table_name", table_name}}});
+	if (source.error.HasError()) {
+		throw InvalidInputException(
+		    "Could not read IVM metadata column '%s' for materialized view '%s' and table '%s': %s", column,
+		    KeyDisplayName(view_name), table_name, source.error.Message());
+	}
+	return source.rows.empty() ? Value() : source.rows[0][0];
 }
 
 Value RefreshMetadata::GetFullRefreshPlan(const string &view_name) {
@@ -900,11 +891,11 @@ string RefreshMetadata::GetViewQuery(const string &view_name, Value &search_path
 		search_path = *path;
 		return StringOr(*sql, "");
 	}
-	auto definition = con.Query("SELECT sql_string, creation_search_path FROM " + string(openivm::VIEWS_TABLE) +
-	                            " WHERE " + ViewKeyPredicate(view_name));
-	if (!definition->HasError() && definition->RowCount() == 1) {
-		search_path = definition->Collection().GetValue(1, 0);
-		return StringOr(definition->Collection().GetValue(0, 0), "");
+	auto definition =
+	    ReadMetadata(con, {openivm::VIEWS_TABLE, {"sql_string", "creation_search_path"}, {{"view_name", view_name}}});
+	if (definition.rows.size() == 1) {
+		search_path = definition.rows[0][1];
+		return StringOr(definition.rows[0][0], "");
 	}
 	return GetViewQuery(view_name);
 }
@@ -913,9 +904,8 @@ RefreshType RefreshMetadata::GetViewType(const string &view_name) {
 	if (auto type = CachedValue(view_name, "type")) {
 		return ParseViewType(view_name, *type);
 	}
-	auto result =
-	    con.Query("SELECT type FROM " + string(openivm::VIEWS_TABLE) + " WHERE " + ViewKeyPredicate(view_name));
-	if (result->HasError()) {
+	auto view = ReadMetadata(con, {openivm::VIEWS_TABLE, {"type"}, {{"view_name", view_name}}});
+	if (view.error.HasError()) {
 		// Read the locus without CurrentLocation, which can itself fail and mask this error.
 		auto locus = con.Query("SELECT current_database(), current_schema()");
 		auto locus_text = !locus->HasError() && locus->RowCount() > 0
@@ -923,15 +913,15 @@ RefreshType RefreshMetadata::GetViewType(const string &view_name) {
 		                            locus->Collection().GetValue(1, 0).ToString() + ")"
 		                      : "";
 		throw ParserException("Could not read IVM metadata for materialized view '%s'%s: %s", KeyDisplayName(view_name),
-		                      locus_text, result->GetError());
+		                      locus_text, view.error.Message());
 	}
-	if (result->RowCount() == 0) {
+	if (view.rows.empty()) {
 		auto location = CurrentLocation(con);
 		throw CatalogException("Materialized view '%s' does not exist in IVM metadata; check view_sql_name, "
 		                       "view_catalog and view_schema in %s",
 		                       KeyDisplayName(view_name), location.Table(openivm::VIEWS_TABLE));
 	}
-	return ParseViewType(view_name, result->Collection().GetValue(0, 0));
+	return ParseViewType(view_name, view.rows[0][0]);
 }
 
 RefreshType RefreshMetadata::ParseViewType(const string &view_name, const Value &type_value) {
@@ -983,15 +973,16 @@ vector<string> RefreshMetadata::GetDeltaTables(const string &view_name) {
 		}
 		return tables;
 	}
-	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
-	    con,
-	    "SELECT table_name FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " + ViewKeyPredicate(view_name) +
-	        " ORDER BY table_name",
-	    "Could not read IVM delta table metadata for materialized view '%s': %s", view_name);
-	vector<string> tables;
-	for (size_t i = 0; i < result->RowCount(); i++) {
-		tables.push_back(result->Collection().GetValue(0, i).ToString());
+	auto sources = ReadMetadata(con, {openivm::DELTA_TABLES_TABLE, {"table_name"}, {{"view_name", view_name}}});
+	if (sources.error.HasError()) {
+		throw InvalidInputException("Could not read IVM delta table metadata for materialized view '%s': %s", view_name,
+		                            sources.error.Message());
 	}
+	vector<string> tables;
+	for (auto &source : sources.rows) {
+		tables.push_back(source[0].ToString());
+	}
+	std::sort(tables.begin(), tables.end());
 	return tables;
 }
 
@@ -1385,13 +1376,16 @@ RefreshMetadata::SourceLocation RefreshMetadata::GetSourceLocation(const string 
 	auto delta_schema = CachedValue(view_name, "delta_schema", &table_name);
 	auto delta_name = CachedValue(view_name, "delta_table_name", &table_name);
 	if (!catalog || !schema || !delta_schema || !delta_name) {
-		auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
-		    con,
-		    "SELECT source_catalog, source_schema, delta_schema, delta_table_name FROM " +
-		        string(openivm::DELTA_TABLES_TABLE) + " WHERE " + DeltaSourceKeyPredicate(view_name, table_name),
-		    "Could not read IVM source location for materialized view '%s' and table '%s': %s", view_name, table_name);
+		auto source = ReadMetadata(con, {openivm::DELTA_TABLES_TABLE,
+		                                 {"source_catalog", "source_schema", "delta_schema", "delta_table_name"},
+		                                 {{"view_name", view_name}, {"table_name", table_name}}});
+		if (source.error.HasError()) {
+			throw InvalidInputException(
+			    "Could not read IVM source location for materialized view '%s' and table '%s': %s", view_name,
+			    table_name, source.error.Message());
+		}
 		auto get = [&](idx_t i) {
-			return result->RowCount() ? result->Collection().GetValue(i, 0) : Value();
+			return source.rows.empty() ? Value() : source.rows[0][i];
 		};
 		catalog = get(0);
 		schema = get(1);
@@ -1457,13 +1451,14 @@ RefreshMetadata::StoredViewLocation RefreshMetadata::GetStoredViewLocation(const
 	auto catalog = CachedValue(view_name, "view_catalog");
 	auto schema = CachedValue(view_name, "view_schema");
 	if (!catalog || !schema) {
-		auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
-		    con,
-		    "SELECT view_catalog, view_schema FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
-		        ViewKeyPredicate(view_name),
-		    "Could not read IVM stored location for materialized view '%s': %s", view_name);
-		catalog = result->RowCount() ? result->Collection().GetValue(0, 0) : Value();
-		schema = result->RowCount() ? result->Collection().GetValue(1, 0) : Value();
+		auto view =
+		    ReadMetadata(con, {openivm::VIEWS_TABLE, {"view_catalog", "view_schema"}, {{"view_name", view_name}}});
+		if (view.error.HasError()) {
+			throw InvalidInputException("Could not read IVM stored location for materialized view '%s': %s", view_name,
+			                            view.error.Message());
+		}
+		catalog = view.rows.empty() ? Value() : view.rows[0][0];
+		schema = view.rows.empty() ? Value() : view.rows[0][1];
 	}
 	StoredViewLocation loc {StringOr(catalog.value_or(Value()), fallback_catalog),
 	                        StringOr(schema.value_or(Value()), fallback_schema)};
@@ -1532,13 +1527,15 @@ vector<RefreshMetadata::DeltaSource> RefreshMetadata::GetDeltaSources(const stri
 		}
 		sources.clear();
 	}
-	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
-	    con,
-	    "SELECT " + StringUtil::Join(COLUMNS, ", ") + " FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
-	        ViewKeyPredicate(view_name) + " ORDER BY table_name",
-	    "Could not read IVM delta source metadata for materialized view '%s': %s", view_name);
-	for (auto &row : result->Collection().GetRows()) {
-		append([&](idx_t i) { return row.GetValue(i); });
+	auto stored = ReadMetadata(con, {openivm::DELTA_TABLES_TABLE, COLUMNS, {{"view_name", view_name}}});
+	if (stored.error.HasError()) {
+		throw InvalidInputException("Could not read IVM delta source metadata for materialized view '%s': %s",
+		                            view_name, stored.error.Message());
+	}
+	std::sort(stored.rows.begin(), stored.rows.end(),
+	          [](const vector<Value> &a, const vector<Value> &b) { return a[0].ToString() < b[0].ToString(); });
+	for (auto &row : stored.rows) {
+		append([&](idx_t i) -> const Value & { return row[i]; });
 	}
 	return sources;
 }
@@ -1725,26 +1722,27 @@ static vector<string> GetDownstreamViewsInternal(Connection &con, const string &
 	//
 	// The returned order must be topological over the reachable downstream DAG. Reverse postorder DFS keeps
 	// fanout branches before their fan-in children.
+	auto sources = ReadMetadata(con, {openivm::DELTA_TABLES_TABLE, {"table_name", "view_name"}, {}});
+	if (sources.error.HasError() && throw_on_error) {
+		throw CatalogException("Cannot resolve downstream consumers for '%s': %s", view_name, sources.error.Message());
+	}
+	unordered_map<string, std::set<string>> consumers;
+	for (auto &source : sources.rows) {
+		consumers[source[0].ToString()].insert(source[1].ToString());
+	}
 	vector<string> result;
 	unordered_set<string> visited;
 
 	std::function<void(const string &)> collect = [&](const string &vn) {
-		string delta_name = SqlUtils::DeltaName(vn);
-		string data_name = IncrementalTableNames::DataTableName(vn);
-		auto dependents = con.Query(
-		    "SELECT DISTINCT view_name FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE table_name = '" +
-		    SqlUtils::EscapeValue(delta_name) + "' OR table_name = '" + SqlUtils::EscapeValue(data_name) +
-		    "' OR table_name = '" + SqlUtils::EscapeValue(PublishedViewName(vn)) + "' OR table_name = '" +
-		    SqlUtils::EscapeValue(SqlUtils::DeltaName(PublishedViewName(vn))) + "' ORDER BY view_name");
-		if (dependents->HasError()) {
-			if (throw_on_error) {
-				throw CatalogException("Cannot resolve downstream consumers for '%s': %s", view_name,
-				                       dependents->GetError());
+		std::set<string> dependents;
+		for (auto &table : {SqlUtils::DeltaName(vn), IncrementalTableNames::DataTableName(vn), PublishedViewName(vn),
+		                    SqlUtils::DeltaName(PublishedViewName(vn))}) {
+			auto entry = consumers.find(table);
+			if (entry != consumers.end()) {
+				dependents.insert(entry->second.begin(), entry->second.end());
 			}
-			return;
 		}
-		for (size_t i = 0; i < dependents->RowCount(); i++) {
-			string dep = dependents->Collection().GetValue(0, i).ToString();
+		for (auto &dep : dependents) {
 			if (dep != view_name && visited.insert(dep).second) {
 				collect(dep);
 				result.push_back(dep);

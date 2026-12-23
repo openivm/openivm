@@ -1288,11 +1288,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	auto recovery_start = profile_now();
 	bool recover_with_cascade_delta = false;
 	{
-		auto flag_result = con.Query("SELECT refresh_in_progress FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
-		                             RefreshMetadata::ViewKeyPredicate(view_name));
-		bool interrupted = !flag_result->HasError() && flag_result->RowCount() > 0 &&
-		                   !flag_result->Collection().GetValue(0, 0).IsNull() &&
-		                   flag_result->Collection().GetValue(0, 0).GetValue<bool>();
+		const bool interrupted = metadata.IsRefreshInProgress(view_name);
 		if (interrupted) {
 			Printer::Print("Warning: recovering '" + RefreshMetadata::KeyDisplayName(view_name) +
 			               "' from interrupted refresh via full recompute.");
