@@ -217,24 +217,23 @@ static bool WritesViewDelta(const string &statement, const string &view_name) {
 	return false;
 }
 
-static bool TryReclassifyView(ClientContext &context, Connection &metadata_con, RefreshMetadata &metadata,
-                              const MetadataLocation &location, const RefreshMetadata::ViewRecord &record,
-                              const string &catalog, const string &schema) {
+static void ReclassifyView(ClientContext &context, Connection &metadata_con, RefreshMetadata &metadata,
+                           const MetadataLocation &location, const RefreshMetadata::ViewRecord &record,
+                           const string &catalog, const string &schema) {
 	auto classified = record.view.find("classification_version");
 	if (classified == record.view.end() || classified->second.IsNull() || !location.IsNative()) {
-		return false;
+		return;
 	}
 	auto version = OpenivmExtension().Version();
 	if (version.empty() || classified->second.GetValue<string>() == version ||
 	    metadata.GetViewType(record.view_name) != RefreshType::FULL_REFRESH ||
 	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
-		return false;
+		return;
 	}
 	// Native upgrades need a single transaction for the backing data and metadata.
 	if (!StringUtil::CIEquals(location.catalog, catalog) && !metadata.IsDuckLakeCatalog(catalog)) {
-		return false;
+		return;
 	}
-	// Run the lifecycle program before pinning source watermarks for this refresh.
 	Connection replacement(*context.db);
 	TransactionalMVLockState::ShareMutationOwner(context, *replacement.context);
 	replacement.context->config.user_settings = context.config.user_settings;
@@ -267,7 +266,7 @@ static bool TryReclassifyView(ClientContext &context, Connection &metadata_con, 
 		    std::move(data));
 		auto result = replacement.Query(std::move(statement));
 		if (!result->HasError()) {
-			return true;
+			return;
 		}
 		failure = result->GetErrorObject();
 	} catch (const Exception &error) {
@@ -290,7 +289,6 @@ static bool TryReclassifyView(ClientContext &context, Connection &metadata_con, 
 	                       "Could not record the reclassification attempt for %s: %s", target);
 	Printer::Print("Warning: could not upgrade materialized view " + target +
 	               ". OpenIVM will run a full refresh. Please report this error to OpenIVM: " + failure.RawMessage());
-	return true;
 }
 
 // A binding proof cannot cover a source whose writes this native program does not track.
@@ -342,7 +340,7 @@ static string RefreshErrorMessage(string error, const string &display_name, cons
 // When openivm_adaptive_refresh is on, also computes a cost estimate before execution
 // and records execution history for the learned cost model.
 static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &target, bool skip_empty_refresh,
-                               const string &after_hook, idx_t attempt, bool allow_reclassification) {
+                               const string &after_hook, idx_t attempt, bool allow_plan_proof) {
 	const auto &view_catalog_name = target.view_catalog_name;
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &vn = target.view_name;
@@ -368,12 +366,6 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	// It follows the lease: until then another client sharing remote metadata may refresh or replace
 	// the view. The lease is re-entrant, so it nests under the one RefreshNodeWithHooks holds.
 	auto view_record = probe_meta.LoadView(vn);
-	const bool reclassified = allow_reclassification && view_record &&
-	                          TryReclassifyView(context, probe_con, probe_meta, metadata_location, *view_record,
-	                                            view_catalog_name, view_schema_name);
-	if (reclassified) {
-		view_record = probe_meta.LoadView(vn);
-	}
 	// Served from the record rather than another metadata read.
 	const string display_name = DisplayViewName(probe_meta, view_schema_name, vn);
 	// Before anything reads source deltas, including the empty-delta shortcut below.
@@ -411,8 +403,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	DeltaActivityResult delta_activity;
 	DeltaActivityResult *precomputed_delta_activity = nullptr;
 	Value previous_plan;
-	if (allow_reclassification && !reclassified && !cross_system && view_record &&
-	    probe_meta.GetViewType(vn) == RefreshType::FULL_REFRESH) {
+	if (allow_plan_proof && !cross_system && view_record && probe_meta.GetViewType(vn) == RefreshType::FULL_REFRESH) {
 		previous_plan = probe_meta.GetFullRefreshPlan(vn);
 	}
 	optional<string> skippable_plan;
@@ -1145,11 +1136,11 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 }
 
 static void RefreshViewSerialized(ClientContext &context, const RefreshTarget &target, bool skip_empty_refresh,
-                                  const string &after_hook, bool allow_reclassification) {
+                                  const string &after_hook, bool allow_plan_proof) {
 	idx_t attempt = 0;
 	while (true) {
 		try {
-			RefreshViewAttempt(context, target, skip_empty_refresh, after_hook, attempt, allow_reclassification);
+			RefreshViewAttempt(context, target, skip_empty_refresh, after_hook, attempt, allow_plan_proof);
 			return;
 		} catch (ConcurrentSourceChangeException &ex) {
 			if (++attempt >= MAX_CONCURRENT_SOURCE_ATTEMPTS) {
@@ -1254,6 +1245,53 @@ static void ReadRefreshHook(Connection &con, const string &view_name, string &ho
 	if (!rows->HasError() && rows->RowCount() > 0) {
 		hook_sql = rows->Collection().GetValue(0, 0).ToString();
 		hook_mode = StringUtil::Lower(rows->Collection().GetValue(1, 0).ToString());
+	}
+}
+
+// Upgrades the views that an older OpenIVM version could only refresh in full and this one may maintain incrementally.
+// Each upgrade is a CREATE OR REPLACE that commits on its own before the refresh starts: it is complete without the
+// refresh, and when it fails, the version is still recorded so that later refreshes do not try again. That needs a
+// second transaction, so a refresh inside an explicit transaction does not upgrade.
+static void ReclassifyFullRefreshViews(ClientContext &context, Connection &con, const RefreshTarget &target,
+                                       const vector<string> &views) {
+	if (!context.transaction.IsAutoCommit()) {
+		return;
+	}
+	auto location = RefreshMetadata::CurrentLocation(con);
+	auto version = OpenivmExtension().Version();
+	if (!location.IsNative() || version.empty()) {
+		return;
+	}
+	auto outdated = con.Query("SELECT view_name FROM " + location.Table(openivm::VIEWS_TABLE) +
+	                          " WHERE type = " + to_string(static_cast<int64_t>(RefreshType::FULL_REFRESH)) +
+	                          " AND classification_version <> " + Value(version).ToSQLString());
+	if (outdated->HasError()) {
+		if (outdated->GetErrorType() == ExceptionType::BINDER) {
+			// A registry from before classification versions has nothing to upgrade from.
+			return;
+		}
+		outdated->ThrowError();
+	}
+	unordered_set<string> outdated_views;
+	for (auto &row : outdated->Collection().Rows()) {
+		outdated_views.insert(row.GetValue(0).ToString());
+	}
+	for (auto &view : views) {
+		// A hook can replace the refresh, so such a view keeps its definition as it is.
+		string hook_sql, hook_mode;
+		if (!outdated_views.count(view)) {
+			continue;
+		}
+		ReadRefreshHook(con, view, hook_sql, hook_mode);
+		if (!hook_sql.empty()) {
+			continue;
+		}
+		RefreshMetadata metadata(con);
+		auto record = metadata.LoadView(view);
+		if (record) {
+			auto node = target.ForView(con, view);
+			ReclassifyView(context, con, metadata, location, *record, node.view_catalog_name, node.view_schema_name);
+		}
 	}
 }
 
@@ -1636,6 +1674,7 @@ static void RefreshViewsLocked(ClientContext &context, const vector<Value> &argu
 			// physical plan, as EXPLAIN does, can cost far more on large generated SQL (#358).
 			BindPipelineViews(con, metadata, pipeline_metadata_location, target, order);
 		}
+		ReclassifyFullRefreshViews(context, con, target, order);
 		auto candidates = ReadPipelineSkipCandidates(context, con, pipeline_metadata_location, target);
 		vector<MVProfiler> skipped_profiles;
 		auto flush_skipped_profiles = [&]() {
@@ -1667,6 +1706,7 @@ static void RefreshViewsLocked(ClientContext &context, const vector<Value> &argu
 		return;
 	}
 
+	ReclassifyFullRefreshViews(context, con, target, order);
 	// Ancestors refresh first (this may populate our delta tables), dependents after.
 	// Cascaded nodes run their hooks exactly like the named view.
 	for (auto &node : order) {
