@@ -60,6 +60,8 @@ namespace {
 class MetadataLocationState : public ClientContextState {
 public:
 	MetadataLocation location;
+	// The connection reads the metadata tables from SnapshotTransaction's copies, which must follow the location.
+	bool snapshots_transaction = false;
 };
 
 constexpr const char *METADATA_LOCATION_STATE = "openivm_metadata_location";
@@ -286,7 +288,13 @@ MetadataLocation RefreshMetadata::ResolveLocation(ClientContext &context, Connec
 MetadataLocation RefreshMetadata::UseCatalog(ClientContext &context, Connection &con, const string &view_catalog) {
 	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
 	auto location = ResolveLocation(context, con, view_catalog);
+	auto previous = TryGetLocationState(*con.context);
+	const bool moved = !previous || !StringUtil::CIEquals(previous->location.catalog, location.catalog) ||
+	                   !StringUtil::CIEquals(previous->location.schema, location.schema);
 	SelectMetadataLocation(con, location);
+	if (moved && TryGetLocationState(*con.context)->snapshots_transaction) {
+		RefreshMetadata(con).SnapshotTransaction(context);
+	}
 	return location;
 }
 
@@ -479,15 +487,18 @@ void RefreshMetadata::SnapshotTransaction(ClientContext &context) {
 	auto location = CurrentLocation(con);
 	const auto &catalog = location.catalog;
 	const auto &schema = location.schema;
-	if (!location.IsNative()) {
-		// Remote metadata has no DuckDB storage to scan. Explicit transactions that would
-		// write it next to MV data are rejected, so committed rows are the exact state.
-		return;
-	}
+	con.context->registered_state->GetOrCreate<MetadataLocationState>(METADATA_LOCATION_STATE)->snapshots_transaction =
+	    true;
 	for (auto name :
 	     {openivm::VIEWS_TABLE, openivm::DELTA_TABLES_TABLE, openivm::MV_DEPS_TABLE, "openivm_refresh_hooks"}) {
-		auto entry = SqlUtils::TryGetTable(context, catalog, schema, name);
+		// Remote metadata has no DuckDB storage to scan. Explicit transactions that would
+		// write it next to MV data are rejected, so committed rows are the exact state.
+		auto entry = location.IsNative() ? SqlUtils::TryGetTable(context, catalog, schema, name) : nullptr;
 		if (!entry) {
+			// A copy from another location would hide that this one has no such table.
+			SqlUtils::QueryOrThrow(con,
+			                       "DROP TABLE IF EXISTS " + SqlUtils::FullName(TEMP_CATALOG, DEFAULT_SCHEMA, name),
+			                       "Cannot snapshot transaction metadata: %s");
 			continue;
 		}
 		vector<StorageIndex> column_ids;

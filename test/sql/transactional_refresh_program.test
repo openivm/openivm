@@ -343,3 +343,42 @@ query I
 SELECT count(*) FROM facts_mv;
 ----
 3
+
+# The current database has materialized views too, but the refreshed one and its child live in another database:
+# the refresh reads the metadata of theirs.
+statement ok
+ATTACH ':memory:' AS txn_peer;
+
+statement ok
+CREATE TABLE txn_peer.peer_src(id INT);
+
+statement ok
+INSERT INTO txn_peer.peer_src VALUES (1);
+
+statement ok
+CREATE MATERIALIZED VIEW txn_peer.peer_mv AS SELECT id FROM txn_peer.peer_src;
+
+statement ok
+CREATE MATERIALIZED VIEW txn_peer.peer_child AS SELECT COUNT(*) AS n FROM txn_peer.peer_mv;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO txn_peer.peer_src VALUES (2);
+
+statement ok
+PRAGMA refresh('txn_peer.peer_mv');
+
+query II
+SELECT (SELECT count(*) FROM txn_peer.peer_mv), (SELECT n FROM txn_peer.peer_child);
+----
+2	2
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT (SELECT count(*) FROM txn_peer.peer_mv), (SELECT n FROM txn_peer.peer_child);
+----
+1	1
