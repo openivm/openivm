@@ -149,11 +149,12 @@ DROP COLUMN` of a tracked source writes no metadata (it fails if a view referenc
 column, otherwise it alters only the delta table in the caller transaction) and is
 allowed.
 
-`RENAME COLUMN` rewrites the stored view SQL through a helper connection, which commits
-before the caller's ALTER. In autocommit mode a failing ALTER restores the snapshotted
-metadata rows, one transaction per metadata table: `INSERT OR REPLACE` on native
-catalogs, delete by key plus insert on PostgreSQL. If that restore itself fails, OpenIVM prints
-`could not restore materialized view metadata` instead of failing silently.
+`RENAME COLUMN` rewrites the metadata of dependent views in the caller's transaction. DuckDB
+cannot do that for a view registered in another database than the source: an explicit
+transaction rejects the rename, and in autocommit mode a helper connection commits that
+view's metadata before the ALTER and restores the old values if the ALTER fails. If that
+restore itself fails, OpenIVM prints `could not restore materialized view metadata` instead
+of failing silently.
 
 ### Refresh protocol (autocommit)
 
@@ -473,18 +474,13 @@ replacement or DROP followed by CREATE can therefore allocate a new delta (even
 in another internal schema) without mistaking its own cleanup for a stale
 snapshot. Commit and rollback both clear that record; concurrent allocation
 still requires reconciliation with committed ownership.
-DROP's transaction-local metadata replay retains complete ownership, including
-committed siblings outside the affected view's dependency closure. Cleanup checks
-this replayed state before deleting a shared source delta, so transaction-local
-ownership additions and removals are considered alongside committed consumers.
-Replay retains the fully qualified metadata targets of CREATE, replacement,
-view DROP, and source-table CASCADE. A helper redirects only mutations for its
-selected metadata catalog and schema to temporary shadows, rebuilding those
-shadows when it inspects another location. Qualified CASCADE deletions therefore
-remain visible to a later final-consumer DROP in the same transaction.
-Delta ownership probes explicitly name the selected metadata location or its
-temporary replay tables. Source planning may change a helper's search path without
-redirecting replacement, DROP, or commit-time consumer checks to a user schema.
+Inside an explicit transaction, lifecycle planning scans the metadata tables in that
+transaction, so ownership it added or removed is visible to its later statements. The
+consumers of a shared source delta also include views that others committed after its
+snapshot; `LifecycleChanges` records the views this transaction created, replaced or
+dropped, whose committed rows no longer count. Every read names its metadata location:
+source planning may change a helper's search path without redirecting replacement,
+DROP, or commit-time consumer checks to a user schema.
 Ordinary table DROP binds through the native planner after earlier batch statements
 execute. Scratch tables are therefore resolved in the temporary catalog, rather
 than assigned the control metadata schema before their CREATE has executed.
@@ -499,9 +495,6 @@ and a later CREATE sees uncommitted DROP. A failed step invalidates the lifecycl
 transaction, preventing partial writes from being committed. Native query profiling
 reports the enclosing lifecycle operator's time; dynamically compiled steps do not
 add operators to DuckDB's already initialized profiling tree.
-Source watermarks are recorded as evaluated timestamp values when the caller
-executes CREATE or replacement. Replay uses those values without reading physical
-delta tables that may still be invisible outside the caller transaction.
 `openivm_delta_tables` records each source's catalog and schema, the physical delta
 name (`delta_table_name`), and, for moved deltas, the internal schema (`delta_schema`).
 Older rows without a stored physical name retain their original naming rule.
@@ -548,8 +541,7 @@ nothing has to be moved by hand:
   re-checks committed ownership, and is discarded on rollback.
 - Deltas of OpenIVM's own tables (a parent MV's publication) stay beside them and
   belong to that MV until it is dropped, even after its last child is dropped or
-  replaced. Cleanup checks owners and consumers across all metadata locations,
-  including transaction-local metadata replay.
+  replaced. Cleanup checks owners and consumers across all metadata locations.
 - Publication emits signed deltas for consumers in every metadata catalog, using
   the same qualified source identity and consumer watermarks as cleanup. A slower
   consumer keeps its pending deltas when another consumer refreshes. Replacement

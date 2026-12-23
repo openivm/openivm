@@ -39,18 +39,6 @@ void ScanNativeTable(ClientContext &context, TableCatalogEntry &table, const vec
 	}
 }
 
-// The name a query on `con` reads the table by. A temporary copy shadows the table of the selected location.
-static QualifiedName MetadataTableName(Connection &con, const MetadataRead &read) {
-	if (!read.location) {
-		return QualifiedName(Identifier(INVALID_CATALOG), Identifier(INVALID_SCHEMA), Identifier(read.table));
-	}
-	if (read.location->Matches(RefreshMetadata::CurrentLocation(con)) &&
-	    con.TableInfo(Identifier(TEMP_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(read.table))) {
-		return QualifiedName(Identifier(TEMP_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(read.table));
-	}
-	return QualifiedName(Identifier(read.location->catalog), Identifier(read.location->schema), Identifier(read.table));
-}
-
 // Returns false, and sets the error, when there is no such native table or it lacks a requested column.
 static bool TryScanMetadata(ClientContext &context, const QualifiedName &name, const MetadataRead &read,
                             MetadataRows &result) {
@@ -139,13 +127,9 @@ vector<MetadataRows> ReadMetadata(Connection &con, const vector<MetadataRead> &r
 	vector<QualifiedName> names;
 	bool native = true;
 	for (auto &read : reads) {
-		if (transaction) {
-			auto location = read.location ? *read.location : RefreshMetadata::CurrentLocation(con);
-			native = native && location.IsNative();
-			names.emplace_back(Identifier(location.catalog), Identifier(location.schema), Identifier(read.table));
-		} else {
-			names.push_back(MetadataTableName(con, read));
-		}
+		auto location = read.location ? *read.location : RefreshMetadata::CurrentLocation(con);
+		native = native && location.IsNative();
+		names.emplace_back(Identifier(location.catalog), Identifier(location.schema), Identifier(read.table));
 	}
 	if (transaction && native) {
 		for (idx_t i = 0; i < reads.size(); i++) {

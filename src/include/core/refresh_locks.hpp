@@ -198,7 +198,7 @@ public:
 	bool HasDroppedSourceDelta(const string &catalog, const string &schema, const string &table);
 	optional_ptr<TableCatalogEntry> FindDeferredSourceDelta(const string &catalog, const string &schema,
 	                                                        const string &table);
-	// Reused replay helpers may reassert the same owner while their guard is held.
+	// Reused helpers may reassert the same owner while their guard is held.
 	void SetMutationOwner(const void *owner_token);
 	const void *GetMutationOwner();
 	// Let a helper connection act under the caller's mutation ownership. Only the owner

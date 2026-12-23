@@ -372,7 +372,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	OptimizerExtension::Register(db_config, IncrementalRewriteRule());
 	OptimizerExtension::Register(db_config, RefreshInsertRule());
 
-	loader.RegisterFunction(SourceWatermarkFunction());
 	loader.RegisterFunction(SourceColumnsFunction());
 	loader.RegisterFunction(CandidateValueKeyFunction());
 	loader.RegisterFunction(NegativeSignFunction());

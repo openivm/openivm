@@ -56,12 +56,6 @@ namespace duckdb {
 
 namespace {
 
-static const vector<string> &TransactionalMetadataTables() {
-	static const vector<string> tables = {openivm::VIEWS_TABLE,   "openivm_refresh_hooks", openivm::DELTA_TABLES_TABLE,
-	                                      openivm::HISTORY_TABLE, openivm::PROFILE_TABLE,  openivm::MV_DEPS_TABLE};
-	return tables;
-}
-
 static const vector<string> &MetadataStatementPrefixes() {
 	static const vector<string> prefixes = {
 	    "create table if not exists ",
@@ -106,19 +100,6 @@ static MetadataMutationTarget ReadMetadataMutationTarget(const string &statement
 	return target;
 }
 
-static bool IsReplayableMetadataStatement(const string &statement) {
-	return ReadMetadataMutationTarget(statement).Matches(TransactionalMetadataTables());
-}
-
-static string MakeTemporaryMetadataDDL(const string &statement) {
-	auto lower = StringUtil::Lower(statement);
-	const string prefix = "create table if not exists ";
-	if (!StringUtil::StartsWith(lower, prefix)) {
-		return statement;
-	}
-	return "create temp table if not exists " + statement.substr(prefix.size());
-}
-
 // Search-path changes are never rolled back. A program run in the caller's session
 // must not depend on them, or a failure would leave the caller in another schema.
 static bool IsSearchPathStatement(const string &statement) {
@@ -153,68 +134,6 @@ static string QualifyMetadataMutation(const string &statement, const string &cat
 		}
 		return string();
 	});
-}
-
-// Only this location's metadata may be redirected to helper-local shadows.
-static string LocalizeMetadataStatement(const string &statement, const string &catalog, const string &schema) {
-	auto target = ReadMetadataMutationTarget(statement);
-	auto local = statement;
-	if (target.Matches(TransactionalMetadataTables())) {
-		if (target.parts.size() != 3 || !StringUtil::CIEquals(target.parts[0], catalog) ||
-		    !StringUtil::CIEquals(target.parts[1], schema)) {
-			return "";
-		}
-		local.replace(target.start, target.end - target.start, SqlUtils::QuoteIdentifier(target.parts.back()));
-	}
-	return SqlUtils::RewriteTableReferences(local, [&](const vector<string> &parts) {
-		if (parts.size() == 3 && StringUtil::CIEquals(parts[0], catalog) && StringUtil::CIEquals(parts[1], schema)) {
-			for (auto &table : TransactionalMetadataTables()) {
-				if (StringUtil::CIEquals(parts[2], table)) {
-					return SqlUtils::QuoteIdentifier(table);
-				}
-			}
-		}
-		return string();
-	});
-}
-
-static bool IsMetadataSchemaStatement(const string &statement) {
-	auto trimmed = statement;
-	StringUtil::Trim(trimmed);
-	auto lower = StringUtil::Lower(trimmed);
-	return StringUtil::StartsWith(lower, "create table") || StringUtil::StartsWith(lower, "alter table");
-}
-
-static string StabilizeTransactionalMetadata(const string &statement, const string &timestamp_sql) {
-	string result;
-	result.reserve(statement.size() + timestamp_sql.size());
-	bool in_single_quote = false;
-	bool in_double_quote = false;
-	for (idx_t offset = 0; offset < statement.size();) {
-		char current = statement[offset];
-		if ((current == '\'' && !in_double_quote) || (current == '"' && !in_single_quote)) {
-			bool &in_quote = current == '\'' ? in_single_quote : in_double_quote;
-			result.push_back(current);
-			// A doubled quote inside a quoted section is an escaped quote character.
-			if (in_quote && offset + 1 < statement.size() && statement[offset + 1] == current) {
-				result.push_back(current);
-				offset += 2;
-				continue;
-			}
-			in_quote = !in_quote;
-			offset++;
-			continue;
-		}
-		if (!in_single_quote && !in_double_quote && offset + 5 <= statement.size() &&
-		    StringUtil::CIEquals(statement.data() + offset, 5, "now()", 5)) {
-			result += timestamp_sql;
-			offset += 5;
-			continue;
-		}
-		result.push_back(current);
-		offset++;
-	}
-	return result;
 }
 
 struct DDLExecutorBindData : public TableFunctionData {
@@ -716,270 +635,12 @@ void DDLExecutorExecuteFunction(ClientContext &context, TableFunctionInput &data
 
 } // namespace
 
-TransactionalMVMetadataState::TransactionalMVMetadataState(ClientContext &context) : owner(context) {
+LifecycleChanges &LifecycleChanges::Get(ClientContext &context) {
+	return *context.registered_state->GetOrCreate<LifecycleChanges>("openivm_lifecycle_changes");
 }
 
-TransactionalMVMetadataState &TransactionalMVMetadataState::Get(ClientContext &context) {
-	return *context.registered_state->GetOrCreate<TransactionalMVMetadataState>("openivm_transactional_mv_metadata",
-	                                                                            context);
-}
-
-optional_ptr<TransactionalMVMetadataState> TransactionalMVMetadataState::TryGet(ClientContext &context) {
-	return context.registered_state->Get<TransactionalMVMetadataState>("openivm_transactional_mv_metadata");
-}
-
-void TransactionalMVMetadataState::Register(ClientContext &context, const vector<Value> &parameters,
-                                            const string &view_name, const string &metadata_catalog,
-                                            const string &metadata_schema) {
-	view_names.insert(view_name);
-	dropped_views.erase(view_name);
-	auto transaction_timestamp = context.transaction.ActiveTransaction().GetCurrentTransactionStartTimestamp();
-	// Delta-table DEFAULT now() is transaction-stable. Compile from one
-	// microsecond before it so rows inserted into a newly created MV delta
-	// table during this same transaction satisfy the compiler's strict `>`
-	// watermark predicate.
-	transaction_timestamp.value -= 1;
-	auto timestamp_sql = Value::TIMESTAMP(transaction_timestamp).ToSQLString() + "::TIMESTAMP";
-	for (auto &parameter : parameters) {
-		auto statement = parameter.GetValue<string>();
-		if (IsReplayableMetadataStatement(statement)) {
-			// The caller records the evaluated watermark at execution time. A
-			// helper cannot read source deltas created in the caller transaction.
-			auto target = ReadMetadataMutationTarget(statement);
-			if (StringUtil::CIStartsWith(statement, "update ") && target.Matches(openivm::DELTA_TABLES_TABLE) &&
-			    StringUtil::StartsWith(statement.substr(target.end),
-			                           " SET last_update = " + string(OPENIVM_RECORD_SOURCE_WATERMARK_FUNCTION) +
-			                               "(")) {
-				continue;
-			}
-			statements.push_back(QualifyMetadataMutation(StabilizeTransactionalMetadata(statement, timestamp_sql),
-			                                             metadata_catalog, metadata_schema));
-		}
-	}
-}
-
-void TransactionalMVMetadataState::RegisterSQL(const string &sql, const string &view_name) {
-	view_names.insert(view_name);
-	for (auto &statement : SqlUtils::SplitSQLStatements(sql)) {
-		StringUtil::Trim(statement);
-		if (IsReplayableMetadataStatement(statement)) {
-			statements.push_back(std::move(statement));
-		}
-	}
-}
-
-void TransactionalMVMetadataState::IncludeView(const string &view_name) {
-	view_names.insert(view_name);
-}
-
-void TransactionalMVMetadataState::RegisterViewDrop(const string &view_name) {
-	view_names.insert(view_name);
-	dropped_views.insert(view_name);
-}
-
-bool TransactionalMVMetadataState::HasPendingViewDrop(const string &view_name) const {
-	return dropped_views.count(view_name) != 0;
-}
-
-vector<pair<string, string>> TransactionalMVMetadataState::MetadataLocations() const {
-	vector<pair<string, string>> locations;
-	for (auto &statement : statements) {
-		auto target = ReadMetadataMutationTarget(statement);
-		if (!target.Matches(TransactionalMetadataTables())) {
-			continue;
-		}
-		if (target.parts.size() != 3) {
-			throw InternalException("Transaction-local OpenIVM metadata target must be qualified");
-		}
-		pair<string, string> location {target.parts[0], target.parts[1]};
-		if (std::find(locations.begin(), locations.end(), location) == locations.end()) {
-			locations.push_back(std::move(location));
-		}
-	}
-	return locations;
-}
-
-void TransactionalMVMetadataState::Apply(Connection &connection) const {
-	if (statements.empty()) {
-		return;
-	}
-	// Replayed ALTER statements enter the maintenance optimizer. Every replay
-	// helper, including ownership-inventory readers, belongs to the caller that
-	// already holds the mutation gate, rather than a competing transaction.
-	TransactionalMVLockState::ShareMutationOwner(owner, *connection.context);
-	// Seed from the durable tables in the connection's metadata schema.
-	auto metadata_location = RefreshMetadata::CurrentLocation(connection);
-	vector<string> local_statements;
-	for (auto &statement : statements) {
-		auto local = LocalizeMetadataStatement(statement, metadata_location.catalog, metadata_location.schema);
-		if (!local.empty()) {
-			local_statements.push_back(std::move(local));
-		}
-	}
-	// A source CASCADE can inspect several metadata catalogs on this connection.
-	// Temporary names shadow every search path, so discard the prior location.
-	connection.context->RunFunctionInTransaction([&]() {
-		for (auto &table : TransactionalMetadataTables()) {
-			DropInfo drop;
-			drop.type = CatalogType::TABLE_ENTRY;
-			drop.SetCatalog(Identifier("temp"));
-			drop.SetSchema(Identifier(DEFAULT_SCHEMA));
-			drop.SetName(Identifier(table));
-			drop.if_not_found = OnEntryNotFound::RETURN_NULL;
-			Catalog::GetCatalog(*connection.context, Identifier(drop.GetQualifiedName().Catalog().GetIdentifierName()))
-			    .DropEntry(*connection.context, drop);
-		}
-	});
-	OPENIVM_DEBUG_PRINT("[TRANSACTIONAL METADATA] Replay catalog='%s', schema='%s', statements=%zu\n",
-	                    metadata_location.catalog.c_str(), metadata_location.schema.c_str(), local_statements.size());
-	auto durable_table = [&](const string &table) {
-		return SqlUtils::FullName(metadata_location.catalog, metadata_location.schema, table);
-	};
-	// Build constrained TEMP schemas first. CREATE TABLE AS would discard the
-	// primary keys required by INSERT OR REPLACE metadata operations.
-	for (auto &statement : local_statements) {
-		if (!IsMetadataSchemaStatement(statement)) {
-			continue;
-		}
-		SqlUtils::QueryOrThrow(connection, MakeTemporaryMetadataDDL(statement),
-		                       "Could not reconstruct transaction-local OpenIVM metadata schema: %s");
-	}
-	auto seed_table = [&](const string &table, const string &filter) {
-		bool has_constrained_schema = false;
-		for (auto &statement : local_statements) {
-			auto lower = StringUtil::Lower(statement);
-			if (StringUtil::StartsWith(lower, "create table") && lower.find(StringUtil::Lower(table)) != string::npos) {
-				has_constrained_schema = true;
-				break;
-			}
-		}
-		if (has_constrained_schema) {
-			// Seed the constrained shadow with committed rows. A missing durable
-			// table is expected for the first MV in a database.
-			connection.Query("INSERT OR IGNORE INTO " + table + " BY NAME SELECT * FROM " + durable_table(table) +
-			                 filter);
-		} else {
-			// Less central metadata (for example optional dependency state) may
-			// be initialized outside the lifecycle program. Still shadow it so
-			// replay can never mutate the durable helper-connection catalog.
-			connection.Query("CREATE TEMP TABLE IF NOT EXISTS " + table + " AS SELECT * FROM " + durable_table(table) +
-			                 filter);
-		}
-	};
-	auto replay_statement = [&](const string &statement) {
-		SqlUtils::QueryOrThrow(connection, MakeTemporaryMetadataDDL(statement),
-		                       "Could not reconstruct transaction-local OpenIVM metadata: %s");
-	};
-
-	// Cascade dependencies are recorded both explicitly for view matching and
-	// implicitly when a view consumes another view's delta/data table. Seed and
-	// replay all three relation tables first so the closure reflects this
-	// transaction's CREATE/REPLACE/DROP statements.
-	const vector<string> dependency_tables = {
-	    openivm::VIEWS_TABLE,
-	    openivm::DELTA_TABLES_TABLE,
-	    openivm::MV_DEPS_TABLE,
-	};
-	for (auto &table : dependency_tables) {
-		seed_table(table, "");
-	}
-	for (auto &statement : local_statements) {
-		if (!IsMetadataSchemaStatement(statement) && ReadMetadataMutationTarget(statement).Matches(dependency_tables)) {
-			replay_statement(statement);
-		}
-	}
-	unordered_set<string> included_views = view_names;
-	unordered_map<string, vector<string>> dependency_graph;
-	idx_t dependency_edge_count = 0;
-	auto add_dependency = [&](const string &parent, const string &child) {
-		dependency_graph[parent].push_back(child);
-		dependency_graph[child].push_back(parent);
-		dependency_edge_count++;
-	};
-	auto dependencies = connection.Query("SELECT parent_view, child_view FROM " + string(openivm::MV_DEPS_TABLE));
-	if (!dependencies->HasError()) {
-		for (idx_t row = 0; row < dependencies->RowCount(); row++) {
-			add_dependency(dependencies->Collection().GetValue(0, row).ToString(),
-			               dependencies->Collection().GetValue(1, row).ToString());
-		}
-	}
-	unordered_set<string> registered_views;
-	auto views = connection.Query("SELECT view_name FROM " + string(openivm::VIEWS_TABLE));
-	if (!views->HasError()) {
-		for (idx_t row = 0; row < views->RowCount(); row++) {
-			registered_views.insert(views->Collection().GetValue(0, row).ToString());
-		}
-	}
-	auto delta_dependencies =
-	    connection.Query("SELECT view_name, table_name FROM " + string(openivm::DELTA_TABLES_TABLE));
-	if (!delta_dependencies->HasError()) {
-		static const string delta_prefix(openivm::DELTA_PREFIX);
-		static const string data_prefix(openivm::DATA_TABLE_PREFIX);
-		for (idx_t row = 0; row < delta_dependencies->RowCount(); row++) {
-			auto child = delta_dependencies->Collection().GetValue(0, row).ToString();
-			auto table = delta_dependencies->Collection().GetValue(1, row).ToString();
-			string parent;
-			if (StringUtil::StartsWith(table, delta_prefix)) {
-				parent = table.substr(delta_prefix.size());
-			} else if (StringUtil::StartsWith(table, data_prefix)) {
-				parent = table.substr(data_prefix.size());
-			}
-			if (!parent.empty() && registered_views.count(parent)) {
-				add_dependency(parent, child);
-			}
-		}
-	}
-	vector<string> pending_views(included_views.begin(), included_views.end());
-	for (idx_t pending_index = 0; pending_index < pending_views.size(); pending_index++) {
-		auto neighbors = dependency_graph.find(pending_views[pending_index]);
-		if (neighbors == dependency_graph.end()) {
-			continue;
-		}
-		for (auto &neighbor : neighbors->second) {
-			if (included_views.insert(neighbor).second) {
-				pending_views.push_back(neighbor);
-			}
-		}
-	}
-	OPENIVM_DEBUG_PRINT("[TRANSACTIONAL METADATA] Seed views=%zu, dependency edges=%zu, closure views=%zu\n",
-	                    registered_views.size(), dependency_edge_count, included_views.size());
-	vector<string> sorted_included_views(included_views.begin(), included_views.end());
-	std::sort(sorted_included_views.begin(), sorted_included_views.end());
-	string view_filter =
-	    StringUtil::Join(sorted_included_views, sorted_included_views.size(), ", ",
-	                     [](const string &view_name) { return "'" + SqlUtils::EscapeValue(view_name) + "'"; });
-	// Keep the complete replayed ownership relations. Independent committed views
-	// can share a source delta without belonging to this dependency closure. DROP
-	// must see those consumers as well as ownership added or removed by this
-	// transaction before deciding whether to delete the physical delta.
-	// Only the per-view bookkeeping below is restricted to the closure.
-	for (auto &table : TransactionalMetadataTables()) {
-		if (std::find(dependency_tables.begin(), dependency_tables.end(), table) != dependency_tables.end()) {
-			continue;
-		}
-		string filter = view_filter.empty() ? string() : " WHERE view_name IN (" + view_filter + ")";
-		seed_table(table, filter);
-	}
-	for (auto &statement : local_statements) {
-		if (!IsMetadataSchemaStatement(statement) &&
-		    !ReadMetadataMutationTarget(statement).Matches(dependency_tables)) {
-			replay_statement(statement);
-		}
-	}
-}
-
-void TransactionalMVMetadataState::TransactionCommit(MetaTransaction &transaction, ClientContext &context) {
-	Clear();
-}
-
-void TransactionalMVMetadataState::TransactionRollback(MetaTransaction &transaction, ClientContext &context) {
-	Clear();
-}
-
-void TransactionalMVMetadataState::Clear() {
-	statements.clear();
-	view_names.clear();
-	dropped_views.clear();
+optional_ptr<LifecycleChanges> LifecycleChanges::TryGet(ClientContext &context) {
+	return context.registered_state->Get<LifecycleChanges>("openivm_lifecycle_changes");
 }
 
 string EncodeDDLOperation(const char *prefix, const vector<string> &fields) {
@@ -1020,42 +681,9 @@ vector<string> BuildArchiveProgramOperation(const CompiledProgram &program, DDLA
 }
 
 string BuildSourceWatermarkUpdate(const string &metadata_table, const string &view_name, const string &source_name,
-                                  const string &watermark, const string &refresh_timestamp, bool record) {
-	auto value = watermark;
-	if (record) {
-		value = string(OPENIVM_RECORD_SOURCE_WATERMARK_FUNCTION) + "(" + Value(metadata_table).ToSQLString() + ", " +
-		        Value(view_name).ToSQLString() + ", " + Value(source_name).ToSQLString() + ", " + watermark + ", " +
-		        refresh_timestamp + ")";
-	}
-	return "UPDATE " + metadata_table + " SET last_update = " + value + ", last_refresh_ts = " + refresh_timestamp +
+                                  const string &watermark, const string &refresh_timestamp) {
+	return "UPDATE " + metadata_table + " SET last_update = " + watermark + ", last_refresh_ts = " + refresh_timestamp +
 	       " WHERE " + RefreshMetadata::DeltaSourceKeyPredicate(view_name, source_name);
-}
-
-static void RecordSourceWatermark(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &context = state.GetContext();
-	result.SetVectorType(VectorType::FLAT_VECTOR);
-	for (idx_t row = 0; row < args.size(); row++) {
-		auto watermark = args.GetValue(3, row);
-		if (!context.transaction.IsAutoCommit()) {
-			auto view_name = args.GetValue(1, row).GetValue<string>();
-			TransactionalMVMetadataState::Get(context).RegisterSQL(
-			    BuildSourceWatermarkUpdate(args.GetValue(0, row).GetValue<string>(), view_name,
-			                               args.GetValue(2, row).GetValue<string>(),
-			                               watermark.ToSQLString() + "::TIMESTAMP",
-			                               args.GetValue(4, row).ToSQLString() + "::TIMESTAMP", false),
-			    view_name);
-			OPENIVM_DEBUG_PRINT("[TRANSACTIONAL METADATA] Recorded source watermark for '%s'\n", view_name.c_str());
-		}
-		result.SetValue(row, watermark);
-	}
-}
-
-ScalarFunction SourceWatermarkFunction() {
-	return ScalarFunction(OPENIVM_RECORD_SOURCE_WATERMARK_FUNCTION,
-	                      {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::TIMESTAMP,
-	                       LogicalType::TIMESTAMP},
-	                      LogicalType::TIMESTAMP, RecordSourceWatermark, nullptr, nullptr, nullptr,
-	                      LogicalType::INVALID, FunctionStability::VOLATILE);
 }
 
 // A concurrent duplicate CREATE can lose on the physical data table with DuckDB's write-write

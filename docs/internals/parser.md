@@ -61,10 +61,11 @@ cover shape-dependent cases.
 The parser produces a sequence of DDL statements, but does not mutate the catalog
 during bind. Native-catalog lifecycle statements are rendered as a SQL program and
 execute in the caller transaction. A later lifecycle or refresh statement in that
-same transaction uses temporary metadata shadows for compilation. Lifecycle replay
-retains all committed ownership rows and applies transaction-local changes, so
-independent views sharing a source delta remain visible to cleanup. Only per-view
-bookkeeping is restricted to the affected dependency closure. DuckLake and other
+same transaction plans on that transaction's own metadata, which it scans directly.
+Lookups of the views that read a source (`RefreshMetadata::FindConsumers`) add the
+views that other transactions committed since its snapshot, so cleanup never drops a
+delta they share. A statement that would have to maintain or change such a view fails
+with a transaction conflict instead. DuckLake and other
 cross-catalog lifecycles use staged execution because DuckDB cannot commit writes to
 two attached catalogs in one transaction.
 

@@ -669,8 +669,8 @@ void TransactionalMVLockState::CleanupUnusedSourceDeltas(ClientContext &context,
 			// A later CREATE in the same transaction may have reused a delta that
 			// replacement scheduled for cleanup. Check committed ownership again.
 			for (auto &source : source_cleanup) {
-				if (!RefreshMetadata(con).IsMaterializedViewDelta(source) &&
-				    !RefreshMetadata::HasSourceDeltaConsumers(con, source)) {
+				RefreshMetadata metadata(con);
+				if (!metadata.IsMaterializedViewDelta(source) && !metadata.HasSourceDeltaConsumers(source)) {
 					cleanup.push_back("DROP TABLE IF EXISTS " + SqlUtils::FullName(source.catalog_name,
 					                                                               source.delta_schema_name,
 					                                                               source.delta_table_name));

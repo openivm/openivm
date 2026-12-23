@@ -32,9 +32,8 @@ void ScanNativeTable(ClientContext &context, TableCatalogEntry &table, const vec
                      optional_ptr<TableFilterSet> filters, const std::function<void(DataChunk &)> &consume);
 
 // Reads metadata tables in one snapshot. A connection that reads through another transaction
-// (RefreshMetadata::ReadThroughTransaction) scans native tables there; any other resolves a table like an unqualified
-// name in its own queries. Native tables are scanned directly, without planning a statement; tables of a remote
-// metadata catalog are queried.
+// (RefreshMetadata::ReadThroughTransaction) scans native tables there; any other in its own. Native tables are scanned
+// directly, without planning a statement; tables of a remote metadata catalog are queried.
 vector<MetadataRows> ReadMetadata(Connection &con, const vector<MetadataRead> &reads);
 MetadataRows ReadMetadata(Connection &con, const MetadataRead &read);
 

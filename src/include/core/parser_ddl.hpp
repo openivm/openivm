@@ -13,7 +13,6 @@ struct DropInfo;
 struct CompiledProgram;
 class Binder;
 class LogicalOperator;
-class ScalarFunction;
 
 static constexpr const char *OPENIVM_DDL_CLEANUP_PREFIX = "openivm_cleanup:";
 static constexpr const char *OPENIVM_DDL_PROFILE_PREFIX = "openivm_profile:";
@@ -33,7 +32,6 @@ static constexpr const char *OPENIVM_DDL_ARCHIVE_STATEMENT_PREFIX = "openivm_arc
 static constexpr const char *OPENIVM_DDL_ARCHIVE_WRITE_PREFIX = "openivm_archive_write:";
 static constexpr const char *OPENIVM_TRANSACTIONAL_DDL_FUNCTION = "openivm_transactional_ddl";
 static constexpr const char *OPENIVM_STAGED_DDL_FUNCTION = "openivm_staged_ddl";
-static constexpr const char *OPENIVM_RECORD_SOURCE_WATERMARK_FUNCTION = "openivm_record_source_watermark";
 
 // Retained by the extension statement's table-function plan until post-bind.
 struct TransactionalDDLInfo : TableFunctionInfo {
@@ -60,37 +58,29 @@ enum class DDLArchiveMode : uint8_t {
 	AFTER_COMMIT
 };
 
-// Native lifecycle statements are rendered into a caller-transaction SQL
-// program. Helper connections cannot observe that program's uncommitted
-// metadata, so retain the metadata operations on the caller context and replay
-// them into temporary shadow tables when a later lifecycle/refresh statement
-// in the same transaction needs to compile.
-class TransactionalMVMetadataState : public ClientContextState {
+// The keys of the views this transaction created, replaced or dropped. For these the transaction's own metadata is
+// current; for any other view the committed metadata is.
+class LifecycleChanges : public ClientContextState {
 public:
-	explicit TransactionalMVMetadataState(ClientContext &context);
-	static TransactionalMVMetadataState &Get(ClientContext &context);
-	static optional_ptr<TransactionalMVMetadataState> TryGet(ClientContext &context);
+	static LifecycleChanges &Get(ClientContext &context);
+	static optional_ptr<LifecycleChanges> TryGet(ClientContext &context);
 
-	void Register(ClientContext &context, const vector<Value> &parameters, const string &view_name,
-	              const string &metadata_catalog, const string &metadata_schema);
-	void RegisterSQL(const string &sql, const string &view_name);
-	void IncludeView(const string &view_name);
-	void RegisterViewDrop(const string &view_name);
-	bool HasPendingViewDrop(const string &view_name) const;
-	void Apply(Connection &connection) const;
-	// Include locations created in this transaction, which durable discovery cannot see.
-	vector<pair<string, string>> MetadataLocations() const;
+	void Add(const string &view_key) {
+		view_keys.insert(view_key);
+	}
+	bool Contains(const string &view_key) const {
+		return view_keys.count(view_key) != 0;
+	}
 
-	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override;
-	void TransactionRollback(MetaTransaction &transaction, ClientContext &context) override;
+	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override {
+		view_keys.clear();
+	}
+	void TransactionRollback(MetaTransaction &transaction, ClientContext &context) override {
+		view_keys.clear();
+	}
 
 private:
-	void Clear();
-
-	ClientContext &owner;
-	vector<string> statements;
-	unordered_set<string> view_names;
-	unordered_set<string> dropped_views;
+	unordered_set<string> view_keys;
 };
 
 void ConfigureDDLExecutorResult(ParserExtensionPlanResult &result,
@@ -109,8 +99,7 @@ string BuildCreateDeltaFromDataOperation(const string &delta_table, const string
 vector<string> BuildArchiveProgramOperation(const CompiledProgram &program, DDLArchiveMode mode,
                                             const string &metadata_catalog, const string &metadata_schema);
 string BuildSourceWatermarkUpdate(const string &metadata_table, const string &view_name, const string &source_name,
-                                  const string &watermark, const string &refresh_timestamp, bool record);
-ScalarFunction SourceWatermarkFunction();
+                                  const string &watermark, const string &refresh_timestamp);
 // Whether DROP of this catalog type runs through an OpenIVM drop executor.
 bool HasDropExecutor(CatalogType type);
 // The executor call for a TABLE, VIEW or SCHEMA drop.

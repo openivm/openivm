@@ -15,7 +15,6 @@ namespace duckdb {
 
 struct RefreshCostEstimate;
 class TableCatalogEntry;
-class TransactionalMVMetadataState;
 
 // Centralized access to IVM metadata stored in system tables.
 // Wraps all raw SQL queries to openivm_views and openivm_delta_tables
@@ -123,8 +122,6 @@ public:
 	// From here on, `con` reads native metadata in the transaction of `context`, including its own changes.
 	static void ReadThroughTransaction(ClientContext &context, Connection &con);
 	static optional_ptr<ClientContext> TransactionRead(Connection &con);
-	// Copies the metadata tables of the transaction of `context` to `con`, where DDL can then change the copies.
-	void SnapshotTransaction(ClientContext &context);
 	string ResolveViewName(const string &view_name, const string &catalog = "", const string &schema = "");
 	// The key of the materialized view named catalog.schema.name, or "" when none. A failed lookup also yields ""
 	// unless strict, which then throws unless the selected metadata location has no views table.
@@ -185,10 +182,6 @@ public:
 	static string SourcePredicate(const string &table, const string &catalog, const string &schema,
 	                              const string &legacy_catalog, const string &legacy_schema,
 	                              SqlDialect dialect = SqlDialect::DUCKDB);
-	// Rows owned by a physical source table. DuckLake rows store the source name itself;
-	// native rows store the source's delta-table name.
-	static string SourceOwnerPredicate(const string &table, const string &catalog, const string &schema, bool ducklake,
-	                                   const string &legacy_catalog);
 
 	// A source's delta table lives beside the source unless openivm_internal_schema placed it in
 	// an internal schema of the same catalog; there its name encodes the source schema.
@@ -211,12 +204,10 @@ public:
 		string delta_schema_name;
 		string delta_table_name;
 	};
-	// Call under the mutation gate. Replay every location for caller-transaction cleanup;
-	// after commit, omit transaction_state and inspect durable ownership. Exclusions are
-	// keyed by the fully qualified metadata table because view keys are location-local.
-	static bool HasSourceDeltaConsumers(Connection &con, const DeltaSource &source,
-	                                    optional_ptr<TransactionalMVMetadataState> transaction_state = nullptr,
-	                                    const unordered_map<string, string> &excluded_consumers = {});
+	// A materialized view: the metadata location that registers it, and its key there.
+	using RegisteredView = pair<MetadataLocation, string>;
+	// Whether a view other than `excluded` reads the source. Call under the mutation gate.
+	bool HasSourceDeltaConsumers(const DeltaSource &source, const vector<RegisteredView> &excluded = {});
 
 	// Physical source-delta naming. Internal-schema deltas encode the source schema so that
 	// same-named sources of different schemas have different preferred names. CREATE allocates
@@ -259,9 +250,8 @@ public:
 	Value GetCreationTimeZone(const string &view_name);
 	StoredViewLocation GetInternalLocation(const string &view_name, const string &fallback_catalog = "",
 	                                       const string &fallback_schema = "");
-	// MV companions remain owned without consumers, across metadata locations and replay.
-	bool IsMaterializedViewDelta(const DeltaSource &source,
-	                             optional_ptr<TransactionalMVMetadataState> transaction_state = nullptr);
+	// MV companions remain owned without consumers, across metadata locations.
+	bool IsMaterializedViewDelta(const DeltaSource &source);
 	vector<DeltaSource> GetDeltaSources(const string &view_name, const string &fallback_catalog = "",
 	                                    const string &fallback_schema = "");
 	string ResolveDeltaQualifiedName(const string &view_name, const string &delta_table_name,
@@ -285,9 +275,16 @@ public:
 	// The requested columns of `view_name`'s source rows for the table catalog.schema.table.
 	MetadataRows ReadSource(const string &view_name, const string &table, const string &catalog, const string &schema,
 	                        vector<string> columns);
-	// Whether any view, in any metadata location, reads one of these tables of catalog.schema.
-	bool HasConsumers(const vector<string> &tables, const string &catalog, const string &schema,
-	                  optional_ptr<TransactionalMVMetadataState> transaction_state = nullptr);
+	// The views, in any metadata location, that read one of these tables of catalog.schema, ordered by key within a
+	// location. `ducklake` restricts them to DuckLake or native sources. When `con` reads through a transaction, this
+	// includes views that others committed after its snapshot, after the `visible` ones.
+	vector<RegisteredView> FindConsumers(const vector<string> &tables, const string &catalog, const string &schema,
+	                                     optional<bool> ducklake = optional<bool>(),
+	                                     optional_ptr<idx_t> visible = nullptr);
+	// The same, for a caller that must maintain or change these views: throws when the transaction `con` reads through
+	// cannot see one of them.
+	vector<RegisteredView> FindDependents(const vector<string> &tables, const string &catalog, const string &schema,
+	                                      optional<bool> ducklake = optional<bool>());
 
 	// Get all upstream MV dependencies in topological order (ancestors first).
 	// For table→mv1→mv2→mv3, GetUpstreamViews("mv3") returns ["mv1", "mv2"].
@@ -299,8 +296,7 @@ public:
 	vector<string> GetDownstreamViewsStrict(const string &view_name);
 	// Refresh order of a single-view cascade: upstream views, the view itself, then downstream views.
 	vector<string> CascadeOrder(const string &view_name, const string &cascade_mode);
-	bool HasDownstreamViews(const string &view_name, bool include_published = true,
-	                        optional_ptr<TransactionalMVMetadataState> transaction_state = nullptr);
+	bool HasDownstreamViews(const string &view_name, bool include_published = true);
 
 	// Select a multi-target pipeline and topologically order its induced dependency graph.
 	vector<string> GetPipelineRefreshOrder(const vector<string> &targets, const string &cascade_mode);
