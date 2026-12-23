@@ -2321,6 +2321,10 @@ static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context, const
 
 static TransactionProgram CompileTransactionalRefresh(ClientContext &context, const vector<Value> &arguments,
                                                       bool pipeline) {
+	// First, because a transaction takes a database's snapshot when it first touches it: in autocommit, waiting for
+	// another refresh here still leaves this one a snapshot that includes it. Retain only the database-wide mutation
+	// gate: a cross-system refresh delegates to a helper that acquires its own, non-recursive view lock.
+	TransactionalMVLockState::Get(context).AcquireMutationLock();
 	// Shared with the steps that compile a view when its turn comes.
 	auto shared_con = make_shared_ptr<Connection>(*context.db);
 	auto &metadata_con = *shared_con;
@@ -2361,10 +2365,6 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 		                                           pipeline ? "PRAGMA refresh_pipeline" : "PRAGMA refresh");
 		MetadataLocator::RequireWritable(location, "refresh materialized view '" + requested_view_name + "'");
 	}
-	// Retain only the database-wide mutation gate before choosing the execution
-	// path. Cross-system refresh delegates to a helper that acquires its own view
-	// lock; retaining that non-recursive view lock here would self-deadlock.
-	TransactionalMVLockState::Get(context).AcquireMutationLock();
 	ScopedDisabledOptimizers refresh_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
 	if (target.cross_system) {
 		// DuckDB cannot commit writes to the native metadata catalog and an
@@ -2424,8 +2424,13 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		return "SELECT true AS Success";
 	}
 	// One statement, so the refresh compiles and runs in the caller's transaction with nothing prepared before it.
-	return "SELECT * FROM system.main." + string(EXECUTE_REFRESH_FUNCTION) + "(" + (pipeline ? "true" : "false") +
-	       ", " + Value::LIST(LogicalType::VARCHAR, parameters.values).ToSQLString() + ")";
+	// The arguments are plain constants: a list would bind list_value, and looking that up opens the default database's
+	// snapshot before the refresh holds the mutation gate.
+	string call = "SELECT * FROM system.main." + string(EXECUTE_REFRESH_FUNCTION) + "(" + (pipeline ? "true" : "false");
+	for (auto &argument : parameters.values) {
+		call += ", " + argument.ToSQLString();
+	}
+	return call + ")";
 }
 
 string TransactionalRefreshQuery(ClientContext &context, const FunctionParameters &parameters) {
@@ -2440,7 +2445,7 @@ static unique_ptr<LogicalOperator> BindExecuteRefresh(ClientContext &context, Ta
                                                       TableIndex bind_index, vector<Identifier> &return_names) {
 	SqlUtils::RequireNonNullArguments(input.inputs, EXECUTE_REFRESH_FUNCTION);
 	auto pipeline = BooleanValue::Get(input.inputs[0]);
-	auto arguments = ListValue::GetChildren(input.inputs[1]);
+	vector<Value> arguments(input.inputs.begin() + 1, input.inputs.end());
 	ValidateRefreshArguments(arguments, pipeline);
 	return_names.emplace_back("Success");
 	return BindTransactionProgram(*input.binder, bind_index, [arguments, pipeline](ClientContext &client) {
@@ -2449,8 +2454,8 @@ static unique_ptr<LogicalOperator> BindExecuteRefresh(ClientContext &context, Ta
 }
 
 TableFunction ExecuteRefreshFunction() {
-	TableFunction function(EXECUTE_REFRESH_FUNCTION, {LogicalType::BOOLEAN, LogicalType::LIST(LogicalType::VARCHAR)},
-	                       nullptr);
+	TableFunction function(EXECUTE_REFRESH_FUNCTION, {LogicalType::BOOLEAN}, nullptr);
+	function.GetSignature().AddArgs("arguments", LogicalType::VARCHAR);
 	function.bind_operator = BindExecuteRefresh;
 	return function;
 }

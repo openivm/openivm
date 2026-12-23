@@ -179,7 +179,7 @@ DELETE FROM openivm_refresh_hooks;
 
 # Explaining the statement a refresh expands to neither compiles nor runs the refresh.
 statement ok
-EXPLAIN SELECT * FROM openivm_execute_refresh(false, ['hooked']);
+EXPLAIN SELECT * FROM openivm_execute_refresh(false, 'hooked');
 
 query I
 SELECT count(*) FROM hooked WHERE v = 20;
@@ -187,7 +187,7 @@ SELECT count(*) FROM hooked WHERE v = 20;
 0
 
 statement error
-SELECT * FROM openivm_execute_refresh(false, [NULL]);
+SELECT * FROM openivm_execute_refresh(false, NULL);
 ----
 does not accept NULL arguments
 
