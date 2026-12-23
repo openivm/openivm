@@ -48,6 +48,9 @@ newest first:
 PRAGMA refresh_history('monthly_totals');
 ```
 
+In an explicit transaction the history row and the refresh profile are written in that
+transaction, so a rollback removes them with the refresh they describe.
+
 | Column | Meaning | Use in calibration |
 |---|---|---|
 | `view_name` | View the row belongs to (the pragma echoes the name it was given). The table's primary key is `(view_name, refresh_timestamp)`. | Rows are fitted per view. |

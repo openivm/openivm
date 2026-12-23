@@ -4,6 +4,7 @@
 #include "duckdb.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 
+#include <chrono>
 #include <functional>
 
 namespace duckdb {
@@ -21,6 +22,10 @@ struct ProgramStep {
 	Value search_path;
 	// Comma-separated optimizers disabled while the step is planned and runs.
 	string disabled_optimizers;
+	// Rephrases an error of the step for the user; its type stays.
+	std::function<string(const string &error)> describe_error;
+	// Called after each statement of generated SQL with its text and the time it started.
+	std::function<void(const string &sql, std::chrono::steady_clock::time_point start)> statement_finished;
 	// When set, builds the steps to run in place of this one once the previous steps finished, so they can depend on
 	// what those wrote.
 	std::function<vector<ProgramStep>(ClientContext &context)> expand;
@@ -30,7 +35,7 @@ struct TransactionProgram {
 	vector<ProgramStep> steps;
 	// Planning already changed state tied to the transaction, so an error ends it even before a statement wrote.
 	bool has_side_effects = false;
-	// Rephrases a step's error for the user; an empty result keeps the original error.
+	// Turns an error into a catalog error with this text; an empty result keeps the original error.
 	string (*describe_error)(const string &error) = nullptr;
 };
 
@@ -39,7 +44,8 @@ using ProgramCompiler = std::function<TransactionProgram(ClientContext &context)
 
 // One operator that compiles and runs a program inside the caller's transaction and returns a single `true`. Each
 // statement is bound after the previous one finished, so it sees that statement's writes and catalog changes. It is
-// planned and executed on the active executor: no second connection, no second transaction. A failing X
+// planned and executed on the active executor: no second connection, no second transaction. A failing
+// statement ends that transaction once an earlier one wrote.
 unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex table_index, ProgramCompiler compile);
 
 } // namespace duckdb

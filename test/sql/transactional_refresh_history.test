@@ -1,0 +1,122 @@
+# name: test/sql/transactional_refresh_history.test
+# description: Refresh history, profile and errors of a refresh in an explicit transaction
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_files_path = '{TEST_DIR}';
+
+statement ok
+SET openivm_adaptive_refresh = true;
+
+statement ok
+SET openivm_profile_refresh = true;
+
+statement ok
+CREATE TABLE src(g INT, x VARCHAR);
+
+statement ok
+INSERT INTO src VALUES (1, '10');
+
+statement ok
+CREATE MATERIALIZED VIEW hist_mv AS SELECT g, x::INT AS x FROM src;
+
+statement ok
+CREATE MACRO recorded() AS TABLE
+SELECT (SELECT count(*) FROM openivm_refresh_history h JOIN openivm_views v USING (view_name) WHERE v.view_sql_name = 'hist_mv') AS history,
+       (SELECT count(DISTINCT refresh_id) FROM openivm_refresh_profile p JOIN openivm_views v USING (view_name)
+        WHERE v.view_sql_name = 'hist_mv' AND step_name = 'total_refresh') AS profiles;
+
+# A rolled-back refresh leaves no record of itself.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO src VALUES (2, '20');
+
+statement ok
+PRAGMA refresh('hist_mv');
+
+query II
+FROM recorded();
+----
+1	1
+
+statement ok
+ROLLBACK;
+
+query II
+FROM recorded();
+----
+0	0
+
+# One transaction can refresh the view twice. The third refresh finds no changes: it has a profile and no history.
+statement ok
+BEGIN;
+
+loop i 0 2
+
+statement ok
+INSERT INTO src VALUES ({i}, '20');
+
+statement ok
+PRAGMA refresh('hist_mv');
+
+endloop
+
+statement ok
+PRAGMA refresh('hist_mv');
+
+statement ok
+COMMIT;
+
+query II
+FROM recorded();
+----
+2	3
+
+query I
+SELECT count(DISTINCT refresh_id) FROM openivm_refresh_profile
+WHERE step_name = 'execute_refresh_sql_stmt' AND contains(detail, 'sql=INSERT INTO');
+----
+2
+
+# The error names the view, and ends the transaction.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO src VALUES (3, 'abc');
+
+statement error
+PRAGMA refresh('hist_mv');
+----
+Conversion Error: IVM refresh of 'main.hist_mv' failed: Could not convert string 'abc' to INT32
+
+statement error
+SELECT 1;
+----
+Current transaction is aborted
+
+statement ok
+ROLLBACK;
+
+# So does the error of a hook.
+statement ok
+INSERT INTO openivm_refresh_hooks(view_name, hook_sql, mode)
+SELECT view_name, 'SELECT error(''no luck'')', 'before' FROM openivm_views WHERE view_sql_name = 'hist_mv';
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO src VALUES (3, '30');
+
+statement error
+PRAGMA refresh('hist_mv');
+----
+before-hook for 'main.hist_mv' failed: no luck
+
+statement ok
+ROLLBACK;

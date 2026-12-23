@@ -602,6 +602,28 @@ static string ParameterizeRefreshDelta(Connection &con, const string &statement,
 	return insert.select_statement->ToString();
 }
 
+// The strategy the refresh history records: "full" when openivm_refresh_mode = 'full' or the adaptive cost model picked
+// full recompute, otherwise the label of the selected strategy.
+static string ExecutedStrategy(ClientContext &context, const RefreshCostEstimate &estimate) {
+	if (estimate.ShouldRecompute() ||
+	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
+		return "full";
+	}
+	return estimate.strategy_label;
+}
+
+static string RefreshErrorMessage(string error, const string &display_name, const string &view_name,
+                                  const string &view_sql_name) {
+	// Native query excerpts describe the generated program, not the user's SQL,
+	// and can truncate storage keys before SQL-name substitution is possible.
+	auto excerpt = error.find("\n\nLINE ");
+	if (excerpt != string::npos) {
+		error.resize(excerpt);
+	}
+	return "IVM refresh of '" + display_name +
+	       "' failed: " + SqlUtils::ReplaceAllOccurrences(error, view_name, view_sql_name);
+}
+
 // Generate and execute refresh SQL for a single view while the caller owns the mutation gate.
 // When openivm_adaptive_refresh is on, also computes a cost estimate before execution
 // and records execution history for the learned cost model.
@@ -1165,16 +1187,8 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			// parallel refreshes). InternalException causes DuckDB to flag the whole
 			// database as invalidated, forcing a restart. We've already rolled back, so
 			// the DB is in a clean state; the next refresh attempt should succeed.
-			// Native query excerpts describe the generated program, not the user's SQL,
-			// and can truncate storage keys before SQL-name substitution is possible.
-			auto error = result->GetError();
-			auto excerpt = error.find("\n\nLINE ");
-			if (excerpt != string::npos) {
-				error.resize(excerpt);
-			}
 			throw Exception(ExceptionType::EXECUTOR,
-			                "IVM refresh of '" + display_name + "' failed: " +
-			                    SqlUtils::ReplaceAllOccurrences(error, vn, probe_meta.GetViewSQLName(vn)));
+			                RefreshErrorMessage(result->GetError(), display_name, vn, probe_meta.GetViewSQLName(vn)));
 		}
 		if (!after_hook.empty()) {
 			// Hooks are user SQL: they run under the caller's collation, TimeZone and Calendar, not the view's.
@@ -1362,17 +1376,17 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		if (!cost_estimate.strategy_label.empty()) {
 			auto history_start = std::chrono::steady_clock::now();
 			auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
-			// Record "full" when openivm_refresh_mode = 'full' or the adaptive cost model picked
-			// full recompute; otherwise record the selected refresh strategy label.
-			string method = cost_estimate.strategy_label;
-			if (cost_estimate.ShouldRecompute() ||
-			    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
-				method = "full";
+			auto method = ExecutedStrategy(context, cost_estimate);
+			// The execution connection can still be using the definition's creation search path.
+			auto history_table = RefreshMetadata::CurrentLocation(exec_con).Table(openivm::HISTORY_TABLE);
+			for (auto &statement :
+			     RefreshMetadata::RefreshHistoryStatements(history_table, vn, method, cost_estimate, duration_ms)) {
+				auto recorded = exec_con.Query(statement);
+				if (recorded->HasError()) {
+					OPENIVM_DEBUG_PRINT("[HISTORY] Failed to record: %s\n", recorded->GetError().c_str());
+					break;
+				}
 			}
-
-			RefreshMetadata(exec_con).RecordRefreshHistory(
-			    vn, method, cost_estimate.incremental_compute, cost_estimate.incremental_upsert,
-			    cost_estimate.recompute_compute, cost_estimate.recompute_replace, duration_ms);
 			OPENIVM_DEBUG_PRINT("[HISTORY] Recorded: view=%s, method=%s, duration=%ldms\n", vn.c_str(), method.c_str(),
 			                    (long)duration_ms);
 			profiler.AddStep("record_refresh_history", history_start, method);
@@ -2115,8 +2129,22 @@ static bool CanSkipTransactionalRefresh(ClientContext &context, RefreshMetadata 
 	return !metadata.AuxStateNeedsRepair(view_name, aux_target.catalog_name, aux_target.schema_name);
 }
 
+// What the steps of one view's refresh share to record its profile and history.
+struct TransactionalRefreshRun {
+	TransactionalRefreshRun(ClientContext &context, const RefreshTarget &target)
+	    : profiler(context, "total_refresh", target.view_name, target.view_catalog_name) {
+		profiler.AddMeasuredStep("acquire_locks", 0, "database mutation gate pre-acquired");
+	}
+
+	MVProfiler profiler;
+	RefreshCostEstimate estimate = {};
+	std::chrono::steady_clock::time_point execution_start;
+	idx_t statement_count = 0;
+};
+
 static ProgramStep BuildTransactionalRefreshStep(ClientContext &context, Connection &metadata_con,
-                                                 const RefreshTarget &target) {
+                                                 const RefreshTarget &target,
+                                                 const shared_ptr<TransactionalRefreshRun> &run) {
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &view_name = target.view_name;
 	RefreshMetadata metadata(metadata_con, &context);
@@ -2202,10 +2230,28 @@ static ProgramStep BuildTransactionalRefreshStep(ClientContext &context, Connect
 	ScopedDisabledOptimizers disabled_optimizers(context, openivm::TEMPLATE_DATA_DEPENDENT_OPTIMIZERS);
 	vector<string> deferred_cleanup;
 	bool disable_row_group_pruner = false;
-	auto program = GenerateRefreshSQL(context, target, nullptr, nullptr, nullptr, &delta_activity, nullptr, &facts,
-	                                  &metadata_con, nullptr, true, &deferred_cleanup, view_record,
-	                                  /*guard_nonfinite_repair=*/false, &disable_row_group_pruner);
+	RefreshCompileProfile compile_profile;
+	auto generate_start = std::chrono::steady_clock::now();
+	auto program = GenerateRefreshSQL(
+	    context, target, nullptr, nullptr, run->profiler.Enabled() ? &compile_profile : nullptr, &delta_activity,
+	    &run->estimate, &facts, &metadata_con, nullptr, true, &deferred_cleanup, view_record,
+	    /*guard_nonfinite_repair=*/false, &disable_row_group_pruner);
+	for (const auto &entry : compile_profile.steps) {
+		run->profiler.AddMeasuredStep(entry.step_name, entry.duration_ms, entry.detail);
+	}
+	run->profiler.AddStep("generate_refresh_sql", generate_start, "sql_bytes=" + to_string(program.size()));
 	step.disabled_optimizers = RefreshExecutionDisabledOptimizers(disable_row_group_pruner);
+	step.describe_error = [display_name = DisplayViewName(metadata, view_schema_name, view_name), view_name,
+	                       sql_name = metadata.GetViewSQLName(view_name)](const string &error) {
+		return RefreshErrorMessage(error, display_name, view_name, sql_name);
+	};
+	if (run->profiler.Enabled()) {
+		step.statement_finished = [run](const string &sql, std::chrono::steady_clock::time_point start) {
+			run->profiler.AddStep("execute_refresh_sql_stmt", start,
+			                      "statement=" + to_string(++run->statement_count) + ", bytes=" +
+			                          to_string(sql.size()) + ", sql=" + SqlUtils::SQLStatementPreview(sql));
+		};
+	}
 	lock_state.DeferDeltaCleanup(std::move(deferred_cleanup));
 	// DEFAULT now() is transaction-stable. Stamp this invocation's emitted MV deltas
 	// explicitly, and use the same boundary for its metadata, so subsequent refreshes
@@ -2278,6 +2324,39 @@ static ProgramStep BuildTransactionalRefreshStep(ClientContext &context, Connect
 	return step;
 }
 
+// Writes the profile and history of a finished refresh. They commit or roll back with it.
+static ProgramStep RecordTransactionalRefresh(const shared_ptr<Connection> &metadata_con, const string &view_name,
+                                              const shared_ptr<TransactionalRefreshRun> &run, bool executed) {
+	ProgramStep record;
+	record.expand = [metadata_con, view_name, run, executed](ClientContext &client) {
+		auto location = RefreshMetadata::CurrentLocation(*metadata_con);
+		auto has_table = [&](const char *table) {
+			return bool(SqlUtils::TryGetTable(client, location.catalog, location.schema, table));
+		};
+		ProgramStep step;
+		if (executed) {
+			auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+			                                                                         run->execution_start)
+			                       .count();
+			run->profiler.AddMeasuredStep("execute_refresh_sql", duration_ms,
+			                              "statements=" + to_string(run->statement_count));
+			if (!run->estimate.strategy_label.empty() && has_table(openivm::HISTORY_TABLE)) {
+				auto method = ExecutedStrategy(client, run->estimate);
+				for (auto &statement : RefreshMetadata::RefreshHistoryStatements(
+				         location.Table(openivm::HISTORY_TABLE), view_name, method, run->estimate, duration_ms)) {
+					step.sql += statement + ";\n";
+				}
+			}
+		}
+		run->profiler.AddTotal();
+		if (has_table(openivm::PROFILE_TABLE)) {
+			step.sql += run->profiler.TakeStatements(location.Table(openivm::PROFILE_TABLE));
+		}
+		return step.sql.empty() ? vector<ProgramStep>() : vector<ProgramStep> {std::move(step)};
+	};
+	return record;
+}
+
 // The steps of one view, built when its turn comes: earlier views and hooks of the program may have changed the
 // metadata and the deltas.
 static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context, const shared_ptr<Connection> &metadata_con,
@@ -2286,35 +2365,52 @@ static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context, const
 	metadata.SnapshotTransaction(context);
 	ScopedDisabledOptimizers optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
 	vector<ProgramStep> steps;
+	auto run = make_shared_ptr<TransactionalRefreshRun>(context, target);
+	const auto display_name = DisplayViewName(metadata, target.view_schema_name, target.view_name);
 	auto view_record = metadata.LoadView(target.view_name);
 	if (view_record) {
 		// Before the skip and any hook. BuildTransactionalRefreshStep repeats the check after a before-hook.
 		RequireRecoveredSnapshotSources(context, *metadata_con, target, *view_record, openivm::VIEWS_TABLE,
-		                                DisplayViewName(metadata, target.view_schema_name, target.view_name), true);
+		                                display_name, true);
+		auto check_start = std::chrono::steady_clock::now();
 		if (CanSkipTransactionalRefresh(context, metadata, *metadata_con, target, *view_record)) {
 			OPENIVM_DEBUG_PRINT("[REFRESH] No pending changes in the caller transaction for %s\n",
 			                    target.view_name.c_str());
+			run->profiler.AddStep("check_empty_delta", check_start, "no pending source changes");
+			steps.push_back(RecordTransactionalRefresh(metadata_con, target.view_name, run, false));
 			return steps;
 		}
+		run->profiler.AddStep("check_empty_delta", check_start);
 	}
+	auto refresh = [&]() {
+		ProgramStep step;
+		step.expand = [metadata_con, target, run](ClientContext &client) {
+			// A before-hook may have changed the metadata.
+			RefreshMetadata(*metadata_con).SnapshotTransaction(client);
+			ScopedDisabledOptimizers optimizers(client, openivm::REFRESH_DISABLED_OPTIMIZERS);
+			vector<ProgramStep> built {BuildTransactionalRefreshStep(client, *metadata_con, target, run)};
+			run->execution_start = std::chrono::steady_clock::now();
+			return built;
+		};
+		steps.push_back(std::move(step));
+		steps.push_back(RecordTransactionalRefresh(metadata_con, target.view_name, run, true));
+	};
 	ProgramStep hook;
 	string hook_mode;
 	ReadRefreshHook(*metadata_con, target.view_name, hook.sql, hook_mode);
 	hook.user_sql = true;
+	hook.describe_error = [hook_mode, display_name](const string &error) {
+		return hook_mode + "-hook for '" + display_name + "' failed: " + error;
+	};
 	if (hook.sql.empty() || hook_mode == "after") {
-		steps.push_back(BuildTransactionalRefreshStep(context, *metadata_con, target));
+		refresh();
 	}
+	const bool refresh_after_hook = !hook.sql.empty() && hook_mode == "before";
 	if (!hook.sql.empty()) {
 		steps.push_back(std::move(hook));
 	}
-	if (hook_mode == "before") {
-		ProgramStep refresh;
-		refresh.expand = [metadata_con, target](ClientContext &client) {
-			RefreshMetadata(*metadata_con).SnapshotTransaction(client);
-			ScopedDisabledOptimizers optimizers(client, openivm::REFRESH_DISABLED_OPTIMIZERS);
-			return vector<ProgramStep> {BuildTransactionalRefreshStep(client, *metadata_con, target)};
-		};
-		steps.push_back(std::move(refresh));
+	if (refresh_after_hook) {
+		refresh();
 	}
 	return steps;
 }

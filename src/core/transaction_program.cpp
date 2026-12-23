@@ -72,13 +72,24 @@ struct StatementPipelines {
 
 // The executor keeps references to a statement's recursive CTEs until the enclosing query's end tears it down,
 // after the pipeline that owns the source state is gone. Like a prepared statement's plan, these plans outlive it.
-struct ProgramPlans : public ClientContextState {
+struct ProgramStatementState : public ClientContextState {
 	vector<unique_ptr<PhysicalPlan>> plans;
+	//! Replaces the error of the statement: the executor reports the first error a task raised, not the one the
+	//! program throws for it.
+	ErrorData described_error;
 
 	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
 		plans.clear();
+		if (error && error->HasError() && described_error.HasError()) {
+			*error = described_error;
+		}
+		described_error = ErrorData();
 	}
 };
+
+ProgramStatementState &GetStatementState(ClientContext &context) {
+	return *context.registered_state->GetOrCreate<ProgramStatementState>("openivm_program_statement");
+}
 
 // Recursive CTE iteration pipelines are detached from the ordinary children.
 // Ready them after Build, just as Executor::InitializeInternal does.
@@ -141,14 +152,19 @@ private:
 		try {
 			RunSteps(client, state, program.steps);
 		} catch (std::exception &ex) {
-			auto described = program.describe_error ? program.describe_error(ex.what()) : string();
+			auto &described = GetStatementState(client).described_error;
+			auto catalog_error = program.describe_error ? program.describe_error(ex.what()) : string();
+			if (!catalog_error.empty()) {
+				described = ErrorData(ExceptionType::CATALOG, catalog_error);
+			}
 			// A binder error leaves a transaction usable under some invalidation policies. Once a statement wrote,
 			// committing would keep part of the program, so any error ends the transaction then.
 			if (state.wrote || program.has_side_effects) {
-				ValidChecker::Invalidate(client.ActiveTransaction(), described.empty() ? string(ex.what()) : described);
+				ValidChecker::Invalidate(client.ActiveTransaction(),
+				                         described.HasError() ? described.Message() : string(ex.what()));
 			}
-			if (!described.empty()) {
-				throw CatalogException("%s", described);
+			if (described.HasError()) {
+				described.Throw();
 			}
 			throw;
 		}
@@ -159,8 +175,19 @@ private:
 		for (auto &step : steps) {
 			if (step.expand) {
 				RunSteps(client, state, step.expand(client));
-			} else {
+				continue;
+			}
+			try {
 				RunStep(client, state, step);
+			} catch (std::exception &ex) {
+				ErrorData error(ex);
+				// An interrupt or an internal error is not about the step.
+				if (step.describe_error && error.Type() != ExceptionType::INTERRUPT &&
+				    error.Type() != ExceptionType::INTERNAL && !Exception::InvalidatesDatabase(error.Type())) {
+					GetStatementState(client).described_error =
+					    ErrorData(error.Type(), step.describe_error(error.RawMessage()));
+				}
+				throw;
 			}
 		}
 	}
@@ -199,7 +226,14 @@ private:
 				drop_parser.ParseQuery(BuildDropStatement(*statement->Cast<DropStatement>().info));
 				statement = std::move(drop_parser.statements[0]);
 			}
+			if (!step.statement_finished) {
+				RunStatement(client, state, std::move(statement));
+				continue;
+			}
+			auto sql = statement->ToString();
+			auto start = std::chrono::steady_clock::now();
 			RunStatement(client, state, std::move(statement));
+			step.statement_finished(sql, start);
 		}
 	}
 
@@ -232,7 +266,7 @@ private:
 		// with the executor, including when pipeline construction throws.
 		state.statements.push_back(make_uniq<StatementPipelines>());
 		auto &pipelines = *state.statements.back();
-		auto &plans = client.registered_state->GetOrCreate<ProgramPlans>("openivm_program_plans")->plans;
+		auto &plans = GetStatementState(client).plans;
 		PhysicalPlanGenerator physical_planner(client);
 		plans.push_back(physical_planner.Plan(std::move(logical)));
 		auto &plan = *plans.back();

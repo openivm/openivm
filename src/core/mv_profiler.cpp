@@ -72,6 +72,16 @@ void MVProfiler::Flush() {
 	WriteProfiles(profile_con, profile_table, retention_days, values);
 }
 
+string MVProfiler::TakeStatements(const string &table) {
+	if (!enabled || flushed || view_name.empty() || steps.empty()) {
+		return string();
+	}
+	flushed = true;
+	string values;
+	AppendValues(values);
+	return RetentionSQL(table, retention_days) + ";\n" + InsertSQL(table, values) + ";\n";
+}
+
 void MVProfiler::FlushBatch(vector<MVProfiler> &profiles, const string &profile_table) {
 	if (profiles.empty()) {
 		return;
@@ -100,19 +110,25 @@ void MVProfiler::AppendValues(string &values) const {
 	}
 }
 
+string MVProfiler::RetentionSQL(const string &profile_table, int64_t retention_days) {
+	return "DELETE FROM " + profile_table + " WHERE profile_timestamp < current_timestamp::TIMESTAMP - INTERVAL '" +
+	       to_string(retention_days) + " days'";
+}
+
+string MVProfiler::InsertSQL(const string &profile_table, const string &values) {
+	// refresh_id is unique per statement; remote catalogs support neither INSERT OR
+	// REPLACE nor DuckDB column defaults.
+	return "INSERT INTO " + profile_table +
+	       " (refresh_id, view_name, profile_timestamp, step_order, step_name, duration_ms, detail) VALUES " + values;
+}
+
 void MVProfiler::WriteProfiles(Connection &profile_con, const string &profile_table, int64_t retention_days,
                                const string &values) {
 	OPENIVM_DEBUG_PRINT("[PROFILE] Recording MV profile in %s\n", profile_table.c_str());
 	// Retention and the new profiles share one durable metadata commit.
 	profile_con.BeginTransaction();
-	profile_con.Query("DELETE FROM " + profile_table +
-	                  " WHERE profile_timestamp < current_timestamp::TIMESTAMP - INTERVAL '" +
-	                  to_string(retention_days) + " days'");
-	// refresh_id is unique per statement; remote catalogs support neither INSERT OR
-	// REPLACE nor DuckDB column defaults.
-	auto result = profile_con.Query(
-	    "INSERT INTO " + profile_table +
-	    " (refresh_id, view_name, profile_timestamp, step_order, step_name, duration_ms, detail) VALUES " + values);
+	profile_con.Query(RetentionSQL(profile_table, retention_days));
+	auto result = profile_con.Query(InsertSQL(profile_table, values));
 	if (result->HasError()) {
 		OPENIVM_DEBUG_PRINT("[PROFILE] Failed to record MV profile: %s\n", result->GetError().c_str());
 		return;

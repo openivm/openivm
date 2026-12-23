@@ -12,6 +12,7 @@
 
 namespace duckdb {
 
+struct RefreshCostEstimate;
 class TableCatalogEntry;
 class TransactionalMVMetadataState;
 
@@ -409,10 +410,11 @@ public:
 
 	// --- Refresh history (learned cost model) ---
 
-	// Record a refresh execution in the history table. Prunes entries beyond the window.
-	void RecordRefreshHistory(const string &view_name, const string &method, double incremental_compute_est,
-	                          double incremental_upsert_est, double recompute_compute_est, double recompute_replace_est,
-	                          int64_t actual_duration_ms, idx_t max_history = 20);
+	// The statements that record a refresh execution in the history table: the insert, and the delete that prunes
+	// entries beyond the window. `method` names the executed strategy.
+	static vector<string> RefreshHistoryStatements(const string &history_table, const string &view_name,
+	                                               const string &method, const RefreshCostEstimate &estimate,
+	                                               int64_t actual_duration_ms, idx_t max_history = 20);
 
 	// Refresh history entry for regression fitting.
 	struct RefreshHistoryEntry {

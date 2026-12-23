@@ -19,6 +19,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "rules/column_hider.hpp"
+#include "upsert/refresh_cost_model.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
@@ -2318,31 +2319,24 @@ void RefreshMetadata::UpdateDuckLakeRefreshMetadata(const string &view_name, con
 
 // --- Refresh history (learned cost model) ---
 
-void RefreshMetadata::RecordRefreshHistory(const string &view_name, const string &method,
-                                           double incremental_compute_est, double incremental_upsert_est,
-                                           double recompute_compute_est, double recompute_replace_est,
-                                           int64_t actual_duration_ms, idx_t max_history) {
-	// The execution connection can still be using the definition's creation search path.
-	auto history_table = CurrentLocation(con).Table(openivm::HISTORY_TABLE);
+vector<string> RefreshMetadata::RefreshHistoryStatements(const string &history_table, const string &view_name,
+                                                         const string &method, const RefreshCostEstimate &estimate,
+                                                         int64_t actual_duration_ms, idx_t max_history) {
+	// The clock, not current_timestamp: a transaction can refresh a view twice, and the timestamp is part of the key.
+	auto now = Value::TIMESTAMPTZ(timestamp_tz_t(Timestamp::GetCurrentTimestamp())).ToSQLString();
+	auto view = "'" + SqlUtils::EscapeValue(view_name) + "'";
 	// Remote metadata catalogs do not apply DuckDB column defaults; supply the key explicitly.
-	auto result = con.Query("INSERT INTO " + history_table +
-	                        " (view_name, refresh_timestamp, method, incremental_compute_est, incremental_upsert_est,"
-	                        " recompute_compute_est, recompute_replace_est, actual_duration_ms)"
-	                        " VALUES ('" +
-	                        SqlUtils::EscapeValue(view_name) + "', CAST(current_timestamp AS TIMESTAMP), '" +
-	                        SqlUtils::EscapeValue(method) + "', " + to_string(incremental_compute_est) + ", " +
-	                        to_string(incremental_upsert_est) + ", " + to_string(recompute_compute_est) + ", " +
-	                        to_string(recompute_replace_est) + ", " + to_string(actual_duration_ms) + ")");
-	if (result->HasError()) {
-		OPENIVM_DEBUG_PRINT("[HISTORY] Failed to record: %s\n", result->GetError().c_str());
-		return;
-	}
-
-	// Prune old entries beyond the window
-	con.Query("DELETE FROM " + history_table + " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) +
-	          "' AND refresh_timestamp NOT IN (SELECT refresh_timestamp FROM " + history_table +
-	          " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' ORDER BY refresh_timestamp DESC LIMIT " +
-	          to_string(max_history) + ")");
+	return {"INSERT INTO " + history_table +
+	            " (view_name, refresh_timestamp, method, incremental_compute_est, incremental_upsert_est,"
+	            " recompute_compute_est, recompute_replace_est, actual_duration_ms) VALUES (" +
+	            view + ", CAST(" + now + " AS TIMESTAMP), '" + SqlUtils::EscapeValue(method) + "', " +
+	            to_string(estimate.incremental_compute) + ", " + to_string(estimate.incremental_upsert) + ", " +
+	            to_string(estimate.recompute_compute) + ", " + to_string(estimate.recompute_replace) + ", " +
+	            to_string(actual_duration_ms) + ")",
+	        "DELETE FROM " + history_table + " WHERE view_name = " + view +
+	            " AND refresh_timestamp NOT IN (SELECT refresh_timestamp FROM " + history_table +
+	            " WHERE view_name = " + view + " ORDER BY refresh_timestamp DESC LIMIT " + to_string(max_history) +
+	            ")"};
 }
 
 vector<RefreshMetadata::RefreshHistoryEntry> RefreshMetadata::GetRefreshHistory(const string &view_name,
