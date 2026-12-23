@@ -734,6 +734,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	auto context_start = profile_now();
 
 	const bool caller_transaction = metadata_connection != nullptr;
+	// The program is a template that someone else runs later. One compiled for a caller's transaction is compile_only
+	// too, because the planning connection cannot see that transaction, but it runs right away and only once.
+	const bool portable_program = active_facts.compile_only && !caller_transaction;
 	unique_ptr<Connection> owned_connection;
 	if (!metadata_connection) {
 		owned_connection = make_uniq<Connection>(*context.db.get());
@@ -1064,7 +1067,6 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	};
 	auto ensure_aux_state = [&](const string &aux_table, const vector<string> &expected_columns, const string &source,
 	                            const std::function<string()> &build_sql) {
-		const bool portable_program = active_facts.compile_only && !caller_transaction;
 		if (portable_program || aux_columns_match(aux_table, expected_columns)) {
 			return;
 		}
@@ -1592,7 +1594,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			throw BinderException("Could not resolve legacy scalar aggregate outputs for '%s'", view_name);
 		}
 		OPENIVM_DEBUG_PRINT("[UPSERT] Recovered bound scalar aggregate outputs for %s\n", view_name.c_str());
-		if (!active_facts.compile_only && view_record && view_record->view.count("derived_aggregate_outputs_json")) {
+		if (!portable_program && view_record && view_record->view.count("derived_aggregate_outputs_json")) {
 			scalar_outputs_metadata_sql =
 			    "UPDATE " + views_metadata_table + " SET derived_aggregate_outputs_json = " +
 			    DialectQuoteString(RefreshMetadata::DerivedAggregateOutputsToJson(derived_output_info),
@@ -2069,10 +2071,10 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		upsert_query = BuildWindowPartitionRefresh(
 		    metadata, con, target, view_query_sql, delta_table_names, column_names, column_types, data_table,
 		    delta_ts_filter, internal_catalog_prefix, has_join,
-		    active_facts.KnowsDeltaActivity() ? refresh_delta_activity : nullptr, !context.transaction.IsAutoCommit(),
+		    active_facts.KnowsDeltaActivity() ? refresh_delta_activity : nullptr, caller_transaction,
 		    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix, publication_scope,
-		    !cross_system && !active_facts.compile_only && duckdb_target ? views_metadata_table : string(),
-		    row_identity, render_window_partition_keys);
+		    !cross_system && !portable_program && duckdb_target ? views_metadata_table : string(), row_identity,
+		    render_window_partition_keys);
 		break;
 	}
 	case RefreshType::COUNT_DISTINCT_INCREMENTAL: {
@@ -2117,7 +2119,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				    }
 				    return build_distinct_aux(aux_meta);
 			    });
-			if ((caller_transaction || !active_facts.compile_only) && !aux_meta.SelectionTable().empty() &&
+			if (!portable_program && !aux_meta.SelectionTable().empty() &&
 			    !aux_columns_match(aux_meta.SelectionTable(), aux_meta.selected_input_columns)) {
 				throw CatalogException(
 				    "Maintained DISTINCT selection is missing or incompatible; restore the selection "

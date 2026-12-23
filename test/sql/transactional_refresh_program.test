@@ -382,3 +382,45 @@ query II
 SELECT (SELECT count(*) FROM txn_peer.peer_mv), (SELECT n FROM txn_peer.peer_child);
 ----
 1	1
+
+# Metadata that an older version did not write yet is recovered with the refresh.
+statement ok
+CREATE TABLE legacy_src(i INT);
+
+statement ok
+INSERT INTO legacy_src VALUES (1), (2);
+
+statement ok
+CREATE MATERIALIZED VIEW legacy_avg AS SELECT AVG(i) AS avg_i, AVG(i) + 1 AS renamed FROM legacy_src;
+
+statement ok
+UPDATE openivm_views SET derived_aggregate_outputs_json =
+    '{"complete":true,"outputs":[],"inputs":[{"column":"avg_i","aggregate":"sum"},{"column":"openivm_sum_avg_i","aggregate":"sum"},{"column":"openivm_count_avg_i","aggregate":"count"}]}'
+WHERE view_sql_name = 'legacy_avg';
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM legacy_src WHERE i = 1;
+
+statement ok
+PRAGMA refresh('legacy_avg');
+
+query RR
+FROM legacy_avg;
+----
+2.0	3.0
+
+query I
+SELECT contains(derived_aggregate_outputs_json, '"column":"renamed"') FROM openivm_views WHERE view_sql_name = 'legacy_avg';
+----
+true
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT contains(derived_aggregate_outputs_json, '"column":"renamed"') FROM openivm_views WHERE view_sql_name = 'legacy_avg';
+----
+false
