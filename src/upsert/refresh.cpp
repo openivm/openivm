@@ -30,8 +30,10 @@
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_error_context.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/statement/extension_statement.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -2035,10 +2037,12 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 					insert.columns.push_back(openivm::TIMESTAMP_COL);
 				}
 				Parser select_parser(options);
-				select_parser.ParseQuery("SELECT " + projection + ", " + timestamp + " FROM (" +
-				                         insert.select_statement->ToString() + ") openivm_rows" + aliases);
-				insert.select_statement =
-				    unique_ptr_cast<SQLStatement, SelectStatement>(std::move(select_parser.statements[0]));
+				select_parser.ParseQuery("SELECT " + projection + ", " + timestamp + " FROM (SELECT 1) openivm_rows" +
+				                         aliases);
+				auto stamped = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(select_parser.statements[0]));
+				stamped->node->Cast<SelectNode>().from_table->Cast<SubqueryRef>().subquery =
+				    std::move(insert.select_statement);
+				insert.select_statement = std::move(stamped);
 				sql = statement->ToString();
 			}
 		}
@@ -2046,14 +2050,21 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 		    (statement->type == StatementType::INSERT_STATEMENT &&
 		     StringUtil::CIEquals(statement->Cast<InsertStatement>().node->qualified_name.Name().GetIdentifierName(),
 		                          SqlUtils::DeltaName(PublishedViewName(view_name))))) {
-			sql = SqlUtils::ReplaceAllOccurrences(sql, openivm::UTC_NOW_SQL, timestamp);
+			auto stamped = SqlUtils::ReplaceAllOccurrences(sql, openivm::UTC_NOW_SQL, timestamp);
+			if (stamped != sql) {
+				sql = std::move(stamped);
+				Parser stamped_parser(options);
+				stamped_parser.ParseQuery(sql);
+				statement = std::move(stamped_parser.statements[0]);
+			}
 		}
+		shared_ptr<SQLStatement> parsed = std::move(statement);
 		if (StringUtil::StartsWith(statement_sql, NONFINITE_REPAIR_MARKER)) {
 			auto repair = step;
-			repair.sql = sql;
+			repair.statements = {std::move(parsed)};
 			steps.push_back(std::move(step));
 			step = repair;
-			step.sql.clear();
+			step.statements.clear();
 			ProgramStep repair_if_needed;
 			repair_if_needed.expand = [repair, needs_repair](ClientContext &) {
 				return *needs_repair ? vector<ProgramStep> {repair} : vector<ProgramStep>();
@@ -2061,7 +2072,7 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 			steps.push_back(std::move(repair_if_needed));
 			archived_repair = archived->statements.size();
 		} else {
-			step.sql += sql + ";\n";
+			step.statements.push_back(std::move(parsed));
 		}
 		query_file += sql + ";\n";
 		if (archive_enabled) {

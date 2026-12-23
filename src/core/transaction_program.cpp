@@ -267,9 +267,17 @@ private:
 		}
 		auto options = SqlUtils::BuiltinParserOptions(client);
 		options.extensions = nullptr;
-		Parser parser(options);
-		parser.ParseQuery(step.sql);
-		for (auto &statement : parser.statements) {
+		vector<unique_ptr<SQLStatement>> statements;
+		if (step.statements.empty()) {
+			Parser parser(options);
+			parser.ParseQuery(step.sql);
+			statements = std::move(parser.statements);
+		}
+		for (auto &statement : step.statements) {
+			// Planning consumes a statement, and a step can be copied.
+			statements.push_back(statement->Copy());
+		}
+		for (auto &statement : statements) {
 			// Internal DROP already has a compiled ownership/cleanup program.
 			// Bind only its physical executor, without recursively compiling cleanup.
 			if (statement->type == StatementType::DROP_STATEMENT &&

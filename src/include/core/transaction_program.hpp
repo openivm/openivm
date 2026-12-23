@@ -10,10 +10,14 @@
 namespace duckdb {
 
 class Binder;
+class SQLStatement;
 
 // Consecutive statements of a program that run under the same settings.
 struct ProgramStep {
 	string sql;
+	// Generated statements that are already parsed. They run instead of `sql`: parsing a large refresh statement again
+	// costs about as much as planning it.
+	vector<shared_ptr<SQLStatement>> statements;
 	// Hook SQL parses and binds like a statement of the session. Generated SQL uses the built-in grammar only.
 	bool user_sql = false;
 	// Session settings pinned while the step runs; NULL keeps the session's own.
