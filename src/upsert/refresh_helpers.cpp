@@ -354,13 +354,13 @@ string BuildDeltaTimestampFilter(Connection &con, const string &view_name, bool 
 	if (!has_ts_col) {
 		return "";
 	}
-	auto last_refresh_result =
-	    con.Query("SELECT COALESCE(last_refresh_ts, last_update) FROM " + string(openivm::DELTA_TABLES_TABLE) +
-	              " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name) + " LIMIT 1");
-	if (last_refresh_result->HasError() || last_refresh_result->RowCount() == 0) {
+	auto sources = ReadMetadata(
+	    con, {openivm::DELTA_TABLES_TABLE, {"last_refresh_ts", "last_update"}, {{"view_name", view_name}}});
+	if (sources.rows.empty()) {
 		return "";
 	}
-	auto ts = last_refresh_result->Collection().GetValue(0, 0);
+	auto &source = sources.rows[0];
+	auto ts = source[0].IsNull() ? source[1] : source[0];
 	if (ts.IsNull()) {
 		return "";
 	}
@@ -1565,9 +1565,10 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 	// Before the first materialized view there is no metadata to search or to point the user at. A missing
 	// view registry next to existing source metadata is damage, and keeps the detailed error below.
 	auto table_exists = [&](const char *table) {
-		return !con.Query("SELECT 1 FROM " + string(table) + " LIMIT 0")->HasError();
+		return !ReadMetadata(con, {table, {"view_name"}, {{"view_name", ""}}}).error.HasError();
 	};
-	const bool has_metadata = table_exists(openivm::VIEWS_TABLE) || table_exists(openivm::DELTA_TABLES_TABLE);
+	const bool has_metadata =
+	    !key.empty() || table_exists(openivm::VIEWS_TABLE) || table_exists(openivm::DELTA_TABLES_TABLE);
 	if (key.empty() && parts.size() == 1 && has_metadata) {
 		key = metadata.ResolveViewName(name, resolved.view_catalog_name, resolved.view_schema_name);
 		if (metadata.GetViewQuery(key).empty()) {

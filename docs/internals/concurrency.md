@@ -21,8 +21,9 @@ A native refresh with metadata in the view's own catalog executes its generated 
 in the caller's transaction, in autocommit and inside `BEGIN ... COMMIT`. `PRAGMA refresh`
 becomes one query over `openivm_execute_refresh`, whose operator compiles and runs the
 statements of every selected view one after the other, so a cascade commits or rolls back
-as a whole. A planning helper connection reads a copy of the metadata visible to the
-caller, so transaction-local DML and MV lifecycle changes remain visible and atomic.
+as a whole. Planning scans the metadata tables in that same transaction (`ReadMetadata` in
+`src/core/metadata_rows.cpp`), so transaction-local DML and MV lifecycle changes remain
+visible and atomic.
 Staged refreshes, which write more than one database, execute on helper connections and
 read committed changes. The mutation gate prevents another tracked writer or refresh
 from changing OpenIVM state while the refresh is active. It is taken before the

@@ -120,14 +120,8 @@ string PublishedSourceViewName(string source_name) {
 	return source_name;
 }
 
-bool PublishedDeltaHasConsumers(Connection &con, const string &view_name, const string &prefix,
-                                const string &metadata_table, const vector<string> &delta_metadata_tables) {
-	auto delta_name = SqlUtils::DeltaName(PublishedViewName(view_name));
-	auto consumers = RefreshMetadata::BuildDeltaConsumersSQL(prefix + SqlUtils::QuoteIdentifier(delta_name), delta_name,
-	                                                         metadata_table, delta_metadata_tables);
-	auto probe = SqlUtils::QueryOrThrow(con, "SELECT EXISTS (" + consumers + ")",
-	                                    "Could not read consumers of published view '%s': %s", view_name);
-	return probe->Collection().GetValue(0, 0).GetValue<bool>();
+bool PublishedDeltaHasConsumers(Connection &con, const string &view_name, const string &catalog, const string &schema) {
+	return RefreshMetadata(con).HasConsumers({SqlUtils::DeltaName(PublishedViewName(view_name))}, catalog, schema);
 }
 
 string BuildPublishViewSQL(const string &view_name, const string &prefix, const string &query,

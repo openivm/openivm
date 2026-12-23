@@ -1,5 +1,4 @@
 #include "core/metadata_json.hpp"
-#include "core/metadata_rows.hpp"
 #include "core/refresh_metadata.hpp"
 
 #include "core/openivm_debug.hpp"
@@ -65,6 +64,8 @@ public:
 	MetadataLocation location;
 	// The connection reads the metadata tables from SnapshotTransaction's copies, which must follow the location.
 	bool snapshots_transaction = false;
+	// The transaction that native metadata is read in, instead of the connection's own.
+	optional_ptr<ClientContext> transaction;
 };
 
 constexpr const char *METADATA_LOCATION_STATE = "openivm_metadata_location";
@@ -222,7 +223,9 @@ bool AnyMetadataOwnership(Connection &con, const string &table,
                           optional_ptr<TransactionalMVMetadataState> transaction_state,
                           const std::function<bool(Connection &, const MetadataLocation &, const string &)> &matches) {
 	auto current = RefreshMetadata::CurrentLocation(con);
-	auto locations = MetadataLocator::All(con, table);
+	auto transaction = RefreshMetadata::TransactionRead(con);
+	auto locations =
+	    transaction ? RefreshMetadata::MetadataLocations(*transaction, table) : MetadataLocator::All(con, table);
 	auto include_location = [&](const MetadataLocation &candidate) {
 		if (std::none_of(locations.begin(), locations.end(),
 		                 [&](const MetadataLocation &location) { return location.Matches(candidate); })) {
@@ -233,7 +236,7 @@ bool AnyMetadataOwnership(Connection &con, const string &table,
 		for (auto &location : transaction_state->MetadataLocations()) {
 			include_location({location.first, location.second});
 		}
-	} else if (con.TableInfo(Identifier(table))) {
+	} else if (!transaction && con.TableInfo(Identifier(table))) {
 		include_location(current);
 	}
 	// Replay replaces TEMP shadows. Keep it on a separate helper so ownership
@@ -482,6 +485,15 @@ vector<string> RefreshMetadata::MetadataTables(Connection &con, const string &ta
 	return tables;
 }
 
+void RefreshMetadata::ReadThroughTransaction(ClientContext &context, Connection &con) {
+	con.context->registered_state->GetOrCreate<MetadataLocationState>(METADATA_LOCATION_STATE)->transaction = context;
+}
+
+optional_ptr<ClientContext> RefreshMetadata::TransactionRead(Connection &con) {
+	auto state = TryGetLocationState(*con.context);
+	return state ? state->transaction : nullptr;
+}
+
 // The compiler's helper connection cannot observe the caller's uncommitted metadata.
 // Read through the caller's storage transaction and shadow only the compiler's reads.
 void RefreshMetadata::SnapshotTransaction(ClientContext &context) {
@@ -531,21 +543,20 @@ unordered_map<string, QualifiedName> RefreshMetadata::GetPublicViewNames(const v
 	if (view_keys.empty()) {
 		return names;
 	}
-	vector<string> keys;
-	for (const auto &key : view_keys) {
-		keys.push_back(Value(key).ToSQLString());
+	auto views = ReadMetadata(
+	    con, {openivm::VIEWS_TABLE, {"view_name", "view_catalog", "view_schema", "view_sql_name", "sql_string"}, {}});
+	if (views.error.HasError()) {
+		throw CatalogException("Cannot resolve materialized view source names: %s", views.error.Message());
 	}
-	auto rows =
-	    SqlUtils::QueryOrThrow(con,
-	                           "SELECT view_name, view_catalog, view_schema, view_sql_name FROM " +
-	                               string(openivm::VIEWS_TABLE) + " WHERE view_name COLLATE \"binary\" IN (" +
-	                               StringUtil::Join(keys, ", ") + ") AND sql_string IS NOT NULL AND sql_string <> ''",
-	                           "Cannot resolve materialized view source names: %s");
-	for (auto &row : rows->Collection().GetRows()) {
-		auto key = row.GetValue(0).ToString();
+	unordered_set<string> requested(view_keys.begin(), view_keys.end());
+	for (auto &view : views.rows) {
+		auto key = view[0].ToString();
+		if (!requested.count(key) || StringOr(view[4], "").empty()) {
+			continue;
+		}
 		auto part = [&](idx_t i, const string &fallback) {
-			auto v = row.GetValue(i);
-			return Identifier(v.IsNull() || v.GetValue<string>().empty() ? fallback : v.GetValue<string>());
+			auto value = StringOr(view[i], "");
+			return Identifier(value.empty() ? fallback : value);
 		};
 		names.emplace(key, QualifiedName(part(1, ""), part(2, ""), part(3, key)));
 	}
@@ -778,7 +789,7 @@ Connection &RefreshMetadata::PlanningConnection(ClientContext &context, const st
 	owned = make_uniq<Connection>(*context.db);
 	UseCatalog(context, *owned, view_catalog);
 	if (TransactionMayHoldMetadata(context)) {
-		RefreshMetadata(*owned).SnapshotTransaction(context);
+		ReadThroughTransaction(context, *owned);
 	}
 	return *owned;
 }
@@ -1786,12 +1797,19 @@ vector<string> RefreshMetadata::GetPipelineRefreshOrder(const vector<string> &ta
 		idx_t pending = 0;
 	};
 	std::map<string, Node> graph;
-	auto views = SqlUtils::QueryOrThrow(con, "SELECT view_name FROM " + string(openivm::VIEWS_TABLE),
-	                                    "refresh_pipeline: cannot read materialized views: %s");
-	// Read rows in order: GetValue(column, i) finds row i from the start of the collection each time,
-	// so indexing every row costs quadratic time on large metadata (#358).
-	for (auto &row : views->Collection().Rows()) {
-		graph.emplace(row.GetValue(0).ToString(), Node());
+	auto metadata = ReadMetadata(
+	    con, vector<MetadataRead> {
+	             {openivm::VIEWS_TABLE, {"view_name", "view_catalog", "view_schema", "internal_schema"}, {}},
+	             {openivm::DELTA_TABLES_TABLE, {"view_name", "table_name", "source_catalog", "source_schema"}, {}},
+	         });
+	if (metadata[0].error.HasError()) {
+		throw CatalogException("refresh_pipeline: cannot read materialized views: %s", metadata[0].error.Message());
+	}
+	if (metadata[1].error.HasError()) {
+		throw CatalogException("refresh_pipeline: cannot read dependencies: %s", metadata[1].error.Message());
+	}
+	for (auto &view : metadata[0].rows) {
+		graph.emplace(view[0].ToString(), Node());
 	}
 	std::set<string> selected;
 	for (auto &target : targets) {
@@ -1802,29 +1820,38 @@ vector<string> RefreshMetadata::GetPipelineRefreshOrder(const vector<string> &ta
 	}
 	// Read the same source metadata used by single-view cascades, not the optional matcher edges.
 	// A child reads the parent's internal tables, which may live in the parent's internal schema.
-	// Each parent's four internal table names are listed first so the join is on equality: an OR of
-	// the four conditions can't be hashed, and compares every view with every source row (#358).
-	auto edges = SqlUtils::QueryOrThrow(
-	    con,
-	    "SELECT DISTINCT p.view_name, d.view_name FROM (SELECT *, unnest(['" + string(openivm::DELTA_PREFIX) +
-	        "' || view_name, '" + string(openivm::DATA_TABLE_PREFIX) + "' || view_name, '" +
-	        string(openivm::VISIBLE_TABLE_PREFIX) + "' || view_name, '" + string(openivm::DELTA_PREFIX) +
-	        string(openivm::VISIBLE_TABLE_PREFIX) + "' || view_name]) AS openivm_owned_table FROM " +
-	        string(openivm::VIEWS_TABLE) + ") p JOIN " + string(openivm::DELTA_TABLES_TABLE) +
-	        " d ON d.table_name = p.openivm_owned_table"
-	        " AND (d.source_catalog IS NULL OR p.view_catalog IS NULL OR " +
-	        SqlUtils::IdentifierEqualsSQL("d.source_catalog", "p.view_catalog") + ")" +
-	        " AND (d.source_schema IS NULL OR p.view_schema IS NULL OR " +
-	        SqlUtils::IdentifierEqualsSQL("d.source_schema", "COALESCE(p.internal_schema, p.view_schema)") + ")",
-	    "refresh_pipeline: cannot read dependencies: %s");
-	for (auto &row : edges->Collection().Rows()) {
-		auto parent = row.GetValue(0).ToString();
-		auto child = row.GetValue(1).ToString();
-		if (graph.find(child) == graph.end()) {
-			throw CatalogException("refresh_pipeline: dependency refers to missing materialized view '%s'", child);
+	unordered_map<string, vector<reference<const vector<Value>>>> owners;
+	for (auto &view : metadata[0].rows) {
+		auto visible = openivm::VISIBLE_TABLE_PREFIX + view[0].ToString();
+		for (auto &table : {openivm::DELTA_PREFIX + view[0].ToString(), openivm::DATA_TABLE_PREFIX + view[0].ToString(),
+		                    visible, openivm::DELTA_PREFIX + visible}) {
+			owners[table].push_back(view);
 		}
-		graph.at(parent).children.push_back(child);
-		graph.at(child).parents.push_back(parent);
+	}
+	auto may_match = [](const Value &source, const Value &owner) {
+		return source.IsNull() || owner.IsNull() || StringUtil::CIEquals(source.ToString(), owner.ToString());
+	};
+	std::set<pair<string, string>> edges;
+	for (auto &source : metadata[1].rows) {
+		auto candidates = owners.find(source[1].ToString());
+		if (candidates == owners.end()) {
+			continue;
+		}
+		for (auto &candidate : candidates->second) {
+			auto &view = candidate.get();
+			if (may_match(source[2], view[1]) &&
+			    (view[2].IsNull() || may_match(source[3], view[3].IsNull() ? view[2] : view[3]))) {
+				edges.emplace(view[0].ToString(), source[0].ToString());
+			}
+		}
+	}
+	for (auto &edge : edges) {
+		if (graph.find(edge.second) == graph.end()) {
+			throw CatalogException("refresh_pipeline: dependency refers to missing materialized view '%s'",
+			                       edge.second);
+		}
+		graph.at(edge.first).children.push_back(edge.second);
+		graph.at(edge.second).parents.push_back(edge.first);
 	}
 	auto expand = [&](bool upstream) {
 		vector<string> queue(selected.begin(), selected.end());
@@ -1873,29 +1900,62 @@ vector<string> RefreshMetadata::GetPipelineRefreshOrder(const vector<string> &ta
 	return order;
 }
 
+// The test SourcePredicate makes in SQL, on a stored table_name, source_catalog and source_schema.
+static bool MatchesSource(const Value &key, const Value &stored_catalog, const Value &stored_schema,
+                          const string &table, const string &catalog, const string &schema,
+                          const string &legacy_catalog, const string &legacy_schema) {
+	auto name = RefreshMetadata::SourceTableName(table, catalog, schema);
+	auto stored = key.ToString();
+	return (StringUtil::CIEquals(stored, name) ||
+	        StringUtil::CIEquals(stored, SqlUtils::FullName(catalog, schema, name))) &&
+	       StringUtil::CIEquals(StringOr(stored_catalog, legacy_catalog), catalog) &&
+	       StringUtil::CIEquals(StringOr(stored_schema, legacy_schema), schema);
+}
+
+MetadataRows RefreshMetadata::ReadSource(const string &view_name, const string &table, const string &catalog,
+                                         const string &schema, vector<string> columns) {
+	const auto count = columns.size();
+	for (auto name : {"table_name", "source_catalog", "source_schema"}) {
+		columns.push_back(name);
+	}
+	auto sources = ReadMetadata(con, {openivm::DELTA_TABLES_TABLE, std::move(columns), {{"view_name", view_name}}});
+	vector<vector<Value>> matches;
+	for (auto &row : sources.rows) {
+		if (MatchesSource(row[count], row[count + 1], row[count + 2], table, catalog, schema, catalog, schema)) {
+			matches.push_back(std::move(row));
+		}
+	}
+	sources.rows = std::move(matches);
+	return sources;
+}
+
+bool RefreshMetadata::HasConsumers(const vector<string> &tables, const string &catalog, const string &schema,
+                                   optional_ptr<TransactionalMVMetadataState> transaction_state) {
+	auto matches = [&](Connection &reader, const MetadataLocation &location, const string &) {
+		auto sources = ReadMetadata(
+		    reader, {openivm::DELTA_TABLES_TABLE, {"table_name", "source_catalog", "source_schema"}, {}, "", location});
+		if (sources.error.HasError()) {
+			throw CatalogException("Cannot resolve downstream consumers for '%s': %s", tables[0],
+			                       sources.error.Message());
+		}
+		return std::any_of(sources.rows.begin(), sources.rows.end(), [&](const vector<Value> &row) {
+			return std::any_of(tables.begin(), tables.end(), [&](const string &table) {
+				return MatchesSource(row[0], row[1], row[2], table, catalog, schema, location.catalog, DEFAULT_SCHEMA);
+			});
+		});
+	};
+	return AnyMetadataOwnership(con, openivm::DELTA_TABLES_TABLE, transaction_state, matches);
+}
+
 bool RefreshMetadata::HasDownstreamViews(const string &view_name, bool include_published,
                                          optional_ptr<TransactionalMVMetadataState> transaction_state) {
 	auto internal = GetInternalLocation(view_name);
-	auto matches = [&](Connection &reader, const MetadataLocation &location, const string &target) {
-		auto predicate = "(" +
-		                 SourcePredicate(SqlUtils::DeltaName(view_name), internal.catalog_name, internal.schema_name,
-		                                 location.catalog, DEFAULT_SCHEMA) +
-		                 ")";
-		if (include_published) {
-			for (auto &source : {SqlUtils::DeltaName(PublishedViewName(view_name)), PublishedViewName(view_name)}) {
-				predicate += " OR (" +
-				             SourcePredicate(source, internal.catalog_name, internal.schema_name, location.catalog,
-				                             DEFAULT_SCHEMA) +
-				             ")";
-			}
-		}
-		auto result = SqlUtils::QueryOrThrow(reader, "SELECT 1 FROM " + target + " WHERE " + predicate + " LIMIT 1",
-		                                     "Cannot resolve downstream consumers for '%s': %s", view_name);
-		OPENIVM_DEBUG_PRINT("[DELTA OWNERSHIP] Downstream consumers for %s in %s: %d\n", view_name.c_str(),
-		                    target.c_str(), result->RowCount() != 0);
-		return result->RowCount() != 0;
-	};
-	return AnyMetadataOwnership(con, openivm::DELTA_TABLES_TABLE, transaction_state, matches);
+	vector<string> tables {SqlUtils::DeltaName(view_name)};
+	if (include_published) {
+		tables.push_back(SqlUtils::DeltaName(PublishedViewName(view_name)));
+		tables.push_back(PublishedViewName(view_name));
+	}
+	return HasConsumers(tables, internal.catalog_name, internal.schema_name, transaction_state);
 }
 
 static constexpr char VIEW_LIST_JSON_PREFIX[] = "json:";
@@ -2272,13 +2332,13 @@ RefreshMetadata::ResolveDuckLakeSourceIdentity(const string &view_name, const st
                                                const string &catalog_name, const string &schema_name,
                                                int64_t last_snapshot_id, int64_t current_snapshot_id) {
 	DuckLakeSourceIdentity identity;
-	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
-	    con,
-	    "SELECT source_table_id FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " + ViewKeyPredicate(view_name) +
-	        " AND " + SourcePredicate(table_name, catalog_name, schema_name),
-	    "Could not read source_table_id for '%s' of materialized view '%s': %s", table_name, view_name);
-	if (result->RowCount() > 0 && !result->Collection().GetValue(0, 0).IsNull()) {
-		identity.stored_table_id = result->Collection().GetValue(0, 0).GetValue<int64_t>();
+	auto stored = ReadSource(view_name, table_name, catalog_name, schema_name, {"source_table_id"});
+	if (stored.error.HasError()) {
+		throw InvalidInputException("Could not read source_table_id for '%s' of materialized view '%s': %s", table_name,
+		                            view_name, stored.error.Message());
+	}
+	if (!stored.rows.empty() && !stored.rows[0][0].IsNull()) {
+		identity.stored_table_id = stored.rows[0][0].GetValue<int64_t>();
 	}
 	auto source_name = SourceTableName(table_name, catalog_name, schema_name);
 	auto current = ReadDuckLakeTableAt(con, catalog_name, schema_name, source_name, current_snapshot_id);

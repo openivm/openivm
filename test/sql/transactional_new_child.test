@@ -1,0 +1,47 @@
+# name: test/sql/transactional_new_child.test
+# description: a view created in a transaction receives its parent's changes when both refresh in that transaction
+# group: [sql]
+
+require openivm
+
+statement ok
+CREATE TABLE t(k INT, v INT);
+INSERT INTO t SELECT i % 5, i FROM range(20) r(i);
+CREATE MATERIALIZED VIEW averages AS SELECT k, avg(v) AS a, count(*) AS c FROM t GROUP BY k HAVING count(*) > 1;
+CREATE MATERIALIZED VIEW top_sums AS SELECT k, sum(v) AS s FROM t GROUP BY k ORDER BY k LIMIT 3;
+
+statement ok
+BEGIN
+
+# The consumers of both parents exist only in this transaction.
+statement ok
+CREATE MATERIALIZED VIEW average_total AS SELECT count(*) AS n, sum(a) AS s FROM averages;
+CREATE MATERIALIZED VIEW sum_total AS SELECT count(*) AS n, sum(s) AS s FROM top_sums;
+INSERT INTO t SELECT i % 7, i FROM range(20, 60) r(i);
+PRAGMA refresh('averages');
+PRAGMA refresh('top_sums');
+PRAGMA refresh('average_total');
+PRAGMA refresh('sum_total');
+
+query IR
+SELECT n, round(s, 3) FROM average_total;
+----
+7	214.678
+
+query II
+SELECT n, s FROM sum_total;
+----
+3	813
+
+statement ok
+COMMIT
+
+query IR
+SELECT count(*), round(sum(a), 3) FROM averages;
+----
+7	214.678
+
+query II
+SELECT count(*), sum(s) FROM top_sums;
+----
+3	813

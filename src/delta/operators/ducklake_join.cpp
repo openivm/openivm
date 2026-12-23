@@ -46,24 +46,21 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 	vector<string> table_schemas(N);
 	vector<string> table_names(N);
 	unordered_map<string, int64_t> stored_snapshots;
-	auto snapshot_result = con.Query("SELECT table_name, last_snapshot_id, source_catalog, source_schema FROM " +
-	                                 string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
-	                                 RefreshMetadata::ViewKeyPredicate(input.context.view));
-	if (snapshot_result->HasError()) {
+	auto sources = ReadMetadata(con, {openivm::DELTA_TABLES_TABLE,
+	                                  {"table_name", "last_snapshot_id", "source_catalog", "source_schema"},
+	                                  {{"view_name", input.context.view}}});
+	if (sources.error.HasError()) {
 		throw Exception(ExceptionType::CATALOG, "IVM: could not read DuckLake snapshot metadata for view '" +
-		                                            input.context.view + "': " + snapshot_result->GetError());
+		                                            input.context.view + "': " + sources.error.Message());
 	}
-	for (idx_t row = 0; row < snapshot_result->RowCount(); row++) {
-		if (snapshot_result->Collection().GetValue(0, row).IsNull() ||
-		    snapshot_result->Collection().GetValue(1, row).IsNull()) {
+	for (auto &source : sources.rows) {
+		if (source[0].IsNull() || source[1].IsNull()) {
 			continue;
 		}
-		auto catalog = snapshot_result->Collection().GetValue(2, row).ToString();
-		auto schema = snapshot_result->Collection().GetValue(3, row).ToString();
-		auto name = RefreshMetadata::SourceTableName(snapshot_result->Collection().GetValue(0, row).ToString(), catalog,
-		                                             schema);
-		stored_snapshots[StringUtil::Lower(SqlUtils::FullName(catalog, schema, name))] =
-		    snapshot_result->Collection().GetValue(1, row).GetValue<int64_t>();
+		auto catalog = source[2].ToString();
+		auto schema = source[3].ToString();
+		auto name = RefreshMetadata::SourceTableName(source[0].ToString(), catalog, schema);
+		stored_snapshots[StringUtil::Lower(SqlUtils::FullName(catalog, schema, name))] = source[1].GetValue<int64_t>();
 	}
 	for (size_t i = 0; i < N; i++) {
 		auto *get = GetLeafScan(leaves[i]);

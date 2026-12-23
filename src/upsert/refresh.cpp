@@ -1841,40 +1841,22 @@ struct TransactionalRefreshRun {
 	bool has_hook = false;
 };
 
-// The metadata of the caller's transaction, shared by the steps that compile a view when its turn comes.
-struct TransactionalMetadata {
-	explicit TransactionalMetadata(DatabaseInstance &db) : con(db) {
-	}
-
-	// Copies the metadata tables again when a step may have changed them.
-	void Update(ClientContext &context) {
-		if (changed) {
-			RefreshMetadata(con).SnapshotTransaction(context);
-			changed = false;
-		}
-	}
-
-	Connection con;
-	bool changed = true;
-};
-
 // Names the view in an error of its refresh. It looks the names up only then.
-static std::function<string(const string &)> DescribeRefreshError(const shared_ptr<TransactionalMetadata> &session,
+static std::function<string(const string &)> DescribeRefreshError(const shared_ptr<Connection> &session,
                                                                   const RefreshTarget &target) {
 	return [session, target](const string &error) {
-		RefreshMetadata metadata(session->con);
+		RefreshMetadata metadata(*session);
 		return RefreshErrorMessage(error, DisplayViewName(metadata, target.view_schema_name, target.view_name),
 		                           target.view_name, metadata.GetViewSQLName(target.view_name));
 	};
 }
 
-static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context,
-                                                          const shared_ptr<TransactionalMetadata> &session,
+static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context, const shared_ptr<Connection> &session,
                                                           const RefreshTarget &target,
                                                           const shared_ptr<TransactionalRefreshRun> &run) {
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &view_name = target.view_name;
-	auto &metadata_con = session->con;
+	auto &metadata_con = *session;
 	RefreshMetadata metadata(metadata_con, &context);
 	// The same single read GenerateRefreshSQL would make, shared with it and serving the collation.
 	auto view_record = metadata.LoadView(view_name);
@@ -2121,11 +2103,11 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 }
 
 // Writes the profile and history of a finished refresh. They commit or roll back with it.
-static ProgramStep RecordTransactionalRefresh(const shared_ptr<TransactionalMetadata> &session, const string &view_name,
+static ProgramStep RecordTransactionalRefresh(const shared_ptr<Connection> &session, const string &view_name,
                                               const shared_ptr<TransactionalRefreshRun> &run, bool executed) {
 	ProgramStep record;
 	record.expand = [session, view_name, run, executed](ClientContext &client) {
-		auto location = RefreshMetadata::CurrentLocation(session->con);
+		auto location = RefreshMetadata::CurrentLocation(*session);
 		auto has_table = [&](const char *table) {
 			return bool(SqlUtils::TryGetTable(client, location.catalog, location.schema, table));
 		};
@@ -2155,11 +2137,9 @@ static ProgramStep RecordTransactionalRefresh(const shared_ptr<TransactionalMeta
 
 // The steps of one view, built when its turn comes: earlier views and hooks of the program may have changed the
 // metadata and the deltas.
-static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context,
-                                                   const shared_ptr<TransactionalMetadata> &session,
+static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context, const shared_ptr<Connection> &session,
                                                    const RefreshTarget &target) {
-	auto &metadata_con = session->con;
-	session->Update(context);
+	auto &metadata_con = *session;
 	RefreshMetadata metadata(metadata_con);
 	ScopedDisabledOptimizers optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
 	vector<ProgramStep> steps;
@@ -2185,14 +2165,11 @@ static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context,
 		run->profiler.AddStep("check_empty_delta", check_start);
 	}
 	const bool before_hook = !hook.sql.empty() && hook_mode == "before";
-	session->changed = !hook.sql.empty();
 	auto refresh = [&]() {
 		ProgramStep step;
 		step.expand = [session, target, run](ClientContext &client) {
-			session->Update(client);
 			ScopedDisabledOptimizers optimizers(client, openivm::REFRESH_DISABLED_OPTIMIZERS);
 			auto built = BuildTransactionalRefreshSteps(client, session, target, run);
-			session->changed = true;
 			InjectConcurrentCommit(client, "concurrent_commit_before_data", 0);
 			run->execution_start = std::chrono::steady_clock::now();
 			return built;
@@ -2220,31 +2197,24 @@ static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context,
 // Whether a hook of these views must commit apart from the refresh: it writes to another database, or an earlier
 // refresh committed and still owes its after-hook. A before or replace hook whose writes cannot be resolved yet stays
 // in the transaction, where a write to another database fails the whole refresh.
-static bool HooksNeedStaging(ClientContext &context, TransactionalMetadata &session,
-                             const vector<RefreshTarget> &nodes) {
-	auto stored = ReadMetadata(session.con, {"openivm_refresh_hooks", {"view_name", "hook_sql", "mode"}, {}});
+static bool HooksNeedStaging(Connection &metadata_con, const vector<RefreshTarget> &nodes) {
+	auto stored = ReadMetadata(metadata_con, {"openivm_refresh_hooks", {"view_name", "hook_sql", "mode"}, {}});
 	unordered_map<string, pair<string, string>> hooks;
 	for (auto &row : stored.rows) {
 		hooks[row[0].ToString()] = {row[1].ToString(), StringUtil::Lower(row[2].ToString())};
 	}
-	unique_ptr<Connection> hook_con;
 	for (auto &node : nodes) {
 		auto hook = hooks.find(node.view_name);
 		if (hook == hooks.end() || hook->second.first.empty()) {
 			continue;
 		}
 		auto &hook_sql = hook->second.first;
-		if (!hook_con) {
-			// Not the session's connection: its copies of the metadata tables would look like writes to "temp".
-			hook_con = make_uniq<Connection>(*context.db);
-			RefreshMetadata::UseCatalog(context, *hook_con, node.view_catalog_name);
-		}
 		const bool after = hook->second.second == "after";
-		if (HookNeedsStaging(*hook_con, hook_sql, node.view_catalog_name, after)) {
+		if (HookNeedsStaging(metadata_con, hook_sql, node.view_catalog_name, after)) {
 			return true;
 		}
 		if (after) {
-			auto record = RefreshMetadata(session.con).LoadView(node.view_name);
+			auto record = RefreshMetadata(metadata_con).LoadView(node.view_name);
 			if (!record) {
 				continue;
 			}
@@ -2264,15 +2234,15 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 	// gate: a cross-system refresh delegates to a helper that acquires its own, non-recursive view lock.
 	TransactionalMVLockState::Get(context).AcquireMutationLock();
 	// Shared with the steps that compile a view when its turn comes.
-	auto session = make_shared_ptr<TransactionalMetadata>(*context.db);
-	auto &metadata_con = session->con;
+	auto session = make_shared_ptr<Connection>(*context.db);
+	RefreshMetadata::ReadThroughTransaction(context, *session);
+	auto &metadata_con = *session;
 	SqlUtils::CopyDefaultCollation(context, *metadata_con.context);
 	RefreshMetadata::UseCatalog(
 	    context, metadata_con,
 	    !pipeline && arguments.size() >= 3
 	        ? StringValue::Get(arguments[0])
 	        : ClientData::Get(context).catalog_search_path->GetDefault().GetCatalog().GetIdentifierName());
-	session->Update(context);
 
 	auto target = ParseRefreshTarget(context, metadata_con, arguments, pipeline);
 	const string requested_view_name = target.view_name;
@@ -2335,7 +2305,7 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 		}
 	}
 
-	if (context.transaction.IsAutoCommit() && HooksNeedStaging(context, *session, ordered_nodes)) {
+	if (context.transaction.IsAutoCommit() && HooksNeedStaging(*session, ordered_nodes)) {
 		RefreshViewsLocked(context, arguments, pipeline);
 		return TransactionProgram();
 	}

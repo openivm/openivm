@@ -3,6 +3,7 @@
 
 #include "core/derived_aggregate_output.hpp"
 #include "core/metadata_location.hpp"
+#include "core/metadata_rows.hpp"
 #include "duckdb.hpp"
 #include "duckdb/main/connection.hpp"
 #include "sql_dialect.hpp"
@@ -119,6 +120,10 @@ public:
 	static vector<MetadataLocation> MetadataLocations(ClientContext &context, const string &table);
 	static vector<string> MetadataTables(Connection &con, const string &table);
 
+	// From here on, `con` reads native metadata in the transaction of `context`, including its own changes.
+	static void ReadThroughTransaction(ClientContext &context, Connection &con);
+	static optional_ptr<ClientContext> TransactionRead(Connection &con);
+	// Copies the metadata tables of the transaction of `context` to `con`, where DDL can then change the copies.
 	void SnapshotTransaction(ClientContext &context);
 	string ResolveViewName(const string &view_name, const string &catalog = "", const string &schema = "");
 	// The key of the materialized view named catalog.schema.name, or "" when none. A failed lookup also yields ""
@@ -276,6 +281,13 @@ public:
 	vector<string> GetTableColumns(const string &catalog_name, const string &schema_name, const string &table_name);
 	bool TableColumnsMatch(const string &catalog_name, const string &schema_name, const string &table_name,
 	                       const vector<string> &expected);
+
+	// The requested columns of `view_name`'s source rows for the table catalog.schema.table.
+	MetadataRows ReadSource(const string &view_name, const string &table, const string &catalog, const string &schema,
+	                        vector<string> columns);
+	// Whether any view, in any metadata location, reads one of these tables of catalog.schema.
+	bool HasConsumers(const vector<string> &tables, const string &catalog, const string &schema,
+	                  optional_ptr<TransactionalMVMetadataState> transaction_state = nullptr);
 
 	// Get all upstream MV dependencies in topological order (ancestors first).
 	// For table→mv1→mv2→mv3, GetUpstreamViews("mv3") returns ["mv1", "mv2"].

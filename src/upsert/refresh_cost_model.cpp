@@ -247,11 +247,10 @@ static void CollectPlanStatsRecursive(ClientContext &context, Connection &con, L
 			ts.delta_table_name = ducklake_source ? ts.table_name : SqlUtils::DeltaName(ts.table_name);
 			// Repeated source names have qualified metadata keys. Resolve the key by
 			// physical identity before looking up its watermark or cached activity.
-			auto key = con.Query("SELECT table_name FROM " + string(openivm::DELTA_TABLES_TABLE) +
-			                     " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' AND " +
-			                     RefreshMetadata::SourcePredicate(ts.delta_table_name, catalog_name, schema_name));
-			if (!key->HasError() && key->RowCount() == 1) {
-				ts.delta_table_name = key->Collection().GetValue(0, 0).ToString();
+			auto key = RefreshMetadata(con).ReadSource(view_name, ts.delta_table_name, catalog_name, schema_name,
+			                                           {"table_name"});
+			if (key.rows.size() == 1) {
+				ts.delta_table_name = key.rows[0][0].ToString();
 			}
 			stats.all_ducklake = stats.all_ducklake && ducklake_source;
 			auto source =

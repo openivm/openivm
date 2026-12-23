@@ -939,8 +939,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	bool publication_consumers_absent = false;
 	if (!snapshot_publication && !published_query.IsNull()) {
 		publication_consumers_absent =
-		    direct_native_refresh && !PublishedDeltaHasConsumers(con, view_name, publication_prefix,
-		                                                         delta_metadata_table, delta_metadata_tables);
+		    direct_native_refresh &&
+		    !PublishedDeltaHasConsumers(con, view_name, internal_catalog_name, internal_schema_name);
 		auto record_column = [&](const ColumnDefinition &column) {
 			publication_columns.push_back(column.Name().GetIdentifierName());
 			publication_types.push_back(column.Type());
