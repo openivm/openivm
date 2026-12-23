@@ -1,0 +1,44 @@
+#ifndef OPENIVM_TRANSACTION_PROGRAM_HPP
+#define OPENIVM_TRANSACTION_PROGRAM_HPP
+
+#include "duckdb.hpp"
+#include "duckdb/planner/logical_operator.hpp"
+
+#include <functional>
+
+namespace duckdb {
+
+class Binder;
+
+// Consecutive statements of a program that run under the same settings.
+struct ProgramStep {
+	string sql;
+	// Hook SQL parses and binds like a statement of the session. Generated SQL uses the built-in grammar only.
+	bool user_sql = false;
+	// Session settings pinned while the step runs; NULL keeps the session's own.
+	Value collation;
+	Value time_zone;
+	Value search_path;
+	// Comma-separated optimizers disabled while the step is planned and runs.
+	string disabled_optimizers;
+};
+
+struct TransactionProgram {
+	vector<ProgramStep> steps;
+	// Planning already changed state tied to the transaction, so an error ends it even before a statement wrote.
+	bool has_side_effects = false;
+	// Rephrases a step's error for the user; an empty result keeps the original error.
+	string (*describe_error)(const string &error) = nullptr;
+};
+
+// Builds the program when its operator runs, inside the transaction the program runs in.
+using ProgramCompiler = std::function<TransactionProgram(ClientContext &context)>;
+
+// One operator that compiles and runs a program inside the caller's transaction and returns a single `true`. Each
+// statement is bound after the previous one finished, so it sees that statement's writes and catalog changes. It is
+// planned and executed on the active executor: no second connection, no second transaction. A failing X
+unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex table_index, ProgramCompiler compile);
+
+} // namespace duckdb
+
+#endif // OPENIVM_TRANSACTION_PROGRAM_HPP

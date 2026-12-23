@@ -119,11 +119,9 @@ string BuildDropStatement(const DropInfo &drop_info);
 Value ProgramCreationCollation(const vector<Value> &parameters);
 // The TimeZone a program's OPENIVM_DDL_TIMEZONE_PREFIX entry records; NULL when it has none.
 Value ProgramCreationTimeZone(const vector<Value> &parameters);
-unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, const string &program,
-                                                 const Value &creation_collation = Value(),
-                                                 const Value &creation_timezone = Value());
-unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, TableIndex bind_index,
-                                                 const string &program, bool staged);
+// A CREATE or DROP program runs in the caller's transaction, under the settings its planning recorded.
+unique_ptr<LogicalOperator> BindLifecycleProgram(Binder &binder, string sql, Value creation_collation = Value(),
+                                                 Value creation_timezone = Value());
 TableFunction DropEntryFunction(CatalogType type);
 TableFunction CreateDeltaFromDataFunction();
 

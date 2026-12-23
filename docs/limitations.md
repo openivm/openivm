@@ -272,8 +272,7 @@ other dialects.
   and get no such keys. To change a view's collation,
   recreate it (`CREATE OR REPLACE`, or `DROP` and `CREATE` where replacement is refused, below). A refresh
   inside an explicit transaction runs each view's statements in the caller's connection
-  under the view's collation and then restores the session's (through the internal, hidden
-  session option `openivm_internal_refresh_collation`, which rejects any other use). The switch
+  under the view's collation and then restores the session's. The switch
   happens when those statements execute, so a hook earlier in the program that sets the
   session's collation affects neither them nor later nodes; it is also restored if the
   transaction ends early. Views without recorded creation collation generally follow the

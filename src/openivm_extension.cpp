@@ -331,15 +331,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                             LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	db_config.AddExtensionOption("openivm_match_log_retention", "max rows per query_hash retained in openivm_match_log",
 	                             LogicalType::BIGINT, Value::BIGINT(50));
-	{
-		// Internal: hidden like debug options, session-only; the callback rejects unregistered ids.
-		ExtensionOption refresh_collation("internal: a transactional refresh program switches to a view's "
-		                                  "default_collation and TimeZone and back",
-		                                  LogicalType::UBIGINT, RefreshCollationSetting, Value(), SetScope::SESSION,
-		                                  /*is_debug_p=*/true, /*is_deprecated_p=*/false);
-		refresh_collation.supports_global = false;
-		db_config.AddExtensionOption(Identifier(REFRESH_COLLATION_SETTING), std::move(refresh_collation));
-	}
 	Connection con(instance);
 	// Upgrade existing metadata in the schema that already holds it.
 	try {
@@ -411,6 +402,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                                      openivm::OpenIvmCompileWithFactsExecute, openivm::OpenIvmCompileWithFactsBind,
 	                                      openivm::OpenIvmCompileWithFactsInit));
 
+	loader.RegisterFunction(ExecuteRefreshFunction());
 	loader.RegisterFunction(
 	    PragmaFunction::PragmaCall("refresh_options", TransactionalRefreshQuery,
 	                               {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}));

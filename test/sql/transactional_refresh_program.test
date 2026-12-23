@@ -1,0 +1,192 @@
+# name: test/sql/transactional_refresh_program.test
+# description: A refresh in an explicit transaction runs as one statement whose steps see each other and fail together
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_cascade_refresh = 'off';
+
+# A maintenance statement can scan one CTE several times. DuckDB streams such scans from the CTE's producer, which the
+# program operator has to connect itself; unconnected, they read nothing and rows go missing.
+statement ok
+CREATE TABLE c(id INT NOT NULL, grp INT);
+CREATE TABLE o(oid INT NOT NULL, cid INT, v INT);
+CREATE TABLE l(lid INT, oid INT, v INT);
+INSERT INTO c VALUES (1,10),(1,20),(2,10),(4,1);
+INSERT INTO o VALUES (1,1,8),(2,2,6),(3,2,7),(1,4,1);
+INSERT INTO l VALUES (1,1,8),(2,2,6);
+CREATE MATERIALIZED VIEW mv AS
+ SELECT c.grp, COUNT(l.lid) n, COUNT(*) AS rows, SUM(l.v) total
+ FROM c JOIN o ON c.id = o.cid LEFT JOIN l ON o.oid = l.oid GROUP BY c.grp;
+CREATE VIEW expected AS
+ SELECT c.grp, COUNT(l.lid) n, COUNT(*) AS rows, SUM(l.v) total
+ FROM c JOIN o ON c.id = o.cid LEFT JOIN l ON o.oid = l.oid GROUP BY c.grp;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO o VALUES (1,1,2),(4,1,1);
+INSERT INTO c VALUES (2,1),(1,1);
+DELETE FROM l WHERE oid = 1;
+UPDATE c SET id = 3 WHERE id = 1 AND grp = 20;
+DELETE FROM l WHERE oid = 2;
+INSERT INTO l VALUES (2,2,3),(5,3,2);
+
+statement ok
+UPDATE c SET grp = grp + 1 WHERE id = 2;
+
+query I
+PRAGMA refresh('mv');
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT * FROM mv EXCEPT ALL SELECT * FROM expected)
+ UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT * FROM mv));
+----
+0
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM mv EXCEPT ALL SELECT * FROM expected)
+ UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT * FROM mv));
+----
+0
+
+# A failure before any statement of the program ends the whole transaction and leaves the view, its deltas and its
+# metadata as they were, so the next refresh applies the same change.
+statement ok
+CREATE TABLE before_failure AS SELECT * FROM mv;
+INSERT INTO l VALUES (7,3,9),(8,NULL,1);
+DELETE FROM o WHERE oid = 2;
+
+loop i 1 19
+
+statement ok
+SET openivm_test_fail_point = 'program_statement_{i}';
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO c VALUES (99, 99);
+
+statement error
+PRAGMA refresh('mv');
+----
+openivm_test_fail_point
+
+# DuckDB rolls back when an aborted transaction commits.
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM c WHERE id = 99;
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM mv EXCEPT ALL SELECT * FROM before_failure)
+ UNION ALL (SELECT * FROM before_failure EXCEPT ALL SELECT * FROM mv));
+----
+0
+
+query I
+SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'mv';
+----
+false
+
+endloop
+
+statement ok
+SET openivm_test_fail_point = '';
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('mv');
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM mv EXCEPT ALL SELECT * FROM expected)
+ UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT * FROM mv));
+----
+0
+
+# A hook is a step of the program: its pragmas and materialized-view statements run in the same transaction.
+statement ok
+CREATE MATERIALIZED VIEW hooked AS SELECT v, COUNT(*) AS n FROM l GROUP BY v;
+CREATE MATERIALIZED VIEW other AS SELECT lid, v FROM l WHERE v > 1;
+INSERT INTO openivm_refresh_hooks
+SELECT view_name, 'PRAGMA refresh(''other''); CREATE MATERIALIZED VIEW made_by_hook AS SELECT COUNT(*) AS n FROM l', 'after'
+FROM openivm_views WHERE view_sql_name = 'hooked';
+INSERT INTO l VALUES (20, 1, 20), (21, 1, 20);
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('hooked');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM other EXCEPT ALL SELECT lid, v FROM l WHERE v > 1)
+ UNION ALL (SELECT lid, v FROM l WHERE v > 1 EXCEPT ALL SELECT * FROM other));
+----
+0
+
+query I
+SELECT n = (SELECT COUNT(*) FROM l) FROM made_by_hook;
+----
+true
+
+statement ok
+ROLLBACK;
+
+statement error
+SELECT * FROM made_by_hook;
+----
+does not exist
+
+query I
+SELECT count(*) FROM other WHERE v = 20;
+----
+0
+
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql = 'COMMIT', mode = 'before';
+
+statement ok
+BEGIN;
+
+statement error
+PRAGMA refresh('hooked');
+----
+cannot start or end a transaction
+
+statement ok
+ROLLBACK;
+
+statement ok
+DELETE FROM openivm_refresh_hooks;
+
+# Explaining the statement a refresh expands to neither compiles nor runs the refresh.
+statement ok
+EXPLAIN SELECT * FROM openivm_execute_refresh(false, ['hooked']);
+
+query I
+SELECT count(*) FROM hooked WHERE v = 20;
+----
+0
+
+statement error
+SELECT * FROM openivm_execute_refresh(false, [NULL]);
+----
+does not accept NULL arguments

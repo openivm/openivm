@@ -52,8 +52,9 @@ The examples below register hooks by selecting the key this way. A hook row whos
   after the refresh commits. OpenIVM records `openivm_views.pending_after_hook` and retries the
   hook on the next refresh until it succeeds, even when no input changes remain. A crash after
   the hook commits but before the flag is cleared can repeat the hook, so use idempotent SQL.
-- **Explicit transactions:** inside `BEGIN ... COMMIT`, hooks are emitted inline into the
-  refresh program and commit or roll back with the caller's transaction.
+- **Explicit transactions:** inside `BEGIN ... COMMIT`, hooks run as steps of the refresh and
+  commit or roll back with the caller's transaction. Such a hook cannot contain `BEGIN`,
+  `COMMIT` or `ROLLBACK`.
 - **Collation:** a view's own statements run under the `default_collation` it was created with
   (see [limitations](limitations.md#other-limitations)). Hooks are user SQL and always run under
   the refreshing session's collation, in every mode, in autocommit and inside explicit

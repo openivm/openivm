@@ -3,7 +3,6 @@
 
 #include "duckdb.hpp"
 #include "core/refresh_metadata.hpp"
-#include "core/scoped_optimizer_settings.hpp"
 #include "core/sql_utils.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/storage/object_cache.hpp"
@@ -191,13 +190,6 @@ public:
 	vector<unique_ptr<SourceAdmissionGuard>> TakeSourcePublicationLocks();
 	void RestoreSourcePublicationLocks(vector<unique_ptr<SourceAdmissionGuard>> locks);
 	void DeferDeltaCleanup(vector<string> statements);
-	//! A refresh program returned to the caller's transaction runs after the refresh pragma returns. Keep
-	//! the refresh optimizer overrides until that transaction ends.
-	void DisableRefreshOptimizers(ClientContext &context, bool disable_row_group_pruner = false);
-	//! Bracket a view's refresh statements with a switch that pins its creation-time binding settings.
-	idx_t AddCollationSwitch(string collation, Value search_path = Value(), Value time_zone = Value());
-	//! False when `id` is unknown or already switched back.
-	bool ToggleCollation(idx_t id);
 	void DeferUnusedSourceDeltaCleanup(const RefreshMetadata::DeltaSource &source);
 	// Helper-committed allocations must be reclaimed if the caller fails to publish ownership.
 	void RecordSourceDeltaAllocation(const RefreshMetadata::DeltaSource &source);
@@ -219,7 +211,6 @@ public:
 	void TransactionBegin(MetaTransaction &transaction, ClientContext &context) override;
 	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override;
 	void TransactionRollback(MetaTransaction &transaction, ClientContext &context) override;
-	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override;
 	// A prepared statement re-executes its cached plan without the optimizer rule that takes
 	// the gate for tracked DML; take it here, still before execution locks any table.
 	RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
@@ -229,7 +220,6 @@ private:
 	void CleanupUnusedSourceDeltas(ClientContext &context, const vector<RefreshMetadata::DeltaSource> &sources,
 	                               vector<string> cleanup);
 	void Release();
-	void RestorePendingCollation();
 	string SourceDeltaCacheKey(const string &catalog, const string &schema, const string &table);
 	bool FindCachedSourceDelta(const string &catalog, const string &key, optional_idx epoch,
 	                           optional_ptr<TableCatalogEntry> &delta);
@@ -246,19 +236,6 @@ private:
 	ClientContext &owner;
 	const void *mutation_owner;
 	vector<string> deferred_delta_cleanup;
-	unique_ptr<ScopedDisabledOptimizers> refresh_optimizers;
-	struct CollationSwitch {
-		idx_t id;
-		string collation;
-		bool switched = false;
-		SessionCollation caller;
-		Value search_path;
-		unique_ptr<ScopedViewSearchPath> bound_path;
-		Value time_zone;
-		SessionTimeZone caller_time_zone;
-	};
-	vector<CollationSwitch> collation_switches;
-	idx_t next_collation_switch = 0;
 	vector<RefreshMetadata::DeltaSource> deferred_source_delta_cleanup;
 	vector<RefreshMetadata::DeltaSource> allocated_source_deltas;
 	unordered_set<string> dropped_source_deltas;

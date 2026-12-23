@@ -1,6 +1,5 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "core/parser_ddl.hpp"
-#include "core/client_stack.hpp"
 #include "core/mv_profiler.hpp"
 
 #include "core/compiled_sql_archive.hpp"
@@ -13,6 +12,7 @@
 #include "core/refresh_metadata.hpp"
 #include "core/scoped_optimizer_settings.hpp"
 #include "core/sql_utils.hpp"
+#include "core/transaction_program.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
@@ -1058,45 +1058,6 @@ ScalarFunction SourceWatermarkFunction() {
 	                      LogicalType::INVALID, FunctionStability::VOLATILE);
 }
 
-namespace {
-
-// Each step has its own discard sink, so even statements returning no rows
-// finish before the next step starts. Ordered UNION only orders result rows;
-// it does not order the mutation sinks inside its children.
-class PhysicalLifecycleSink : public PhysicalOperator {
-public:
-	explicit PhysicalLifecycleSink(PhysicalPlan &physical_plan)
-	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, {}, 1) {
-	}
-
-	bool IsSink() const override {
-		return true;
-	}
-
-	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override {
-		return SinkResultType::NEED_MORE_INPUT;
-	}
-};
-
-// Dynamic steps are not in the query profiler's initial physical tree. Keep
-// their operator metrics inside the enclosing lifecycle operator's time, rather
-// than flushing unknown operator pointers into DuckDB's fixed profiling tree.
-// Retain this scope through cancellation on failure: tasks may still be draining.
-class LifecycleMetricsScope {
-public:
-	explicit LifecycleMetricsScope(ClientContext &context) : config(ClientConfig::GetConfig(context)) {
-		settings.swap(config.tracked_metrics);
-	}
-
-	~LifecycleMetricsScope() {
-		settings.swap(config.tracked_metrics);
-	}
-
-private:
-	ClientConfig &config;
-	vector<string> settings;
-};
-
 // A concurrent duplicate CREATE can lose on the physical data table with DuckDB's write-write
 // conflict, which names the internal table. Its key encodes the lowercase catalog, schema and
 // view name in hex, so recover the user-facing name. Returns empty if this is not that conflict.
@@ -1139,228 +1100,6 @@ static string DuplicateCreateMessage(const string &error) {
 	return "materialized view \"" + decoded[2] + "\" already exists in \"" + decoded[0] + "\".\"" + decoded[1] + "\"";
 }
 
-struct LifecycleStepState {
-	PipelineBuildState build_state;
-	shared_ptr<MetaPipeline> pipeline;
-};
-
-// The executor keeps references to a step's recursive CTEs until statement end tears it down, after the
-// pipeline that owns the source state is gone. Like a prepared statement's plan, step plans outlive it.
-struct LifecycleStepPlans : public ClientContextState {
-	vector<unique_ptr<PhysicalPlan>> plans;
-
-	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
-		plans.clear();
-	}
-};
-
-// Recursive CTE iteration pipelines are detached from the ordinary children.
-// Ready them after Build, just as Executor::InitializeInternal does.
-static void ReadyLifecycleRecursivePipelines(const PhysicalOperator &op) {
-	if (op.type == PhysicalOperatorType::RECURSIVE_CTE) {
-		op.Cast<PhysicalRecursiveCTE>().recursive_meta_pipeline->Ready();
-	}
-	for (auto &child : op.GetChildren()) {
-		ReadyLifecycleRecursivePipelines(child.get());
-	}
-}
-
-struct LifecycleSourceState : public GlobalSourceState {
-	bool finished = false;
-	vector<unique_ptr<LifecycleStepState>> steps;
-	unique_ptr<LifecycleMetricsScope> metrics;
-};
-
-class PhysicalLifecycleProgram : public PhysicalOperator {
-public:
-	PhysicalLifecycleProgram(PhysicalPlan &physical_plan, string program, bool staged, Value creation_collation,
-	                         Value creation_timezone)
-	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, {LogicalType::BOOLEAN}, 1),
-	      program(std::move(program)), staged(staged), creation_collation(std::move(creation_collation)),
-	      creation_timezone(std::move(creation_timezone)) {
-	}
-
-	bool IsSource() const override {
-		return true;
-	}
-
-	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &context) const override {
-		return make_uniq<LifecycleSourceState>();
-	}
-
-	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
-	                                 OperatorSourceInput &input) const override {
-		auto &state = input.global_state.Cast<LifecycleSourceState>();
-		if (state.finished) {
-			return SourceResultType::FINISHED;
-		}
-		// Any worker thread can run this source, and the program binds generated SQL as deep as the view's.
-		RunWithClientStack([&]() { RunProgram(context.client, state); });
-		chunk.data[0].SetValue(0, Value::BOOLEAN(true));
-		chunk.SetCardinalityUnsafe(1);
-		state.finished = true;
-		return SourceResultType::FINISHED;
-	}
-
-	void RunProgram(ClientContext &client, LifecycleSourceState &state) const {
-		if (staged) {
-			MutationLockGuard guard(client);
-			ExecuteStagedDDL(client, {Value(program)});
-			return;
-		}
-		auto &executor = Executor::Get(client);
-		auto &step_plans = *client.registered_state->GetOrCreate<LifecycleStepPlans>("openivm_lifecycle_step_plans");
-		state.metrics = make_uniq<LifecycleMetricsScope>(client);
-		try {
-			// The program plans and runs generated SQL, including the population query.
-			ScopedDisabledOptimizers program_optimizers(client, openivm::REFRESH_DISABLED_OPTIMIZERS);
-			// A CREATE program binds under the collation and TimeZone its planning recorded, not the live defaults.
-			if (!creation_collation.IsNull()) {
-				MetadataLocator::ConcurrentCommit(client, "concurrent_commit_before_create");
-			}
-			ScopedDefaultCollation program_collation(client, creation_collation);
-			ScopedTimeZone program_timezone(client, creation_timezone);
-			ParserOptions options = SqlUtils::BuiltinParserOptions(client);
-			options.extensions = nullptr;
-			Parser parser(options);
-			parser.ParseQuery(program);
-			for (auto &statement : parser.statements) {
-				// Internal DROP already has a compiled ownership/cleanup program.
-				// Bind only its physical executor, without recursively compiling cleanup.
-				if (statement->type == StatementType::DROP_STATEMENT &&
-				    HasDropExecutor(statement->Cast<DropStatement>().info->type)) {
-					Parser drop_parser(options);
-					drop_parser.ParseQuery(BuildDropStatement(*statement->Cast<DropStatement>().info));
-					statement = std::move(drop_parser.statements[0]);
-				}
-				// Binding is deliberately here, after all prior physical steps finish.
-				// CREATE SCHEMA/TABLE, replacement and DROP dependencies are now visible
-				// in the caller's transaction, without a second connection or executor.
-				Planner planner(client);
-				planner.CreatePlan(std::move(statement));
-				for (auto &entry : planner.properties.modified_databases) {
-					auto &database = Catalog::GetCatalog(client, Identifier(entry.first)).GetAttached();
-					if (database.IsReadOnly()) {
-						throw InvalidInputException(
-						    "Cannot execute OpenIVM lifecycle writes on read-only database '%s'", entry.first);
-					}
-					MetaTransaction::Get(client).ModifyDatabase(database, entry.second.modifications);
-				}
-				auto logical = std::move(planner.plan);
-				// Run the maintenance optimizer extensions even when the caller disables
-				// ordinary query optimization: source retractions still need delta capture.
-				if (logical->RequireOptimizer()) {
-					Optimizer optimizer(*planner.binder, client);
-					logical = optimizer.Optimize(std::move(logical));
-				}
-				// Retain the plan before Build can register recursive CTEs or events
-				// with the executor, including when pipeline construction throws.
-				state.steps.push_back(make_uniq<LifecycleStepState>());
-				auto &step = *state.steps.back();
-				PhysicalPlanGenerator physical_planner(client);
-				step_plans.plans.push_back(physical_planner.Plan(std::move(logical)));
-				auto &plan = *step_plans.plans.back();
-				auto &sink = plan.Make<PhysicalLifecycleSink>();
-				step.pipeline = make_shared_ptr<MetaPipeline>(executor, step.build_state, &sink);
-				step.pipeline->Build(plan.Root());
-				step.pipeline->Ready();
-				ReadyLifecycleRecursivePipelines(plan.Root());
-				vector<shared_ptr<MetaPipeline>> pipelines;
-				step.pipeline->GetMetaPipelines(pipelines, true, false);
-				vector<shared_ptr<Event>> events;
-				executor.ReschedulePipelines(pipelines, events);
-				// This is DuckDB's recursive-CTE execution pattern: reschedule work on
-				// the active executor and drain it before compiling the next statement.
-				while (true) {
-					executor.WorkOnTasks();
-					if (executor.HasError()) {
-						executor.ThrowException();
-					}
-					bool finished = true;
-					for (auto &event : events) {
-						finished &= event->IsFinished();
-					}
-					if (finished) {
-						break;
-					}
-					if (client.IsInterrupted()) {
-						throw InterruptException();
-					}
-				}
-				OPENIVM_DEBUG_PRINT("[LIFECYCLE] Executed caller-transaction step %zu\n", state.steps.size());
-			}
-		} catch (std::exception &ex) {
-			// A late bind failure is an execution failure of this whole lifecycle,
-			// even when DuckDB would normally permit committing after a binder error.
-			auto duplicate = DuplicateCreateMessage(ex.what());
-			ValidChecker::Invalidate(client.ActiveTransaction(), duplicate.empty() ? string(ex.what()) : duplicate);
-			if (!duplicate.empty()) {
-				throw CatalogException("%s", duplicate);
-			}
-			throw;
-		}
-		state.metrics.reset();
-	}
-
-	vector<const_reference<PhysicalOperator>> GetSources() const override {
-		return {*this};
-	}
-
-private:
-	const string program;
-	const bool staged;
-	const Value creation_collation;
-	const Value creation_timezone;
-};
-
-class LogicalLifecycleProgram : public LogicalExtensionOperator {
-public:
-	LogicalLifecycleProgram(TableIndex table_index, string program, bool staged = false,
-	                        Value creation_collation = Value(), Value creation_timezone = Value())
-	    : table_index(table_index), program(std::move(program)), staged(staged),
-	      creation_collation(std::move(creation_collation)), creation_timezone(std::move(creation_timezone)) {
-	}
-
-	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
-		return planner.Make<PhysicalLifecycleProgram>(program, staged, creation_collation, creation_timezone);
-	}
-
-	vector<ColumnBinding> GetColumnBindings() override {
-		return GenerateColumnBindings(table_index, 1);
-	}
-
-	vector<TableIndex> GetTableIndex() const override {
-		return {table_index};
-	}
-
-	bool RequireOptimizer() const override {
-		// Each statement is bound and optimized immediately before execution.
-		return false;
-	}
-
-	bool SupportSerialization() const override {
-		return false;
-	}
-
-	string GetName() const override {
-		return "OPENIVM_LIFECYCLE_PROGRAM";
-	}
-
-protected:
-	void ResolveTypes() override {
-		types = {LogicalType::BOOLEAN};
-	}
-
-private:
-	const TableIndex table_index;
-	const string program;
-	const bool staged;
-	const Value creation_collation;
-	const Value creation_timezone;
-};
-
-} // namespace
-
 static Value ProgramEntry(const vector<Value> &parameters, const char *prefix) {
 	for (auto &parameter : parameters) {
 		auto entry = parameter.ToString();
@@ -1379,21 +1118,24 @@ Value ProgramCreationTimeZone(const vector<Value> &parameters) {
 	return ProgramEntry(parameters, OPENIVM_DDL_TIMEZONE_PREFIX);
 }
 
-unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, const string &program,
-                                                 const Value &creation_collation, const Value &creation_timezone) {
-	// The native driver binds this one lifecycle after preceding user statements
-	// execute. Its generated SQL is still unbound: later steps may use objects
-	// created by earlier steps. Never pre-bind the entire program here.
-	binder.GetStatementProperties().always_require_rebind = true;
-	OPENIVM_DEBUG_PRINT("[LIFECYCLE] Prepared deferred caller-transaction program\n");
-	return make_uniq<LogicalLifecycleProgram>(binder.GenerateTableIndex(), program, false, creation_collation,
-	                                          creation_timezone);
-}
-
-unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, TableIndex bind_index,
-                                                 const string &program, bool staged) {
-	binder.GetStatementProperties().always_require_rebind = true;
-	return make_uniq<LogicalLifecycleProgram>(bind_index, program, staged);
+unique_ptr<LogicalOperator> BindLifecycleProgram(Binder &binder, string sql, Value creation_collation,
+                                                 Value creation_timezone) {
+	ProgramStep step;
+	step.sql = std::move(sql);
+	step.disabled_optimizers = openivm::REFRESH_DISABLED_OPTIMIZERS;
+	step.collation = std::move(creation_collation);
+	step.time_zone = std::move(creation_timezone);
+	return BindTransactionProgram(binder, binder.GenerateTableIndex(), [step](ClientContext &context) {
+		if (!step.collation.IsNull()) {
+			MetadataLocator::ConcurrentCommit(context, "concurrent_commit_before_create");
+		}
+		TransactionProgram program;
+		program.steps.push_back(step);
+		// Planning registered the statement's metadata with the transaction.
+		program.has_side_effects = true;
+		program.describe_error = DuplicateCreateMessage;
+		return program;
+	});
 }
 
 static const char *DropExecutorName(CatalogType type) {

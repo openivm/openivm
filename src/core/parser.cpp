@@ -3444,7 +3444,7 @@ void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement 
 			auto program =
 			    RenderTransactionalDDL(input.context, get.parameters, info.metadata_catalog, info.metadata_schema);
 			statement.plan =
-			    BindLifecycleProgram(input.context, input.binder, program, ProgramCreationCollation(get.parameters),
+			    BindLifecycleProgram(input.binder, std::move(program), ProgramCreationCollation(get.parameters),
 			                         ProgramCreationTimeZone(get.parameters));
 			return;
 		}
@@ -3462,7 +3462,7 @@ void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement 
 	auto program = BuildMaterializedViewDropProgram(input.context, drop);
 	OPENIVM_DEBUG_PRINT("[DROP] Binding common lifecycle for native DROP '%s'\n",
 	                    drop.GetQualifiedName().Name().GetIdentifierName().c_str());
-	statement.plan = BindLifecycleProgram(input.context, input.binder, program);
+	statement.plan = BindLifecycleProgram(input.binder, std::move(program));
 }
 
 } // namespace duckdb

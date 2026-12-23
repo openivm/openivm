@@ -13,6 +13,7 @@
 #include "rules/column_hider.hpp"
 #include "core/refresh_locks.hpp"
 #include "core/sql_utils.hpp"
+#include "core/transaction_program.hpp"
 #include "core/scoped_optimizer_settings.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "upsert/refresh_compiler.hpp"
@@ -1578,10 +1579,9 @@ static void ReadRefreshHook(Connection &con, const string &view_name, string &ho
 
 // PRAGMA refresh arguments: (view), (catalog, schema, view), or (catalog, schema, attached catalog,
 // attached schema, view). A pipeline resolves its first target.
-static RefreshTarget ParseRefreshTarget(ClientContext &context, Connection &con, const FunctionParameters &parameters,
+static RefreshTarget ParseRefreshTarget(ClientContext &context, Connection &con, const vector<Value> &values,
                                         bool pipeline) {
 	RefreshTarget target;
-	auto &values = parameters.values;
 	if (!pipeline && (values.size() == 3 || values.size() == 5)) {
 		target.view_catalog_name = StringValue::Get(values[0]);
 		target.view_schema_name = StringValue::Get(values[1]);
@@ -1596,9 +1596,9 @@ static RefreshTarget ParseRefreshTarget(ClientContext &context, Connection &con,
 	return ResolveViewCatalogFromContext(context, con, StringValue::Get(values[0]));
 }
 
-static vector<string> PipelineTargets(const FunctionParameters &parameters) {
+static vector<string> PipelineTargets(const vector<Value> &arguments) {
 	vector<string> targets;
-	for (auto &value : parameters.values) {
+	for (auto &value : arguments) {
 		if (value.IsNull() || StringValue::Get(value).empty()) {
 			throw InvalidInputException("refresh_pipeline requires non-empty materialized view names");
 		}
@@ -1608,12 +1608,12 @@ static vector<string> PipelineTargets(const FunctionParameters &parameters) {
 }
 
 static vector<string> RefreshOrder(ClientContext &context, Connection &con, RefreshMetadata &metadata,
-                                   const FunctionParameters &parameters, bool pipeline, const RefreshTarget &target) {
+                                   const vector<Value> &arguments, bool pipeline, const RefreshTarget &target) {
 	auto mode = StringUtil::Lower(SqlUtils::GetStringSetting(context, "openivm_cascade_refresh", "downstream"));
 	if (!pipeline) {
 		return metadata.CascadeOrder(target.view_name, mode);
 	}
-	auto targets = PipelineTargets(parameters);
+	auto targets = PipelineTargets(arguments);
 	for (auto &name : targets) {
 		name = ResolveViewCatalogFromContext(context, con, name).view_name;
 	}
@@ -1920,7 +1920,7 @@ static void BindPipelineViews(Connection &con, RefreshMetadata &metadata, const 
 	}
 }
 
-static void RefreshViewsLocked(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
+static void RefreshViewsLocked(ClientContext &context, const vector<Value> &arguments, bool pipeline) {
 	OPENIVM_DEBUG_PRINT("[UPSERT] RefreshViewsLocked START\n");
 	Connection con(*context.db.get());
 	SqlUtils::CopyTimeZone(context, *con.context);
@@ -1931,7 +1931,7 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 	// database-wide mutation gate. Give tracked DML in the hook the same logical
 	// owner so delta capture re-enters the gate instead of waiting on its caller.
 	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
-	auto target = ParseRefreshTarget(context, con, parameters, pipeline);
+	auto target = ParseRefreshTarget(context, con, arguments, pipeline);
 
 	// A newly configured openivm_metadata_schema takes effect for this refresh.
 	RefreshMetadata::PrepareMetadataSchema(context, target.view_catalog_name, false);
@@ -1942,12 +1942,12 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 	    !target.view_catalog_name.empty() && !StringUtil::CIEquals(metadata_catalog, target.view_catalog_name);
 
 	RefreshMetadata metadata(con);
-	if (!pipeline && parameters.values.size() > 1) {
+	if (!pipeline && arguments.size() > 1) {
 		target.view_name = metadata.FindViewKey(target.view_catalog_name, target.view_schema_name,
 		                                        metadata.GetViewSQLName(target.view_name));
 	}
 	// Check cascade mode
-	auto order = RefreshOrder(context, con, metadata, parameters, pipeline, target);
+	auto order = RefreshOrder(context, con, metadata, arguments, pipeline, target);
 	if (pipeline) {
 		if (SqlUtils::GetBoolSetting(context, "openivm_pipeline_preflight", true)) {
 			// Rebind every selected definition before any refresh. A dropped source or an
@@ -2083,10 +2083,9 @@ struct MaterializedViewNames {
 	}
 };
 
-static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connection &metadata_con,
-                                               const RefreshTarget &target, bool shapes_are_exact,
-                                               MaterializedViewNames &view_names, Value &creation_collation,
-                                               Value &creation_search_path, Value &creation_timezone) {
+static ProgramStep BuildTransactionalRefreshStep(ClientContext &context, Connection &metadata_con,
+                                                 const RefreshTarget &target, bool shapes_are_exact,
+                                                 MaterializedViewNames &view_names) {
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &view_name = target.view_name;
 	RefreshMetadata metadata(metadata_con, &context);
@@ -2096,9 +2095,10 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 		RequireRecoveredSnapshotSources(context, metadata_con, target, *view_record, openivm::VIEWS_TABLE,
 		                                DisplayViewName(metadata, view_schema_name, view_name), true);
 	}
-	creation_collation = metadata.GetRefreshCollation(view_name, context);
-	creation_search_path = metadata.GetCreationSearchPath(view_name);
-	creation_timezone = metadata.GetCreationTimeZone(view_name);
+	ProgramStep step;
+	step.collation = metadata.GetRefreshCollation(view_name, context);
+	step.search_path = metadata.GetCreationSearchPath(view_name);
+	step.time_zone = metadata.GetCreationTimeZone(view_name);
 	auto sources = metadata.GetDeltaSources(view_name);
 	auto &lock_state = TransactionalMVLockState::Get(context);
 	DeltaActivityResult conservative_activity;
@@ -2194,9 +2194,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	auto program = GenerateRefreshSQL(context, target, nullptr, nullptr, nullptr, &conservative_activity, nullptr,
 	                                  &facts, &metadata_con, nullptr, true, &deferred_cleanup, view_record,
 	                                  /*guard_nonfinite_repair=*/false, &disable_row_group_pruner);
-	if (disable_row_group_pruner) {
-		lock_state.DisableRefreshOptimizers(context, true);
-	}
+	step.disabled_optimizers = RefreshExecutionDisabledOptimizers(disable_row_group_pruner);
 	lock_state.DeferDeltaCleanup(std::move(deferred_cleanup));
 	// DEFAULT now() is transaction-stable. Stamp this invocation's emitted MV deltas
 	// explicitly, and use the same boundary for its metadata, so subsequent refreshes
@@ -2206,7 +2204,6 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	options.extensions = nullptr;
 	Parser parser(options);
 	parser.ParseQuery(program);
-	string stamped;
 	CompiledProgram archived;
 	const bool archive_enabled = CompiledSQLArchiveEnabled(context);
 	for (auto &statement : parser.statements) {
@@ -2243,13 +2240,13 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 		                          SqlUtils::DeltaName(PublishedViewName(view_name))))) {
 			sql = SqlUtils::ReplaceAllOccurrences(sql, openivm::UTC_NOW_SQL, timestamp);
 		}
-		stamped += sql + ";\n";
+		step.sql += sql + ";\n";
 		if (archive_enabled) {
 			archived.statements.push_back(std::move(sql));
 		}
 	}
 	if (!archive_enabled) {
-		return stamped;
+		return step;
 	}
 	// The archive write joins the caller's transaction: it commits with the refresh,
 	// a failure aborts it, and a rollback leaves no archive row.
@@ -2263,48 +2260,27 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	archived.compilation_id = NewCompilationId(view_name);
 	for (auto &statement : BuildCompiledSQLArchiveStatements(context, archived, CompiledProgramOutcome::COMMITTED,
 	                                                         archive_location.catalog, archive_location.schema)) {
-		stamped += statement + ";\n";
+		step.sql += statement + ";\n";
 	}
 	OPENIVM_DEBUG_PRINT("[REFRESH] Compiled transaction-local program for %s at %s\n", view_name.c_str(),
 	                    timestamp.c_str());
-	return stamped;
+	return step;
 }
 
-static string RefreshQuery(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
-	if (pipeline) {
-		PipelineTargets(parameters);
-	} else {
-		SqlUtils::RequireNonNullArguments(parameters.values, "refresh");
-	}
-	if (context.transaction.IsAutoCommit()) {
-		MutationLockGuard mutation_guard(context);
-		// TODO: Replace query-pragma expansion with a native refresh operator/table
-		// function that owns compilation, execution, and lock lifetime in one caller
-		// transaction. Query pragmas are expanded through a preprocessing transaction;
-		// its transaction-end callback can release ClientContextState locks before the
-		// returned multi-statement program has fully completed. That boundary permits a
-		// concurrent parent/child refresh to enter early and produce an MVCC update
-		// conflict. Until refresh has a native execution boundary, retain the established
-		// locked helper executor for autocommit calls. Explicit caller transactions use
-		// the program below so their DML, MV changes, metadata, and rollback remain atomic.
-		RefreshViewsLocked(context, parameters, pipeline);
-		return "SELECT true AS Success";
-	}
-	if (!pipeline && parameters.values.size() != 1 && parameters.values.size() != 3 && parameters.values.size() != 5) {
-		throw InvalidInputException("OpenIVM refresh received an unsupported argument list");
-	}
+static TransactionProgram CompileTransactionalRefresh(ClientContext &context, const vector<Value> &arguments,
+                                                      bool pipeline) {
 	Connection metadata_con(*context.db);
 	SqlUtils::CopyDefaultCollation(context, *metadata_con.context);
 	RefreshMetadata::UseCatalog(
 	    context, metadata_con,
-	    !pipeline && parameters.values.size() >= 3
-	        ? StringValue::Get(parameters.values[0])
+	    !pipeline && arguments.size() >= 3
+	        ? StringValue::Get(arguments[0])
 	        : ClientData::Get(context).catalog_search_path->GetDefault().GetCatalog().GetIdentifierName());
 	RefreshMetadata(metadata_con).SnapshotTransaction(context);
 
-	auto target = ParseRefreshTarget(context, metadata_con, parameters, pipeline);
+	auto target = ParseRefreshTarget(context, metadata_con, arguments, pipeline);
 	const string requested_view_name = target.view_name;
-	if (!pipeline && parameters.values.size() > 1) {
+	if (!pipeline && arguments.size() > 1) {
 		RefreshMetadata names(metadata_con);
 		target.view_name = names.FindViewKey(target.view_catalog_name, target.view_schema_name,
 		                                     names.GetViewSQLName(target.view_name));
@@ -2335,22 +2311,24 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 	// path. Cross-system refresh delegates to a helper that acquires its own view
 	// lock; retaining that non-recursive view lock here would self-deadlock.
 	TransactionalMVLockState::Get(context).AcquireMutationLock();
-	// The returned program runs in the caller's transaction, outside RefreshViewAttempt's scope.
-	TransactionalMVLockState::Get(context).DisableRefreshOptimizers(context);
+	ScopedDisabledOptimizers refresh_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
 	if (target.cross_system) {
 		// DuckDB cannot commit writes to the native metadata catalog and an
 		// attached external catalog in one transaction. Keep the staged path for
 		// that boundary; native catalogs use the caller-transaction program below.
-		RefreshViewsLocked(context, parameters, pipeline);
-		return "SELECT true AS Success";
+		RefreshViewsLocked(context, arguments, pipeline);
+		return TransactionProgram();
 	}
 	RefreshMetadata metadata(metadata_con);
-	auto refresh_order = RefreshOrder(context, metadata_con, metadata, parameters, pipeline, target);
+	auto refresh_order = RefreshOrder(context, metadata_con, metadata, arguments, pipeline, target);
 
-	// Switch to each view's collation and TimeZone as its statements run: a hook or SET GLOBAL may have moved them.
-	auto caller_collation = SessionCollation::Capture(context);
-	auto caller_timezone = SessionTimeZone::Capture(context);
-	string program;
+	TransactionProgram program;
+	auto add_hook = [&](string hook_sql) {
+		ProgramStep step;
+		step.sql = std::move(hook_sql);
+		step.user_sql = true;
+		program.steps.push_back(std::move(step));
+	};
 	unordered_set<string> seen;
 	vector<RefreshTarget> ordered_nodes;
 	for (auto &node : refresh_order) {
@@ -2380,37 +2358,45 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 			                                DisplayViewName(metadata, entry.view_schema_name, node), true);
 		}
 		if (!hook_sql.empty() && hook_mode == "before") {
-			program += hook_sql + ";\n";
+			add_hook(hook_sql);
 			hook_before = true;
 		}
 		if (hook_mode != "replace") {
-			Value creation_collation, creation_search_path, creation_timezone;
-			auto node_program =
-			    BuildTransactionalRefreshViewSQL(context, metadata_con, entry, !hook_before, view_names,
-			                                     creation_collation, creation_search_path, creation_timezone);
-			string toggle;
-			if (hook_before || !caller_collation.is_set || caller_collation.value != creation_collation.ToString() ||
-			    !creation_search_path.IsNull() ||
-			    (!creation_timezone.IsNull() && !caller_timezone.Pins(creation_timezone))) {
-				auto id = TransactionalMVLockState::Get(context).AddCollationSwitch(
-				    creation_collation.ToString(), std::move(creation_search_path), std::move(creation_timezone));
-				toggle = "SET SESSION " + string(REFRESH_COLLATION_SETTING) + " = " + to_string(id) + ";\n";
-			}
-			program += toggle + node_program + '\n' + toggle;
+			program.steps.push_back(
+			    BuildTransactionalRefreshStep(context, metadata_con, entry, !hook_before, view_names));
 		}
 		if (!hook_sql.empty() && (hook_mode == "after" || hook_mode == "replace")) {
-			program += hook_sql + ";\n";
+			add_hook(hook_sql);
 			hook_before = true;
 		}
 	}
-	program += "SELECT true AS Success";
 	return program;
 }
 
-void RefreshCollationSetting(ClientContext &context, SetScope scope, Value &parameter) {
-	if (parameter.IsNull() || !TransactionalMVLockState::Get(context).ToggleCollation(parameter.GetValue<uint64_t>())) {
-		throw InvalidInputException("%s is internal to OpenIVM refresh programs", REFRESH_COLLATION_SETTING);
+static void ValidateRefreshArguments(const vector<Value> &arguments, bool pipeline) {
+	if (pipeline) {
+		PipelineTargets(arguments);
+		return;
 	}
+	SqlUtils::RequireNonNullArguments(arguments, "refresh");
+	if (arguments.size() != 1 && arguments.size() != 3 && arguments.size() != 5) {
+		throw InvalidInputException("OpenIVM refresh received an unsupported argument list");
+	}
+}
+
+static string RefreshQuery(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
+	ValidateRefreshArguments(parameters.values, pipeline);
+	if (context.transaction.IsAutoCommit()) {
+		MutationLockGuard mutation_guard(context);
+		// TODO: Run autocommit refreshes through EXECUTE_REFRESH_FUNCTION too. This helper executor still owns what the
+		// transactional compiler lacks: exact delta facts, cost-based choice, plan cache, repair, reclassification,
+		// history and conflict retries. It runs in the pragma's preprocessing transaction, on its own connections.
+		RefreshViewsLocked(context, parameters.values, pipeline);
+		return "SELECT true AS Success";
+	}
+	// One statement, so the refresh compiles and runs in the caller's transaction with nothing prepared before it.
+	return "SELECT * FROM system.main." + string(EXECUTE_REFRESH_FUNCTION) + "(" + (pipeline ? "true" : "false") +
+	       ", " + Value::LIST(LogicalType::VARCHAR, parameters.values).ToSQLString() + ")";
 }
 
 string TransactionalRefreshQuery(ClientContext &context, const FunctionParameters &parameters) {
@@ -2419,6 +2405,25 @@ string TransactionalRefreshQuery(ClientContext &context, const FunctionParameter
 
 string RefreshPipelineQuery(ClientContext &context, const FunctionParameters &parameters) {
 	return RefreshQuery(context, parameters, true);
+}
+
+static unique_ptr<LogicalOperator> BindExecuteRefresh(ClientContext &context, TableFunctionBindInput &input,
+                                                      TableIndex bind_index, vector<Identifier> &return_names) {
+	SqlUtils::RequireNonNullArguments(input.inputs, EXECUTE_REFRESH_FUNCTION);
+	auto pipeline = BooleanValue::Get(input.inputs[0]);
+	auto arguments = ListValue::GetChildren(input.inputs[1]);
+	ValidateRefreshArguments(arguments, pipeline);
+	return_names.emplace_back("Success");
+	return BindTransactionProgram(*input.binder, bind_index, [arguments, pipeline](ClientContext &client) {
+		return CompileTransactionalRefresh(client, arguments, pipeline);
+	});
+}
+
+TableFunction ExecuteRefreshFunction() {
+	TableFunction function(EXECUTE_REFRESH_FUNCTION, {LogicalType::BOOLEAN, LogicalType::LIST(LogicalType::VARCHAR)},
+	                       nullptr);
+	function.bind_operator = BindExecuteRefresh;
+	return function;
 }
 
 } // namespace duckdb
