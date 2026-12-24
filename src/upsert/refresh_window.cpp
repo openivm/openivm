@@ -1196,7 +1196,21 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			// Stop collecting differences once there are too many to be worth applying one by one.
 			auto limit = "((SELECT COUNT(*) FROM " + current + ") // 4 + 1)";
 			auto choose = "CREATE TEMP TABLE " + rewrite + " AS SELECT (SELECT COUNT(*) FROM " + net + ") >= " + limit +
-			              " AS openivm_rewrite;\nDELETE FROM " + net + " WHERE " + rewriting + ";\n";
+			              " AS openivm_rewrite;\n";
+			auto visible = SqlUtils::WithoutMultiplicity(column_names);
+			if (publication_scope && !visible.empty() && !IncrementalTableNames::IsInternalColumn(visible.front())) {
+				// Publication compares only rows that share a first-column value with a changed row.
+				auto key = SqlUtils::QuoteIdentifier(visible.front());
+				auto scope = temp_table("openivm_window_scope_");
+				choose += "CREATE TEMP TABLE " + scope + " AS SELECT DISTINCT " + key + " FROM (SELECT " + key +
+				          " FROM " + net + " WHERE NOT " + rewriting + " UNION ALL SELECT " + key + " FROM " + current +
+				          " WHERE " + rewriting + " UNION ALL SELECT " + key + " FROM " + data_table + " WHERE " +
+				          rewriting + ");\n";
+				publication_scope->columns = {visible.front()};
+				publication_scope->rows = scope;
+				publication_scope->cleanup_sql = "DROP TABLE IF EXISTS " + scope + ";\n";
+			}
+			choose += "DELETE FROM " + net + " WHERE " + rewriting + ";\n";
 			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION writes the changed rows of '%s'\n", view_name.c_str());
 			return "CREATE TEMP TABLE " + current + " AS\n" + view_query_sql + ";\n" +
 			       CompileProjectionDelta(data_table, bags, column_names, column_types, "", false, nullptr, identity,
