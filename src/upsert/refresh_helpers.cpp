@@ -1195,7 +1195,8 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
                                               const vector<string> &delta_table_names, const string &view_query_sql,
                                               const string &affected_source, const string &affected_alias,
                                               const string &lk, const RefreshMetadata::LeftJoinKeySource &key_source,
-                                              bool require_complete_scope) {
+                                              bool require_complete_scope, const string &scoped_source = "",
+                                              string *scoped_source_query = nullptr) {
 	// Filtering a source below a global limit can promote rows the view never selected.
 	bool has_set_operation = false;
 	if (SqlUtils::HasRowLimit(view_query_sql, require_complete_scope ? &has_set_operation : nullptr)) {
@@ -1221,9 +1222,16 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
 		                 [](const string &column) { return "openivm_lj_src." + SqlUtils::QuoteIdentifier(column); }) +
 		             ")";
 	}
-	string replacement = "(SELECT openivm_lj_src.* FROM " + source_ref + " openivm_lj_src INNER JOIN " +
+	string replacement = "SELECT openivm_lj_src.* FROM " + source_ref + " openivm_lj_src INNER JOIN " +
 	                     affected_source + " " + affected_alias + " ON " + source_key + " IS NOT DISTINCT FROM " +
-	                     affected_alias + "." + lk + ")";
+	                     affected_alias + "." + lk;
+	if (scoped_source_query) {
+		// The caller stores the scoped rows first, so the view query is planned with their real count.
+		*scoped_source_query = replacement;
+		replacement = scoped_source;
+	} else {
+		replacement = "(" + replacement + ")";
+	}
 	bool replaced = false;
 	string pushed_query = SqlUtils::ReplaceTableReferenceOccurrence(view_query_sql, source_table, key_source.occurrence,
 	                                                                replacement, replaced);
@@ -1260,9 +1268,12 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 	if (!metadata.GetLeftJoinKeySource(view_name, key_source)) {
 		return "";
 	}
-	string pushed_query =
-	    BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query_sql, "openivm_affected",
-	                                    "openivm_lj_aff", lk, key_source, all_ducklake);
+	const bool retain_scope = signed_scope && negative_delta_guard.empty();
+	auto scoped_source = SqlUtils::QuoteIdentifier("openivm_lj_src_" + view_name);
+	string scoped_source_query;
+	string pushed_query = BuildLeftJoinLineagePushedQuery(
+	    metadata, view_name, delta_table_names, view_query_sql, "openivm_affected", "openivm_lj_aff", lk, key_source,
+	    all_ducklake, scoped_source, retain_scope ? &scoped_source_query : nullptr);
 	if (pushed_query.empty()) {
 		return "";
 	}
@@ -1273,7 +1284,7 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 	                    key_source.table.c_str(), static_cast<unsigned long long>(key_source.occurrence),
 	                    key_source.column.c_str());
 	string insert_where = all_ducklake ? "TRUE" : affected + "openivm_lj." + lk + ")";
-	if (signed_scope && negative_delta_guard.empty()) {
+	if (retain_scope) {
 		// Keep the rows the scope keys lose and gain: publication applies their net difference instead of
 		// diffing the whole view.
 		auto old_rows = SqlUtils::QuoteIdentifier("openivm_lj_old_" + view_name);
@@ -1288,12 +1299,14 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 		auto mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
 		signed_scope->signed_rows = "(SELECT " + visible + ", -1::INTEGER AS " + mul + " FROM " + old_rows +
 		                            " UNION ALL SELECT " + visible + ", 1::INTEGER FROM " + new_rows + ")";
-		signed_scope->cleanup_sql = "DROP TABLE IF EXISTS " + old_rows + ";\nDROP TABLE IF EXISTS " + new_rows + ";\n";
+		signed_scope->cleanup_sql = "DROP TABLE IF EXISTS " + old_rows + ";\nDROP TABLE IF EXISTS " + new_rows +
+		                            ";\nDROP TABLE IF EXISTS " + scoped_source + ";\n";
 		OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN scope rows retained for publication of %s\n", view_name.c_str());
 		return "CREATE OR REPLACE TEMP TABLE " + old_rows + " AS\n" + affected_cte +
 		       "SELECT openivm_delete_target.* FROM " + data_table +
 		       " AS openivm_delete_target\nWHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE " + delete_match +
-		       ");\n" + "CREATE OR REPLACE TEMP TABLE " + new_rows + " AS\n" + affected_cte + "SELECT * FROM (" +
+		       ");\n" + "CREATE OR REPLACE TEMP TABLE " + scoped_source + " AS\n" + affected_cte + scoped_source_query +
+		       ";\n" + "CREATE OR REPLACE TEMP TABLE " + new_rows + " AS\n" + affected_cte + "SELECT * FROM (" +
 		       pushed_query + ") openivm_lj\nWHERE " + insert_where + ";\n" + affected_cte + "DELETE FROM " +
 		       data_table + " AS openivm_delete_target\nWHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE " +
 		       delete_match + ");\nINSERT INTO " + data_table + " SELECT * FROM " + new_rows + ";\n";
