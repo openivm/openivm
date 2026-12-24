@@ -2969,8 +2969,16 @@ bool BuildLeftJoinKeySource(const CreateMVPlanFacts &facts, RefreshMetadata::Lef
 	}
 	auto *preserved_key = GetColumnRefThroughCasts(join->conditions[0].LeftReference().get(), &out.cast_type);
 	OccurrenceColumnRef source;
-	if (!preserved_key || !ResolveBindingToOccurrenceRefWithCast(preserved_key->Binding(), facts, source, out.cast_type,
-	                                                             preserved_key->GetReturnType())) {
+	if (facts.has_selective_scope_key) {
+		// The rewrite stored this column as the scope in place of the join's key.
+		out.cast_type.clear();
+		if (!ResolveBindingToOccurrenceRefWithCast(facts.selective_scope_key, facts, source, out.cast_type,
+		                                           facts.selective_scope_key_type)) {
+			return false;
+		}
+	} else if (!preserved_key ||
+	           !ResolveBindingToOccurrenceRefWithCast(preserved_key->Binding(), facts, source, out.cast_type,
+	                                                  preserved_key->GetReturnType())) {
 		return false;
 	}
 	out.table = source.table;

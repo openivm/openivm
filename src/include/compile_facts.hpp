@@ -45,6 +45,9 @@ public:
 	// Defaults false — conservative.
 	bool assume_insert_only = false;
 	bool append_projection_delta = false; // Internal upsert decision, never supplied by the caller.
+	// Internal upsert decision: the refresh reads only openivm_left_key from a LEFT JOIN projection's delta, to
+	// delete and recompute the rows of those keys.
+	bool left_join_scope_keys_only = false;
 	bool running_window_incremental = false;
 	bool emit_spark_hints = false;
 

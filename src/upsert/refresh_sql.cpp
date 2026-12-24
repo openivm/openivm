@@ -2028,6 +2028,13 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				                                cross_system && !active_facts.compile_only, retry, appended_rows,
 				                                row_identity);
 			};
+			// Natively every LEFT JOIN projection refresh but the insert-only append deletes and recomputes the
+			// delta's scope keys, and reads nothing else from it.
+			inner_facts_slot_facts->left_join_scope_keys_only =
+			    has_left_join && !has_full_outer && !cross_system && !active_facts.compile_only && duckdb_target &&
+			    !target_is_ducklake &&
+			    !(insert_only &&
+			      LeftJoinDeltaNullableQuiet(metadata, view_name, fast_paths.active_delta_table_names));
 			upsert_query = compile_projection(delete_retry_plan, &appended_projection_rows);
 			if (delete_retry_plan && delete_retry_plan->IsActive()) {
 				fallback_upsert_query = compile_projection(nullptr, nullptr);

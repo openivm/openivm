@@ -21,12 +21,16 @@ struct DeltaCompileContext {
 	//! (its ancestors among them) evaluates expressions only on weighted rows: the original query never sees a marker.
 	//! Delta rows otherwise always weigh +-1 or a product of those, so the guard changes nothing for them.
 	bool zero_weight_markers = false;
+	//! Scope-key delta (CompileFacts::left_join_scope_keys_only): the consumer reads only these output positions of
+	//! scope_key_root, the plan root or the join term a nested join group is compiled in.
+	vector<idx_t> scope_key_positions;
+	const LogicalOperator *scope_key_root = nullptr;
 };
 
 class DeltaCompiler {
 public:
 	DeltaCompiler(OptimizerExtensionInput &input, Connection &metadata_con, const string &view,
-	              const DeltaViewModel &model, RefreshType storage_type);
+	              const DeltaViewModel &model, RefreshType storage_type, vector<idx_t> scope_key_positions = {});
 
 	// A copied subtree has no model nodes: it is compiled by operator kind.
 	DeltaPlanFragment Compile(unique_ptr<LogicalOperator> &plan, LogicalOperator *&root, bool copied_subtree = false);

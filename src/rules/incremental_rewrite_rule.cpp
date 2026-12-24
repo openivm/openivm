@@ -266,7 +266,14 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	while (input.optimizer.binder.GenerateTableIndex().index <= delta_model.max_table_index) {
 	}
 
-	DeltaCompiler compiler(input, con, view, delta_model, storage_type);
+	vector<idx_t> scope_key_positions;
+	if (openivm::CompileFactsContextSlot::Get(input.context).left_join_scope_keys_only) {
+		auto key = std::find(output_names.begin(), output_names.end(), string(openivm::LEFT_KEY_COL));
+		if (key != output_names.end()) {
+			scope_key_positions.push_back(key - output_names.begin());
+		}
+	}
+	DeltaCompiler compiler(input, con, view, delta_model, storage_type, std::move(scope_key_positions));
 
 	OPENIVM_DEBUG_PRINT("[IVM Rewrite] === Starting IR delta compilation ===\n");
 	auto root = optimized_plan.get();

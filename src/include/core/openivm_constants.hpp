@@ -113,6 +113,9 @@ static constexpr idx_t MAX_JOIN_TABLES = 16;
 // Changed join leaves from which a native projection refresh telescopes (one term per changed leaf) instead of
 // expanding inclusion-exclusion (one term per non-empty subset of them).
 static constexpr idx_t REGULAR_NTERM_NATIVE_MIN_CHANGED = 3;
+// A preserved column replaces the join key as a LEFT JOIN projection's refresh scope only with this many times
+// more distinct values.
+static constexpr idx_t SCOPE_KEY_MIN_DISTINCT_GAIN = 2;
 
 // Data-dependent optimizers disabled when planning a view query into a delta-maintenance template.
 // column_lifetime is structural/data-independent and stays enabled.

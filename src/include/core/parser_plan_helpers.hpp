@@ -88,6 +88,10 @@ struct CreateMVPlanFacts {
 	idx_t max_table_index = 0;
 	// The view refreshes under its recorded TimeZone, so casts that only read TimeZone are stable.
 	bool pinned_timezone = false;
+	// The refresh scope of a LEFT JOIN projection when FindSelectiveProjectionScopeKey replaced the join's key.
+	bool has_selective_scope_key = false;
+	ColumnBinding selective_scope_key;
+	LogicalType selective_scope_key_type;
 	PlanAnalysis analysis;
 	unordered_map<string, SourceTableInfo> source_table_info;
 	case_insensitive_map_t<idx_t> source_name_counts;
