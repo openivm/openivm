@@ -251,6 +251,44 @@ static void TestDaemonHook(const string &path) {
 	CheckBag(con, "mv", "SELECT COUNT(*) FROM source");
 }
 
+// An interrupt while a step of the refresh runs on several threads undoes the whole refresh, and the connection stays
+// usable.
+static void TestInterruptedRefresh(const string &path, idx_t threads, const string &mode, bool explicit_transaction) {
+	std::cerr << "CASE interrupt running " << mode << "-hook threads=" << threads
+	          << " explicit_transaction=" << explicit_transaction << std::endl;
+	DuckDB db(nullptr);
+	Connection con(db);
+	Configure(con, path);
+	Execute(con, "SET threads=" + to_string(threads) +
+	                 "; CREATE TABLE source(i INTEGER); INSERT INTO source VALUES (1); CREATE TABLE audit(n BIGINT); "
+	                 "CREATE MATERIALIZED VIEW mv AS SELECT count(*) n FROM source; INSERT INTO source VALUES (2); "
+	                 "INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO audit VALUES (1); "
+	                 "INSERT INTO audit SELECT count(*) FROM range(3000000) a(x), range(1000000) b(y) "
+	                 "WHERE (x * y) % 7 = 3', '" +
+	                 mode + "' FROM openivm_views;");
+	if (explicit_transaction) {
+		Execute(con, "BEGIN;");
+	}
+	auto refresh = std::async(std::launch::async, [&]() { return con.Query("PRAGMA refresh('mv');"); });
+	// The hook runs for hours. Repeat the interrupt: one that arrives before the query starts has no effect.
+	while (refresh.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready) {
+		con.Interrupt();
+	}
+	auto result = refresh.get();
+	if (!result->HasError() || result->GetErrorType() != ExceptionType::INTERRUPT) {
+		throw InvalidInputException("Running refresh was not interrupted: %s",
+		                            result->HasError() ? result->GetError() : string("succeeded"));
+	}
+	if (explicit_transaction) {
+		// DuckDB rolls an aborted transaction back on COMMIT, so nothing may be left below.
+		con.Query("COMMIT;");
+	}
+	Execute(con, "SELECT CASE WHEN (SELECT n FROM mv)=1 AND (SELECT count(*) FROM audit)=0 THEN true "
+	             "ELSE error('Interrupted refresh left changes') END;");
+	Execute(con, "DELETE FROM openivm_refresh_hooks; PRAGMA refresh('mv');");
+	CheckBag(con, "mv", "SELECT count(*) FROM source");
+}
+
 int main(int argc, char **argv) {
 	if (argc != 2) {
 		return 2;
@@ -262,10 +300,13 @@ int main(int argc, char **argv) {
 		TestWriterRefresh(argv[1], true);
 		TestWriterExpansion(argv[1], false);
 		TestRefreshRollback(argv[1]);
-		// PRAGMA refresh waits while DuckDB expands the pragma, before the query deadline
-		// exists (#35, #134), so only an interrupt can end its wait.
-		TestInterruptedWait(argv[1], true, false);
+		for (bool explicit_transaction : {false, true}) {
+			TestInterruptedRefresh(argv[1], 1, "after", explicit_transaction);
+			TestInterruptedRefresh(argv[1], 8, "after", explicit_transaction);
+			TestInterruptedRefresh(argv[1], 8, "before", explicit_transaction);
+		}
 		for (bool timeout : {false, true}) {
+			TestInterruptedWait(argv[1], true, timeout);
 			TestInterruptedWait(argv[1], false, timeout);
 			TestInterruptedPublication(argv[1], timeout);
 		}

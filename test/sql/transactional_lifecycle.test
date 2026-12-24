@@ -1256,8 +1256,8 @@ SELECT count(*) FROM openivm_views WHERE view_name = '__openivm_mv_6f70656e69766
 ----
 0
 
-# Staged DuckLake lifecycle DDL must share the caller's logical mutation
-# ownership after tracked native DML in the same explicit transaction.
+# A DuckLake view and its native metadata cannot commit together with the caller's transaction, so CREATE is refused
+# there instead of committing on its own.
 statement ok
 CREATE TABLE lifecycle_staged_lock_src (id INTEGER);
 
@@ -1280,12 +1280,51 @@ BEGIN TRANSACTION;
 statement ok
 INSERT INTO lifecycle_staged_lock_src VALUES (2);
 
+statement error
+CREATE MATERIALIZED VIEW lifecycle_dl.lifecycle_staged_lock_dl_mv AS
+SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_src;
+----
+cannot run inside an explicit transaction
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT (SELECT count(*) FROM lifecycle_staged_lock_native_mv), (SELECT count(*) FROM lifecycle_staged_lock_src);
+----
+1	1
+
 statement ok
 CREATE MATERIALIZED VIEW lifecycle_dl.lifecycle_staged_lock_dl_mv AS
 SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_src;
 
+# Its refresh is refused there too.
 statement ok
-COMMIT;
+INSERT INTO lifecycle_dl.lifecycle_staged_lock_dl_src VALUES (11);
+
+statement ok
+BEGIN TRANSACTION;
+
+statement error
+PRAGMA refresh('lifecycle_dl.lifecycle_staged_lock_dl_mv');
+----
+cannot run inside an explicit transaction
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM lifecycle_dl.lifecycle_staged_lock_dl_mv;
+----
+1
+
+statement ok
+PRAGMA refresh('lifecycle_dl.lifecycle_staged_lock_dl_mv');
+
+query I
+SELECT count(*) FROM lifecycle_dl.lifecycle_staged_lock_dl_mv;
+----
+2
 
 statement ok
 CREATE TABLE lifecycle_dl.replace_src (id INTEGER, old_v INTEGER, txt VARCHAR);
@@ -1346,19 +1385,28 @@ SELECT count(*) FROM (
 ----
 0
 
-# Explicit cross-system refresh delegates before retaining the caller's
-# non-recursive view lock.
+# A cross-system refresh cannot join an explicit transaction. It is refused before anything commits.
 statement ok
 INSERT INTO lifecycle_dl.replace_src VALUES (3, 30, 'three');
 
 statement ok
 BEGIN TRANSACTION;
 
-statement ok
+statement error
 PRAGMA refresh('replace_mv');
+----
+cannot run inside an explicit transaction
 
 statement ok
-COMMIT;
+ROLLBACK;
+
+query I
+SELECT count(*) FROM lifecycle_dl.replace_mv;
+----
+2
+
+statement ok
+PRAGMA refresh('replace_mv');
 
 query I
 SELECT count(*) FROM (

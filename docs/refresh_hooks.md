@@ -46,19 +46,25 @@ The examples below register hooks by selecting the key this way. A hook row whos
   `PRAGMA refresh_pipeline`, and for cascaded views. The whole refresh rolls back: every view of
   the cascade and everything its hooks wrote. Only a staged refresh (see below) commits view by
   view, so views it refreshed before the error stay refreshed.
-- **After-hooks:** when every write of the hook binds to the MV's own catalog, the hook runs in
-  the refresh transaction; if it fails, the refresh rolls back. DuckLake MVs, hooks that write
-  to another database, and scripts whose write targets cannot be resolved before execution run
-  after the refresh commits. OpenIVM records `openivm_views.pending_after_hook` and retries the
-  hook on the next refresh until it succeeds, even when no input changes remain. Such a hook makes
-  the whole autocommit cascade staged, because DuckDB cannot write two databases in one
-  transaction. A crash after
-  the hook commits but before the flag is cleared can repeat the hook, so use idempotent SQL.
-- **Before- and replace-hooks** run in the refresh transaction too, unless they write to another
-  database, which also makes an autocommit cascade staged.
-- **Transactions:** hooks run as steps of the refresh, in autocommit and inside `BEGIN ... COMMIT`,
-  and cannot contain `BEGIN`, `COMMIT` or `ROLLBACK`. In autocommit, a `SET` in a hook ends with
-  that hook; inside an explicit transaction it changes the caller's session.
+  The same holds for a hook whose mode is not one of the three above, and for a hook table that
+  exists but cannot be read: the refresh fails instead of leaving the hook out.
+- **Transactions:** hooks run as steps of the refresh, in its transaction, in autocommit and inside
+  `BEGIN ... COMMIT`, and cannot contain `BEGIN`, `COMMIT` or `ROLLBACK`. Each statement binds when
+  its turn comes, so it sees what earlier statements did, including tables and materialized views
+  they created or dropped, and the caller's temporary tables. In autocommit, a `SET` or
+  `SET VARIABLE` in a hook ends with that hook; inside an explicit transaction it changes the
+  caller's session. A statement prepared in a hook (`PREPARE`) stays in the session.
+- **Hooks that write to another database:** DuckDB cannot write two databases in one transaction.
+  If a hook statement binds before the refresh starts and writes to another database than the view's,
+  an autocommit refresh is staged: it commits view by view, and such an after-hook runs after its
+  view's commit. DuckLake MVs with native metadata are always staged. OpenIVM records
+  `openivm_views.pending_after_hook` and retries the hook on the next refresh until it succeeds,
+  even when no input changes remain. A crash after the hook commits but before the flag is cleared
+  can repeat the hook, so use idempotent SQL. If the hook no longer writes to another database, the
+  next refresh runs it in its own transaction and clears the flag there. In every other case the
+  hook stays in the refresh transaction: inside an explicit transaction, and when the write is only
+  known once an earlier hook statement has run, DuckDB refuses the second database and the whole
+  refresh rolls back.
 - **Collation:** a view's own statements run under the `default_collation` it was created with
   (see [limitations](limitations.md#other-limitations)). Hooks are user SQL and always run under
   the refreshing session's collation, in every mode, in autocommit and inside explicit
