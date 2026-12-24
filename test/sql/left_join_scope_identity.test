@@ -31,11 +31,6 @@ CREATE VIEW q AS
     LEFT JOIN d4 ON r.grp = d4.grp;
 CREATE MATERIALIZED VIEW w AS SELECT grp, gn, count(*) AS c, count(tn) AS ct FROM v GROUP BY grp, gn;
 CREATE VIEW wq AS SELECT grp, gn, count(*) AS c, count(tn) AS ct FROM q GROUP BY grp, gn;
-CREATE MACRO diffs() AS TABLE
-    SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)) AS v_extra,
-           (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)) AS v_missing,
-           (SELECT count(*) FROM (FROM w EXCEPT ALL FROM wq)) AS w_extra,
-           (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w)) AS w_missing;
 
 # The scope key is the hash of the first preserved table's columns.
 query I
@@ -65,7 +60,10 @@ PRAGMA refresh('v');
 PRAGMA refresh('w');
 
 query IIII
-FROM diffs();
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
+       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)),
+       (SELECT count(*) FROM (FROM w EXCEPT ALL FROM wq)),
+       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w));
 ----
 0	0	0	0
 
@@ -77,7 +75,10 @@ PRAGMA refresh('v');
 PRAGMA refresh('w');
 
 query IIII
-FROM diffs();
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
+       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)),
+       (SELECT count(*) FROM (FROM w EXCEPT ALL FROM wq)),
+       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w));
 ----
 0	0	0	0
 
@@ -89,7 +90,10 @@ PRAGMA refresh('v');
 PRAGMA refresh('w');
 
 query IIII
-FROM diffs();
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
+       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)),
+       (SELECT count(*) FROM (FROM w EXCEPT ALL FROM wq)),
+       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w));
 ----
 0	0	0	0
 
@@ -101,7 +105,10 @@ PRAGMA refresh('v');
 PRAGMA refresh('w');
 
 query IIII
-FROM diffs();
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
+       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)),
+       (SELECT count(*) FROM (FROM w EXCEPT ALL FROM wq)),
+       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w));
 ----
 0	0	0	0
 
@@ -113,7 +120,10 @@ PRAGMA refresh('v');
 PRAGMA refresh('w');
 
 query IIII
-FROM diffs();
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
+       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)),
+       (SELECT count(*) FROM (FROM w EXCEPT ALL FROM wq)),
+       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w));
 ----
 0	0	0	0
 
@@ -124,7 +134,10 @@ PRAGMA refresh('v');
 PRAGMA refresh('w');
 
 query IIII
-FROM diffs();
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
+       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)),
+       (SELECT count(*) FROM (FROM w EXCEPT ALL FROM wq)),
+       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w));
 ----
 0	0	0	0
 
