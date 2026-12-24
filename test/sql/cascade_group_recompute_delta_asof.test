@@ -49,7 +49,7 @@ WHERE view_name = '__openivm_mv_6d656d6f7279_6d61696e_6367725f61736f665f6d76_';
 query I
 SELECT CASE WHEN
        string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE OR REPLACE TEMP TABLE openivm_current___openivm_mv_6d656d6f7279_6d61696e_6367725f61736f665f6d76_ AS%'
-   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%EXCEPT ALL SELECT * FROM %openivm_data___openivm_mv_6d656d6f7279_6d61696e_6367725f61736f665f6d76_%'
+   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%UNION ALL SELECT *, -1 FROM %openivm_data___openivm_mv_6d656d6f7279_6d61696e_6367725f61736f665f6d76_%HAVING SUM(openivm_bag_weight) <> 0%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE OR REPLACE TEMP TABLE openivm_old___openivm_mv_6d656d6f7279_6d61696e_6367725f61736f665f6d76_ AS%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE OR REPLACE TEMP TABLE openivm_new___openivm_mv_6d656d6f7279_6d61696e_6367725f61736f665f6d76_ AS%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%INSERT INTO memory.main.openivm_delta___openivm_mv_6d656d6f7279_6d61696e_6367725f61736f665f6d76_%'
