@@ -1214,6 +1214,14 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
 
 	string key_col = SqlUtils::QuoteIdentifier(key_source.column);
 	string source_key = SqlUtils::ApplyCastSpec("openivm_lj_src." + key_col, key_source.cast_type);
+	if (!key_source.identity_columns.empty()) {
+		source_key = "hash(" +
+		             StringUtil::Join(key_source.identity_columns, key_source.identity_columns.size(), ", ",
+		                              [](const string &column) {
+			                              return "openivm_lj_src." + SqlUtils::QuoteIdentifier(column);
+		                              }) +
+		             ")";
+	}
 	string replacement = "(SELECT openivm_lj_src.* FROM " + source_ref + " openivm_lj_src INNER JOIN " +
 	                     affected_source + " " + affected_alias + " ON " + source_key + " IS NOT DISTINCT FROM " +
 	                     affected_alias + "." + lk + ")";

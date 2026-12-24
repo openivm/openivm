@@ -1466,170 +1466,93 @@ static void PropagateBindingThroughOperatorPath(ClientContext &context, Binder &
 	binding = current;
 }
 
-// The scan and scan column a preserved binding reads through pass-through projections; false otherwise.
-static bool TraceScanColumn(LogicalOperator &plan, ColumnBinding binding, LogicalGet *&get, idx_t &position) {
-	if (plan.type == LogicalOperatorType::LOGICAL_GET) {
-		auto bindings = plan.GetColumnBindings();
-		auto found = std::find(bindings.begin(), bindings.end(), binding);
-		if (found == bindings.end()) {
-			return false;
-		}
-		get = &plan.Cast<LogicalGet>();
-		position = idx_t(found - bindings.begin());
-		return true;
-	}
-	if (plan.type == LogicalOperatorType::LOGICAL_PROJECTION &&
-	    binding.table_index == plan.Cast<LogicalProjection>().table_index) {
-		auto &expression = *plan.expressions[binding.column_index];
-		return expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
-		       TraceScanColumn(*plan.children[0], expression.Cast<BoundColumnRefExpression>().Binding(), get, position);
-	}
-	for (auto &child : plan.children) {
-		if (TraceScanColumn(*child, binding, get, position)) {
-			return true;
-		}
-	}
-	return false;
-}
-
-// Distinct values the scan's statistics report for one of its output positions; 0 when unknown.
-static idx_t ScanDistinctCount(ClientContext &context, LogicalGet &get, idx_t position) {
-	auto &column_ids = get.GetColumnIds();
-	if (!get.projection_ids.empty()) {
-		position = position < get.projection_ids.size() ? get.projection_ids[position] : DConstants::INVALID_INDEX;
-	}
-	if (position >= column_ids.size() || column_ids[position].IsVirtualColumn()) {
-		return 0;
-	}
-	unique_ptr<BaseStatistics> stats;
-	if (get.function.statistics_extended) {
-		TableFunctionGetStatisticsInput input(get.bind_data.get(), column_ids[position]);
-		stats = get.function.statistics_extended(context, input);
-	} else if (get.function.statistics) {
-		stats = get.function.statistics(context, get.bind_data.get(), column_ids[position].GetPrimaryIndex());
-	}
-	return stats ? stats->GetDistinctCount() : 0;
-}
-
-// Scans of the preserved input that every preserved row reaches through inner joins, filters and projections,
-// with those inner joins.
-static void CollectPreservedScans(LogicalOperator &plan, vector<LogicalGet *> &scans,
-                                  vector<LogicalComparisonJoin *> &inner_joins) {
+// The first base-table scan every preserved row reads, in the order the query names its tables.
+static LogicalGet *FirstPreservedScan(LogicalOperator &plan) {
 	switch (plan.type) {
-	case LogicalOperatorType::LOGICAL_GET:
-		scans.push_back(&plan.Cast<LogicalGet>());
-		return;
+	case LogicalOperatorType::LOGICAL_GET: {
+		auto &get = plan.Cast<LogicalGet>();
+		return get.GetTable().get() ? &get : nullptr;
+	}
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
-		auto &join = plan.Cast<LogicalComparisonJoin>();
-		if (join.join_type == JoinType::LEFT || join.join_type == JoinType::INNER) {
-			CollectPreservedScans(*plan.children[0], scans, inner_joins);
+		auto join_type = plan.Cast<LogicalComparisonJoin>().join_type;
+		if (join_type != JoinType::LEFT && join_type != JoinType::INNER) {
+			return nullptr;
 		}
-		if (join.join_type == JoinType::INNER) {
-			CollectPreservedScans(*plan.children[1], scans, inner_joins);
-			inner_joins.push_back(&join);
-		}
-		return;
+		auto *scan = FirstPreservedScan(*plan.children[0]);
+		return scan || join_type == JoinType::LEFT ? scan : FirstPreservedScan(*plan.children[1]);
 	}
 	case LogicalOperatorType::LOGICAL_PROJECTION:
 	case LogicalOperatorType::LOGICAL_FILTER:
-		CollectPreservedScans(*plan.children[0], scans, inner_joins);
-		return;
+		return FirstPreservedScan(*plan.children[0]);
 	default:
-		return;
+		return nullptr;
 	}
 }
 
-// A LEFT JOIN projection refreshes every row sharing a preserved key with a changed row. The join's own key can
-// have few values, so that one change rewrites most of the view: prefer the preserved scan column that keeps the
-// most distinct values in the preserved input. Any column of the preserved input is a valid scope.
-// Returns whether another column replaced the join key.
-static bool PreferSelectiveScopeKey(ClientContext &context, LogicalComparisonJoin &key_join, ColumnBinding &key,
-                                    LogicalType &key_type) {
-	LogicalGet *key_scan = nullptr;
-	idx_t key_position = 0;
-	if (key_join.join_type != JoinType::LEFT ||
-	    !TraceScanColumn(*key_join.children[0], key, key_scan, key_position)) {
-		return false;
+static idx_t CountOuterJoins(const LogicalOperator &plan) {
+	idx_t count = plan.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	              IsOuterJoin(plan.Cast<LogicalComparisonJoin>().join_type);
+	for (auto &child : plan.children) {
+		count += CountOuterJoins(*child);
 	}
-	vector<LogicalGet *> scans;
-	vector<LogicalComparisonJoin *> inner_joins;
-	CollectPreservedScans(*key_join.children[0], scans, inner_joins);
-	// Rows of each scan that reach the preserved input. An inner join on a scan's unique column keeps at most one
-	// of its rows per distinct value on the other side, which bounds a looked-up scan by the keys that look it up.
-	unordered_map<LogicalGet *, idx_t> reaching_rows;
-	for (auto *scan : scans) {
-		reaching_rows[scan] = scan->EstimateCardinality(context);
-	}
-	auto distinct_values = [&](LogicalGet &scan, idx_t position) {
-		auto reaching = reaching_rows.find(&scan);
-		auto count = ScanDistinctCount(context, scan, position);
-		return reaching == reaching_rows.end() ? idx_t(0) : MinValue(count, reaching->second);
-	};
-	for (idx_t pass = 0; pass < scans.size(); pass++) {
-		for (auto *join : inner_joins) {
-			for (auto &condition : join->conditions) {
-				if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
-					continue;
-				}
-				OuterJoinKey left(*condition.LeftReference()), right(*condition.RightReference());
-				LogicalGet *left_scan = nullptr, *right_scan = nullptr;
-				idx_t left_position = 0, right_position = 0;
-				if (!TraceScanColumn(*join->children[0], left.binding, left_scan, left_position) ||
-				    !TraceScanColumn(*join->children[1], right.binding, right_scan, right_position) ||
-				    !reaching_rows.count(left_scan) || !reaching_rows.count(right_scan)) {
-					continue;
-				}
-				auto left_count = ScanDistinctCount(context, *left_scan, left_position);
-				auto right_count = ScanDistinctCount(context, *right_scan, right_position);
-				if (left_count == 0 || right_count == 0) {
-					continue;
-				}
-				auto bound = [&](LogicalGet &scan, idx_t own_count, idx_t other_count) {
-					auto &reaching = reaching_rows[&scan];
-					if (own_count * 2 >= scan.EstimateCardinality(context)) {
-						reaching = MinValue(reaching, other_count);
-					}
-				};
-				bound(*left_scan, left_count, distinct_values(*right_scan, right_position));
-				bound(*right_scan, right_count, distinct_values(*left_scan, left_position));
-			}
-		}
-	}
-	auto best_count = distinct_values(*key_scan, key_position);
-	if (best_count == 0) {
-		return false; // No statistics: keep the join key.
-	}
-	// Another column must be clearly more selective to replace the join key.
-	best_count *= openivm::SCOPE_KEY_MIN_DISTINCT_GAIN;
-	bool replaced = false;
-	for (auto *scan : scans) {
-		scan->ResolveOperatorTypes();
-		auto bindings = scan->GetColumnBindings();
-		for (idx_t i = 0; i < bindings.size(); i++) {
-			auto count = distinct_values(*scan, i);
-			if (count > best_count) {
-				best_count = count;
-				key = bindings[i];
-				key_type = scan->types[i];
-				replaced = true;
-			}
-		}
-	}
-	OPENIVM_DEBUG_PRINT("[PlanRewrite] LEFT JOIN scope key has about %llu distinct values\n",
-	                    (unsigned long long)best_count);
-	return replaced;
+	return count;
 }
 
-bool FindSelectiveProjectionScopeKey(ClientContext &context, LogicalOperator &plan, ColumnBinding &key,
-                                     LogicalType &key_type) {
+LogicalGet *FindScopeIdentityScan(LogicalOperator &plan) {
 	auto *key_join = FindProjectionKeyJoin(plan);
-	if (!key_join || key_join->join_type != JoinType::LEFT) {
-		return false;
+	// A single outer join keeps its join key: its exact single-join refresh predicts cardinalities per join key.
+	if (!key_join || key_join->join_type != JoinType::LEFT || CountOuterJoins(plan) < 2) {
+		return nullptr;
 	}
-	OuterJoinKey preserved(*key_join->conditions.front().LeftReference());
-	key = preserved.binding;
-	key_type = preserved.type;
-	return PreferSelectiveScopeKey(context, *key_join, key, key_type);
+	auto *scan = FirstPreservedScan(*key_join->children[0]);
+	return scan && !scan->GetColumnBindings().empty() ? scan : nullptr;
+}
+
+static unique_ptr<LogicalOperator> *FindOperatorSlot(unique_ptr<LogicalOperator> &node, const LogicalOperator &target) {
+	if (node.get() == &target) {
+		return &node;
+	}
+	for (auto &child : node->children) {
+		if (auto *slot = FindOperatorSlot(child, target)) {
+			return slot;
+		}
+	}
+	return nullptr;
+}
+
+// A LEFT JOIN projection refreshes every row sharing its scope key with a changed row. The top join's key can have
+// few values, so that one change rewrites most of the view. A hash of the scan's row scopes a refresh to the output
+// rows of the preserved rows that changed, whatever the data: rows with equal hashes are only refreshed together.
+static OuterJoinKey AddScopeIdentity(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan,
+                                     LogicalGet &scan, OuterJoinKey key) {
+	auto &slot = *FindOperatorSlot(plan, scan);
+	slot->ResolveOperatorTypes();
+	auto bindings = slot->GetColumnBindings();
+	auto expressions = OutputColumnRefs(*slot, bindings);
+	ErrorData error;
+	FunctionBinder function_binder(binder);
+	auto identity = function_binder.BindScalarFunction(DEFAULT_SCHEMA, Identifier("hash"),
+	                                                   OutputColumnRefs(*slot, bindings), error, false);
+	if (!identity) {
+		return key;
+	}
+	identity->SetAlias(Identifier("openivm_scope_identity"));
+	key.type = identity->GetReturnType();
+	expressions.push_back(std::move(identity));
+	auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(expressions));
+	projection->children.push_back(std::move(slot));
+	key.binding = ColumnBinding(projection->table_index, ProjectionIndex(bindings.size()));
+	ColumnBindingReplacer replacer;
+	for (idx_t i = 0; i < bindings.size(); i++) {
+		replacer.replacement_bindings.emplace_back(bindings[i],
+		                                           ColumnBinding(projection->table_index, ProjectionIndex(i)));
+	}
+	replacer.stop_operator = projection.get();
+	projection->ResolveOperatorTypes();
+	slot = std::move(projection);
+	replacer.VisitOperator(*plan);
+	OPENIVM_DEBUG_PRINT("[PlanRewrite] LEFT JOIN scope key is the row identity of its first preserved scan\n");
+	return key;
 }
 
 /// Add openivm_left_key (and openivm_right_key for FULL OUTER) projection at
@@ -1760,7 +1683,9 @@ static void RewriteOuterJoinSupport(ClientContext &context, Binder &binder, uniq
 		return;
 	}
 
-	PreferSelectiveScopeKey(context, *key_join, preserved.binding, preserved.type);
+	if (auto *scan = FindScopeIdentityScan(*plan)) {
+		preserved = AddScopeIdentity(context, binder, plan, *scan, preserved);
+	}
 	RewriteLeftJoinKey(context, binder, plan, preserved, nullable, key_join->join_type == JoinType::OUTER);
 
 	// Nested outer joins can change an ancestor's computed key when they start

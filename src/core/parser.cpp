@@ -824,8 +824,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		StripPublicationModifiers(context, analysis_query, analysis_names, analysis_suffix, analysis_order);
 	}
 	auto facts = BuildCreateMVPlanFacts(plan.get(), current_catalog, pinned_timezone);
-	facts.has_selective_scope_key = FindSelectiveProjectionScopeKey(context, *plan, facts.selective_scope_key,
-	                                                                facts.selective_scope_key_type);
 	if (has_query_dependent_binding) {
 		facts.analysis.MarkIncompatible("query-dependent value such as CURRENT_TIMESTAMP or a session setting");
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Query-dependent binding requires full refresh\n");

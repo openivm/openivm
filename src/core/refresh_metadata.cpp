@@ -2500,6 +2500,7 @@ static void Fields(IO &io, typename IO::template Field<RefreshMetadata::LeftJoin
 	io.Str("column", m.column);
 	io.Str("cast_type", m.cast_type, Presence::OPTIONAL);
 	io.Bool("cardinality_transition_check_safe", m.cardinality_transition_check_safe, Presence::OPTIONAL);
+	io.Arr("identity_columns", m.identity_columns, Presence::OPTIONAL);
 }
 
 template <class IO>

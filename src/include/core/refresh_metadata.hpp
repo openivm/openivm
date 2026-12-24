@@ -591,6 +591,8 @@ public:
 		string column;
 		string cast_type;
 		bool cardinality_transition_check_safe = false;
+		// When set, the scope key is hash(identity_columns) of the source row and `column` is unused.
+		vector<string> identity_columns;
 	};
 
 	bool GetLeftJoinKeySource(const string &view_name, LeftJoinKeySource &out);

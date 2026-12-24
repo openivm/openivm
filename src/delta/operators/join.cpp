@@ -972,6 +972,24 @@ bool FactsProveSourceUnchanged(const openivm::CompileFacts &facts, TableCatalogE
 /// refresh's delta activity (CompileFacts::delta_activity) when it already counted that source.
 /// Returns both insert_only_mask (no deletes) and empty_mask (no rows at all).
 /// Also records each catalog leaf's watermark and physical delta in probe_sources for key-domain probes.
+// Whether the pending changes of a scan's source cancel out on the columns the scan reads, as when a change
+// only touches other columns.
+static bool DeltaNetsToNothing(Connection &con, LogicalGet &get, const JoinProbeSource &source) {
+	vector<string> columns;
+	for (auto &id : get.GetColumnIds()) {
+		if (id.IsVirtualColumn() || id.GetPrimaryIndex() >= get.names.size()) {
+			return false;
+		}
+		columns.push_back(SqlUtils::QuoteIdentifier(get.names[id.GetPrimaryIndex()].GetIdentifierName()));
+	}
+	auto mul = string(openivm::MULTIPLICITY_COL);
+	auto result = con.Query("SELECT 1 FROM " + source.delta_table_sql + " WHERE " +
+	                        SqlUtils::DeltaSinceWatermarkSQL(source.last_update) +
+	                        (columns.empty() ? "" : " GROUP BY " + StringUtil::Join(columns, ", ")) + " HAVING SUM(" +
+	                        mul + ") <> 0 LIMIT 1");
+	return !result->HasError() && result->RowCount() == 0;
+}
+
 static DeltaStatus DetectDeltaStatus(Connection &con, const string &view_name, const vector<JoinLeafInfo> &leaves,
                                      DeltaSourceCache &cache, vector<JoinProbeSource> &probe_sources,
                                      const openivm::CompileFacts &facts) {
@@ -1064,6 +1082,12 @@ static DeltaStatus DetectDeltaStatus(Connection &con, const string &view_name, c
 			if (delete_count == 0) {
 				status.insert_only_mask |= (1ULL << i);
 				OPENIVM_DEBUG_PRINT("[DeltaJoin] Leaf %zu (%s) has insert-only delta\n", i,
+				                    table_ref.get()->name.c_str());
+			} else if (DeltaNetsToNothing(con, *get, probe_sources[i])) {
+				// Every pending change cancels on the columns this scan reads: the leaf did not change.
+				status.empty_mask |= (1ULL << i);
+				status.insert_only_mask |= (1ULL << i);
+				OPENIVM_DEBUG_PRINT("[DeltaJoin] Leaf %zu (%s) has a delta that nets to nothing\n", i,
 				                    table_ref.get()->name.c_str());
 			}
 		}
@@ -1902,10 +1926,15 @@ static bool IsEmptiedLeaf(const LogicalOperator &node) {
 struct ScopeKeyWalk {
 	const LogicalOperator *stop = nullptr;
 	const vector<JoinLeafInfo> *leaves = nullptr;
+	//! Leaves a dropped lookup must keep: every changed leaf when classifying, else the leaves one term reads a
+	//! delta from.
 	uint64_t changed = 0;
+	bool classify = true;
 	column_binding_set_t needed;
 	uint64_t pruned = 0;
 	uint64_t probe = 0;
+	//! Leaves under the kept lookups.
+	uint64_t lookups = 0;
 	vector<size_t> path;
 
 	uint64_t LeavesUnder(idx_t child) {
@@ -1965,11 +1994,14 @@ struct ScopeKeyWalk {
 					pruned |= lookup_leaves;
 					return Child(node, 1 - lookup);
 				}
-				if (!stop && std::bitset<64>(lookup_leaves).count() == 1) {
+				if (!stop && classify && std::bitset<64>(lookup_leaves).count() == 1) {
 					probe |= lookup_leaves;
 					AddReferencedBindings(node, needed);
 					return Child(node, 1 - lookup);
 				}
+			}
+			if (join_type != JoinType::INNER) {
+				lookups |= LeavesUnder(lookup);
 			}
 			AddReferencedBindings(node, needed);
 			if (stop) {
@@ -2117,11 +2149,26 @@ BuildRegularJoinTerms(DeltaOperatorInput input, ClientContext &context, Binder &
 		}
 	}
 
-	// Scope-key delta: leaves no term reads (`prunable`), of which `probe` are changed lookups that one more term
-	// probes with their deltas.
-	uint64_t prunable = 0;
+	// Scope-key delta. `dropped` lookups feed nothing and did not change: no term reads them. `probe` lookups feed
+	// nothing but changed: a term matches their delta against the current rows, and no other term reads them.
+	uint64_t dropped = 0;
 	uint64_t probe = 0;
 	vector<idx_t> group_positions;
+	// The leaves a term reading deltas from `keep` drops, and the lookups it keeps.
+	auto term_leaves = [&](uint64_t keep, uint64_t &lookups) {
+		ScopeKeyWalk walk;
+		walk.leaves = &leaves;
+		walk.changed = keep;
+		walk.classify = false;
+		auto group_bindings = input.plan->GetColumnBindings();
+		for (auto position : group_positions) {
+			walk.needed.insert(group_bindings[position]);
+		}
+		walk.Walk(*input.plan);
+		lookups = walk.lookups;
+		return walk.pruned;
+	};
+	bool scoped = false;
 	if (scope_key_positions) {
 		group_positions = *scope_key_positions;
 		ScopeKeyWalk walk;
@@ -2131,17 +2178,30 @@ BuildRegularJoinTerms(DeltaOperatorInput input, ClientContext &context, Binder &
 		for (auto position : group_positions) {
 			walk.needed.insert(group_bindings[position]);
 		}
-		if (walk.Walk(*input.plan)) {
+		scoped = walk.Walk(*input.plan);
+		if (scoped) {
 			probe = walk.probe;
-			prunable = walk.pruned | walk.probe;
+			dropped = walk.pruned;
 		}
 	}
-	if (probe) {
+	// A probe whose key reads no other lookup is an inner join with its delta, which the optimizer starts from. The
+	// others share one pass over the current rows and the lookups their keys read.
+	uint64_t shared_probe = 0;
+	for (size_t leaf = 0; leaf < leaves.size(); leaf++) {
+		uint64_t lookups = 0;
+		if (probe & (1ULL << leaf)) {
+			term_leaves(1ULL << leaf, lookups);
+			shared_probe |= lookups == (1ULL << leaf) ? 0 : 1ULL << leaf;
+		}
+	}
+	if (shared_probe) {
+		uint64_t lookups = 0;
+		auto unread = term_leaves(shared_probe, lookups);
 		auto renumbered = renumber_and_rebind_subtree(input.plan->Copy(context), binder);
 		auto term = std::move(renumbered.op);
 		LogicalOperator *term_root = term.get();
-		EmptyLeaves(term, leaves, prunable & ~probe);
-		EmptyUnreadLookups(term, group_positions, leaves, ~prunable);
+		EmptyLeaves(term, leaves, unread);
+		EmptyUnreadLookups(term, group_positions, leaves, ~unread & ~shared_probe);
 		auto &scope = input.context;
 		auto outer_scope_root = scope.scope_key_root;
 		scope.scope_key_root = term_root;
@@ -2149,7 +2209,7 @@ BuildRegularJoinTerms(DeltaOperatorInput input, ClientContext &context, Binder &
 		auto hidden = RenumberBindings(existing_multiplicity_bindings, renumbered.idx_map);
 		unique_ptr<Expression> any_hit;
 		for (size_t leaf = 0; leaf < leaves.size(); leaf++) {
-			if (!(probe & (1ULL << leaf))) {
+			if (!(shared_probe & (1ULL << leaf))) {
 				continue;
 			}
 			auto hit = ReplaceLeafWithDelta(input, context, binder, term, term_root, leaves[leaf], source_cache);
@@ -2181,9 +2241,12 @@ BuildRegularJoinTerms(DeltaOperatorInput input, ClientContext &context, Binder &
 	}
 
 	for (size_t delta_leaf = 0; delta_leaf < leaves.size(); delta_leaf++) {
-		if (prunable & (1ULL << delta_leaf)) {
+		if ((dropped | shared_probe) & (1ULL << delta_leaf)) {
 			continue;
 		}
+		const bool probe_term = (probe & (1ULL << delta_leaf)) != 0;
+		uint64_t lookups = 0;
+		uint64_t prunable = scoped ? term_leaves(1ULL << delta_leaf, lookups) : 0;
 		if ((unchanged_mask & (1ULL << delta_leaf)) && (!all_unchanged || delta_leaf != empty_delta_leaf)) {
 			OPENIVM_DEBUG_PRINT("[DeltaJoin] Skipping regular N-term leaf %zu: unchanged or source-independent\n",
 			                    delta_leaf);
@@ -2202,10 +2265,11 @@ BuildRegularJoinTerms(DeltaOperatorInput input, ClientContext &context, Binder &
 		}
 
 		EmptyLeaves(term, leaves, prunable);
-		if (scope_key_positions) {
-			// Leaves before the delta and unchanged leaves are read in their current state.
-			EmptyUnreadLookups(term, group_positions, leaves,
-			                   (((1ULL << delta_leaf) - 1) | unchanged_mask) & ~prunable & ~(1ULL << delta_leaf));
+		if (scoped) {
+			// A probe reads every other leaf in its current state; another term the leaves before its delta and
+			// the unchanged ones.
+			auto current = probe_term ? ~0ULL : ((1ULL << delta_leaf) - 1) | unchanged_mask;
+			EmptyUnreadLookups(term, group_positions, leaves, current & ~prunable & ~(1ULL << delta_leaf));
 		}
 		// A join group under the delta leaf prunes against this term.
 		auto &scope = input.context;
@@ -2220,7 +2284,7 @@ BuildRegularJoinTerms(DeltaOperatorInput input, ClientContext &context, Binder &
 			scope.scope_key_root = outer_scope_root;
 			std::swap(scope.scope_key_positions, group_positions);
 		}
-		for (size_t leaf = delta_leaf + 1; leaf < leaves.size(); leaf++) {
+		for (size_t leaf = delta_leaf + 1; !probe_term && leaf < leaves.size(); leaf++) {
 			if ((unchanged_mask | prunable) & (1ULL << leaf)) {
 				continue;
 			}

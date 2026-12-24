@@ -2967,18 +2967,27 @@ bool BuildLeftJoinKeySource(const CreateMVPlanFacts &facts, RefreshMetadata::Lef
 	if (!join || join->join_type != JoinType::LEFT) {
 		return false;
 	}
-	auto *preserved_key = GetColumnRefThroughCasts(join->conditions[0].LeftReference().get(), &out.cast_type);
 	OccurrenceColumnRef source;
-	if (facts.has_selective_scope_key) {
-		// The rewrite stored this column as the scope in place of the join's key.
-		out.cast_type.clear();
-		if (!ResolveBindingToOccurrenceRefWithCast(facts.selective_scope_key, facts, source, out.cast_type,
-		                                           facts.selective_scope_key_type)) {
-			return false;
+	if (auto *scan = FindScopeIdentityScan(*facts.root)) {
+		// The rewrite stored a hash of this scan's columns as the scope in place of the join's key.
+		scan->ResolveOperatorTypes();
+		auto bindings = scan->GetColumnBindings();
+		for (idx_t i = 0; i < bindings.size(); i++) {
+			string cast_type;
+			if (!ResolveBindingToOccurrenceRefWithCast(bindings[i], facts, source, cast_type, scan->types[i]) ||
+			    !cast_type.empty() || (i > 0 && (source.table != out.table || source.occurrence != out.occurrence))) {
+				return false;
+			}
+			out.table = source.table;
+			out.occurrence = source.occurrence;
+			out.identity_columns.push_back(source.column);
 		}
-	} else if (!preserved_key ||
-	           !ResolveBindingToOccurrenceRefWithCast(preserved_key->Binding(), facts, source, out.cast_type,
-	                                                  preserved_key->GetReturnType())) {
+		return true;
+	}
+	auto *preserved_key = GetColumnRefThroughCasts(join->conditions[0].LeftReference().get(), &out.cast_type);
+	if (!preserved_key ||
+	    !ResolveBindingToOccurrenceRefWithCast(preserved_key->Binding(), facts, source, out.cast_type,
+	                                           preserved_key->GetReturnType())) {
 		return false;
 	}
 	out.table = source.table;
