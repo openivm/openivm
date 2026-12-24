@@ -524,6 +524,12 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
 		result += SqlUtils::BuildRecomputedKeySignFixupSQL(data_table, recompute_temp_table, upsert_keys,
 		                                                   upsert_columns, upsert_column_types);
 		result += "\nDROP TABLE IF EXISTS " + recompute_temp_table + ";\n";
+	} else if (dialect == SqlDialect::DUCKDB) {
+		// Joins, not EXISTS: refreshes run without the deliminator, which a correlated subquery needs.
+		auto affected = affected_source + " AS " + affected_alias;
+		result += "DELETE FROM " + data_table + " AS " + target_alias + "\nUSING " + affected + "\nWHERE " +
+		          target_match + ";\n\nINSERT INTO " + data_table + "\nSELECT * FROM (" + view_query_sql + ") " +
+		          recompute_alias + "\nSEMI JOIN " + affected + " ON " + recompute_match + ";\n";
 	} else {
 		result += "DELETE FROM " + data_table + " AS " + target_alias + "\nWHERE " + delete_where + ";\n\n" +
 		          "INSERT INTO " + data_table + "\nSELECT * FROM (" + view_query_sql + ") " + recompute_alias +

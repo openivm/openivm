@@ -1321,10 +1321,19 @@ static string BuildCurrentDiffGroupRecomputeSQL(const string &view_name, const s
 	string affected_temp = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
 	affected_temp = QualifySparkRefreshStage(affected_temp, data_table, dialect);
 	// A group whose stored row differs only by case under the view's collation has still changed.
-	string rows = identity.DiffSelect(group_columns) + witnesses + " FROM ";
-	string changed_groups = "SELECT DISTINCT " + SqlUtils::JoinQuotedColumns(group_columns, dialect) + "\nFROM (\n  (" +
-	                        rows + current_temp + " EXCEPT ALL " + rows + data_table + ")\n  UNION ALL\n  (" + rows +
-	                        data_table + " EXCEPT ALL " + rows + current_temp + ")\n) openivm_changed";
+	string row = identity.DiffSelect(group_columns) + witnesses;
+	string rows = row + " FROM ";
+	string changed_groups = "SELECT DISTINCT " + SqlUtils::JoinQuotedColumns(group_columns, dialect) + "\nFROM (\n  ";
+	if (dialect == SqlDialect::DUCKDB) {
+		// One grouping pass over both bags; EXCEPT ALL in each direction hashes them twice.
+		changed_groups += "SELECT * EXCLUDE (openivm_bag_weight) FROM (" + row + ", 1 AS openivm_bag_weight FROM " +
+		                  current_temp + " UNION ALL " + row + ", -1 FROM " + data_table +
+		                  ") GROUP BY ALL HAVING SUM(openivm_bag_weight) <> 0";
+	} else {
+		changed_groups += "(" + rows + current_temp + " EXCEPT ALL " + rows + data_table + ")\n  UNION ALL\n  (" +
+		                  rows + data_table + " EXCEPT ALL " + rows + current_temp + ")";
+	}
+	changed_groups += "\n) openivm_changed";
 	string current_rows = "SELECT * FROM " + current_temp;
 	string sql = BuildRefreshStageSQL(current_temp, view_query_sql, dialect);
 	if (emit_cascade_delta) {
