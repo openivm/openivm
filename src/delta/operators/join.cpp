@@ -2182,6 +2182,7 @@ BuildRegularJoinTerms(DeltaOperatorInput input, ClientContext &context, Binder &
 	};
 	bool scoped = false;
 	if (scope_key_positions) {
+		RelaxNullPaddedFilters(*input.plan);
 		group_positions = *scope_key_positions;
 		ScopeKeyWalk walk;
 		walk.leaves = &leaves;
