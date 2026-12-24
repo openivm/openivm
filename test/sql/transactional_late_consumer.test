@@ -100,6 +100,12 @@ INSERT INTO t VALUES (3, 3);
 statement ok
 PRAGMA refresh('late');
 
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM late EXCEPT ALL SELECT * FROM (SELECT v FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT v FROM t) q EXCEPT ALL SELECT * FROM late));
+----
+0	0
+
 query I
 SELECT v FROM late ORDER BY v;
 ----

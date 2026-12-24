@@ -1321,6 +1321,12 @@ SELECT count(*) FROM lifecycle_dl.lifecycle_staged_lock_dl_mv;
 statement ok
 PRAGMA refresh('lifecycle_dl.lifecycle_staged_lock_dl_mv');
 
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_mv EXCEPT ALL SELECT * FROM (SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_src) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_src) q EXCEPT ALL SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_mv));
+----
+0	0
+
 query I
 SELECT count(*) FROM lifecycle_dl.lifecycle_staged_lock_dl_mv;
 ----

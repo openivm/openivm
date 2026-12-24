@@ -1565,7 +1565,7 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 	// Before the first materialized view there is no metadata to search or to point the user at. A missing
 	// view registry next to existing source metadata is damage, and keeps the detailed error below.
 	auto table_exists = [&](const char *table) {
-		return !ReadMetadata(con, {table, {"view_name"}, {{"view_name", ""}}}).error.HasError();
+		return !ReadMetadata(con, MetadataRead {table, {"view_name"}, {{"view_name", ""}}}).error.HasError();
 	};
 	const bool has_metadata =
 	    !key.empty() || table_exists(openivm::VIEWS_TABLE) || table_exists(openivm::DELTA_TABLES_TABLE);

@@ -3134,7 +3134,7 @@ static string BuildSourceDropProgram(ClientContext &context, DropInfo &drop_info
 				       StringUtil::CIEquals(schema_name, target_name);
 			};
 			auto metadata_location = RefreshMetadata::CurrentLocation(con);
-			auto registered = ReadMetadata(con, {openivm::VIEWS_TABLE, {"view_name"}, {}});
+			auto registered = ReadMetadata(con, MetadataRead {openivm::VIEWS_TABLE, {"view_name"}, {}});
 			if (registered.error.HasError()) {
 				throw CatalogException("OpenIVM could not resolve schema ownership for '%s': %s", target_name,
 				                       registered.error.Message());
@@ -3276,8 +3276,8 @@ static string BuildMaterializedViewDropProgram(ClientContext &context, DropInfo 
 	}
 	string program = BuildDropStatement(drop_info) + ";\n";
 
-	auto tracked =
-	    ReadMetadata(con, {openivm::VIEWS_TABLE, {"view_catalog", "view_schema"}, {{"view_name", view_key}}});
+	auto tracked = ReadMetadata(
+	    con, MetadataRead {openivm::VIEWS_TABLE, {"view_catalog", "view_schema"}, {{"view_name", view_key}}});
 	if (tracked.rows.empty()) {
 		return program;
 	}

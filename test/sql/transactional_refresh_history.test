@@ -39,6 +39,12 @@ statement ok
 PRAGMA refresh('hist_mv');
 
 query II
+SELECT (SELECT count(*) FROM (SELECT * FROM hist_mv EXCEPT ALL SELECT * FROM (SELECT g, x::INT AS x FROM src) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT g, x::INT AS x FROM src) q EXCEPT ALL SELECT * FROM hist_mv));
+----
+0	0
+
+query II
 FROM recorded();
 ----
 1	1
@@ -63,10 +69,22 @@ INSERT INTO src VALUES ({i}, '20');
 statement ok
 PRAGMA refresh('hist_mv');
 
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM hist_mv EXCEPT ALL SELECT * FROM (SELECT g, x::INT AS x FROM src) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT g, x::INT AS x FROM src) q EXCEPT ALL SELECT * FROM hist_mv));
+----
+0	0
+
 endloop
 
 statement ok
 PRAGMA refresh('hist_mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM hist_mv EXCEPT ALL SELECT * FROM (SELECT g, x::INT AS x FROM src) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT g, x::INT AS x FROM src) q EXCEPT ALL SELECT * FROM hist_mv));
+----
+0	0
 
 statement ok
 COMMIT;

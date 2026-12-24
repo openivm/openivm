@@ -455,8 +455,8 @@ unordered_map<string, QualifiedName> RefreshMetadata::GetPublicViewNames(const v
 }
 
 string RefreshMetadata::FindViewKey(const string &catalog, const string &schema, const string &name, bool strict) {
-	auto views =
-	    ReadMetadata(con, {openivm::VIEWS_TABLE, {"view_name", "view_sql_name", "view_catalog", "view_schema"}, {}});
+	auto views = ReadMetadata(
+	    con, MetadataRead {openivm::VIEWS_TABLE, {"view_name", "view_sql_name", "view_catalog", "view_schema"}, {}});
 	if (views.error.HasError()) {
 		if (!strict) {
 			return "";
@@ -540,7 +540,7 @@ string RefreshMetadata::AllocateViewKey(const string &catalog, const string &sch
 
 string RefreshMetadata::ResolveViewName(const string &view_name, const string &catalog, const string &schema) {
 	// Public names resolve by location; internal graph edges already contain storage keys.
-	auto views = ReadMetadata(con, {openivm::VIEWS_TABLE, {"view_name", "view_sql_name"}, {}});
+	auto views = ReadMetadata(con, MetadataRead {openivm::VIEWS_TABLE, {"view_name", "view_sql_name"}, {}});
 	if (views.error.HasError()) {
 		return view_name;
 	}
@@ -565,7 +565,7 @@ string RefreshMetadata::ResolveViewName(const string &view_name, const string &c
 }
 
 bool RefreshMetadata::IsBaseTable(const string &table_name) {
-	auto views = ReadMetadata(con, {openivm::VIEWS_TABLE, {"view_name"}, {{"view_name", table_name}}});
+	auto views = ReadMetadata(con, MetadataRead {openivm::VIEWS_TABLE, {"view_name"}, {{"view_name", table_name}}});
 	if (views.error.HasError()) {
 		throw InvalidInputException("Could not read IVM metadata table '%s' for '%s': %s", openivm::VIEWS_TABLE,
 		                            table_name, views.error.Message());
@@ -747,7 +747,7 @@ Value RefreshMetadata::ReadViewValue(const string &view_name, const string &colu
 	if (auto cached = CachedValue(view_name, column)) {
 		return *cached;
 	}
-	auto view = ReadMetadata(con, {openivm::VIEWS_TABLE, {column}, {{"view_name", view_name}}});
+	auto view = ReadMetadata(con, MetadataRead {openivm::VIEWS_TABLE, {column}, {{"view_name", view_name}}});
 	if (view.error.HasError() && !optional_column) {
 		throw InvalidInputException("Could not read IVM metadata column '%s' for materialized view '%s': %s", column,
 		                            KeyDisplayName(view_name), view.error.Message());
@@ -797,8 +797,8 @@ string RefreshMetadata::GetViewQuery(const string &view_name, Value &search_path
 		search_path = *path;
 		return StringOr(*sql, "");
 	}
-	auto definition =
-	    ReadMetadata(con, {openivm::VIEWS_TABLE, {"sql_string", "creation_search_path"}, {{"view_name", view_name}}});
+	auto definition = ReadMetadata(
+	    con, MetadataRead {openivm::VIEWS_TABLE, {"sql_string", "creation_search_path"}, {{"view_name", view_name}}});
 	if (definition.rows.size() == 1) {
 		search_path = definition.rows[0][1];
 		return StringOr(definition.rows[0][0], "");
@@ -810,7 +810,7 @@ RefreshType RefreshMetadata::GetViewType(const string &view_name) {
 	if (auto type = CachedValue(view_name, "type")) {
 		return ParseViewType(view_name, *type);
 	}
-	auto view = ReadMetadata(con, {openivm::VIEWS_TABLE, {"type"}, {{"view_name", view_name}}});
+	auto view = ReadMetadata(con, MetadataRead {openivm::VIEWS_TABLE, {"type"}, {{"view_name", view_name}}});
 	if (view.error.HasError()) {
 		// Read the locus without CurrentLocation, which can itself fail and mask this error.
 		auto locus = con.Query("SELECT current_database(), current_schema()");
@@ -879,7 +879,8 @@ vector<string> RefreshMetadata::GetDeltaTables(const string &view_name) {
 		}
 		return tables;
 	}
-	auto sources = ReadMetadata(con, {openivm::DELTA_TABLES_TABLE, {"table_name"}, {{"view_name", view_name}}});
+	auto sources =
+	    ReadMetadata(con, MetadataRead {openivm::DELTA_TABLES_TABLE, {"table_name"}, {{"view_name", view_name}}});
 	if (sources.error.HasError()) {
 		throw InvalidInputException("Could not read IVM delta table metadata for materialized view '%s': %s", view_name,
 		                            sources.error.Message());
@@ -1270,9 +1271,10 @@ RefreshMetadata::SourceLocation RefreshMetadata::GetSourceLocation(const string 
 	auto delta_schema = CachedValue(view_name, "delta_schema", &table_name);
 	auto delta_name = CachedValue(view_name, "delta_table_name", &table_name);
 	if (!catalog || !schema || !delta_schema || !delta_name) {
-		auto source = ReadMetadata(con, {openivm::DELTA_TABLES_TABLE,
-		                                 {"source_catalog", "source_schema", "delta_schema", "delta_table_name"},
-		                                 {{"view_name", view_name}, {"table_name", table_name}}});
+		auto source =
+		    ReadMetadata(con, MetadataRead {openivm::DELTA_TABLES_TABLE,
+		                                    {"source_catalog", "source_schema", "delta_schema", "delta_table_name"},
+		                                    {{"view_name", view_name}, {"table_name", table_name}}});
 		if (source.error.HasError()) {
 			throw InvalidInputException(
 			    "Could not read IVM source location for materialized view '%s' and table '%s': %s", view_name,
@@ -1345,8 +1347,8 @@ RefreshMetadata::StoredViewLocation RefreshMetadata::GetStoredViewLocation(const
 	auto catalog = CachedValue(view_name, "view_catalog");
 	auto schema = CachedValue(view_name, "view_schema");
 	if (!catalog || !schema) {
-		auto view =
-		    ReadMetadata(con, {openivm::VIEWS_TABLE, {"view_catalog", "view_schema"}, {{"view_name", view_name}}});
+		auto view = ReadMetadata(
+		    con, MetadataRead {openivm::VIEWS_TABLE, {"view_catalog", "view_schema"}, {{"view_name", view_name}}});
 		if (view.error.HasError()) {
 			throw InvalidInputException("Could not read IVM stored location for materialized view '%s': %s", view_name,
 			                            view.error.Message());
@@ -1372,11 +1374,11 @@ bool RefreshMetadata::IsMaterializedViewDelta(const DeltaSource &source) {
 	}
 	auto owner = PublishedSourceViewName(table_name);
 	for (auto &location : AllLocations(con, openivm::VIEWS_TABLE)) {
-		auto views = ReadMetadata(con, {openivm::VIEWS_TABLE,
-		                                {"view_catalog", "view_schema", "internal_schema"},
-		                                {{"view_name", owner}},
-		                                "",
-		                                location});
+		auto views = ReadMetadata(con, MetadataRead {openivm::VIEWS_TABLE,
+		                                             {"view_catalog", "view_schema", "internal_schema"},
+		                                             {{"view_name", owner}},
+		                                             "",
+		                                             location});
 		if (views.error.HasError()) {
 			throw CatalogException("Cannot resolve delta owner for '%s': %s", source.table_name, views.error.Message());
 		}
@@ -1420,7 +1422,7 @@ vector<RefreshMetadata::DeltaSource> RefreshMetadata::GetDeltaSources(const stri
 		}
 		sources.clear();
 	}
-	auto stored = ReadMetadata(con, {openivm::DELTA_TABLES_TABLE, COLUMNS, {{"view_name", view_name}}});
+	auto stored = ReadMetadata(con, MetadataRead {openivm::DELTA_TABLES_TABLE, COLUMNS, {{"view_name", view_name}}});
 	if (stored.error.HasError()) {
 		throw InvalidInputException("Could not read IVM delta source metadata for materialized view '%s': %s",
 		                            view_name, stored.error.Message());
@@ -1603,7 +1605,7 @@ static vector<string> GetDownstreamViewsInternal(Connection &con, const string &
 	//
 	// The returned order must be topological over the reachable downstream DAG. Reverse postorder DFS keeps
 	// fanout branches before their fan-in children.
-	auto sources = ReadMetadata(con, {openivm::DELTA_TABLES_TABLE, {"table_name", "view_name"}, {}});
+	auto sources = ReadMetadata(con, MetadataRead {openivm::DELTA_TABLES_TABLE, {"table_name", "view_name"}, {}});
 	if (sources.error.HasError() && throw_on_error) {
 		throw CatalogException("Cannot resolve downstream consumers for '%s': %s", view_name, sources.error.Message());
 	}
@@ -1788,7 +1790,8 @@ MetadataRows RefreshMetadata::ReadSource(const string &view_name, const string &
 	for (auto name : {"table_name", "source_catalog", "source_schema"}) {
 		columns.push_back(name);
 	}
-	auto sources = ReadMetadata(con, {openivm::DELTA_TABLES_TABLE, std::move(columns), {{"view_name", view_name}}});
+	auto sources =
+	    ReadMetadata(con, MetadataRead {openivm::DELTA_TABLES_TABLE, std::move(columns), {{"view_name", view_name}}});
 	vector<vector<Value>> matches;
 	for (auto &row : sources.rows) {
 		if (MatchesSource(row[count], row[count + 1], row[count + 2], table, catalog, schema, catalog, schema)) {
@@ -1806,8 +1809,8 @@ vector<RefreshMetadata::RegisteredView> RefreshMetadata::FindConsumers(const vec
 	vector<RegisteredView> consumers;
 	auto find = [&](Connection &reader, const std::function<bool(const string &)> &counts) {
 		for (auto &location : AllLocations(reader, openivm::DELTA_TABLES_TABLE)) {
-			auto sources =
-			    ReadMetadata(reader, {openivm::DELTA_TABLES_TABLE,
+			auto sources = ReadMetadata(
+			    reader, MetadataRead {openivm::DELTA_TABLES_TABLE,
 			                          {"view_name", "table_name", "source_catalog", "source_schema", "catalog_type"},
 			                          {},
 			                          "",

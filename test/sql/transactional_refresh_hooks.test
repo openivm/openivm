@@ -131,6 +131,14 @@ statement ok
 DELETE FROM openivm_refresh_hooks;
 CREATE MATERIALIZED VIEW child AS SELECT n FROM m;
 PRAGMA refresh('m');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+----
+0	0
+
+statement ok
 INSERT INTO t VALUES (3);
 INSERT INTO openivm_refresh_hooks SELECT view_name, 'SELECT * FROM missing', 'after' FROM openivm_views WHERE view_sql_name = 'child';
 
@@ -147,6 +155,14 @@ true	false
 statement ok
 DELETE FROM openivm_refresh_hooks;
 PRAGMA refresh('m');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+----
+0	0
+
+statement ok
 DROP MATERIALIZED VIEW child;
 
 # A hook uses the caller's temporary tables.
@@ -155,6 +171,12 @@ CREATE TEMP TABLE temp_audit(i INT);
 INSERT INTO t VALUES (4);
 INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO temp_audit VALUES (1); CREATE TEMP TABLE hook_temp AS SELECT 1 AS i; DROP TABLE hook_temp', 'after' FROM openivm_views WHERE view_sql_name = 'm';
 PRAGMA refresh('m');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+----
+0	0
 
 query II
 SELECT (SELECT count(*) FROM temp_audit), n = (SELECT count(*) FROM t) FROM m;
@@ -182,6 +204,12 @@ statement ok
 UPDATE openivm_refresh_hooks SET hook_sql = 'SET VARIABLE v = 42; SET ordered_aggregate_threshold = 3';
 PRAGMA refresh('m');
 
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+----
+0	0
+
 query III
 SELECT getvariable('v'), current_setting('ordered_aggregate_threshold') = 3, n = (SELECT count(*) FROM t) FROM m;
 ----
@@ -193,6 +221,12 @@ DELETE FROM openivm_refresh_hooks;
 INSERT INTO t VALUES (6);
 INSERT INTO openivm_refresh_hooks SELECT view_name, 'CREATE MATERIALIZED VIEW x AS SELECT sum(i) AS s FROM t; DROP MATERIALIZED VIEW x', 'before' FROM openivm_views WHERE view_sql_name = 'm';
 PRAGMA refresh('m');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+----
+0	0
 
 query III
 SELECT (SELECT count(*) FROM openivm_views WHERE view_sql_name = 'x'),
@@ -207,6 +241,14 @@ INSERT INTO t VALUES (6);
 INSERT INTO openivm_refresh_hooks SELECT view_name, 'CREATE MATERIALIZED VIEW x AS SELECT sum(i) AS s FROM t; DROP MATERIALIZED VIEW x', 'before' FROM openivm_views WHERE view_sql_name = 'm';
 BEGIN;
 PRAGMA refresh('m');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+----
+0	0
+
+statement ok
 COMMIT;
 
 query III
@@ -238,6 +280,14 @@ SELECT (SELECT count(*) FROM openivm_views WHERE view_sql_name = 'x'), (SELECT s
 statement ok
 UPDATE openivm_refresh_hooks SET hook_sql = replace(hook_sql, '; SELECT error(''late'')', '');
 PRAGMA refresh('m');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+----
+0	0
+
+statement ok
 DELETE FROM openivm_refresh_hooks;
 
 query I
@@ -248,6 +298,12 @@ SELECT s FROM x;
 statement ok
 INSERT INTO z VALUES (10);
 PRAGMA refresh('x');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM x EXCEPT ALL SELECT * FROM (SELECT sum(i) AS s FROM z) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT sum(i) AS s FROM z) q EXCEPT ALL SELECT * FROM x));
+----
+0	0
 
 query I
 SELECT s FROM x;
@@ -270,6 +326,12 @@ INSERT INTO b VALUES (2, 200), (4, 4);
 PRAGMA refresh('j');
 
 query II
+SELECT (SELECT count(*) FROM (SELECT * FROM j EXCEPT ALL SELECT * FROM (SELECT a.k, sum(v * w) AS s, count(*) AS c FROM a JOIN b USING (k) GROUP BY a.k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT a.k, sum(v * w) AS s, count(*) AS c FROM a JOIN b USING (k) GROUP BY a.k) q EXCEPT ALL SELECT * FROM j));
+----
+0	0
+
+query II
 SELECT (SELECT count(*) FROM (
     (FROM j EXCEPT ALL SELECT a.k, sum(v * w), count(*) FROM a JOIN b USING (k) GROUP BY a.k) UNION ALL
     (SELECT a.k, sum(v * w), count(*) FROM a JOIN b USING (k) GROUP BY a.k EXCEPT ALL FROM j))),
@@ -283,6 +345,14 @@ INSERT INTO a VALUES (1, 100);
 INSERT INTO b VALUES (2, 200), (4, 4);
 BEGIN;
 PRAGMA refresh('j');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM j EXCEPT ALL SELECT * FROM (SELECT a.k, sum(v * w) AS s, count(*) AS c FROM a JOIN b USING (k) GROUP BY a.k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT a.k, sum(v * w) AS s, count(*) AS c FROM a JOIN b USING (k) GROUP BY a.k) q EXCEPT ALL SELECT * FROM j));
+----
+0	0
+
+statement ok
 COMMIT;
 
 query II
@@ -301,6 +371,14 @@ UPDATE openivm_views SET pending_after_hook = true WHERE view_sql_name = 'm';
 INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO audit VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'm';
 BEGIN;
 PRAGMA refresh('m');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+----
+0	0
+
+statement ok
 ROLLBACK;
 
 query III
@@ -312,6 +390,14 @@ FROM openivm_views, m WHERE view_sql_name = 'm';
 statement ok
 BEGIN;
 PRAGMA refresh('m');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+----
+0	0
+
+statement ok
 COMMIT;
 
 query III
@@ -323,6 +409,12 @@ FROM openivm_views, m WHERE view_sql_name = 'm';
 statement ok
 PRAGMA refresh('m');
 
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+----
+0	0
+
 query III
 SELECT (SELECT count(*) FROM audit), pending_after_hook, n = (SELECT count(*) FROM t)
 FROM openivm_views, m WHERE view_sql_name = 'm';
@@ -332,7 +424,21 @@ FROM openivm_views, m WHERE view_sql_name = 'm';
 statement ok
 UPDATE openivm_views SET pending_after_hook = true WHERE view_sql_name = 'm';
 PRAGMA refresh('m');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+----
+0	0
+
+statement ok
 PRAGMA refresh('m');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+----
+0	0
 
 query III
 SELECT (SELECT count(*) FROM audit), pending_after_hook, n = (SELECT count(*) FROM t)
@@ -376,6 +482,14 @@ SELECT (SELECT count(*) FROM other.log), n = (SELECT count(*) FROM t) FROM m;
 
 statement ok
 PRAGMA refresh('m');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+----
+0	0
+
+statement ok
 DELETE FROM openivm_refresh_hooks;
 
 query II
@@ -490,6 +604,12 @@ statement ok
 RESET default_transaction_invalidation_policy;
 PRAGMA refresh('m');
 
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+----
+0	0
+
 query I
 SELECT n = (SELECT count(*) FROM t) FROM m;
 ----
@@ -543,6 +663,12 @@ statement ok
 RESET openivm_test_fail_point;
 PRAGMA refresh('p');
 
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM p EXCEPT ALL SELECT * FROM (SELECT k, count(*) AS n FROM s GROUP BY k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT k, count(*) AS n FROM s GROUP BY k) q EXCEPT ALL SELECT * FROM p));
+----
+0	0
+
 query IIIII
 SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'p'), (SELECT count(*) FROM audit),
        (SELECT count(*) FROM (SELECT k, count(*) FROM s GROUP BY k EXCEPT ALL FROM p)),
@@ -555,6 +681,12 @@ statement ok
 INSERT INTO s VALUES (3, 31), (NULL, 5);
 DELETE FROM s WHERE k = 1;
 PRAGMA refresh('p');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM p EXCEPT ALL SELECT * FROM (SELECT k, count(*) AS n FROM s GROUP BY k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT k, count(*) AS n FROM s GROUP BY k) q EXCEPT ALL SELECT * FROM p));
+----
+0	0
 
 query IIIII
 SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'p'), (SELECT count(*) FROM audit),
@@ -600,6 +732,12 @@ endloop
 statement ok
 RESET openivm_test_fail_point;
 PRAGMA refresh('p');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM p EXCEPT ALL SELECT * FROM (SELECT k, count(*) AS n FROM s GROUP BY k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT k, count(*) AS n FROM s GROUP BY k) q EXCEPT ALL SELECT * FROM p));
+----
+0	0
 
 query IIIII
 SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'p'), (SELECT count(*) FROM audit),

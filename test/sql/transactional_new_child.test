@@ -19,9 +19,39 @@ CREATE MATERIALIZED VIEW average_total AS SELECT count(*) AS n, sum(a) AS s FROM
 CREATE MATERIALIZED VIEW sum_total AS SELECT count(*) AS n, sum(s) AS s FROM top_sums;
 INSERT INTO t SELECT i % 7, i FROM range(20, 60) r(i);
 PRAGMA refresh('averages');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM averages EXCEPT ALL SELECT * FROM (SELECT k, avg(v) AS a, count(*) AS c FROM t GROUP BY k HAVING count(*) > 1) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT k, avg(v) AS a, count(*) AS c FROM t GROUP BY k HAVING count(*) > 1) q EXCEPT ALL SELECT * FROM averages));
+----
+0	0
+
+statement ok
 PRAGMA refresh('top_sums');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM top_sums EXCEPT ALL SELECT * FROM (SELECT k, sum(v) AS s FROM t GROUP BY k ORDER BY k LIMIT 3) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT k, sum(v) AS s FROM t GROUP BY k ORDER BY k LIMIT 3) q EXCEPT ALL SELECT * FROM top_sums));
+----
+0	0
+
+statement ok
 PRAGMA refresh('average_total');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT n, round(s, 9) FROM average_total EXCEPT ALL SELECT count(*), round(sum(a), 9) FROM averages)),
+       (SELECT count(*) FROM (SELECT count(*), round(sum(a), 9) FROM averages EXCEPT ALL SELECT n, round(s, 9) FROM average_total));
+----
+0	0
+
+statement ok
 PRAGMA refresh('sum_total');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM sum_total EXCEPT ALL SELECT * FROM (SELECT count(*) AS n, sum(s) AS s FROM top_sums) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n, sum(s) AS s FROM top_sums) q EXCEPT ALL SELECT * FROM sum_total));
+----
+0	0
 
 query IR
 SELECT n, round(s, 3) FROM average_total;

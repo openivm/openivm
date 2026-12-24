@@ -112,6 +112,12 @@ BEGIN;
 statement ok
 PRAGMA refresh('mv');
 
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM (SELECT c.grp, COUNT(l.lid) n, COUNT(*) AS rows, SUM(l.v) total FROM c JOIN o ON c.id = o.cid LEFT JOIN l ON o.oid = l.oid GROUP BY c.grp) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT c.grp, COUNT(l.lid) n, COUNT(*) AS rows, SUM(l.v) total FROM c JOIN o ON c.id = o.cid LEFT JOIN l ON o.oid = l.oid GROUP BY c.grp) q EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
 statement ok
 COMMIT;
 
@@ -135,6 +141,12 @@ BEGIN;
 
 statement ok
 PRAGMA refresh('hooked');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM hooked EXCEPT ALL SELECT * FROM (SELECT v, COUNT(*) AS n FROM l GROUP BY v) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT v, COUNT(*) AS n FROM l GROUP BY v) q EXCEPT ALL SELECT * FROM hooked));
+----
+0	0
 
 query I
 SELECT count(*) FROM ((SELECT * FROM other EXCEPT ALL SELECT lid, v FROM l WHERE v > 1)
@@ -225,6 +237,12 @@ statement ok
 PRAGMA refresh('turn_parent');
 
 query II
+SELECT (SELECT count(*) FROM (SELECT * FROM turn_parent EXCEPT ALL SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q EXCEPT ALL SELECT * FROM turn_parent));
+----
+0	0
+
+query II
 SELECT * FROM turn_child;
 ----
 1124	3
@@ -250,6 +268,12 @@ BEGIN;
 statement ok
 PRAGMA refresh('turn_parent');
 
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM turn_parent EXCEPT ALL SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q EXCEPT ALL SELECT * FROM turn_parent));
+----
+0	0
+
 query I
 SELECT count(*) FROM skip_log;
 ----
@@ -262,12 +286,24 @@ statement ok
 PRAGMA refresh('turn_parent');
 
 query II
+SELECT (SELECT count(*) FROM (SELECT * FROM turn_parent EXCEPT ALL SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q EXCEPT ALL SELECT * FROM turn_parent));
+----
+0	0
+
+query II
 SELECT (SELECT count(*) FROM skip_log), (SELECT total FROM turn_child);
 ----
 1	1125
 
 statement ok
 PRAGMA refresh('turn_parent');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM turn_parent EXCEPT ALL SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q EXCEPT ALL SELECT * FROM turn_parent));
+----
+0	0
 
 query I
 SELECT count(*) FROM skip_log;
@@ -279,6 +315,12 @@ SET openivm_skip_empty_deltas = false;
 
 statement ok
 PRAGMA refresh('turn_parent');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM turn_parent EXCEPT ALL SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q EXCEPT ALL SELECT * FROM turn_parent));
+----
+0	0
 
 query II
 SELECT (SELECT count(*) FROM skip_log), (SELECT total FROM turn_child);
@@ -314,11 +356,23 @@ INSERT INTO facts_src VALUES (10, 10), (11, 11);
 statement ok
 PRAGMA refresh('facts_mv');
 
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM facts_mv EXCEPT ALL SELECT * FROM (SELECT id, v FROM facts_src WHERE v > 1) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT id, v FROM facts_src WHERE v > 1) q EXCEPT ALL SELECT * FROM facts_mv));
+----
+0	0
+
 statement ok
 DELETE FROM facts_src WHERE id IN (3, 10);
 
 statement ok
 PRAGMA refresh('facts_mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM facts_mv EXCEPT ALL SELECT * FROM (SELECT id, v FROM facts_src WHERE v > 1) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT id, v FROM facts_src WHERE v > 1) q EXCEPT ALL SELECT * FROM facts_mv));
+----
+0	0
 
 query II
 SELECT * FROM facts_mv ORDER BY id;
@@ -371,6 +425,12 @@ statement ok
 PRAGMA refresh('txn_peer.peer_mv');
 
 query II
+SELECT (SELECT count(*) FROM (SELECT * FROM txn_peer.peer_mv EXCEPT ALL SELECT * FROM (SELECT id FROM txn_peer.peer_src) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT id FROM txn_peer.peer_src) q EXCEPT ALL SELECT * FROM txn_peer.peer_mv));
+----
+0	0
+
+query II
 SELECT (SELECT count(*) FROM txn_peer.peer_mv), (SELECT n FROM txn_peer.peer_child);
 ----
 2	2
@@ -406,6 +466,12 @@ DELETE FROM legacy_src WHERE i = 1;
 
 statement ok
 PRAGMA refresh('legacy_avg');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM legacy_avg EXCEPT ALL SELECT * FROM (SELECT AVG(i) AS avg_i, AVG(i) + 1 AS renamed FROM legacy_src) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT AVG(i) AS avg_i, AVG(i) + 1 AS renamed FROM legacy_src) q EXCEPT ALL SELECT * FROM legacy_avg));
+----
+0	0
 
 query RR
 FROM legacy_avg;

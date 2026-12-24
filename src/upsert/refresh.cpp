@@ -2297,7 +2297,8 @@ static vector<ViewUpgrade> PlanViewUpgrades(ClientContext &context, Connection &
 		return upgrades;
 	}
 	// A registry from before classification versions has no such column: there is nothing to upgrade from.
-	auto stored = ReadMetadata(con, {openivm::VIEWS_TABLE, {"view_name", "type", "classification_version"}, {}});
+	auto stored =
+	    ReadMetadata(con, MetadataRead {openivm::VIEWS_TABLE, {"view_name", "type", "classification_version"}, {}});
 	if (stored.error.HasError() && stored.error.Type() != ExceptionType::BINDER &&
 	    stored.error.Type() != ExceptionType::CATALOG) {
 		stored.error.Throw("Could not read the materialized views to upgrade: ");

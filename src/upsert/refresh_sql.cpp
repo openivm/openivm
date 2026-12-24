@@ -217,12 +217,11 @@ string SparkPortableRefreshSQL(string sql) {
 					following++;
 				}
 				// The DuckDB binder qualifies builtins and compiler markers with its private catalog.
-				const bool native_function = parts.size() == 3 && StringUtil::CIEquals(parts[0], "system") &&
-				                             StringUtil::CIEquals(parts[1], "main") && following < sql.size() &&
-				                             sql[following] == '(' &&
-				                             std::all_of(
-				                                 parts.back().begin(), parts.back().end(),
-				                                 [](unsigned char ch) { return std::isalnum(ch) || ch == '_'; });
+				const bool native_function =
+				    parts.size() == 3 && StringUtil::CIEquals(parts[0], "system") &&
+				    StringUtil::CIEquals(parts[1], "main") && following < sql.size() && sql[following] == '(' &&
+				    std::all_of(parts.back().begin(), parts.back().end(),
+				                [](unsigned char ch) { return std::isalnum(ch) || ch == '_'; });
 				const auto portable =
 				    native_function ? parts.back() : StringUtil::Join(parts, parts.size(), ".", [](const string &part) {
 					    return DialectQuoteIdent(part, SqlDialect::SPARK);

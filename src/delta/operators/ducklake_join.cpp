@@ -46,9 +46,10 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 	vector<string> table_schemas(N);
 	vector<string> table_names(N);
 	unordered_map<string, int64_t> stored_snapshots;
-	auto sources = ReadMetadata(con, {openivm::DELTA_TABLES_TABLE,
-	                                  {"table_name", "last_snapshot_id", "source_catalog", "source_schema"},
-	                                  {{"view_name", input.context.view}}});
+	auto sources =
+	    ReadMetadata(con, MetadataRead {openivm::DELTA_TABLES_TABLE,
+	                                    {"table_name", "last_snapshot_id", "source_catalog", "source_schema"},
+	                                    {{"view_name", input.context.view}}});
 	if (sources.error.HasError()) {
 		throw Exception(ExceptionType::CATALOG, "IVM: could not read DuckLake snapshot metadata for view '" +
 		                                            input.context.view + "': " + sources.error.Message());
