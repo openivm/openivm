@@ -545,8 +545,20 @@ public:
 		bool null_safe = false;
 	};
 
+	// A view whose only unpartitioned window numbers its rows by the unique key of the linear window below.
+	// Every other output column of a key depends only on source rows of that key.
+	struct WindowGlobalRank {
+		string rank_col;
+		string key_col;
+		bool try_cast = false;
+		bool descending = false;
+		bool nulls_first = false;
+	};
+
 	struct WindowPartitionLineage {
 		vector<WindowPartitionLineageOp> ops;
+		// Absent in older databases and for every other shape.
+		optional<WindowGlobalRank> global_rank;
 		// Absent in older databases. An empty proof covers no output columns.
 		optional<vector<string>> proven_columns;
 		// Older DELTA records did not prove that the window input could be replayed.

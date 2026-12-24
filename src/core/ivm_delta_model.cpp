@@ -224,6 +224,12 @@ void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFact
 			                                                          model.window_lineage);
 			has_lineage = has_lineage || has_linear_lineage;
 		}
+		if (!has_lineage && lineage_partition_columns.empty()) {
+			// No key partitions every window, so the view keeps no partition columns and every existing refresh
+			// path treats it as unscoped. Only the recorded global rank lets refresh scope it.
+			has_lineage = BuildLinearWindowPartitionLineageOps(facts, lineage_partition_columns, output_names,
+			                                                   model.window_lineage, /*global_rank=*/true);
+		}
 		// Linear lineage proves the visible binding even when the key is computed above a UNION ALL.
 		model.window_partition_columns = ProjectedWindowPartitionColumns(
 		    lineage_partition_columns, output_names, facts.first_projection != nullptr && !has_linear_lineage);
