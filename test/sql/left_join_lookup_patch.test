@@ -53,14 +53,18 @@ INSERT INTO d4 VALUES (6, 'g6', 9);
 PRAGMA refresh('v');
 PRAGMA refresh('w');
 
-query IIIII
+query IIII
 SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
        (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)),
        (SELECT count(*) FROM (FROM w EXCEPT ALL FROM wq)),
-       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w)),
-       (SELECT n FROM patch_statements);
+       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w));
 ----
-0	0	0	0	2
+0	0	0	0
+
+query I
+SELECT n FROM patch_statements;
+----
+2
 
 # Both patched lookups, an unpatched lookup and the preserved rows change together.
 statement ok
@@ -76,14 +80,18 @@ UPDATE r SET grp = 2 WHERE acct = 1;
 PRAGMA refresh('v');
 PRAGMA refresh('w');
 
-query IIIII
+query IIII
 SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
        (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)),
        (SELECT count(*) FROM (FROM w EXCEPT ALL FROM wq)),
-       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w)),
-       (SELECT n FROM patch_statements);
+       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w));
 ----
-0	0	0	0	4
+0	0	0	0
+
+query I
+SELECT n FROM patch_statements;
+----
+4
 
 # A second row for a key: the lookup is not patched while it holds two, and its changes still apply.
 statement ok
@@ -91,14 +99,18 @@ INSERT INTO d4 VALUES (2, 'dup', 1);
 PRAGMA refresh('v');
 PRAGMA refresh('w');
 
-query IIIII
+query IIII
 SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
        (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)),
        (SELECT count(*) FROM (FROM w EXCEPT ALL FROM wq)),
-       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w)),
-       (SELECT n FROM patch_statements);
+       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w));
 ----
-0	0	0	0	0
+0	0	0	0
+
+query I
+SELECT n FROM patch_statements;
+----
+0
 
 statement ok
 UPDATE d4 SET u = 100 WHERE grp = 2;
@@ -106,14 +118,18 @@ UPDATE d4 SET u = 50 WHERE grp = 1;
 PRAGMA refresh('v');
 PRAGMA refresh('w');
 
-query IIIII
+query IIII
 SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
        (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)),
        (SELECT count(*) FROM (FROM w EXCEPT ALL FROM wq)),
-       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w)),
-       (SELECT n FROM patch_statements);
+       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w));
 ----
-0	0	0	0	0
+0	0	0	0
+
+query I
+SELECT n FROM patch_statements;
+----
+0
 
 # The key held two rows before this change, so it is not patched either.
 statement ok
@@ -121,14 +137,18 @@ DELETE FROM d4 WHERE gn = 'dup';
 PRAGMA refresh('v');
 PRAGMA refresh('w');
 
-query IIIII
+query IIII
 SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
        (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)),
        (SELECT count(*) FROM (FROM w EXCEPT ALL FROM wq)),
-       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w)),
-       (SELECT n FROM patch_statements);
+       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w));
 ----
-0	0	0	0	0
+0	0	0	0
+
+query I
+SELECT n FROM patch_statements;
+----
+0
 
 # A lookup row moves to another key, a NULL key arrives, and a zero changes sign only.
 statement ok
@@ -138,14 +158,18 @@ UPDATE d4 SET u = -0.0 WHERE grp = 5;
 PRAGMA refresh('v');
 PRAGMA refresh('w');
 
-query IIIII
+query IIII
 SELECT (SELECT count(*) FROM (SELECT *, signbit(u) FROM v EXCEPT ALL SELECT *, signbit(u) FROM q)),
        (SELECT count(*) FROM (SELECT *, signbit(u) FROM q EXCEPT ALL SELECT *, signbit(u) FROM v)),
        (SELECT count(*) FROM (FROM w EXCEPT ALL FROM wq)),
-       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w)),
-       (SELECT n FROM patch_statements);
+       (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w));
 ----
-0	0	0	0	2
+0	0	0	0
+
+query I
+SELECT n FROM patch_statements;
+----
+2
 
 statement ok
 UPDATE d4 SET u = 0.0 WHERE grp = 5;
@@ -164,6 +188,11 @@ SELECT (SELECT count(*) FROM (SELECT *, signbit(u) FROM v EXCEPT ALL SELECT *, s
 statement ok
 UPDATE d4 SET gn = gn;
 PRAGMA refresh('v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)), (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v));
+----
+0	0
 
 query I
 SELECT count(*) FROM openivm_delta_openivm_visible___openivm_mv_6d656d6f7279_6d61696e_76_;
@@ -197,6 +226,15 @@ CREATE MATERIALIZED VIEW pr AS
     SELECT pf.id, pf.k, pa.x, s.label
     FROM pf LEFT JOIN pa ON pf.id = pa.id
     LEFT JOIN (SELECT k AS lookup_key, name AS label FROM pd) s ON pf.k = s.lookup_key;
+CREATE VIEW pvq AS
+    SELECT pf.id, pf.k, pa.x, s.name, s.present, s.n0, pe.label
+    FROM pf LEFT JOIN pa ON pf.id = pa.id
+    LEFT JOIN (SELECT k, name, 1 AS present, coalesce(n, 0) AS n0 FROM pd) s ON pf.k = s.k
+    LEFT JOIN pe ON s.present = pe.c;
+CREATE VIEW prq AS
+    SELECT pf.id, pf.k, pa.x, s.label
+    FROM pf LEFT JOIN pa ON pf.id = pa.id
+    LEFT JOIN (SELECT k AS lookup_key, name AS label FROM pd) s ON pf.k = s.lookup_key;
 
 query II
 SELECT view_sql_name, contains(lineage_json, '{"table":"pd"') FROM openivm_views
@@ -211,6 +249,12 @@ DELETE FROM pd WHERE k = 10;
 UPDATE pd SET name = 'TWENTY' WHERE k = 20;
 PRAGMA refresh('pv');
 PRAGMA refresh('pr');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM pv EXCEPT ALL FROM pvq)), (SELECT count(*) FROM (FROM pvq EXCEPT ALL FROM pv)),
+       (SELECT count(*) FROM (FROM pr EXCEPT ALL FROM prq)), (SELECT count(*) FROM (FROM prq EXCEPT ALL FROM pr));
+----
+0	0	0	0
 
 query IIIIIII
 SELECT * FROM pv ORDER BY id;

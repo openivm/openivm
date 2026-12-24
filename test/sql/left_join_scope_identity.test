@@ -180,26 +180,51 @@ CREATE VIEW qo AS
 DELETE FROM fd WHERE acct = 20;
 INSERT INTO fd VALUES (70, 'g70'), (75, 'g75'), (NULL, 'gn');
 UPDATE fd SET gn = NULL WHERE acct = 5;
+
+statement ok
 PRAGMA refresh('vn');
+
+query II
+SELECT (SELECT count(*) FROM (FROM vn EXCEPT ALL FROM qn)), (SELECT count(*) FROM (FROM qn EXCEPT ALL FROM vn));
+----
+0	0
+
+query I
+SELECT count(*) FROM vn WHERE acct IN (20, 70, 75);
+----
+20
+
+statement ok
 PRAGMA refresh('vo');
 
-query IIIIII
-SELECT (SELECT count(*) FROM (FROM vn EXCEPT ALL FROM qn)), (SELECT count(*) FROM (FROM qn EXCEPT ALL FROM vn)),
-       (SELECT count(*) FROM (FROM vo EXCEPT ALL FROM qo)), (SELECT count(*) FROM (FROM qo EXCEPT ALL FROM vo)),
-       (SELECT count(*) FROM vn WHERE acct IN (20, 70, 75)), (SELECT count(*) FROM vo WHERE acct IN (5, 20) AND id <= 100);
+query II
+SELECT (SELECT count(*) FROM (FROM vo EXCEPT ALL FROM qo)), (SELECT count(*) FROM (FROM qo EXCEPT ALL FROM vo));
 ----
-0	0	0	0	20	2
+0	0
+
+query I
+SELECT count(*) FROM vo WHERE acct IN (5, 20) AND id <= 100;
+----
+2
 
 statement ok
 UPDATE fd SET acct = 81 WHERE acct = 22;
 DELETE FROM ff WHERE id < 10;
 INSERT INTO ff VALUES (9999, 1, 21), (9998, 1, NULL), (9997, 2, 70);
 INSERT INTO fd VALUES (20, 'back');
+
+statement ok
 PRAGMA refresh('vn');
+
+query II
+SELECT (SELECT count(*) FROM (FROM vn EXCEPT ALL FROM qn)), (SELECT count(*) FROM (FROM qn EXCEPT ALL FROM vn));
+----
+0	0
+
+statement ok
 PRAGMA refresh('vo');
 
-query IIII
-SELECT (SELECT count(*) FROM (FROM vn EXCEPT ALL FROM qn)), (SELECT count(*) FROM (FROM qn EXCEPT ALL FROM vn)),
-       (SELECT count(*) FROM (FROM vo EXCEPT ALL FROM qo)), (SELECT count(*) FROM (FROM qo EXCEPT ALL FROM vo));
+query II
+SELECT (SELECT count(*) FROM (FROM vo EXCEPT ALL FROM qo)), (SELECT count(*) FROM (FROM qo EXCEPT ALL FROM vo));
 ----
-0	0	0	0
+0	0
