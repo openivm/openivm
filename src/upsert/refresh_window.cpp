@@ -402,8 +402,33 @@ static LineageAffectedKeysResult BuildLineageStandardAffectedKeysSQL(
 	}
 
 	affected_keys_sql = ChangedPartitionKeysSQL(key_cols, arms);
-	if (proven && delta_table_names.size() == 1 && key_ops.size() == 1 &&
-	    key_ops[0].kind == WindowLineageKind::DIRECT && key_ops[0].source_cast.empty()) {
+	if (proven && lineage.keyed_sources &&
+	    std::all_of(key_ops.begin(), key_ops.end(), [](const RefreshMetadata::WindowPartitionLineageOp &op) {
+		    return op.kind == WindowLineageKind::DIRECT && op.source_cast.empty() && !op.source_col.empty();
+	    })) {
+		// Rows of an affected key read only source rows of that key, so every source is filtered.
+		vector<std::pair<SqlUtils::SourceFilter, string>> keyed_sources;
+		for (auto &op : key_ops) {
+			auto source = QualifiedName::Parse(sources.Resolve(op.source, /*delta_table=*/false));
+			auto public_source =
+			    ResolvePublicRefreshSource(metadata, source.Name().GetIdentifierName(),
+			                               source.Catalog().GetIdentifierName(), source.Schema().GetIdentifierName());
+			keyed_sources.emplace_back(SqlUtils::SourceFilter {std::move(source), std::move(public_source), nullptr},
+			                           op.source_col);
+		}
+		scoped_query = [=](const string &affected_table) {
+			vector<SqlUtils::SourceFilter> filters;
+			for (auto &source : keyed_sources) {
+				filters.push_back(source.first);
+				auto source_col = source.second;
+				filters.back().predicate = [=](const string &alias) {
+					return AffectedSourceKeyFilter(alias, affected_table, source_col, key_collation);
+				};
+			}
+			return SqlUtils::AddSourceFilters(view_query_sql, filters);
+		};
+	} else if (proven && delta_table_names.size() == 1 && key_ops.size() == 1 &&
+	           key_ops[0].kind == WindowLineageKind::DIRECT && key_ops[0].source_cast.empty()) {
 		// The key proof covers every window, so untouched keys contribute no rows to any affected
 		// partition. Filter the one source before running the windows.
 		auto source = QualifiedName::Parse(sources.Resolve(key_ops[0].source, /*delta_table=*/false));

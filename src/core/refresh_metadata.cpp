@@ -2710,6 +2710,7 @@ bool RefreshMetadata::GetWindowPartitionLineage(const string &view_name, WindowP
 	idx_t proof_version = 0;
 	MetadataJson::Reader(json).Index("input_delta_proof_version", proof_version, MetadataJson::Presence::OPTIONAL);
 	out.input_delta_proven = proof_version == 2;
+	MetadataJson::Reader(json).Bool("keyed_sources", out.keyed_sources, MetadataJson::Presence::OPTIONAL);
 	WindowGlobalRank rank;
 	if (MetadataJson::ExtractJsonString(json, "rank_col", rank.rank_col) &&
 	    MetadataJson::ExtractJsonString(json, "rank_key", rank.key_col)) {
@@ -2731,6 +2732,7 @@ string RefreshMetadata::WindowPartitionLineageToJson(const WindowPartitionLineag
 		// Earlier proofs did not check whether a pre-cutoff aggregate could observe row order.
 		writer.Index("input_delta_proof_version", 2);
 	}
+	writer.Bool("keyed_sources", lineage.keyed_sources, MetadataJson::Presence::OMIT_EMPTY);
 	if (lineage.proven_columns) {
 		writer.Arr("proven_columns", *lineage.proven_columns);
 	}

@@ -563,6 +563,8 @@ public:
 		optional<vector<string>> proven_columns;
 		// Older DELTA records did not prove that the window input could be replayed.
 		bool input_delta_proven = false;
+		// Every op scans the key itself, and rows of one output key read only source rows of that key.
+		bool keyed_sources = false;
 		vector<string> coalesce_columns;
 		string coalesce_preserved_source;
 

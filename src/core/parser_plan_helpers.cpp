@@ -4658,6 +4658,40 @@ static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &
 		}
 		return true;
 	}
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+		// A conjunct equating both inputs' keys joins rows of one key only with rows of that key. The
+		// key must come from an input the join preserves: its NULL padding carries no source key.
+		auto &join = node.Cast<LogicalComparisonJoin>();
+		bool keeps_right = join.join_type == JoinType::INNER;
+		if (!key || node.children.size() != 2 || !node.expressions.empty() ||
+		    (!keeps_right && join.join_type != JoinType::LEFT && join.join_type != JoinType::SEMI &&
+		     join.join_type != JoinType::ANTI)) {
+			return false;
+		}
+		optional<ColumnBinding> left_key;
+		optional<ColumnBinding> right_key;
+		for (auto &condition : join.conditions) {
+			if (!condition.IsComparison() || !IsRowLocalDeterministicExpression(condition.GetLHS()) ||
+			    !IsRowLocalDeterministicExpression(condition.GetRHS())) {
+				return false;
+			}
+			auto *left = GetLocalIdentityRef(condition.GetLHS());
+			auto *right = GetLocalIdentityRef(condition.GetRHS());
+			// Plain columns of one tie-safe type compare without a cast or a collation.
+			if (left_key || !left || !right || left->GetReturnType() != right->GetReturnType() ||
+			    !IsGroupScopeTieSafeType(left->GetReturnType()) ||
+			    (condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL &&
+			     condition.GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) ||
+			    (left->Binding() != *key && !(keeps_right && right->Binding() == *key))) {
+				continue;
+			}
+			left_key = left->Binding();
+			right_key = right->Binding();
+		}
+		return left_key &&
+		       IsLinearWindowInput(*node.children[0], facts, table_indexes, scans, depth + 1, left_key, key_columns) &&
+		       IsLinearWindowInput(*node.children[1], facts, table_indexes, scans, depth + 1, right_key, key_columns);
+	}
 	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
 		// Constant rows never change; their keys are recomputed on every refresh.
 		return node.children.empty();
@@ -4742,9 +4776,10 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		return false;
 	};
 	vector<RefreshMetadata::WindowPartitionLineageOp> out;
+	// Joins leave no single window to start from; the key is followed from the output instead.
+	const bool keyed_joins = !facts.comparison_joins.empty();
 	if (!facts.root || !facts.first_projection || (!global_rank && partition_columns.size() != 1) ||
-	    facts.source_occurrences.empty() || !facts.comparison_joins.empty() || !facts.outer_joins.empty() ||
-	    !facts.aggregates.empty()) {
+	    facts.source_occurrences.empty() || (!keyed_joins && !facts.outer_joins.empty()) || !facts.aggregates.empty()) {
 		return decline("unsupported plan shape");
 	}
 	unordered_set<TableIndex> table_indexes;
@@ -4759,6 +4794,45 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 	}
 	if (node != facts.first_projection) {
 		return decline("root does not expose the top projection");
+	}
+	if (keyed_joins) {
+		auto output_col = global_rank ? string() : RefreshMetadata::ParseWindowColumn(partition_columns[0]).first;
+		auto output = std::find_if(output_names.begin(), output_names.end(),
+		                           [&](const string &name) { return StringUtil::CIEquals(name, output_col); });
+		if (output == output_names.end() || IncrementalTableNames::IsInternalColumn(output_col) ||
+		    std::count_if(output_names.begin(), output_names.end(),
+		                  [&](const string &name) { return StringUtil::CIEquals(name, output_col); }) != 1 ||
+		    !facts.ducklake_table_info.empty()) {
+			return decline("joined windows need one visible partition key over native sources");
+		}
+		ColumnBinding output_key(facts.first_projection->table_index,
+		                         ProjectionIndex(static_cast<idx_t>(output - output_names.begin())));
+		idx_t scans = 0;
+		case_insensitive_map_t<string> key_columns;
+		if (!IsLinearWindowInput(*node, facts, table_indexes, scans, 0, output_key, key_columns) ||
+		    scans != facts.source_occurrences.size()) {
+			return decline("rows of one output key read source rows of other keys");
+		}
+		// A join of delta rows names only keys changed on both sides, so each source names its own.
+		for (auto &occurrence : facts.source_occurrences) {
+			auto &source_col = key_columns[occurrence.table];
+			if (source_col.empty()) {
+				return decline("a joined source does not scan the key as one plain column");
+			}
+			if (std::none_of(out.begin(), out.end(), [&](const RefreshMetadata::WindowPartitionLineageOp &op) {
+				    return StringUtil::CIEquals(op.source, occurrence.table);
+			    })) {
+				out.emplace_back();
+				out.back().output_col = output_col;
+				out.back().source = occurrence.table;
+				out.back().source_col = source_col;
+			}
+		}
+		lineage = RefreshMetadata::WindowPartitionLineage();
+		lineage.ops = std::move(out);
+		lineage.proven_columns = vector<string> {output_col};
+		lineage.keyed_sources = true;
+		return true;
 	}
 	RefreshMetadata::WindowGlobalRank rank;
 	optional<ColumnBinding> rank_key;

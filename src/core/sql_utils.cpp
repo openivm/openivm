@@ -818,6 +818,20 @@ void SqlUtils::VisitSourceReferences(SQLStatement &statement, const std::functio
 	SourceVisitStatement(statement, SourceRefVisitor {visit, {}, nullptr, has_table_function});
 }
 
+// AND `predicate` over the base table's alias into the WHERE of the SELECT that reads only that table.
+static void AddBaseTableFilter(SelectNode &select, const std::function<string(const string &)> &predicate) {
+	auto &base = select.from_table->Cast<BaseTableRef>();
+	auto alias = base.alias.empty() ? base.Table().GetIdentifierName() : base.alias.GetIdentifierName();
+	auto filters = Parser::GetBuiltinParser().ParseExpressionList(predicate(alias));
+	D_ASSERT(filters.size() == 1);
+	auto condition = std::move(filters.front());
+	if (select.where_clause) {
+		condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(select.where_clause),
+		                                             std::move(condition));
+	}
+	select.where_clause = std::move(condition);
+}
+
 optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const QualifiedName &source,
                                                     const optional<QualifiedName> &public_source,
                                                     const std::function<string(const string &)> &predicate) {
@@ -856,17 +870,45 @@ optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const Qua
 	if (!linear || sources != 1 || !source_select || selects != ctes + 1) {
 		return {};
 	}
-	auto &base = source_select->from_table->Cast<BaseTableRef>();
-	auto alias = base.alias.empty() ? base.Table().GetIdentifierName() : base.alias.GetIdentifierName();
-	auto filters = Parser::GetBuiltinParser().ParseExpressionList(predicate(alias));
-	D_ASSERT(filters.size() == 1);
-	auto condition = std::move(filters.front());
-	if (source_select->where_clause) {
-		condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
-		                                             std::move(source_select->where_clause), std::move(condition));
-	}
-	source_select->where_clause = std::move(condition);
+	AddBaseTableFilter(*source_select, predicate);
 	return statement->ToString();
+}
+
+string SqlUtils::AddSourceFilters(const string &sql, const vector<SourceFilter> &filters) {
+	auto statement = TryParseSelect(sql);
+	if (!statement) {
+		return sql;
+	}
+	// The visitor reports references to tables, never to a CTE of the same name.
+	unordered_set<TableRef *> tables;
+	vector<SelectNode *> selects;
+	const std::function<void(unique_ptr<TableRef> &)> collect_table = [&](unique_ptr<TableRef> &ref) {
+		tables.insert(ref.get());
+	};
+	const std::function<void(QueryNode &)> collect_select = [&](QueryNode &node) {
+		if (node.type == QueryNodeType::SELECT_NODE) {
+			selects.push_back(&node.Cast<SelectNode>());
+		}
+	};
+	SourceVisitStatement(*statement, SourceRefVisitor {collect_table, {}, &collect_select});
+	bool filtered = false;
+	for (auto *select : selects) {
+		if (!select->from_table || !tables.count(select->from_table.get()) || select->sample ||
+		    select->from_table->sample) {
+			continue;
+		}
+		auto &base = select->from_table->Cast<BaseTableRef>();
+		const auto &name = base.GetQualifiedName();
+		for (auto &filter : filters) {
+			if (base.column_name_alias.empty() &&
+			    (name == filter.source || (filter.public_source && name == *filter.public_source))) {
+				AddBaseTableFilter(*select, filter.predicate);
+				filtered = true;
+				break;
+			}
+		}
+	}
+	return filtered ? statement->ToString() : sql;
 }
 
 // Whether any SELECT of the query, including CTE bodies, set operations and subqueries, has HAVING.
