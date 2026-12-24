@@ -133,13 +133,15 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
                               const string &net_table = "");
 vector<string> PartitionOutputColumns(const vector<string> &partition_columns);
 
+/// The view query with source scans narrowed to the keys in the given affected-partitions table.
+using AffectedScopedQuery = std::function<string(const string &affected_table)>;
 string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &delta_ts_filter = "",
                               const string &catalog_prefix = "", const vector<string> &partition_columns = {},
                               const vector<WindowPartitionDeltaSpec> &partition_delta_specs = {},
                               bool emit_cascade_delta = false, const string &affected_keys_sql = "",
                               const vector<string> &column_names = {}, bool running_window_incremental = false,
                               bool *uses_running_suffix = nullptr, bool use_data_modifying_ctes = true,
-                              bool isolate_affected_table = false);
+                              bool isolate_affected_table = false, const AffectedScopedQuery &scoped_query = nullptr);
 /// Full recompute, optionally emitting new_bag - old_bag into the view's delta table.
 /// Unscopable group/window refreshes must preserve the requested cascade delta for downstream MVs.
 /// Supply the data table's unique keys to avoid deleting and reinserting surviving indexed keys.

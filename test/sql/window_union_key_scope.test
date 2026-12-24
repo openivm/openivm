@@ -88,7 +88,7 @@ SELECT count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_aff
                           AND sql LIKE '%openivm_delta_uks_east%'
                           AND sql LIKE '%openivm_delta_uks_west%'),
        count(*) FILTER (WHERE regexp_full_match(trim(sql), 'DELETE FROM \S*openivm_data_\S+;?')),
-       count(*) FILTER (WHERE sql LIKE '%DELETE FROM %openivm_data_%WHERE EXISTS (SELECT 1 FROM openivm_affected_%')
+       count(*) FILTER (WHERE sql LIKE '%DELETE FROM %openivm_data_%IN (SELECT openivm_aff.% FROM openivm_affected_%')
 FROM openivm_compile_with_facts('uks_mv', '{"target_dialect":"duckdb","compile_only":true,"force_view_delta_cascade":true}');
 ----
 1	0	1
@@ -237,10 +237,10 @@ SELECT d FROM uks_diff;
 ----
 0
 
-# Unsupported shapes keep the unscoped program.
+# A UNION that removes duplicate rows keeps every row under its own key.
 
 statement ok
-CREATE MATERIALIZED VIEW uks_neg_distinct AS
+CREATE MATERIALIZED VIEW uks_distinct AS
 WITH pooled AS (
     SELECT uks_east AS entity, src AS origin, ts, val FROM uks_east
     UNION
@@ -249,6 +249,8 @@ WITH pooled AS (
     SELECT *, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY ts DESC, val DESC, origin) AS rn FROM pooled
 )
 SELECT entity, origin, ts, val FROM ranked WHERE rn = 1;
+
+# Unsupported shapes keep the unscoped program.
 
 statement ok
 CREATE MATERIALIZED VIEW uks_neg_transformed AS
@@ -286,21 +288,21 @@ SELECT entity, origin, ts, val FROM ranked WHERE rn = 1 AND val > 0;
 # A view whose lineage proves no key stores that empty proof, so refresh does not plan the
 # view again to look for one.
 query I
-SELECT bool_and(lineage_json LIKE '%"k":"window_partition"%"proven_columns":[]%')
-FROM openivm_views WHERE view_sql_name IN ('uks_neg_distinct', 'uks_neg_filter');
+SELECT lineage_json LIKE '%"k":"window_partition"%"proven_columns":[]%'
+FROM openivm_views WHERE view_sql_name = 'uks_neg_filter';
 ----
 true
-
-# None of them may scope through source deltas. A visible partition key falls back to a
-# diff of the recomputed result; without one the whole view is recomputed.
 
 query III
 SELECT count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_uks%'),
        count(*) FILTER (WHERE sql LIKE '%openivm_window_current_%') > 0,
        count(*) FILTER (WHERE regexp_full_match(trim(sql), 'DELETE FROM \S*openivm_data_\S+;?'))
-FROM openivm_compile_with_facts('uks_neg_distinct', '{"target_dialect":"duckdb","compile_only":true,"force_view_delta_cascade":true}');
+FROM openivm_compile_with_facts('uks_distinct', '{"target_dialect":"duckdb","compile_only":true,"force_view_delta_cascade":true}');
 ----
-0	true	0
+1	false	0
+
+# None of the others may scope through source deltas. A visible partition key falls back to a
+# diff of the recomputed result; without one the whole view is recomputed.
 
 query III
 SELECT count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_uks%'),
@@ -334,14 +336,14 @@ DELETE FROM uks_west WHERE w_ent = 'h';
 UPDATE uks_west SET w_ts = 0 WHERE w_ent = 'g';
 
 statement ok
-PRAGMA refresh('uks_neg_distinct');
+PRAGMA refresh('uks_distinct');
 PRAGMA refresh('uks_neg_transformed');
 PRAGMA refresh('uks_neg_hidden');
 PRAGMA refresh('uks_neg_filter');
 
 query I
 SELECT count(*) FROM (
-    (FROM uks_neg_distinct EXCEPT ALL
+    (FROM uks_distinct EXCEPT ALL
      FROM (SELECT entity, origin, ts, val FROM (
          SELECT *, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY ts DESC, val DESC, origin) AS rn FROM (
              SELECT uks_east AS entity, src AS origin, ts, val FROM uks_east
@@ -353,7 +355,7 @@ SELECT count(*) FROM (
              SELECT uks_east AS entity, src AS origin, ts, val FROM uks_east
              UNION
              SELECT w_ent, w_src, w_ts, w_val FROM uks_west)) WHERE rn = 1)
-     EXCEPT ALL FROM uks_neg_distinct)
+     EXCEPT ALL FROM uks_distinct)
 );
 ----
 0
@@ -384,5 +386,328 @@ SELECT count(*) FROM (
     UNION ALL
     (SELECT origin, ts, val FROM uks_neg_ranked WHERE rn = 1 EXCEPT ALL FROM uks_neg_hidden)
 );
+----
+0
+
+# A deduplicated arm, a DISTINCT arm and a constant arm under an outer dedup on the same key:
+# rows of one key still depend only on source rows of that key.
+
+statement ok
+CREATE TABLE uks_profile (entity VARCHAR, origin VARCHAR, ts INT);
+
+statement ok
+CREATE TABLE uks_registry (entity VARCHAR, active INT);
+
+statement ok
+INSERT INTO uks_profile VALUES
+    ('a', 'x', 1), ('a', 'y', 2), ('b', 'x', 1), ('c', 'z', 3), (NULL, 'n', 1), ('fallback', 'q', 1);
+
+statement ok
+INSERT INTO uks_registry VALUES ('a', 1), ('w', 1), ('w', 2), (NULL, 1), ('hidden', 500);
+
+statement ok
+CREATE MATERIALIZED VIEW uks_nested AS
+WITH latest AS (
+    SELECT entity, origin, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY ts DESC, origin, entity) AS rn
+    FROM uks_profile
+), arms AS (
+    SELECT entity, upper(origin) AS origin, 1 AS priority FROM latest WHERE rn = 1
+    UNION ALL
+    SELECT DISTINCT entity, CAST(NULL AS VARCHAR), 2 FROM uks_registry WHERE active < 100
+    UNION ALL
+    SELECT 'fallback', CAST(NULL AS VARCHAR), 3
+), picked AS (
+    SELECT entity, origin, priority, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY priority, origin) AS rn FROM arms
+)
+SELECT entity, origin, priority FROM picked WHERE rn = 1;
+
+# The inner window ranks another key, so a new winner can move a row between outer partitions.
+
+statement ok
+CREATE MATERIALIZED VIEW uks_neg_inner_key AS
+WITH latest AS (
+    SELECT entity, origin, ROW_NUMBER() OVER (PARTITION BY origin ORDER BY ts DESC, origin, entity) AS rn
+    FROM uks_profile
+), arms AS (
+    SELECT entity, upper(origin) AS origin, 1 AS priority FROM latest WHERE rn = 1
+    UNION ALL
+    SELECT DISTINCT entity, CAST(NULL AS VARCHAR), 2 FROM uks_registry WHERE active < 100
+    UNION ALL
+    SELECT 'fallback', CAST(NULL AS VARCHAR), 3
+), picked AS (
+    SELECT entity, origin, priority, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY priority, origin) AS rn FROM arms
+)
+SELECT entity, origin, priority FROM picked WHERE rn = 1;
+
+# A filter above the inner window can drop its winner without any change to that row.
+
+statement ok
+CREATE MATERIALIZED VIEW uks_neg_inner_filter AS
+WITH latest AS (
+    SELECT entity, origin, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY ts DESC, origin, entity) AS rn
+    FROM uks_profile
+), arms AS (
+    SELECT entity, upper(origin) AS origin, 1 AS priority FROM latest WHERE rn = 1 AND origin <> 'x'
+    UNION ALL
+    SELECT DISTINCT entity, CAST(NULL AS VARCHAR), 2 FROM uks_registry WHERE active < 100
+    UNION ALL
+    SELECT 'fallback', CAST(NULL AS VARCHAR), 3
+), picked AS (
+    SELECT entity, origin, priority, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY priority, origin) AS rn FROM arms
+)
+SELECT entity, origin, priority FROM picked WHERE rn = 1;
+
+query III
+SELECT view_sql_name,
+       lineage_json LIKE '%"k":"linear"%"source":"uks_profile","source_col":"entity"%'
+           AND lineage_json LIKE '%"k":"linear"%"source":"uks_registry","source_col":"entity"%',
+       lineage_json LIKE '%"proven_columns":["entity"]%'
+FROM openivm_views WHERE view_sql_name IN ('uks_nested', 'uks_neg_inner_key', 'uks_neg_inner_filter') ORDER BY 1;
+----
+uks_neg_inner_filter	false	false
+uks_neg_inner_key	false	false
+uks_nested	true	true
+
+# Changed keys come from the source deltas, and each source is read only for those keys.
+
+query III
+SELECT count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%'
+                          AND sql LIKE '%openivm_delta_uks_profile%'
+                          AND sql LIKE '%openivm_delta_uks_registry%'),
+       count(*) FILTER (WHERE sql LIKE '%openivm_window_current_%'),
+       count(*) FILTER (WHERE sql LIKE '%uks_profile AS openivm_source WHERE (%IN (SELECT % FROM %openivm_affected_%'
+                          AND sql LIKE '%uks_registry AS openivm_source WHERE (%IN (SELECT % FROM %openivm_affected_%')
+FROM openivm_compile_with_facts('uks_nested', '{"target_dialect":"duckdb","compile_only":true,"force_view_delta_cascade":true}');
+----
+1	0	1
+
+statement ok
+INSERT INTO uks_profile VALUES ('a', 'late', 99), ('new', 'x', 1), (NULL, 'm', 5);
+DELETE FROM uks_profile WHERE entity = 'fallback';
+UPDATE uks_profile SET entity = 'w' WHERE entity = 'b';
+INSERT INTO uks_registry VALUES ('only_registry', 1), ('masked', 500);
+DELETE FROM uks_registry WHERE entity = 'w' AND active = 1;
+
+statement ok
+PRAGMA refresh('uks_nested');
+PRAGMA refresh('uks_neg_inner_key');
+PRAGMA refresh('uks_neg_inner_filter');
+
+query I
+SELECT count(*) FROM ((FROM uks_nested EXCEPT ALL (WITH latest AS (
+    SELECT entity, origin, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY ts DESC, origin, entity) AS rn
+    FROM uks_profile
+), arms AS (
+    SELECT entity, upper(origin) AS origin, 1 AS priority FROM latest WHERE rn = 1
+    UNION ALL
+    SELECT DISTINCT entity, CAST(NULL AS VARCHAR), 2 FROM uks_registry WHERE active < 100
+    UNION ALL
+    SELECT 'fallback', CAST(NULL AS VARCHAR), 3
+), picked AS (
+    SELECT entity, origin, priority, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY priority, origin) AS rn FROM arms
+)
+SELECT entity, origin, priority FROM picked WHERE rn = 1)) UNION ALL ((WITH latest AS (
+    SELECT entity, origin, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY ts DESC, origin, entity) AS rn
+    FROM uks_profile
+), arms AS (
+    SELECT entity, upper(origin) AS origin, 1 AS priority FROM latest WHERE rn = 1
+    UNION ALL
+    SELECT DISTINCT entity, CAST(NULL AS VARCHAR), 2 FROM uks_registry WHERE active < 100
+    UNION ALL
+    SELECT 'fallback', CAST(NULL AS VARCHAR), 3
+), picked AS (
+    SELECT entity, origin, priority, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY priority, origin) AS rn FROM arms
+)
+SELECT entity, origin, priority FROM picked WHERE rn = 1) EXCEPT ALL FROM uks_nested));
+----
+0
+
+query I
+SELECT count(*) FROM ((FROM uks_neg_inner_key EXCEPT ALL (WITH latest AS (
+    SELECT entity, origin, ROW_NUMBER() OVER (PARTITION BY origin ORDER BY ts DESC, origin, entity) AS rn
+    FROM uks_profile
+), arms AS (
+    SELECT entity, upper(origin) AS origin, 1 AS priority FROM latest WHERE rn = 1
+    UNION ALL
+    SELECT DISTINCT entity, CAST(NULL AS VARCHAR), 2 FROM uks_registry WHERE active < 100
+    UNION ALL
+    SELECT 'fallback', CAST(NULL AS VARCHAR), 3
+), picked AS (
+    SELECT entity, origin, priority, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY priority, origin) AS rn FROM arms
+)
+SELECT entity, origin, priority FROM picked WHERE rn = 1)) UNION ALL ((WITH latest AS (
+    SELECT entity, origin, ROW_NUMBER() OVER (PARTITION BY origin ORDER BY ts DESC, origin, entity) AS rn
+    FROM uks_profile
+), arms AS (
+    SELECT entity, upper(origin) AS origin, 1 AS priority FROM latest WHERE rn = 1
+    UNION ALL
+    SELECT DISTINCT entity, CAST(NULL AS VARCHAR), 2 FROM uks_registry WHERE active < 100
+    UNION ALL
+    SELECT 'fallback', CAST(NULL AS VARCHAR), 3
+), picked AS (
+    SELECT entity, origin, priority, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY priority, origin) AS rn FROM arms
+)
+SELECT entity, origin, priority FROM picked WHERE rn = 1) EXCEPT ALL FROM uks_neg_inner_key));
+----
+0
+
+query I
+SELECT count(*) FROM ((FROM uks_neg_inner_filter EXCEPT ALL (WITH latest AS (
+    SELECT entity, origin, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY ts DESC, origin, entity) AS rn
+    FROM uks_profile
+), arms AS (
+    SELECT entity, upper(origin) AS origin, 1 AS priority FROM latest WHERE rn = 1 AND origin <> 'x'
+    UNION ALL
+    SELECT DISTINCT entity, CAST(NULL AS VARCHAR), 2 FROM uks_registry WHERE active < 100
+    UNION ALL
+    SELECT 'fallback', CAST(NULL AS VARCHAR), 3
+), picked AS (
+    SELECT entity, origin, priority, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY priority, origin) AS rn FROM arms
+)
+SELECT entity, origin, priority FROM picked WHERE rn = 1)) UNION ALL ((WITH latest AS (
+    SELECT entity, origin, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY ts DESC, origin, entity) AS rn
+    FROM uks_profile
+), arms AS (
+    SELECT entity, upper(origin) AS origin, 1 AS priority FROM latest WHERE rn = 1 AND origin <> 'x'
+    UNION ALL
+    SELECT DISTINCT entity, CAST(NULL AS VARCHAR), 2 FROM uks_registry WHERE active < 100
+    UNION ALL
+    SELECT 'fallback', CAST(NULL AS VARCHAR), 3
+), picked AS (
+    SELECT entity, origin, priority, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY priority, origin) AS rn FROM arms
+)
+SELECT entity, origin, priority FROM picked WHERE rn = 1) EXCEPT ALL FROM uks_neg_inner_filter));
+----
+0
+
+# Losing every source row of a key leaves the other arms, and NULL keys form one partition.
+
+statement ok
+DELETE FROM uks_profile WHERE entity IS NULL OR entity IN ('a', 'w');
+DELETE FROM uks_registry WHERE entity IS NULL OR entity = 'only_registry';
+
+statement ok
+PRAGMA refresh('uks_nested');
+PRAGMA refresh('uks_neg_inner_key');
+PRAGMA refresh('uks_neg_inner_filter');
+
+query I
+SELECT count(*) FROM ((FROM uks_nested EXCEPT ALL (WITH latest AS (
+    SELECT entity, origin, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY ts DESC, origin, entity) AS rn
+    FROM uks_profile
+), arms AS (
+    SELECT entity, upper(origin) AS origin, 1 AS priority FROM latest WHERE rn = 1
+    UNION ALL
+    SELECT DISTINCT entity, CAST(NULL AS VARCHAR), 2 FROM uks_registry WHERE active < 100
+    UNION ALL
+    SELECT 'fallback', CAST(NULL AS VARCHAR), 3
+), picked AS (
+    SELECT entity, origin, priority, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY priority, origin) AS rn FROM arms
+)
+SELECT entity, origin, priority FROM picked WHERE rn = 1)) UNION ALL ((WITH latest AS (
+    SELECT entity, origin, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY ts DESC, origin, entity) AS rn
+    FROM uks_profile
+), arms AS (
+    SELECT entity, upper(origin) AS origin, 1 AS priority FROM latest WHERE rn = 1
+    UNION ALL
+    SELECT DISTINCT entity, CAST(NULL AS VARCHAR), 2 FROM uks_registry WHERE active < 100
+    UNION ALL
+    SELECT 'fallback', CAST(NULL AS VARCHAR), 3
+), picked AS (
+    SELECT entity, origin, priority, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY priority, origin) AS rn FROM arms
+)
+SELECT entity, origin, priority FROM picked WHERE rn = 1) EXCEPT ALL FROM uks_nested));
+----
+0
+
+query I
+SELECT count(*) FROM ((FROM uks_neg_inner_key EXCEPT ALL (WITH latest AS (
+    SELECT entity, origin, ROW_NUMBER() OVER (PARTITION BY origin ORDER BY ts DESC, origin, entity) AS rn
+    FROM uks_profile
+), arms AS (
+    SELECT entity, upper(origin) AS origin, 1 AS priority FROM latest WHERE rn = 1
+    UNION ALL
+    SELECT DISTINCT entity, CAST(NULL AS VARCHAR), 2 FROM uks_registry WHERE active < 100
+    UNION ALL
+    SELECT 'fallback', CAST(NULL AS VARCHAR), 3
+), picked AS (
+    SELECT entity, origin, priority, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY priority, origin) AS rn FROM arms
+)
+SELECT entity, origin, priority FROM picked WHERE rn = 1)) UNION ALL ((WITH latest AS (
+    SELECT entity, origin, ROW_NUMBER() OVER (PARTITION BY origin ORDER BY ts DESC, origin, entity) AS rn
+    FROM uks_profile
+), arms AS (
+    SELECT entity, upper(origin) AS origin, 1 AS priority FROM latest WHERE rn = 1
+    UNION ALL
+    SELECT DISTINCT entity, CAST(NULL AS VARCHAR), 2 FROM uks_registry WHERE active < 100
+    UNION ALL
+    SELECT 'fallback', CAST(NULL AS VARCHAR), 3
+), picked AS (
+    SELECT entity, origin, priority, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY priority, origin) AS rn FROM arms
+)
+SELECT entity, origin, priority FROM picked WHERE rn = 1) EXCEPT ALL FROM uks_neg_inner_key));
+----
+0
+
+query I
+SELECT count(*) FROM ((FROM uks_neg_inner_filter EXCEPT ALL (WITH latest AS (
+    SELECT entity, origin, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY ts DESC, origin, entity) AS rn
+    FROM uks_profile
+), arms AS (
+    SELECT entity, upper(origin) AS origin, 1 AS priority FROM latest WHERE rn = 1 AND origin <> 'x'
+    UNION ALL
+    SELECT DISTINCT entity, CAST(NULL AS VARCHAR), 2 FROM uks_registry WHERE active < 100
+    UNION ALL
+    SELECT 'fallback', CAST(NULL AS VARCHAR), 3
+), picked AS (
+    SELECT entity, origin, priority, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY priority, origin) AS rn FROM arms
+)
+SELECT entity, origin, priority FROM picked WHERE rn = 1)) UNION ALL ((WITH latest AS (
+    SELECT entity, origin, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY ts DESC, origin, entity) AS rn
+    FROM uks_profile
+), arms AS (
+    SELECT entity, upper(origin) AS origin, 1 AS priority FROM latest WHERE rn = 1 AND origin <> 'x'
+    UNION ALL
+    SELECT DISTINCT entity, CAST(NULL AS VARCHAR), 2 FROM uks_registry WHERE active < 100
+    UNION ALL
+    SELECT 'fallback', CAST(NULL AS VARCHAR), 3
+), picked AS (
+    SELECT entity, origin, priority, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY priority, origin) AS rn FROM arms
+)
+SELECT entity, origin, priority FROM picked WHERE rn = 1) EXCEPT ALL FROM uks_neg_inner_filter));
+----
+0
+
+# A single-source dedup reads its source only for the changed keys.
+
+statement ok
+CREATE MATERIALIZED VIEW uks_single AS
+SELECT entity, origin, ts FROM (
+    SELECT entity, origin, ts, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY ts DESC, origin) AS rn
+    FROM uks_profile WHERE origin <> 'skip'
+) WHERE rn = 1;
+
+query I
+SELECT count(*) FILTER (WHERE sql LIKE '%FROM %uks_profile WHERE %IN (SELECT % FROM %openivm_affected_%')
+FROM openivm_compile_with_facts('uks_single', '{"target_dialect":"duckdb","compile_only":true}');
+----
+1
+
+statement ok
+INSERT INTO uks_profile VALUES (NULL, 'n1', 500), ('a', 'latest', 501), ('fresh', 'skip', 502), ('fresh2', 'ok', 503);
+
+statement ok
+DELETE FROM uks_profile WHERE entity = 'c';
+
+statement ok
+PRAGMA refresh('uks_single');
+
+query I
+SELECT count(*) FROM ((FROM uks_single EXCEPT ALL (SELECT entity, origin, ts FROM (
+    SELECT entity, origin, ts, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY ts DESC, origin) AS rn
+    FROM uks_profile WHERE origin <> 'skip') WHERE rn = 1))
+  UNION ALL ((SELECT entity, origin, ts FROM (
+    SELECT entity, origin, ts, ROW_NUMBER() OVER (PARTITION BY entity ORDER BY ts DESC, origin) AS rn
+    FROM uks_profile WHERE origin <> 'skip') WHERE rn = 1) EXCEPT ALL FROM uks_single));
 ----
 0
