@@ -976,11 +976,16 @@ bool FactsProveSourceUnchanged(const openivm::CompileFacts &facts, TableCatalogE
 // only touches other columns.
 static bool DeltaNetsToNothing(Connection &con, LogicalGet &get, const JoinProbeSource &source) {
 	vector<string> columns;
+	auto collation = Settings::Get<DefaultCollationSetting>(*con.context);
 	for (auto &id : get.GetColumnIds()) {
 		if (id.IsVirtualColumn() || id.GetPrimaryIndex() >= get.names.size()) {
 			return false;
 		}
-		columns.push_back(SqlUtils::QuoteIdentifier(get.names[id.GetPrimaryIndex()].GetIdentifierName()));
+		auto column = SqlUtils::QuoteIdentifier(get.names[id.GetPrimaryIndex()].GetIdentifierName());
+		// Values that compare equal but differ, such as case under a collation, are a change.
+		auto exact = SqlUtils::ComparisonIdentitySQL(column, get.returned_types[id.GetPrimaryIndex()],
+		                                             SqlDialect::DUCKDB, collation);
+		columns.push_back(exact.empty() ? column : column + ", " + exact);
 	}
 	auto mul = string(openivm::MULTIPLICITY_COL);
 	auto result = con.Query("SELECT 1 FROM " + source.delta_table_sql + " WHERE " +
@@ -1083,8 +1088,9 @@ static DeltaStatus DetectDeltaStatus(Connection &con, const string &view_name, c
 				status.insert_only_mask |= (1ULL << i);
 				OPENIVM_DEBUG_PRINT("[DeltaJoin] Leaf %zu (%s) has insert-only delta\n", i,
 				                    table_ref.get()->name.c_str());
-			} else if (DeltaNetsToNothing(con, *get, probe_sources[i])) {
-				// Every pending change cancels on the columns this scan reads: the leaf did not change.
+			} else if (facts.left_join_scope_keys_only && DeltaNetsToNothing(con, *get, probe_sources[i])) {
+				// Every pending change cancels on the columns this scan reads: the leaf did not change. A
+				// scope-key delta would still match it against every current row.
 				status.empty_mask |= (1ULL << i);
 				status.insert_only_mask |= (1ULL << i);
 				OPENIVM_DEBUG_PRINT("[DeltaJoin] Leaf %zu (%s) has a delta that nets to nothing\n", i,
@@ -1887,10 +1893,9 @@ static void AddReferencedBindings(LogicalOperator &op, column_binding_set_t &bin
 }
 
 static bool SubtreeContains(const LogicalOperator &node, const LogicalOperator &target) {
-	return &node == &target || std::any_of(node.children.begin(), node.children.end(),
-	                                       [&](const unique_ptr<LogicalOperator> &child) {
-		                                       return SubtreeContains(*child, target);
-	                                       });
+	return &node == &target ||
+	       std::any_of(node.children.begin(), node.children.end(),
+	                   [&](const unique_ptr<LogicalOperator> &child) { return SubtreeContains(*child, target); });
 }
 
 static bool ExposesNeeded(LogicalOperator &node, const column_binding_set_t &needed) {

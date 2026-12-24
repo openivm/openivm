@@ -2022,22 +2022,19 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			delta_skip_reason = "SIMPLE_PROJECTION_KEY";
 		} else {
 			auto compile_projection = [&](ProjectionDeleteRetryPlan *retry, string *appended_rows) {
-				return CompileProjectionRefresh(metadata, view_name, delta_table_names, data_table, view_query_sql,
-				                                delta_ts_filter, internal_catalog_prefix, has_full_outer, has_left_join,
-				                                skip_proj_delete, insert_only, fast_paths.active_delta_table_names,
-				                                cross_system && !active_facts.compile_only, retry, appended_rows,
-				                                row_identity,
-				                                inner_facts_slot_facts->left_join_scope_keys_only
-				                                    ? &retained_publication_scope
-				                                    : nullptr);
+				return CompileProjectionRefresh(
+				    metadata, view_name, delta_table_names, data_table, view_query_sql, delta_ts_filter,
+				    internal_catalog_prefix, has_full_outer, has_left_join, skip_proj_delete, insert_only,
+				    fast_paths.active_delta_table_names, cross_system && !active_facts.compile_only, retry,
+				    appended_rows, row_identity,
+				    inner_facts_slot_facts->left_join_scope_keys_only ? &retained_publication_scope : nullptr);
 			};
 			// Natively every LEFT JOIN projection refresh but the insert-only append deletes and recomputes the
 			// delta's scope keys, and reads nothing else from it.
 			inner_facts_slot_facts->left_join_scope_keys_only =
 			    has_left_join && !has_full_outer && !cross_system && !active_facts.compile_only && duckdb_target &&
 			    !target_is_ducklake &&
-			    !(insert_only &&
-			      LeftJoinDeltaNullableQuiet(metadata, view_name, fast_paths.active_delta_table_names));
+			    !(insert_only && LeftJoinDeltaNullableQuiet(metadata, view_name, fast_paths.active_delta_table_names));
 			upsert_query = compile_projection(delete_retry_plan, &appended_projection_rows);
 			if (delete_retry_plan && delete_retry_plan->IsActive()) {
 				fallback_upsert_query = compile_projection(nullptr, nullptr);
@@ -2857,12 +2854,13 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			                     " FROM " + signed_publication_rows + ")";
 			// A native publication also records the net rows for its consumers.
 			auto net = target_is_ducklake ? string() : SqlUtils::QuoteIdentifier("openivm_publish_net_" + view_name);
-			publication_sql = CompileProjectionDelta(visible, visible_delta, publication_columns, publication_types,
-			                                         signed_publication_filter, false, nullptr, row_identity, false, net);
+			publication_sql =
+			    CompileProjectionDelta(visible, visible_delta, publication_columns, publication_types,
+			                           signed_publication_filter, false, nullptr, row_identity, false, net);
 			if (!net.empty()) {
-				publication_sql += BuildSharedProjectionDeltaSQL(
-				    view_name, publication_prefix, "", publication_columns, delta_metadata_table,
-				    delta_metadata_tables, net, publication_consumers_absent, true);
+				publication_sql += BuildSharedProjectionDeltaSQL(view_name, publication_prefix, "", publication_columns,
+				                                                 delta_metadata_table, delta_metadata_tables, net,
+				                                                 publication_consumers_absent, true);
 				retained_publication_scope.cleanup_sql += "DROP TABLE IF EXISTS " + net + ";\n";
 			}
 			OPENIVM_DEBUG_PRINT("[PUBLISH] Applying exact signed row changes for %s\n", view_name.c_str());

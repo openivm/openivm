@@ -1489,19 +1489,25 @@ static LogicalGet *FirstPreservedScan(LogicalOperator &plan) {
 	}
 }
 
-static idx_t CountOuterJoins(const LogicalOperator &plan) {
+// The plan's outer joins, or 0 when one preserved row is not one output row's source: a window view is refreshed
+// by partition, and each branch of a set operation has its own preserved rows.
+static idx_t CountKeyScopedOuterJoins(const LogicalOperator &plan, bool &has_window) {
+	has_window |= plan.type == LogicalOperatorType::LOGICAL_WINDOW || plan.type == LogicalOperatorType::LOGICAL_UNION ||
+	              plan.type == LogicalOperatorType::LOGICAL_EXCEPT ||
+	              plan.type == LogicalOperatorType::LOGICAL_INTERSECT;
 	idx_t count = plan.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
 	              IsOuterJoin(plan.Cast<LogicalComparisonJoin>().join_type);
 	for (auto &child : plan.children) {
-		count += CountOuterJoins(*child);
+		count += CountKeyScopedOuterJoins(*child, has_window);
 	}
-	return count;
+	return has_window ? 0 : count;
 }
 
 LogicalGet *FindScopeIdentityScan(LogicalOperator &plan) {
 	auto *key_join = FindProjectionKeyJoin(plan);
 	// A single outer join keeps its join key: its exact single-join refresh predicts cardinalities per join key.
-	if (!key_join || key_join->join_type != JoinType::LEFT || CountOuterJoins(plan) < 2) {
+	bool has_window = false;
+	if (!key_join || key_join->join_type != JoinType::LEFT || CountKeyScopedOuterJoins(plan, has_window) < 2) {
 		return nullptr;
 	}
 	auto *scan = FirstPreservedScan(*key_join->children[0]);

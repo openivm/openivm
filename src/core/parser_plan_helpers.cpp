@@ -2985,9 +2985,8 @@ bool BuildLeftJoinKeySource(const CreateMVPlanFacts &facts, RefreshMetadata::Lef
 		return true;
 	}
 	auto *preserved_key = GetColumnRefThroughCasts(join->conditions[0].LeftReference().get(), &out.cast_type);
-	if (!preserved_key ||
-	    !ResolveBindingToOccurrenceRefWithCast(preserved_key->Binding(), facts, source, out.cast_type,
-	                                           preserved_key->GetReturnType())) {
+	if (!preserved_key || !ResolveBindingToOccurrenceRefWithCast(preserved_key->Binding(), facts, source, out.cast_type,
+	                                                             preserved_key->GetReturnType())) {
 		return false;
 	}
 	out.table = source.table;

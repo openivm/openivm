@@ -1,0 +1,149 @@
+# name: test/sql/left_join_scope_identity.test
+# description: A chain of LEFT JOINs is refreshed by the identity of its preserved rows
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+CREATE TABLE f AS SELECT i AS id, i % 5 AS pc, i % 100 AS acct FROM range(10000) t(i);
+CREATE TABLE r AS SELECT i AS acct, i % 7 AS grp FROM range(100) t(i) WHERE i % 3 <> 0;
+CREATE TABLE d1 AS SELECT i AS pc, 'p' || i AS pn, i AS unread FROM range(5) t(i);
+CREATE TABLE d2 AS SELECT i AS acct, 'a' || i AS an, i % 4 AS tier FROM range(90) t(i);
+CREATE TABLE d3 AS SELECT i AS tier, 't' || i AS tn FROM range(3) t(i);
+CREATE TABLE d4 AS SELECT i AS grp, 'g' || i AS gn FROM range(6) t(i);
+
+# d3's key reads d2, an earlier lookup. d4's key reads the inner-joined r.
+statement ok
+CREATE MATERIALIZED VIEW v AS
+    SELECT f.id, r.grp, d2.an, d1.pn, d3.tn, d4.gn
+    FROM f JOIN r ON f.acct = r.acct
+    LEFT JOIN d2 ON f.acct = d2.acct
+    LEFT JOIN d1 ON f.pc = d1.pc
+    LEFT JOIN d3 ON coalesce(d2.tier, 0) = d3.tier
+    LEFT JOIN d4 ON r.grp = d4.grp;
+CREATE VIEW q AS
+    SELECT f.id, r.grp, d2.an, d1.pn, d3.tn, d4.gn
+    FROM f JOIN r ON f.acct = r.acct
+    LEFT JOIN d2 ON f.acct = d2.acct
+    LEFT JOIN d1 ON f.pc = d1.pc
+    LEFT JOIN d3 ON coalesce(d2.tier, 0) = d3.tier
+    LEFT JOIN d4 ON r.grp = d4.grp;
+CREATE MATERIALIZED VIEW w AS SELECT grp, gn, count(*) AS c, count(tn) AS ct FROM v GROUP BY grp, gn;
+CREATE VIEW wq AS SELECT grp, gn, count(*) AS c, count(tn) AS ct FROM q GROUP BY grp, gn;
+CREATE MACRO diffs() AS TABLE
+    SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)) AS v_extra,
+           (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)) AS v_missing,
+           (SELECT count(*) FROM (FROM w EXCEPT ALL FROM wq)) AS w_extra,
+           (SELECT count(*) FROM (FROM wq EXCEPT ALL FROM w)) AS w_missing;
+
+# The scope key is the hash of the first preserved table's columns.
+query I
+SELECT contains(lineage_json, '"identity_columns":["acct","pc","id"]')
+FROM openivm_views WHERE view_sql_name = 'v';
+----
+1
+
+# Every input changes.
+statement ok
+INSERT INTO f SELECT i, i % 5, i % 100 FROM range(10000, 10100) t(i);
+DELETE FROM f WHERE id % 97 = 0;
+UPDATE f SET acct = acct + 1 WHERE id % 89 = 0;
+INSERT INTO f VALUES (5, 0, 5);
+DELETE FROM r WHERE acct = 10;
+INSERT INTO r VALUES (3, 6), (6, 2);
+UPDATE d2 SET tier = 3 WHERE acct % 10 = 1;
+DELETE FROM d2 WHERE acct = 22;
+INSERT INTO d2 VALUES (95, 'a95', 1);
+UPDATE d1 SET pn = 'PX' WHERE pc = 2;
+DELETE FROM d1 WHERE pc = 4;
+INSERT INTO d3 VALUES (3, 't3');
+DELETE FROM d3 WHERE tier = 0;
+DELETE FROM d4 WHERE grp = 1;
+INSERT INTO d4 VALUES (6, 'g6');
+PRAGMA refresh('v');
+PRAGMA refresh('w');
+
+query IIII
+FROM diffs();
+----
+0	0	0	0
+
+# Only lookups change, one of them through another lookup's column.
+statement ok
+UPDATE d2 SET tier = 0 WHERE acct % 10 = 1;
+INSERT INTO d3 VALUES (0, 't0b');
+PRAGMA refresh('v');
+PRAGMA refresh('w');
+
+query IIII
+FROM diffs();
+----
+0	0	0	0
+
+# A lookup loses a key while the preserved table gains a row.
+statement ok
+DELETE FROM d3 WHERE tier = 3;
+INSERT INTO f VALUES (20000, 1, 7);
+PRAGMA refresh('v');
+PRAGMA refresh('w');
+
+query IIII
+FROM diffs();
+----
+0	0	0	0
+
+# Identical preserved rows share one scope key, inside and outside the changed scope.
+statement ok
+INSERT INTO f VALUES (20000, 1, 7), (20000, 1, 7), (11, 1, 11);
+DELETE FROM f WHERE id = 13;
+PRAGMA refresh('v');
+PRAGMA refresh('w');
+
+query IIII
+FROM diffs();
+----
+0	0	0	0
+
+# Only the inner-joined table changes.
+statement ok
+UPDATE r SET grp = 5 WHERE acct % 2 = 0;
+INSERT INTO r VALUES (9, 1);
+PRAGMA refresh('v');
+PRAGMA refresh('w');
+
+query IIII
+FROM diffs();
+----
+0	0	0	0
+
+# A change to a column the view does not read changes nothing.
+statement ok
+UPDATE d1 SET unread = unread + 1;
+PRAGMA refresh('v');
+PRAGMA refresh('w');
+
+query IIII
+FROM diffs();
+----
+0	0	0	0
+
+# A case-only change is a change, also where the collation compares the values equal.
+statement ok
+SET default_collation = 'nocase';
+CREATE MATERIALIZED VIEW vc AS
+    SELECT f.id, d1.pn, d2.an FROM f LEFT JOIN d1 ON f.pc = d1.pc LEFT JOIN d2 ON f.acct = d2.acct;
+CREATE VIEW qc AS
+    SELECT f.id, d1.pn, d2.an FROM f LEFT JOIN d1 ON f.pc = d1.pc LEFT JOIN d2 ON f.acct = d2.acct;
+UPDATE d1 SET pn = upper(pn) WHERE pc = 1;
+UPDATE d2 SET an = upper(an) WHERE acct < 5;
+PRAGMA refresh('vc');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, hex(pn), hex(an) FROM vc EXCEPT ALL SELECT id, hex(pn), hex(an) FROM qc)),
+       (SELECT count(*) FROM (SELECT id, hex(pn), hex(an) FROM qc EXCEPT ALL SELECT id, hex(pn), hex(an) FROM vc));
+----
+0	0
+
+statement ok
+SET default_collation = '';
