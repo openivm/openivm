@@ -80,6 +80,8 @@ public:
 
 	private:
 		ClientContext &context;
+		// Of the refresh this one is nested in.
+		shared_ptr<ClientContextState> enclosing;
 	};
 	static shared_ptr<const ViewRecord> PlanningView(ClientContext &context, const string &view_name);
 	// A connection that reads `view_catalog`'s metadata as `context` sees it: the one of the refresh being planned on

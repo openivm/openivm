@@ -317,6 +317,11 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 	if (ddl.empty()) {
 		return;
 	}
+	if (!OwnsTransaction(context)) {
+		throw NotImplementedException("This statement cannot run inside an explicit transaction or a refresh hook: it "
+		                              "writes to more than one database, which DuckDB cannot do in one transaction, so "
+		                              "it would commit on its own. Run it in autocommit mode");
+	}
 	// Staged programs plan and run generated SQL too, including CREATE's population query.
 	ScopedDisabledOptimizers program_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
 	auto &db = DatabaseInstance::GetDatabase(context);
@@ -337,7 +342,7 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 			context.transaction.BeginTransaction();
 		}
 	};
-	if (context.transaction.IsAutoCommit() && context.transaction.HasActiveTransaction()) {
+	if (context.transaction.HasActiveTransaction()) {
 		context.transaction.Rollback(nullptr);
 		suspended_autocommit_transaction = true;
 	}

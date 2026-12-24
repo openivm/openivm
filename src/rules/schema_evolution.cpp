@@ -1,6 +1,7 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "rules/schema_evolution.hpp"
 
+#include "core/transaction_program.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/parser_plan_helpers.hpp"
@@ -521,29 +522,29 @@ void RenameColumnInDependentViews(ClientContext &context, const string &source_c
 	auto qualified_source = SqlUtils::FullName(source_catalog, source_schema, table_name);
 	ColumnRename rename {qualified_source, old_name, new_name};
 	vector<RenamedView> renamed;
-	ForEachDependentView(
-	    context, source_catalog, source_schema, table_name,
-	    [&](RefreshMetadata &metadata, const MetadataLocation &location, const string &view) {
-		    MetadataLocator::RequireWritable(location, "rename source column");
-		    MetadataLocator::RejectExplicitTransaction(context, location, source_catalog, "ALTER TABLE RENAME COLUMN");
-		    if (!context.transaction.IsAutoCommit() && !StringUtil::CIEquals(location.catalog, source_catalog)) {
-			    throw CatalogException(
-			        "Cannot run ALTER TABLE RENAME COLUMN inside an explicit transaction: dependent "
-			        "materialized view '%s' is registered in database '%s'; a single transaction can "
-			        "only write to a single attached database. Run it in autocommit mode",
-			        RefreshMetadata::KeyDisplayName(view), location.catalog);
-		    }
-		    MetadataUpdates updates;
-		    RewriteStoredViewQuery(context, metadata, view, rename, updates);
-		    VisitAuxMetadata(metadata, view, rename, updates);
-		    if (metadata.GetViewType(view) == RefreshType::WINDOW_PARTITION) {
-			    RewriteWindowGroupColumnSources(metadata, view, old_name, new_name, updates);
-		    }
-		    if (!updates.empty()) {
-			    renamed.push_back({location, view, std::move(updates)});
-		    }
-		    return true;
-	    });
+	ForEachDependentView(context, source_catalog, source_schema, table_name,
+	                     [&](RefreshMetadata &metadata, const MetadataLocation &location, const string &view) {
+		                     MetadataLocator::RequireWritable(location, "rename source column");
+		                     MetadataLocator::RejectExplicitTransaction(context, location, source_catalog,
+		                                                                "ALTER TABLE RENAME COLUMN");
+		                     if (!OwnsTransaction(context) && !StringUtil::CIEquals(location.catalog, source_catalog)) {
+			                     throw CatalogException(
+			                         "Cannot run ALTER TABLE RENAME COLUMN inside an explicit transaction: dependent "
+			                         "materialized view '%s' is registered in database '%s'; a single transaction can "
+			                         "only write to a single attached database. Run it in autocommit mode",
+			                         RefreshMetadata::KeyDisplayName(view), location.catalog);
+		                     }
+		                     MetadataUpdates updates;
+		                     RewriteStoredViewQuery(context, metadata, view, rename, updates);
+		                     VisitAuxMetadata(metadata, view, rename, updates);
+		                     if (metadata.GetViewType(view) == RefreshType::WINDOW_PARTITION) {
+			                     RewriteWindowGroupColumnSources(metadata, view, old_name, new_name, updates);
+		                     }
+		                     if (!updates.empty()) {
+			                     renamed.push_back({location, view, std::move(updates)});
+		                     }
+		                     return true;
+	                     });
 	Connection con(*context.db);
 	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
 	for (auto &view : renamed) {

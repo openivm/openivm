@@ -1,3 +1,4 @@
+#include "core/transaction_program.hpp"
 #include "core/parser_create_mv_helpers.hpp"
 #define DUCKDB_EXTENSION_MAIN
 
@@ -531,7 +532,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(PragmaFunction::PragmaCall(
 	    "refresh_start_daemon",
 	    [](ClientContext &context, const FunctionParameters &) -> string {
-		    if (!context.transaction.IsAutoCommit()) {
+		    if (!OwnsTransaction(context)) {
 			    throw TransactionException("The OpenIVM refresh daemon cannot be restarted inside a transaction");
 		    }
 		    RefreshDaemon::Start(*context.db, true);

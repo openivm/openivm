@@ -37,8 +37,8 @@ namespace {
 // it does not order the mutation sinks inside its children.
 class PhysicalProgramSink : public PhysicalOperator {
 public:
-	PhysicalProgramSink(PhysicalPlan &physical_plan, optional_ptr<ColumnDataCollection> rows)
-	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, {}, 1), rows(rows) {
+	PhysicalProgramSink(PhysicalPlan &physical_plan, shared_ptr<ColumnDataCollection> rows)
+	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, {}, 1), rows(std::move(rows)) {
 	}
 
 	bool IsSink() const override {
@@ -54,8 +54,9 @@ public:
 	}
 
 private:
-	// Where the statement's rows go; without it they are discarded.
-	mutable optional_ptr<ColumnDataCollection> rows;
+	// Where the statement's rows go; without it they are discarded. Shared, because after an error other tasks can
+	// still append while the program unwinds.
+	shared_ptr<ColumnDataCollection> rows;
 	mutable mutex rows_lock;
 };
 
@@ -82,7 +83,8 @@ private:
 // not reach the caller or a later hook. Inside an explicit transaction it is part of the caller's session.
 class HookSessionScope {
 public:
-	explicit HookSessionScope(ClientContext &context) : context(context), settings(context.config.user_settings) {
+	explicit HookSessionScope(ClientContext &context)
+	    : context(context), settings(context.config.user_settings), variables(context.config.user_variables) {
 		auto &current = ClientData::Get(context).catalog_search_path;
 		auto copy = make_uniq<CatalogSearchPath>(context, current->GetSetPaths());
 		search_path = std::move(current);
@@ -91,12 +93,14 @@ public:
 
 	~HookSessionScope() {
 		context.config.user_settings = settings;
+		context.config.user_variables = variables;
 		ClientData::Get(context).catalog_search_path = std::move(search_path);
 	}
 
 private:
 	ClientContext &context;
 	LocalUserSettings settings;
+	identifier_map_t<Value> variables;
 	unique_ptr<CatalogSearchPath> search_path;
 };
 
@@ -109,9 +113,16 @@ struct StatementPipelines {
 // after the pipeline that owns the source state is gone. Like a prepared statement's plan, these plans outlive it.
 struct ProgramSourceState;
 
+//! The statement of a running program that a nested program is part of; {nullptr, 0} is the client's own statement.
+using ProgramParent = pair<const ProgramSourceState *, idx_t>;
+
 struct ProgramStatementState : public ClientContextState {
-	//! The program that is running, for queries made while it compiles a step.
+	//! The innermost program that is running, for queries made while it compiles a step.
 	optional_ptr<ProgramSourceState> running;
+	mutex claims_lock;
+	vector<ProgramParent> claims;
+	//! Whether a program of this statement wrote.
+	atomic<bool> wrote {false};
 	vector<unique_ptr<PhysicalPlan>> plans;
 	//! Replaces the error of the statement: the executor reports the first error a task raised, not the one the
 	//! program throws for it.
@@ -120,11 +131,44 @@ struct ProgramStatementState : public ClientContextState {
 	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
 		running = nullptr;
 		plans.clear();
+		claims.clear();
+		if (error && error->HasError() && wrote && context.transaction.HasActiveTransaction()) {
+			// The enclosing query failed after its program finished. Committing would keep a failed statement's writes.
+			ValidChecker::Invalidate(context.ActiveTransaction(), error->Message());
+		}
+		wrote = false;
 		if (error && error->HasError() && described_error.HasError()) {
 			*error = described_error;
 		}
 		described_error = ErrorData();
 	}
+
+	//! A statement runs at most one program: a second one, as in a UNION of two refreshes, could run at the same time
+	//! on the same transaction.
+	void Claim(const ProgramParent &parent) {
+		lock_guard<mutex> guard(claims_lock);
+		if (std::find(claims.begin(), claims.end(), parent) != claims.end()) {
+			throw InvalidInputException("A statement can run only one OpenIVM refresh; use PRAGMA refresh_pipeline to "
+			                            "refresh several materialized views together");
+		}
+		claims.push_back(parent);
+	}
+};
+
+//! Marks a program as running and returns to the program it is nested in, also after an error.
+class RunningProgramScope {
+public:
+	RunningProgramScope(ProgramStatementState &statement, ProgramSourceState &program)
+	    : statement(statement), enclosing(statement.running) {
+		statement.running = &program;
+	}
+	~RunningProgramScope() {
+		statement.running = enclosing;
+	}
+
+private:
+	ProgramStatementState &statement;
+	optional_ptr<ProgramSourceState> enclosing;
 };
 
 ProgramStatementState &GetStatementState(ClientContext &context) {
@@ -152,9 +196,9 @@ struct ProgramSourceState : public GlobalSourceState {
 
 class PhysicalTransactionProgram : public PhysicalOperator {
 public:
-	PhysicalTransactionProgram(PhysicalPlan &physical_plan, ProgramCompiler compile)
+	PhysicalTransactionProgram(PhysicalPlan &physical_plan, ProgramCompiler compile, ProgramParent parent)
 	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, {LogicalType::BOOLEAN}, 1),
-	      compile(std::move(compile)) {
+	      compile(std::move(compile)), parent(parent) {
 	}
 
 	bool IsSource() const override {
@@ -185,11 +229,15 @@ public:
 
 private:
 	void RunProgram(ClientContext &client, ProgramSourceState &state) const {
+		auto &statement = GetStatementState(client);
+		statement.Claim(parent);
 		// A compile error leaves nothing half done, so it follows DuckDB's own rule for whether the transaction
 		// survives.
 		auto program = compile(client);
-		state.metrics = make_uniq<ProgramMetricsScope>(client);
-		GetStatementState(client).running = &state;
+		if (!statement.running) {
+			state.metrics = make_uniq<ProgramMetricsScope>(client);
+		}
+		RunningProgramScope running(statement, state);
 		try {
 			RunSteps(client, state, program.steps);
 		} catch (std::exception &ex) {
@@ -209,7 +257,6 @@ private:
 			}
 			throw;
 		}
-		GetStatementState(client).running = nullptr;
 		state.metrics.reset();
 	}
 
@@ -304,7 +351,7 @@ private:
 
 public:
 	// Returns the statement's rows when it returns a single column named result_column, or when that is "*".
-	static unique_ptr<ColumnDataCollection> RunStatement(ClientContext &client, ProgramSourceState &state,
+	static shared_ptr<ColumnDataCollection> RunStatement(ClientContext &client, ProgramSourceState &state,
 	                                                     unique_ptr<SQLStatement> statement,
 	                                                     const string &result_column = string()) {
 		auto fail_point = "program_statement_" + to_string(state.statements.size() + 1);
@@ -337,10 +384,10 @@ public:
 			}
 			MetaTransaction::Get(client).ModifyDatabase(database, entry.second.modifications);
 		}
-		unique_ptr<ColumnDataCollection> rows;
+		shared_ptr<ColumnDataCollection> rows;
 		if (result_column == "*" || (!result_column.empty() && planner.names.size() == 1 &&
 		                             planner.names[0].GetIdentifierName() == result_column)) {
-			rows = make_uniq<ColumnDataCollection>(client, planner.types);
+			rows = make_shared_ptr<ColumnDataCollection>(client, planner.types);
 		}
 		auto logical = std::move(planner.plan);
 		// Run the maintenance optimizer extensions even when the caller disables
@@ -357,7 +404,7 @@ public:
 		PhysicalPlanGenerator physical_planner(client);
 		plans.push_back(physical_planner.Plan(std::move(logical)));
 		auto &plan = *plans.back();
-		auto &sink = plan.Make<PhysicalProgramSink>(rows.get());
+		auto &sink = plan.Make<PhysicalProgramSink>(rows);
 		pipelines.root = make_shared_ptr<MetaPipeline>(executor, pipelines.build_state, &sink);
 		pipelines.root->Build(plan.Root());
 		vector<shared_ptr<MetaPipeline>> meta_pipelines;
@@ -368,7 +415,10 @@ public:
 		pipelines.root->Ready();
 		ReadyRecursivePipelines(plan.Root());
 		vector<shared_ptr<Event>> events;
-		state.wrote |= !planner.properties.modified_databases.empty();
+		if (!planner.properties.modified_databases.empty()) {
+			state.wrote = true;
+			GetStatementState(client).wrote = true;
+		}
 		executor.ReschedulePipelines(meta_pipelines, events);
 		// This is DuckDB's recursive-CTE execution pattern: reschedule work on
 		// the active executor and drain it before compiling the next statement.
@@ -394,6 +444,7 @@ public:
 
 private:
 	const ProgramCompiler compile;
+	const ProgramParent parent;
 };
 
 class LogicalTransactionProgram : public LogicalExtensionOperator {
@@ -403,7 +454,9 @@ public:
 	}
 
 	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
-		return planner.Make<PhysicalTransactionProgram>(compile);
+		auto running = GetStatementState(context).running;
+		ProgramParent parent(running.get(), running ? running->statements.size() : 0);
+		return planner.Make<PhysicalTransactionProgram>(compile, parent);
 	}
 
 	vector<ColumnBinding> GetColumnBindings() override {
@@ -446,11 +499,15 @@ unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex ta
 	return make_uniq<LogicalTransactionProgram>(table_index, std::move(compile));
 }
 
+bool OwnsTransaction(ClientContext &context) {
+	return context.transaction.IsAutoCommit() && !RunsTransactionProgram(context);
+}
+
 bool RunsTransactionProgram(ClientContext &context) {
 	return bool(GetStatementState(context).running);
 }
 
-unique_ptr<ColumnDataCollection> QueryTransactionProgram(ClientContext &context, const string &sql) {
+shared_ptr<ColumnDataCollection> QueryTransactionProgram(ClientContext &context, const string &sql) {
 	auto running = GetStatementState(context).running;
 	if (!running) {
 		throw InternalException("OpenIVM can only query a transaction program while it runs");

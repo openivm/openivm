@@ -184,7 +184,7 @@ string SelectMetadataSchema(const vector<string> &schemas, const string &catalog
 }
 
 vector<string> TransactionMetadataSchemas(ClientContext &context, const string &catalog_name) {
-	if (context.transaction.IsAutoCommit() || !context.transaction.HasActiveTransaction()) {
+	if (OwnsTransaction(context) || !context.transaction.HasActiveTransaction()) {
 		return {};
 	}
 	// A fresh helper cannot discover schemas and registry tables this transaction created. A setting changed since
@@ -266,7 +266,7 @@ void RefreshMetadata::PrepareMetadataSchema(ClientContext &context, const string
 	auto configured = ConfiguredMetadataSchema(context);
 	// Explicit transactions keep using the existing location; their CREATE program
 	// creates a missing schema transactionally.
-	if (configured.empty() || !context.transaction.IsAutoCommit()) {
+	if (configured.empty() || !OwnsTransaction(context)) {
 		return;
 	}
 	Connection con(*context.db);
@@ -659,6 +659,8 @@ void RefreshMetadata::UseView(shared_ptr<const ViewRecord> record) {
 RefreshMetadata::PlanningScope::PlanningScope(ClientContext &context, Connection &con,
                                               shared_ptr<const ViewRecord> record)
     : context(context) {
+	enclosing = context.registered_state->Get<PlanningViewState>(PLANNING_VIEW_STATE);
+	context.registered_state->Remove(PLANNING_VIEW_STATE);
 	auto state = context.registered_state->GetOrCreate<PlanningViewState>(PLANNING_VIEW_STATE);
 	state->record = std::move(record);
 	// A refresh that plans on its own metadata connection cannot also query it while it plans.
@@ -669,6 +671,9 @@ RefreshMetadata::PlanningScope::PlanningScope(ClientContext &context, Connection
 
 RefreshMetadata::PlanningScope::~PlanningScope() {
 	context.registered_state->Remove(PLANNING_VIEW_STATE);
+	if (enclosing) {
+		context.registered_state->Insert(PLANNING_VIEW_STATE, std::move(enclosing));
+	}
 }
 
 Connection &RefreshMetadata::PlanningConnection(ClientContext &context, const string &view_catalog,
@@ -695,8 +700,7 @@ shared_ptr<const RefreshMetadata::ViewRecord> RefreshMetadata::PlanningView(Clie
 }
 
 bool RefreshMetadata::TransactionMayHoldMetadata(ClientContext &context) {
-	return (!context.transaction.IsAutoCommit() || RunsTransactionProgram(context)) &&
-	       !context.registered_state->Get<PlanningHelperState>(PLANNING_HELPER_STATE);
+	return !OwnsTransaction(context) && !context.registered_state->Get<PlanningHelperState>(PLANNING_HELPER_STATE);
 }
 
 void RefreshMetadata::MarkPlanningHelper(ClientContext &context) {

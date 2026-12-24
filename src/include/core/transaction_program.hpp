@@ -58,12 +58,17 @@ using ProgramCompiler = std::function<TransactionProgram(ClientContext &context)
 // statement ends that transaction once an earlier one wrote.
 unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex table_index, ProgramCompiler compile);
 
+// Whether the running statement is a transaction of its own that has written nothing yet: autocommit, and not a step of
+// a running program. Only then may work commit apart from it on another connection, and is the committed state the
+// state the statement sees.
+bool OwnsTransaction(ClientContext &context);
+
 // Whether the context is running a program, so that compiling a step can read with QueryTransactionProgram.
 bool RunsTransactionProgram(ClientContext &context);
 
 // Runs a query between two statements of the running program and returns its rows. It sees everything the transaction
 // sees, uncommitted rows included. An error ends the program: the executor they share cannot continue after one.
-unique_ptr<ColumnDataCollection> QueryTransactionProgram(ClientContext &context, const string &sql);
+shared_ptr<ColumnDataCollection> QueryTransactionProgram(ClientContext &context, const string &sql);
 
 } // namespace duckdb
 

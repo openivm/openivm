@@ -1,5 +1,6 @@
 #include "core/metadata_location.hpp"
 #include "core/refresh_metadata.hpp"
+#include "core/transaction_program.hpp"
 
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
@@ -270,7 +271,7 @@ bool MetadataLocator::SpansDatabases(const MetadataLocation &location, const str
 
 void MetadataLocator::RejectExplicitTransaction(ClientContext &context, const MetadataLocation &location,
                                                 const string &data_catalog, const string &operation) {
-	if (context.transaction.IsAutoCommit() || !location.explicit_placement || !SpansDatabases(location, data_catalog)) {
+	if (OwnsTransaction(context) || !location.explicit_placement || !SpansDatabases(location, data_catalog)) {
 		return;
 	}
 	throw TransactionException(

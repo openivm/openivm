@@ -3,6 +3,7 @@
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
+#include "core/transaction_program.hpp"
 #include "core/vector_utils.hpp"
 #include "core/parser.hpp"
 #include "duckdb/planner/planner_extension.hpp"
@@ -200,10 +201,11 @@ static void AppendUnusedSourceDropProgram(ClientContext &context, Connection &co
                                           const vector<RefreshMetadata::DeltaSource> &sources, string &program,
                                           const vector<RefreshMetadata::RegisteredView> &dropped_views);
 
-// Lifecycle planning sees an explicit transaction's own metadata. In autocommit the caller's snapshot can predate
-// metadata this statement initialized on a helper, so the committed metadata is read instead.
+// Lifecycle planning sees what its transaction already changed, in an explicit transaction and in a refresh hook. A
+// statement that owns its transaction reads the committed metadata: its snapshot can predate metadata it initialized on
+// a helper.
 static void ReadCallerMetadata(ClientContext &context, Connection &con) {
-	if (!context.transaction.IsAutoCommit()) {
+	if (!OwnsTransaction(context)) {
 		RefreshMetadata::ReadThroughTransaction(context, con);
 	}
 }
@@ -408,8 +410,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Publication and cleanup discover consumers across metadata catalogs from
 	// the physical identity, even when the MV and metadata share the caller's schema.
 	string internal_catalog_prefix = SqlUtils::QualifiedPrefix(internal_target_catalog, internal_target_schema);
-	if (context.transaction.IsAutoCommit() && !internal_schema.empty() &&
-	    StringUtil::CIEquals(view_target_catalog, default_db)) {
+	if (OwnsTransaction(context) && !internal_schema.empty() && StringUtil::CIEquals(view_target_catalog, default_db)) {
 		// Shared source-delta allocation may create this same schema on a helper.
 		// Create it before source planning opens the caller's native catalog snapshot,
 		// so the caller can also create its backing/publication tables there.
@@ -445,6 +446,16 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// A view that leaves full refresh needs no version (NULL ends reclassification). One that stays on full refresh
 	// records the current version so later refreshes skip it; `stays_full` keeps that version with `assignments`.
 	auto finish_reclassification = [&](const string &assignments = "", bool stays_full = false) {
+		// InitializeMVMetadata leaves columns that an older registry lacks to a program in a larger transaction.
+		vector<string> migrations;
+		if (!OwnsTransaction(context)) {
+			AppendMetadataMigrationSQL(migrations, openivm::VIEWS_TABLE,
+			                           SqlUtils::TryGetTable(context, default_db, default_schema, openivm::VIEWS_TABLE),
+			                           remote_metadata);
+		}
+		for (auto &migration : migrations) {
+			result.parameters.emplace_back(migration);
+		}
 		result.parameters.emplace_back(
 		    "UPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) + " SET classification_version = " +
 		    (assignments.empty() || stays_full ? Value(OpenivmExtension().Version()).ToSQLString() : "NULL") +
@@ -886,7 +897,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			// current snapshot. After an interrupted parent refresh those differ by maintenance changes the
 			// parent has not published, and its recovery would not repeat them for this view.
 			auto parent = PublishedSourceViewName(source.table_name);
-			if (!context.transaction.IsAutoCommit()) {
+			if (!OwnsTransaction(context)) {
 				// The check below reads the parent's current state, which a transaction's older snapshot may predate.
 				throw NotImplementedException("CREATE MATERIALIZED VIEW over the snapshot-published materialized view "
 				                              "'%s' is not supported inside an explicit transaction",
@@ -2016,7 +2027,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (!existing) {
 			existing = registered;
 		}
-		if (!existing && !context.transaction.IsAutoCommit()) {
+		if (!existing && !OwnsTransaction(context)) {
 			TransactionalMVLockState::Get(context).VerifySourceSnapshot(source.catalog_name, source.schema_name,
 			                                                            source.table_name);
 		}
@@ -2498,7 +2509,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			    {source_metadata_key(source, SqlUtils::DeltaName(table_name)), "duckdb", source.catalog_name,
 			     source.schema_name, placement.schema_name, placement.table_name});
 		}
-		if (!context.transaction.IsAutoCommit() &&
+		if (!OwnsTransaction(context) &&
 		    (!SqlUtils::TryGetTable(context, source.catalog_name, placement.schema_name, placement.table_name) ||
 		     (local_source &&
 		      !RefreshMetadata::FindSourceDelta(context, source.catalog_name, source.schema_name, table_name)))) {
@@ -2763,7 +2774,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 // for its source, leaving the initial load on a snapshot without that write.
 // Explicit transactions retain their snapshot and use the retry checks above.
 static void AdmitAutocommitCreateSources(ClientContext &context, MaterializedViewParseData &parse_data) {
-	if (!context.transaction.IsAutoCommit()) {
+	if (!OwnsTransaction(context)) {
 		return;
 	}
 	auto &locks = TransactionalMVLockState::Get(context);
@@ -2994,7 +3005,7 @@ static vector<TrackedDropView> LeaseTrackedViewDropOrder(ClientContext &context,
 static void RejectCrossCatalogDropInTransaction(ClientContext &context, Connection &con,
                                                 const vector<TrackedDropView> &views, const string &target_catalog,
                                                 const string &statement) {
-	if (context.transaction.IsAutoCommit()) {
+	if (OwnsTransaction(context)) {
 		return;
 	}
 	for (auto &view : views) {
@@ -3174,7 +3185,7 @@ static string BuildSourceDropProgram(ClientContext &context, DropInfo &drop_info
 			auto source = SqlUtils::FullName(target_catalog, target_schema, target_name);
 			return "DELETE FROM " + source + ";\n" + BuildDropStatement(drop_info) + ";\n";
 		}
-		if (ducklake && !context.transaction.IsAutoCommit()) {
+		if (ducklake && !OwnsTransaction(context)) {
 			throw CatalogException("Cannot run DROP TABLE %s CASCADE inside an explicit transaction: its materialized "
 			                       "views keep OpenIVM metadata in native catalog '%s', and DuckDB cannot write both "
 			                       "catalogs in one transaction. Run the DROP in autocommit mode.",
@@ -3201,7 +3212,7 @@ static string BuildSourceDropProgram(ClientContext &context, DropInfo &drop_info
 	program.sql += drop_statement();
 	OPENIVM_DEBUG_PRINT("[DROP] Compiled %s cleanup for '%s', views=%zu, staged=%d\n",
 	                    schema_drop ? "schema" : "source", target_name.c_str(), drop_views.size(), program.staged);
-	if (context.transaction.IsAutoCommit() && program.staged) {
+	if (OwnsTransaction(context) && program.staged) {
 		ExecuteStagedDDL(context, {Value(program.sql)});
 		return "SELECT true AS Success";
 	}
@@ -3312,7 +3323,7 @@ static string BuildMaterializedViewDropProgram(ClientContext &context, DropInfo 
 	                    drop_program.staged);
 	// An explicit transaction must retain its own writes and native catalog-write
 	// checks, just as source/schema cleanup does. A helper would commit outside it.
-	if (drop_program.staged && context.transaction.IsAutoCommit()) {
+	if (drop_program.staged && OwnsTransaction(context)) {
 		ExecuteStagedDDL(context, {Value(drop_program.sql)});
 		return "SELECT true AS Success";
 	}

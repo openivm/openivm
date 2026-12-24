@@ -3,6 +3,7 @@
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "core/transaction_program.hpp"
 #include "core/parser_create_mv_helpers.hpp"
 #include "core/refresh_metadata.hpp"
 
@@ -295,7 +296,7 @@ template <class BUILD_DDL>
 static bool InitializeSharedDDL(ClientContext &context, Connection &con, const string &probe, BUILD_DDL build_ddl,
                                 vector<MVProfileStep> *profile_steps = nullptr) {
 	// Explicit transactions retain their atomic, rollbackable initialization.
-	if (!context.transaction.IsAutoCommit()) {
+	if (!OwnsTransaction(context)) {
 		return false;
 	}
 	auto initialized = [&]() {
@@ -368,7 +369,7 @@ void InitializeMVMetadata(ClientContext &context, Connection &con, const string 
 
 bool InitializeSourceDelta(ClientContext &context, Connection &con, const string &delta_table, const string &ddl,
                            const string &mapping_probe) {
-	if (!context.transaction.IsAutoCommit()) {
+	if (!OwnsTransaction(context)) {
 		return false;
 	}
 	auto probe = "SELECT * FROM " + delta_table + " LIMIT 0";
