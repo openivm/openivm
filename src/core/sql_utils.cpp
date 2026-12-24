@@ -1352,10 +1352,6 @@ optional_idx SqlUtils::StorageRowCount(TableCatalogEntry &table) {
 	return table.Cast<DuckTableEntry>().GetStorage().GetTotalRows();
 }
 
-string SqlUtils::DeleteViewRowsSQL(const string &table, const string &view_name, const string &column) {
-	return "DELETE FROM " + table + " WHERE " + column + " = '" + EscapeValue(view_name) + "'";
-}
-
 bool SqlUtils::IsDelta(const string &name) {
 	return StringUtil::StartsWith(name, openivm::DELTA_PREFIX);
 }

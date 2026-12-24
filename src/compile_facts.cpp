@@ -1,3 +1,4 @@
+#include "core/refresh_locks.hpp"
 #include "core/metadata_json.hpp"
 #include "compile_facts.hpp"
 
@@ -183,7 +184,7 @@ unique_ptr<FunctionData> OpenIvmCompileWithFactsBind(ClientContext &context, Tab
 	string view_name = StringValue::Get(input.inputs[0]);
 	auto facts_owned = make_shared_ptr<CompileFacts>(ParseFactsJson(StringValue::Get(input.inputs[1])));
 
-	Connection con(*context.db.get());
+	HelperConnection con(context);
 	auto resolved = ResolveViewCatalogFromContext(context, con, view_name);
 	view_name = resolved.view_name;
 	RefreshMetadata metadata(con);

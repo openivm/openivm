@@ -1,3 +1,5 @@
+#include "core/refresh_locks.hpp"
+#include "core/metadata_writes.hpp"
 #include "core/published_view.hpp"
 #include "core/vector_utils.hpp"
 #include "core/parser_plan_helpers.hpp"
@@ -738,7 +740,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	const bool portable_program = active_facts.compile_only && !caller_transaction;
 	unique_ptr<Connection> owned_connection;
 	if (!metadata_connection) {
-		owned_connection = make_uniq<Connection>(*context.db.get());
+		owned_connection = make_uniq<Connection>(HelperConnection(context));
 		metadata_connection = owned_connection.get();
 	}
 	auto &con = *metadata_connection;
@@ -1205,9 +1207,11 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		source_sql = "SELECT " + SqlUtils::JoinQuotedColumns(columns) + " FROM (" + source_sql + ") openivm_saj_q";
 		return query;
 	};
+	auto update_view_sql = [&](const string &column, const Value &value) {
+		return MetadataUpdate::View(view_name).Set(column, value).ToSQL(views_metadata_table, target_dialect) + ";\n";
+	};
 	auto in_progress_sql = [&](bool value) {
-		return "UPDATE " + views_metadata_table + " SET refresh_in_progress = " + (value ? "true" : "false") +
-		       " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name, "view_name", target_dialect) + ";\n";
+		return update_view_sql("refresh_in_progress", Value::BOOLEAN(value));
 	};
 	auto build_ducklake_checkpoint = [&](const RefreshMetadata::DeltaSource &source, bool update_identity) {
 		DuckLakeSourceLocation loc;
@@ -1588,10 +1592,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		OPENIVM_DEBUG_PRINT("[UPSERT] Recovered bound scalar aggregate outputs for %s\n", view_name.c_str());
 		if (!portable_program && view_record && view_record->view.count("derived_aggregate_outputs_json")) {
 			scalar_outputs_metadata_sql =
-			    "UPDATE " + views_metadata_table + " SET derived_aggregate_outputs_json = " +
-			    DialectQuoteString(RefreshMetadata::DerivedAggregateOutputsToJson(derived_output_info),
-			                       target_dialect) +
-			    " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name, "view_name", target_dialect) + ";\n";
+			    update_view_sql("derived_aggregate_outputs_json",
+			                    Value(RefreshMetadata::DerivedAggregateOutputsToJson(derived_output_info)));
 		}
 	}
 	DerivedAggregateOutputRenderer render_derived_output;
@@ -2094,9 +2096,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				OPENIVM_DEBUG_PRINT("[UPSERT] Repairing legacy DISTINCT representative collations for %s\n",
 				                    view_name.c_str());
 				distinct_collations_metadata_sql =
-				    "UPDATE " + views_metadata_table + " SET distinct_aux_meta_json = " +
-				    DialectQuoteString(RefreshMetadata::DistinctAuxMetaToJson(aux_meta), target_dialect) + " WHERE " +
-				    RefreshMetadata::ViewKeyPredicate(view_name, "view_name", target_dialect) + ";\n";
+				    update_view_sql("distinct_aux_meta_json", Value(RefreshMetadata::DistinctAuxMetaToJson(aux_meta)));
 			}
 			ensure_aux_state(
 			    aux_meta.aux_table, RefreshMetadata::ExpectedDistinctAuxColumns(aux_meta), aux_meta.source, [&]() {
@@ -2737,9 +2737,11 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			                                    : "COALESCE((SELECT MAX(" + string(openivm::TIMESTAMP_COL) +
 			                                          ") + INTERVAL '1 microsecond' FROM " + resolved + "), " +
 			                                          openivm::UTC_NOW_SQL + ")";
-			update_timestamp_query += "UPDATE " + delta_metadata_table + " SET last_update = " + watermark +
-			                          ", last_refresh_ts = " + string(openivm::UTC_NOW_SQL) + " WHERE " +
-			                          RefreshMetadata::DeltaSourceKeyPredicate(view_name, dt, target_dialect) + ";\n";
+			update_timestamp_query += MetadataUpdate::Source(view_name, dt)
+			                              .Set("last_update", MetadataValue::Expression(watermark))
+			                              .Set("last_refresh_ts", MetadataValue::Expression(openivm::UTC_NOW_SQL))
+			                              .ToSQL(delta_metadata_table, target_dialect) +
+			                          ";\n";
 		}
 		// A source this view had no pending rows for gains no rows every consumer has passed: rows
 		// the view had already read were cleaned when a consumer last advanced past them. Skipping

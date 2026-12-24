@@ -1,6 +1,7 @@
 #include "upsert/refresh_internal.hpp"
 #include "duckdb/main/database_manager.hpp"
 
+#include "core/metadata_writes.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/compiled_sql_archive.hpp"
 #include "core/metadata_json.hpp"
@@ -855,17 +856,21 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 	         : SqlUtils::BuildFullRecomputeSQL(shared_data_table, view_query_sql, {}, "", upsert_columns, {}, true)) +
 	    "\n";
 	auto delta_metadata_table = metadata_prefix + SqlUtils::QuoteIdentifier(openivm::DELTA_TABLES_TABLE);
-	const auto update_prefix = "UPDATE " + delta_metadata_table + " SET last_update = ";
 	const bool duckdb = dialect == SqlDialect::DUCKDB;
 	// A full refresh that can attest its binding needs a new data generation even when
 	// an explicit transaction cannot advance the source watermark.
-	const auto refresh_time_sql = duckdb && !metadata.GetFullRefreshPlan(view_name).IsNull()
-	                                  ? ", last_refresh_ts = " + string(openivm::UTC_NOW_SQL)
-	                                  : "";
+	const bool attests_plan = duckdb && !metadata.GetFullRefreshPlan(view_name).IsNull();
+	auto advance = [&](MetadataUpdate update, const string &watermark) {
+		update.Set("last_update", MetadataValue::Expression(watermark));
+		if (attests_plan) {
+			update.Set("last_refresh_ts", MetadataValue::Expression(openivm::UTC_NOW_SQL));
+		}
+		return update.ToSQL(delta_metadata_table, dialect) + ";\n";
+	};
 	string update_ts_sql;
 	if (!caller_transaction) {
-		update_ts_sql = update_prefix + openivm::UTC_NOW_SQL + refresh_time_sql + " WHERE " +
-		                RefreshMetadata::ViewKeyPredicate(view_name, "view_name", dialect) + ";\n";
+		update_ts_sql =
+		    advance({openivm::DELTA_TABLES_TABLE, {{"view_name", view_name}}}, string(openivm::UTC_NOW_SQL));
 	}
 
 	string delta_cleanup;
@@ -874,9 +879,9 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 			continue;
 		}
 		string resolved = metadata.ResolveDeltaQualifiedName(view_name, dt, attached_catalog, attached_schema);
-		if (caller_transaction) {
-			update_ts_sql += update_prefix + SnapshotDeltaWatermarkSQL(resolved) + refresh_time_sql + " WHERE " +
-			                 RefreshMetadata::DeltaSourceKeyPredicate(view_name, dt, dialect) + ";\n";
+		// Never leave the watermark below a row this recompute read: the clock may have been set back since.
+		if (duckdb) {
+			update_ts_sql += advance(MetadataUpdate::Source(view_name, dt), SnapshotDeltaWatermarkSQL(resolved));
 		}
 		// Consumers are keyed by the source; the physical delta may sit in an internal schema.
 		auto source = metadata.GetSourceLocation(view_name, dt, attached_catalog, attached_schema);

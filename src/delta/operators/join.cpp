@@ -2,6 +2,7 @@
 #include "compile_facts.hpp"
 #include "delta/operators/join.hpp"
 #include "delta/operators/ducklake_join.hpp"
+#include "core/refresh_locks.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/plan_rewrite_internal.hpp"
@@ -1687,7 +1688,7 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 			}
 		}
 		if (raw_delta_key_mask && !probe_in_program) {
-			key_probe_con = make_uniq<Connection>(*context.db);
+			key_probe_con = make_uniq<Connection>(HelperConnection(context));
 			// Probe committed watermarks in the metadata schema the compiler selected.
 			RefreshMetadata::UseSameLocation(*input.context.metadata_con.context, *key_probe_con);
 			probe_collation = make_uniq<ScopedDefaultCollation>(*key_probe_con->context,

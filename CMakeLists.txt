@@ -29,6 +29,7 @@ set(EXTENSION_SOURCES
     src/core/transaction_program.cpp
     src/core/metadata_location.cpp
     src/core/metadata_rows.cpp
+    src/core/metadata_writes.cpp
     src/core/refresh_metadata.cpp
     src/core/published_view.cpp
     src/core/incremental_checker.cpp

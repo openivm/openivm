@@ -128,6 +128,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "interruption marker, followed by a failing data statement, or concurrent_commit_before_create between "
 	     "planning and running a CREATE MATERIALIZED VIEW program)",
 	     LogicalType::VARCHAR, Value("")},
+	    {openivm::TEST_CLOCK_OFFSET_SETTING,
+	     "testing only: seconds added to the clock that stamps change rows and refreshes", LogicalType::BIGINT,
+	     Value::BIGINT(0)},
 	    {openivm::TEST_CONCURRENT_SQL_SETTING,
 	     "testing only: SQL that a concurrent_commit_* fail point commits from another connection during the first "
 	     "refresh attempt",
@@ -332,33 +335,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                             LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	db_config.AddExtensionOption("openivm_match_log_retention", "max rows per query_hash retained in openivm_match_log",
 	                             LogicalType::BIGINT, Value::BIGINT(50));
-	Connection con(instance);
-	// Upgrade existing metadata in the schema that already holds it.
-	try {
-		RefreshMetadata::UseCatalog(*con.context, con);
-	} catch (std::exception &ex) {
-		OPENIVM_DEBUG_PRINT("[METADATA] Keeping the default schema for load-time upgrades: %s\n", ex.what());
-	}
-
-	// Use the complete definitions at LOAD as well as CREATE MV. Creating history
-	// without strategy and then ALTERing it leaves a timestamp-default rebind in
-	// the WAL, which cannot run before DuckDB initializes its default database.
-	for (auto &table :
-	     {openivm::HISTORY_TABLE, openivm::PROFILE_TABLE, openivm::MATCH_LOG_TABLE, openivm::MV_DEPS_TABLE}) {
-		con.Query(CreateMetadataTableSQL(table));
-	}
-	// Upgrade view and source metadata created by older releases; fresh databases have none yet, so these
-	// fail harmlessly. CREATE MV runs the same migration for every other metadata location.
-	vector<string> migrations;
-	for (auto &table : {openivm::VIEWS_TABLE, openivm::DELTA_TABLES_TABLE, openivm::HISTORY_TABLE}) {
-		AppendMetadataMigrationSQL(migrations, table);
-	}
-	for (auto &sql : HasJoinBackfillSQL()) {
-		migrations.push_back(sql);
-	}
-	for (auto &sql : migrations) {
-		con.Query(sql);
-	}
+	UpgradeExistingMetadata(instance);
 
 	RegisterMaterializedViewGrammar(instance);
 	ParserExtension::Register(db_config,
@@ -422,7 +399,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    [](ClientContext &context, const FunctionParameters &parameters) -> string {
 		    SqlUtils::RequireNonNullArguments(parameters.values, "openivm_files");
 		    auto view_name = StringValue::Get(parameters.values[0]);
-		    Connection con(*context.db);
+		    HelperConnection con(context);
 		    view_name = ResolveViewCatalogFromContext(context, con, view_name).view_name;
 		    RefreshMetadata(con).GetViewType(view_name);
 		    auto directory = SqlUtils::GetStringSetting(context, "openivm_files_path");
@@ -463,7 +440,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    [](ClientContext &context, const FunctionParameters &parameters) -> string {
 		    SqlUtils::RequireNonNullArguments(parameters.values, "refresh_status");
 		    string view_name = StringValue::Get(parameters.values[0]);
-		    Connection con(*context.db.get());
+		    HelperConnection con(context);
 		    view_name = ResolveViewCatalogFromContext(context, con, view_name).view_name;
 		    RefreshMetadata metadata(con);
 
@@ -542,6 +519,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	// Start this database's refresh daemon unless disabled (e.g. shadow/compile-only DBs).
 	// The database owns it, so other databases in the process keep their own daemons.
+	Connection con(instance);
 	if (!SqlUtils::GetBoolSetting(*con.context, "openivm_disable_daemon", false)) {
 		RefreshDaemon::Start(instance);
 	}

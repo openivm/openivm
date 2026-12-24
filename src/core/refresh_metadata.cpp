@@ -1,3 +1,4 @@
+#include "core/metadata_writes.hpp"
 #include "core/metadata_json.hpp"
 #include "core/refresh_metadata.hpp"
 
@@ -194,9 +195,10 @@ vector<string> TransactionMetadataSchemas(ClientContext &context, const string &
 }
 
 // Owners and consumers can be registered outside the selected metadata location.
-vector<MetadataLocation> AllLocations(Connection &con, const string &table) {
+vector<MetadataLocation> AllLocations(Connection &con, const string &table, bool only_attached = false) {
 	auto transaction = RefreshMetadata::TransactionRead(con);
-	return transaction ? RefreshMetadata::MetadataLocations(*transaction, table) : MetadataLocator::All(con, table);
+	return transaction ? RefreshMetadata::MetadataLocations(*transaction, table, only_attached)
+	                   : MetadataLocator::All(con, table, only_attached);
 }
 
 } // namespace
@@ -228,14 +230,15 @@ MetadataLocation RefreshMetadata::ResolveLocation(ClientContext &context, Connec
 }
 
 MetadataLocation RefreshMetadata::UseCatalog(ClientContext &context, Connection &con, const string &view_catalog) {
-	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
+	// A plain Connection would wait for the mutation gate its own caller holds.
+	D_ASSERT(TransactionalMVLockState::Get(context).GetMutationOwner() ==
+	         TransactionalMVLockState::Get(*con.context).GetMutationOwner());
 	auto location = ResolveLocation(context, con, view_catalog);
 	SelectMetadataLocation(con, location);
 	return location;
 }
 
 void RefreshMetadata::UseSameLocation(ClientContext &context, Connection &con) {
-	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
 	auto state = TryGetLocationState(context);
 	if (!state || state->location.catalog.empty()) {
 		UseCatalog(context, con);
@@ -269,9 +272,7 @@ void RefreshMetadata::PrepareMetadataSchema(ClientContext &context, const string
 	if (configured.empty() || !OwnsTransaction(context)) {
 		return;
 	}
-	Connection con(*context.db);
-	// Metadata INSERTs still enter the maintenance optimizer on this helper.
-	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
+	HelperConnection con(context);
 	MutationLockGuard guard(context);
 	auto location = MetadataLocator::Resolve(context, con, view_catalog);
 	MetadataLocator::RequireWritable(location, "move metadata schema");
@@ -383,7 +384,8 @@ void RefreshMetadata::PrepareMetadataSchema(ClientContext &context, const string
 	}
 }
 
-vector<MetadataLocation> RefreshMetadata::MetadataLocations(ClientContext &context, const string &table) {
+vector<MetadataLocation> RefreshMetadata::MetadataLocations(ClientContext &context, const string &table,
+                                                            bool only_attached) {
 	vector<MetadataLocation> locations;
 	for (auto &database : DatabaseManager::Get(context).GetDatabases(context)) {
 		auto &catalog = database->GetCatalog();
@@ -394,8 +396,8 @@ vector<MetadataLocation> RefreshMetadata::MetadataLocations(ClientContext &conte
 			locations.push_back({catalog.GetName().GetIdentifierName(), schema});
 		}
 	}
-	Connection con(*context.db);
-	for (auto &location : MetadataLocator::All(con, table)) {
+	HelperConnection con(context);
+	for (auto &location : MetadataLocator::All(con, table, only_attached)) {
 		auto existing = std::find_if(locations.begin(), locations.end(),
 		                             [&](const MetadataLocation &known) { return known.Matches(location); });
 		if (existing == locations.end()) {
@@ -682,7 +684,7 @@ Connection &RefreshMetadata::PlanningConnection(ClientContext &context, const st
 	if (state && state->connection) {
 		return *state->connection;
 	}
-	owned = make_uniq<Connection>(*context.db);
+	owned = make_uniq<Connection>(HelperConnection(context));
 	UseCatalog(context, *owned, view_catalog);
 	if (TransactionMayHoldMetadata(context)) {
 		ReadThroughTransaction(context, *owned);
@@ -1034,7 +1036,7 @@ static optional_ptr<TableCatalogEntry> FindSourceDeltaImpl(ClientContext &contex
 		}
 		vector<Value> values(5);
 		if (!metadata_catalog.IsDuckCatalog()) {
-			Connection reader(*context.db);
+			HelperConnection reader(context);
 			auto rows = SqlUtils::QueryOrThrow(
 			    reader, "SELECT " + StringUtil::Join(projection, ", ") + " FROM " + location.Table(registry),
 			    "OpenIVM could not read source delta ownership: %s");
@@ -1095,6 +1097,67 @@ static optional_ptr<TableCatalogEntry> FindSourceDeltaImpl(ClientContext &contex
 		delta = TransactionalMVLockState::Get(context).FindDeferredSourceDelta(catalog, schema, table);
 	}
 	return delta;
+}
+
+timestamp_t RefreshMetadata::MaxWatermark(ClientContext &context, const string &catalog, const string &delta_schema,
+                                          const vector<string> &delta_tables, bool own_changes) {
+	auto result = timestamp_t::ninfinity();
+	auto read = [&](Connection &con) {
+		// Writes to a source must not depend on a detached or unreachable metadata database.
+		for (auto &location : AllLocations(con, openivm::DELTA_TABLES_TABLE, true)) {
+			auto sources = ReadMetadata(con, MetadataRead {openivm::DELTA_TABLES_TABLE,
+			                                               {"last_update", "table_name", "source_catalog",
+			                                                "source_schema", "delta_schema", "delta_table_name"},
+			                                               {},
+			                                               "",
+			                                               location});
+			if (sources.error.HasError()) {
+				OPENIVM_DEBUG_PRINT("[WATERMARK] Could not read %s: %s\n", location.catalog.c_str(),
+				                    sources.error.Message().c_str());
+				continue;
+			}
+			for (auto &row : sources.rows) {
+				auto source_catalog = StringOr(row[2], location.catalog);
+				if (row[0].IsNull() || !StringUtil::CIEquals(source_catalog, catalog)) {
+					continue;
+				}
+				auto source_schema = StringOr(row[3], DEFAULT_SCHEMA);
+				string schema, table;
+				SetSourceDelta(SourceTableName(row[1].ToString(), source_catalog, source_schema), source_schema,
+				               StringOr(row[4], ""), StringOr(row[5], ""), schema, table);
+				if (StringUtil::CIEquals(schema, delta_schema) &&
+				    std::any_of(delta_tables.begin(), delta_tables.end(),
+				                [&](const string &delta) { return StringUtil::CIEquals(table, delta); })) {
+					result = MaxValue(result, row[0].DefaultCastAs(LogicalType::TIMESTAMP).GetValue<timestamp_t>());
+				}
+			}
+		}
+	};
+	HelperConnection committed(context);
+	read(committed);
+	if (own_changes) {
+		HelperConnection caller(context);
+		ReadThroughTransaction(context, caller);
+		read(caller);
+	}
+	return result;
+}
+
+timestamp_t RefreshMetadata::NextRefreshTimestamp(ClientContext &context, const string &view_name) {
+	auto result = MetadataLocator::WallClock(context);
+	auto location = GetInternalLocation(view_name);
+	result = MaxValue(result,
+	                  MaxWatermark(context, location.catalog_name, location.schema_name,
+	                               {SqlUtils::DeltaName(view_name), SqlUtils::DeltaName(PublishedViewName(view_name))},
+	                               true));
+	auto refreshes = ReadMetadata(con, {openivm::DELTA_TABLES_TABLE, {"last_refresh_ts"}, {{"view_name", view_name}}});
+	for (auto &row : refreshes.rows) {
+		if (!row[0].IsNull()) {
+			auto previous = row[0].DefaultCastAs(LogicalType::TIMESTAMP).GetValue<timestamp_t>();
+			result = MaxValue(result, timestamp_t(previous.value + 1));
+		}
+	}
+	return result;
 }
 
 optional_ptr<TableCatalogEntry> RefreshMetadata::FindSourceDelta(ClientContext &context, const string &catalog,
@@ -1207,7 +1270,7 @@ optional_ptr<TableCatalogEntry> RefreshMetadata::FindSourceDeltaForMutation(Clie
 	// Admission protects publication, but does not advance an explicit
 	// transaction's snapshot. Reconcile a fresh committed read with its own writes
 	// before allocating a delta or deciding whether native DML needs capture.
-	Connection committed(*context.db);
+	HelperConnection committed(context);
 	optional_ptr<TableCatalogEntry> delta = local;
 	committed.context->RunFunctionInTransaction([&]() {
 		auto existing = FindSourceDelta(*committed.context, catalog, schema, table);
@@ -1847,7 +1910,7 @@ vector<RefreshMetadata::RegisteredView> RefreshMetadata::FindConsumers(const vec
 	}
 	if (auto transaction = TransactionRead(con)) {
 		auto changes = LifecycleChanges::TryGet(*transaction);
-		Connection committed(*transaction->db);
+		HelperConnection committed(*transaction);
 		find(committed, [&](const string &view) { return !changes || !changes->Contains(view); });
 	}
 	return consumers;
@@ -2305,10 +2368,14 @@ string RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(const string &view_name,
                                                         const string &snapshot_expr, const string &delta_metadata_table,
                                                         const string &source_table_id_expr, SqlDialect dialect) {
 	auto metadata_table = delta_metadata_table.empty() ? string(openivm::DELTA_TABLES_TABLE) : delta_metadata_table;
-	string identity_assignment = source_table_id_expr.empty() ? "" : ", source_table_id = " + source_table_id_expr;
-	return "UPDATE " + metadata_table + " SET last_snapshot_id = " + snapshot_expr + identity_assignment +
-	       ", last_update = " + string(openivm::UTC_NOW_SQL) + ", last_refresh_ts = " + string(openivm::UTC_NOW_SQL) +
-	       " WHERE " + DeltaSourceKeyPredicate(view_name, table_name, dialect) + ";\n";
+	auto update = MetadataUpdate::Source(view_name, table_name);
+	update.Set("last_snapshot_id", MetadataValue::Expression(snapshot_expr));
+	if (!source_table_id_expr.empty()) {
+		update.Set("source_table_id", MetadataValue::Expression(source_table_id_expr));
+	}
+	update.Set("last_update", MetadataValue::Expression(openivm::UTC_NOW_SQL))
+	    .Set("last_refresh_ts", MetadataValue::Expression(openivm::UTC_NOW_SQL));
+	return update.ToSQL(metadata_table, dialect) + ";\n";
 }
 
 void RefreshMetadata::UpdateDuckLakeRefreshMetadata(const string &view_name, const string &table_name,

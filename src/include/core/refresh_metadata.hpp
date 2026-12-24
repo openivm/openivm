@@ -118,7 +118,8 @@ public:
 	static void PrepareMetadataSchema(ClientContext &context, const string &view_catalog, bool create_schema);
 	// Every native metadata location containing `table`; caller-snapshot discovery includes uncommitted schemas and
 	// registries.
-	static vector<MetadataLocation> MetadataLocations(ClientContext &context, const string &table);
+	static vector<MetadataLocation> MetadataLocations(ClientContext &context, const string &table,
+	                                                  bool only_attached = false);
 	static vector<string> MetadataTables(Connection &con, const string &table);
 
 	// From here on, `con` reads native metadata in the transaction of `context`, including its own changes.
@@ -233,6 +234,15 @@ public:
 	// Allocation/ALTER and the final DML lookup require the database mutation gate.
 	// The initial DML probe instead holds source admission, which excludes first
 	// publication; tracked writers must recheck after acquiring the mutation gate.
+	// The highest watermark any view has for one of these physical delta tables, in every attached metadata location;
+	// the minimum timestamp without one. Reads committed metadata, and with `own_changes` the caller's transaction as
+	// well.
+	static timestamp_t MaxWatermark(ClientContext &context, const string &catalog, const string &delta_schema,
+	                                const vector<string> &delta_tables, bool own_changes);
+	// The timestamp of a refresh or replacement of a view that starts now. It stamps the change rows the view emits, so
+	// it is not below a consumer's watermark, and it follows the view's previous refresh even if the clock was set
+	// back.
+	timestamp_t NextRefreshTimestamp(ClientContext &context, const string &view_name);
 	static optional_ptr<TableCatalogEntry> FindSourceDeltaForMutation(ClientContext &context, const string &catalog,
 	                                                                  const string &schema, const string &table);
 

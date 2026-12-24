@@ -4,6 +4,7 @@
 #include "duckdb.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -82,6 +83,7 @@ private:
 		// "due" measures from the refresh instead.
 		struct ScheduledRefresh {
 			timestamp_t started_at;
+			std::chrono::steady_clock::time_point started; // measures the interval; the wall clock can step
 			string watermark;
 		};
 		std::unordered_map<string, ScheduledRefresh> last_scheduled_refresh;

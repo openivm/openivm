@@ -210,8 +210,19 @@ MetadataLocation MetadataLocator::Resolve(ClientContext &context, Connection &co
 	                   !configured_catalog.empty());
 }
 
-vector<MetadataLocation> MetadataLocator::All(Connection &con, const string &table) {
+vector<MetadataLocation> MetadataLocator::All(Connection &con, const string &table, bool only_attached) {
 	vector<MetadataLocation> result;
+	auto find = [&](const std::function<void()> &resolve) {
+		try {
+			resolve();
+		} catch (std::exception &ex) {
+			if (!only_attached) {
+				throw;
+			}
+			OPENIVM_DEBUG_PRINT("[METADATA] Skipping a location that cannot be reached: %s\n",
+			                    ErrorData(ex).Message().c_str());
+		}
+	};
 	auto add = [&](const MetadataLocation &location) {
 		if (!std::any_of(result.begin(), result.end(),
 		                 [&](const MetadataLocation &existing) { return existing.Matches(location); }) &&
@@ -219,14 +230,16 @@ vector<MetadataLocation> MetadataLocator::All(Connection &con, const string &tab
 			result.push_back(location);
 		}
 	};
-	add(Resolve(*con.context, con, ""));
+	find([&]() { add(Resolve(*con.context, con, "")); });
 	// Source metadata lives in native catalogs. Enumerating external tables also
 	// opens their metadata transactions and can block on unrelated DuckLake writes.
 	for (auto &info : MetadataLocator::AttachedCatalogs(*con.context->db, NATIVE_CATALOG_TYPE)) {
-		MetadataLocation marked;
-		if (ReadMarker(con, info.name, marked)) {
-			add(marked);
-		}
+		find([&]() {
+			MetadataLocation marked;
+			if (ReadMarker(con, info.name, marked)) {
+				add(marked);
+			}
+		});
 		for (auto &schema : RefreshMetadata::FindMetadataSchemas(con, info.name, table)) {
 			add(FromCatalog(info, schema, false, false));
 		}
@@ -293,21 +306,6 @@ vector<string> MetadataLocator::MarkerDDL(Connection &con, const MetadataLocatio
 	        "::VARCHAR AS metadata_catalog, " + Value(location.schema).ToSQLString() + "::VARCHAR AS metadata_schema"};
 }
 
-vector<string> MetadataLocator::ReplaceRowsSQL(const MetadataLocation &location, const string &insert_or_replace_sql,
-                                               const string &delete_predicate_sql) {
-	static const string PREFIX = "insert or replace into ";
-	if (location.catalog_type.empty() || location.IsNative() ||
-	    !StringUtil::StartsWith(StringUtil::Lower(insert_or_replace_sql), PREFIX)) {
-		return {insert_or_replace_sql};
-	}
-	// Remote SQL catalogs have no INSERT OR REPLACE. CREATE publishes metadata last, so
-	// an interruption between the two statements leaves no row for a half-created view;
-	// CREATE OR REPLACE then rebuilds it.
-	auto rest = insert_or_replace_sql.substr(PREFIX.size());
-	auto table = rest.substr(0, rest.find_first_of(" ("));
-	return {"DELETE FROM " + table + " WHERE " + delete_predicate_sql, "INSERT INTO " + rest};
-}
-
 bool MetadataLocator::IsNativeCatalog(Connection &con, const string &catalog) {
 	return IsCatalogType(con, catalog, NATIVE_CATALOG_TYPE);
 }
@@ -347,6 +345,15 @@ bool MetadataLocator::TestPoint(ClientContext &context, const string &point) {
 	return StringUtil::CIEquals(SqlUtils::GetStringSetting(context, openivm::TEST_FAIL_POINT_SETTING), point);
 }
 
+timestamp_t MetadataLocator::WallClock(ClientContext &context) {
+	auto now = Timestamp::GetCurrentTimestamp();
+	Value offset;
+	if (context.TryGetCurrentSetting(Identifier(openivm::TEST_CLOCK_OFFSET_SETTING), offset) && !offset.IsNull()) {
+		now.value += offset.GetValue<int64_t>() * Interval::MICROS_PER_SEC;
+	}
+	return now;
+}
+
 void MetadataLocator::ConcurrentCommit(ClientContext &context, const string &point) {
 	if (!TestPoint(context, point)) {
 		return;
@@ -356,8 +363,7 @@ void MetadataLocator::ConcurrentCommit(ClientContext &context, const string &poi
 	    sql.ToString().empty()) {
 		throw InvalidInputException("openivm_test_fail_point '%s' requires openivm_test_concurrent_sql", point);
 	}
-	Connection writer(*context.db.get());
-	TransactionalMVLockState::ShareMutationOwner(context, *writer.context);
+	HelperConnection writer(context);
 	SqlUtils::QueryOrThrow<InvalidInputException>(writer, sql.ToString(), "openivm_test_concurrent_sql failed: %s");
 }
 

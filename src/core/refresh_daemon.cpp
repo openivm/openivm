@@ -266,13 +266,11 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			int64_t interval = backed_off < 0 ? sv.interval_seconds : backed_off;
 			// Due once the interval has passed since both the source watermark and this daemon's last
 			// refresh of the view: a refresh without source changes does not advance the watermark.
-			auto now = Timestamp::GetCurrentTimestamp();
 			{
 				std::lock_guard<std::mutex> guard(state.backoff_mutex);
 				auto last = state.last_scheduled_refresh.find(view_key);
 				if (last != state.last_scheduled_refresh.end() && last->second.watermark == sv.last_update &&
-				    Timestamp::GetEpochMicroSeconds(now) - Timestamp::GetEpochMicroSeconds(last->second.started_at) <
-				        interval * Interval::MICROS_PER_SEC) {
+				    std::chrono::steady_clock::now() - last->second.started < std::chrono::seconds(interval)) {
 					continue; // not due yet
 				}
 			}
@@ -282,7 +280,8 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 				if (!elapsed_result->HasError() && elapsed_result->RowCount() > 0 &&
 				    !elapsed_result->Collection().GetValue(0, 0).IsNull()) {
 					auto elapsed_seconds = elapsed_result->Collection().GetValue(0, 0).GetValue<double>();
-					if (elapsed_seconds < static_cast<double>(interval)) {
+					// A watermark in the future means that the clock was set back: do not wait for it to catch up.
+					if (elapsed_seconds >= 0 && elapsed_seconds < static_cast<double>(interval)) {
 						continue; // not due yet
 					}
 				}
@@ -354,7 +353,7 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			// cooldown: a cascaded view without changes keeps its watermark and would otherwise refresh again alone.
 			{
 				std::lock_guard<std::mutex> guard(state.backoff_mutex);
-				state.last_scheduled_refresh[view_key] = {started_at, sv.last_update};
+				state.last_scheduled_refresh[view_key] = {started_at, before, sv.last_update};
 				for (auto &node : metadata.CascadeOrder(sv.view_name, cascade_mode)) {
 					auto node_key = SqlUtils::FullName(location.catalog, location.schema, node);
 					refreshed_this_cycle.insert(node_key);
@@ -362,7 +361,7 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 					if (cascaded != scheduled_by_key.end()) {
 						auto &node_view = *cascaded->second;
 						state.last_scheduled_refresh[SqlUtils::FullName(node_view.catalog_name, node_view.schema_name,
-						                                                node_view.view_name)] = {started_at,
+						                                                node_view.view_name)] = {started_at, before,
 						                                                                         node_view.last_update};
 					}
 				}

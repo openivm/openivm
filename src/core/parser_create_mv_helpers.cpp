@@ -38,14 +38,12 @@ bool CanCreateGroupIndex(const vector<string> &groups, const vector<string> &nam
 	return true;
 }
 
-string ViewListSqlLiteralOrNull(const vector<string> &values, bool window_columns,
-                                optional<bool> requires_result_diff) {
+Value ViewListValue(const vector<string> &values, bool window_columns, optional<bool> requires_result_diff) {
 	if (values.empty() && !requires_result_diff) {
-		return "null";
+		return Value();
 	}
 	return Value(window_columns ? RefreshMetadata::SerializeWindowColumns(values, requires_result_diff)
-	                            : RefreshMetadata::SerializeViewList(values))
-	    .ToSQLString();
+	                            : RefreshMetadata::SerializeViewList(values));
 }
 
 // Read the caller's snapshot, including metadata inserted earlier in this
@@ -71,11 +69,6 @@ static bool HasViewMetadata(ClientContext &context, TableCatalogEntry &table, co
 			}
 		}
 	}
-}
-
-string BuildUpdateViewJsonSQL(const string &column_name, const string &json, const string &view_name) {
-	return "UPDATE " + string(openivm::VIEWS_TABLE) + " SET " + column_name + " = '" +
-	       SqlUtils::EscapeSingleQuotes(json) + "' WHERE view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'";
 }
 
 namespace {
@@ -365,6 +358,30 @@ void InitializeMVMetadata(ClientContext &context, Connection &con, const string 
 	    context, con, probe,
 	    [&](vector<string> &ddl) { AppendMetadataSchemaDDL(*con.context, catalog, schema, ddl, remote); },
 	    profile_steps);
+}
+
+void UpgradeExistingMetadata(DatabaseInstance &db) {
+	Connection con(db);
+	auto &context = *con.context;
+	MetadataLocation location;
+	try {
+		location = RefreshMetadata::UseCatalog(context, con);
+	} catch (std::exception &ex) {
+		// The location can name a database that is attached after LOAD. Statements that need the metadata resolve it
+		// again and report what is wrong with it.
+		OPENIVM_DEBUG_PRINT("[METADATA] No metadata to upgrade at load: %s\n", ex.what());
+		return;
+	}
+	if (location.read_only ||
+	    !con.TableInfo(Identifier(location.catalog), Identifier(location.schema), Identifier(openivm::VIEWS_TABLE))) {
+		return;
+	}
+	try {
+		InitializeMVMetadata(context, con, location.catalog, location.schema, !location.IsNative());
+	} catch (std::exception &ex) {
+		throw CatalogException("OpenIVM could not upgrade its metadata in %s, which is unchanged: %s",
+		                       location.DisplayName(), ErrorData(ex).RawMessage());
+	}
 }
 
 bool InitializeSourceDelta(ClientContext &context, Connection &con, const string &delta_table, const string &ddl,

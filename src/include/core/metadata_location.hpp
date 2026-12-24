@@ -18,6 +18,8 @@ constexpr const char *METADATA_CATALOG_SETTING = "openivm_metadata_catalog";
 constexpr const char *METADATA_LEASE_SETTING = "openivm_metadata_lease_seconds";
 // Test-only crash and lease-takeover injection for the split metadata/data refresh protocol.
 constexpr const char *TEST_FAIL_POINT_SETTING = "openivm_test_fail_point";
+// Test-only: seconds added to the wall clock that stamps change rows and refreshes.
+constexpr const char *TEST_CLOCK_OFFSET_SETTING = "openivm_test_clock_offset";
 // Test-only SQL that the concurrent_commit_* fail points commit from another connection.
 constexpr const char *TEST_CONCURRENT_SQL_SETTING = "openivm_test_concurrent_sql";
 // Durable pointer, stored in <data catalog>.main, to the metadata location that owns
@@ -75,7 +77,9 @@ public:
 	static MetadataLocation Resolve(ClientContext &context, Connection &con, const string &view_catalog);
 	// Every location that holds OpenIVM delta-table metadata: the configured location,
 	// marker targets and legacy native catalogs. Delta cleanup must consult all of them.
-	static vector<MetadataLocation> All(Connection &con, const string &table = openivm::DELTA_TABLES_TABLE);
+	// Throws when a location is not attached, unless `only_attached` asks for the ones that can be read now.
+	static vector<MetadataLocation> All(Connection &con, const string &table = openivm::DELTA_TABLES_TABLE,
+	                                    bool only_attached = false);
 
 	// Configured placement only refuses to coexist with materialized views registered
 	// in another location; existing databases must be migrated explicitly.
@@ -87,9 +91,6 @@ public:
 	                                      const string &data_catalog, const string &operation);
 	// DDL that records `location` as the owner of the OpenIVM objects in `data_catalog`.
 	static vector<string> MarkerDDL(Connection &con, const MetadataLocation &location, const string &data_catalog);
-	// Portable form of "INSERT OR REPLACE": remote catalogs need delete + insert.
-	static vector<string> ReplaceRowsSQL(const MetadataLocation &location, const string &insert_or_replace_sql,
-	                                     const string &delete_predicate_sql);
 	static bool IsNativeCatalog(Connection &con, const string &catalog);
 	// Whether `catalog` is attached with catalog type `type` ("duckdb", "ducklake", ...).
 	static bool IsCatalogType(Connection &con, const string &catalog, const string &type);
@@ -106,6 +107,8 @@ public:
 	static void FailPoint(ClientContext &context, const string &point);
 	// Test-only: whether openivm_test_fail_point equals `point`.
 	static bool TestPoint(ClientContext &context, const string &point);
+	// The current time, shifted by openivm_test_clock_offset.
+	static timestamp_t WallClock(ClientContext &context);
 	// Test-only: at `point`, commit openivm_test_concurrent_sql from another connection.
 	static void ConcurrentCommit(ClientContext &context, const string &point);
 };

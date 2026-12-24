@@ -98,8 +98,6 @@ string BuildCreateDeltaFromDataOperation(const string &delta_table, const string
 // Executor operations that archive `program` as committed in the metadata catalog/schema.
 vector<string> BuildArchiveProgramOperation(const CompiledProgram &program, DDLArchiveMode mode,
                                             const string &metadata_catalog, const string &metadata_schema);
-string BuildSourceWatermarkUpdate(const string &metadata_table, const string &view_name, const string &source_name,
-                                  const string &watermark, const string &refresh_timestamp);
 // Whether DROP of this catalog type runs through an OpenIVM drop executor.
 bool HasDropExecutor(CatalogType type);
 // The executor call for a TABLE, VIEW or SCHEMA drop.

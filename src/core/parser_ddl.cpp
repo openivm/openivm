@@ -324,8 +324,7 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 	}
 	// Staged programs plan and run generated SQL too, including CREATE's population query.
 	ScopedDisabledOptimizers program_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
-	auto &db = DatabaseInstance::GetDatabase(context);
-	auto conn = make_uniq<Connection>(db);
+	auto conn = make_uniq<Connection>(HelperConnection(context));
 	SqlUtils::CopyTimeZone(context, *conn->context);
 	SqlUtils::CopyDefaultCollation(context, *conn->context);
 	SqlUtils::CopySessionSetting(context, *conn->context, "openivm_spark_expression_markers");
@@ -333,7 +332,6 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 	auto program_collation =
 	    make_uniq<ScopedDefaultCollation>(*conn->context, Value(Settings::Get<DefaultCollationSetting>(context)));
 	unique_ptr<ScopedTimeZone> program_timezone;
-	TransactionalMVLockState::ShareMutationOwner(context, *conn->context);
 	MutationLockGuard mutation_guard(context);
 	StagedSourceDeltaCleanup source_delta_cleanup(context);
 	bool suspended_autocommit_transaction = false;
@@ -683,12 +681,6 @@ vector<string> BuildArchiveProgramOperation(const CompiledProgram &program, DDLA
 	                                     program.view_catalog, program.view_schema, program.view_sql_name,
 	                                     program.operation, program.compilation_id}));
 	return result;
-}
-
-string BuildSourceWatermarkUpdate(const string &metadata_table, const string &view_name, const string &source_name,
-                                  const string &watermark, const string &refresh_timestamp) {
-	return "UPDATE " + metadata_table + " SET last_update = " + watermark + ", last_refresh_ts = " + refresh_timestamp +
-	       " WHERE " + RefreshMetadata::DeltaSourceKeyPredicate(view_name, source_name);
 }
 
 // A concurrent duplicate CREATE can lose on the physical data table with DuckDB's write-write

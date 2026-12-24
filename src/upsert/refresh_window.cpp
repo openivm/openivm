@@ -1,5 +1,6 @@
 #include "upsert/refresh_internal.hpp"
 
+#include "core/metadata_writes.hpp"
 #include "core/compiled_sql_archive.hpp"
 #include "core/vector_utils.hpp"
 #include "core/openivm_constants.hpp"
@@ -1021,10 +1022,11 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 					    true, metadata.GetWindowCreationCollation(view_name));
 					auto lineage =
 					    BuildRefreshLineageJson({RefreshMetadata::WindowPartitionLineageToJson(rebound->lineage)});
-					recovered_metadata_sql = "UPDATE " + views_metadata_table +
-					                         " SET group_columns = " + Value(columns).ToSQLString() +
-					                         ", lineage_json = " + Value(lineage).ToSQLString() + " WHERE " +
-					                         RefreshMetadata::ViewKeyPredicate(view_name) + ";\n";
+					recovered_metadata_sql = MetadataUpdate::View(view_name)
+					                             .Set("group_columns", Value(columns))
+					                             .Set("lineage_json", Value(lineage))
+					                             .ToSQL(views_metadata_table) +
+					                         ";\n";
 					OPENIVM_DEBUG_PRINT("[UPSERT] Storing recovered window metadata for '%s'\n", view_name.c_str());
 				}
 			}

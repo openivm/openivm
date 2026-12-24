@@ -4,12 +4,14 @@
 #include "rules/transactional_delta_capture.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 
+#include "core/metadata_location.hpp"
 #include "core/sql_utils.hpp"
 #include "core/vector_utils.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/settings.hpp"
@@ -166,6 +168,31 @@ void MutationGate::CacheSourceDelta(const string &key, idx_t epoch, CachedSource
 		cached_epoch = epoch;
 	}
 	source_deltas[key] = std::move(entry);
+}
+
+bool MutationGate::FindCachedWatermark(const string &key, idx_t epoch, timestamp_t &result) {
+	std::lock_guard<mutex> guard(lock);
+	if (ownership_epoch != epoch || watermark_epoch != epoch) {
+		return false;
+	}
+	auto entry = watermarks.find(key);
+	if (entry == watermarks.end()) {
+		return false;
+	}
+	result = entry->second;
+	return true;
+}
+
+void MutationGate::CacheWatermark(const string &key, idx_t epoch, timestamp_t watermark) {
+	std::lock_guard<mutex> guard(lock);
+	if (ownership_epoch != epoch) {
+		return;
+	}
+	if (watermark_epoch != epoch) {
+		watermarks.clear();
+		watermark_epoch = epoch;
+	}
+	watermarks[key] = watermark;
 }
 
 void MutationGate::LockSource(const void *owner, const string &source, idx_t catalog_oid, bool publication,
@@ -551,6 +578,31 @@ void TransactionalMVLockState::MarkSourceWriteExecuted(const string &catalog, co
 	OPENIVM_DEBUG_PRINT("[SOURCE ADMISSION] Executing source write %s\n", source.c_str());
 }
 
+timestamp_t TransactionalMVLockState::NextDeltaTimestamp(const string &catalog, const string &schema,
+                                                         const string &delta_table) {
+	// A watermark in a metadata database attached since the last lookup counts too.
+	idx_t newest_database = 0;
+	for (auto &database : DatabaseManager::Get(owner).GetDatabases(owner)) {
+		newest_database = MaxValue(newest_database, database->GetCatalog().GetOid());
+	}
+	auto key = to_string(newest_database) + ":" + StringUtil::Lower(SqlUtils::FullName(catalog, schema, delta_table));
+	auto epoch = gate->ObserveOwnershipEpoch();
+	timestamp_t watermark;
+	if (!epoch.IsValid()) {
+		// This transaction may have moved a watermark itself, or its snapshot may predate one.
+		watermark = RefreshMetadata::MaxWatermark(owner, catalog, schema, {delta_table}, true);
+	} else if (!gate->FindCachedWatermark(key, epoch.GetIndex(), watermark)) {
+		watermark = RefreshMetadata::MaxWatermark(owner, catalog, schema, {delta_table}, false);
+		gate->CacheWatermark(key, epoch.GetIndex(), watermark);
+	}
+	auto now = MetadataLocator::WallClock(owner);
+	if (now < watermark) {
+		OPENIVM_DEBUG_PRINT("[WATERMARK] The clock is behind the watermark of %s; stamping with the watermark\n",
+		                    key.c_str());
+	}
+	return MaxValue(now, watermark);
+}
+
 void TransactionalMVLockState::AcquireSourcePublicationLock(const string &catalog, const string &schema,
                                                             const string &table) {
 	auto source = StringUtil::Lower(SqlUtils::FullName(catalog, schema, table));
@@ -664,8 +716,7 @@ void TransactionalMVLockState::CleanupUnusedSourceDeltas(ClientContext &context,
 		// The caller transaction has ended, but the mutation gate still protects
 		// the committed ownership check and physical cleanup from another CREATE.
 		try {
-			Connection con(*context.db);
-			Get(*con.context).SetMutationOwner(GetMutationOwner());
+			HelperConnection con(context);
 			// A later CREATE in the same transaction may have reused a delta that
 			// replacement scheduled for cleanup. Check committed ownership again.
 			for (auto &source : source_cleanup) {

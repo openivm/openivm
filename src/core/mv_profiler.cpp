@@ -61,8 +61,7 @@ void MVProfiler::Flush() {
 		return;
 	}
 	flushed = true;
-	Connection profile_con(*context.db);
-	TransactionalMVLockState::ShareMutationOwner(context, *profile_con.context);
+	HelperConnection profile_con(context);
 	if (profile_table.empty()) {
 		RefreshMetadata::UseCatalog(context, profile_con, view_catalog);
 		profile_table = RefreshMetadata::MetadataTable(profile_con, openivm::PROFILE_TABLE);
@@ -87,8 +86,7 @@ void MVProfiler::FlushBatch(vector<MVProfiler> &profiles, const string &profile_
 		return;
 	}
 	auto &first = profiles.front();
-	Connection con(*first.context.db);
-	TransactionalMVLockState::ShareMutationOwner(first.context, *con.context);
+	HelperConnection con(first.context);
 	string values;
 	for (auto &profile : profiles) {
 		profile.AppendValues(values);

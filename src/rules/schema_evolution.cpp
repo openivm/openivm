@@ -2,6 +2,7 @@
 #include "rules/schema_evolution.hpp"
 
 #include "core/transaction_program.hpp"
+#include "core/metadata_writes.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/parser_plan_helpers.hpp"
@@ -49,7 +50,6 @@ static bool NamesMatch(const string &left, const string &right) {
 }
 
 // The changed columns of one view's metadata row, with their new values.
-using MetadataUpdates = vector<pair<string, Value>>;
 
 static void AddAlias(unordered_set<string> &aliases, const string &alias) {
 	if (!alias.empty()) {
@@ -212,7 +212,7 @@ static void PreserveTopLevelOutputAliases(SelectStatement &stmt, const vector<st
 
 // A dependency probe passes no `updates`.
 static bool RewriteStoredViewQuery(ClientContext &context, RefreshMetadata &metadata, const string &view_name,
-                                   const ColumnRename &rename, optional_ptr<MetadataUpdates> updates = nullptr) {
+                                   const ColumnRename &rename, optional_ptr<MetadataUpdate> updates = nullptr) {
 	auto rewrite = [&](const string &column, const string &sql) {
 		if (sql.empty()) {
 			return false;
@@ -245,7 +245,7 @@ static bool RewriteStoredViewQuery(ClientContext &context, RefreshMetadata &meta
 			output_columns.push_back(column.Name().GetIdentifierName());
 		}
 		PreserveTopLevelOutputAliases(stmt, output_columns);
-		updates->emplace_back(column, stmt.ToString());
+		updates->Set(column, stmt.ToString());
 		return true;
 	};
 	bool changed = rewrite("sql_string", metadata.GetViewQuery(view_name));
@@ -255,7 +255,7 @@ static bool RewriteStoredViewQuery(ClientContext &context, RefreshMetadata &meta
 // A dependency probe uses the same source matching and expression walk as a rename,
 // but stops at the first match without writing to the catalog.
 static bool VisitAuxMetadata(RefreshMetadata &metadata, const string &view, const ColumnRename &rename,
-                             optional_ptr<MetadataUpdates> updates = nullptr) {
+                             optional_ptr<MetadataUpdate> updates = nullptr) {
 	bool updated = false;
 	RefreshMetadata::DistinctAuxMeta distinct;
 	if (metadata.GetDistinctAuxMeta(view, distinct) && rename.Matches(distinct.source)) {
@@ -267,7 +267,7 @@ static bool VisitAuxMetadata(RefreshMetadata &metadata, const string &view, cons
 				return true;
 			}
 			updated = true;
-			updates->emplace_back("distinct_aux_meta_json", RefreshMetadata::DistinctAuxMetaToJson(distinct));
+			updates->Set("distinct_aux_meta_json", RefreshMetadata::DistinctAuxMetaToJson(distinct));
 		}
 	}
 	RefreshMetadata::FilteredGroupCountAuxMeta filtered;
@@ -288,7 +288,7 @@ static bool VisitAuxMetadata(RefreshMetadata &metadata, const string &view, cons
 				return true;
 			}
 			updated = true;
-			updates->emplace_back("aggregate_decomposition_json", RefreshMetadata::ToJson(filtered));
+			updates->Set("aggregate_decomposition_json", RefreshMetadata::ToJson(filtered));
 		}
 	}
 	RefreshMetadata::SemiAntiAuxMeta semi;
@@ -311,7 +311,7 @@ static bool VisitAuxMetadata(RefreshMetadata &metadata, const string &view, cons
 				return true;
 			}
 			updated = true;
-			updates->emplace_back("semi_anti_aux_meta_json", RefreshMetadata::ToJson(semi));
+			updates->Set("semi_anti_aux_meta_json", RefreshMetadata::ToJson(semi));
 		}
 	}
 
@@ -346,13 +346,13 @@ static bool VisitAuxMetadata(RefreshMetadata &metadata, const string &view, cons
 		}
 	}
 	if (updates && changed) {
-		updates->emplace_back("lineage_json", BuildRefreshLineageJson(entries));
+		updates->Set("lineage_json", BuildRefreshLineageJson(entries));
 	}
 	return updated || changed;
 }
 
 static void RewriteWindowGroupColumnSources(RefreshMetadata &metadata, const string &view_name, const string &old_name,
-                                            const string &new_name, MetadataUpdates &updates) {
+                                            const string &new_name, MetadataUpdate &updates) {
 	optional<bool> requires_result_diff;
 	bool recovered = false;
 	auto group_columns = metadata.GetWindowPartitionColumns(view_name, &requires_result_diff, &recovered);
@@ -367,8 +367,8 @@ static void RewriteWindowGroupColumnSources(RefreshMetadata &metadata, const str
 	}
 	if (changed) {
 		auto creation_collation = metadata.GetWindowCreationCollation(view_name);
-		updates.emplace_back("group_columns", RefreshMetadata::SerializeWindowColumns(
-		                                          group_columns, requires_result_diff, recovered, creation_collation));
+		updates.Set("group_columns", RefreshMetadata::SerializeWindowColumns(group_columns, requires_result_diff,
+		                                                                     recovered, creation_collation));
 	}
 }
 
@@ -377,8 +377,7 @@ static void
 ForEachDependentView(ClientContext &context, const string &source_catalog, const string &source_schema,
                      const string &table_name,
                      const std::function<bool(RefreshMetadata &, const MetadataLocation &, const string &)> &visit) {
-	Connection con(*context.db);
-	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
+	HelperConnection con(context);
 	RefreshMetadata::ReadThroughTransaction(context, con);
 	RefreshMetadata metadata(con);
 	for (auto &view : metadata.FindDependents({SqlUtils::DeltaName(table_name)}, source_catalog, source_schema)) {
@@ -408,64 +407,6 @@ string FirstMVReferencingColumn(ClientContext &context, const string &source_cat
 	return referencing;
 }
 
-// These metadata fields are unindexed, nullable strings. Update them through
-// the caller's storage transaction, including rows/tables created earlier in BEGIN.
-// Running SQL on a helper would neither see those rows nor roll back with ALTER.
-static void UpdateCallerViewMetadata(ClientContext &context, const MetadataLocation &location, const string &view_name,
-                                     const MetadataUpdates &updates) {
-	auto &entry = SqlUtils::GetTable(context, location.catalog, location.schema, openivm::VIEWS_TABLE);
-	MetaTransaction::Get(context).ModifyDatabase(entry.catalog.GetAttached(), DatabaseModificationType::UPDATE_DATA);
-	vector<PhysicalIndex> columns;
-	vector<LogicalType> types;
-	for (auto &update : updates) {
-		auto &column = entry.GetColumn(Identifier(update.first));
-		D_ASSERT(column.Type() == LogicalType::VARCHAR && update.first != "view_name");
-		columns.push_back(column.Physical());
-		types.push_back(column.Type());
-	}
-	auto &storage = entry.GetStorage();
-	auto &transaction = DuckTransaction::Get(context, entry.catalog);
-	TableScanState scan;
-	storage.InitializeScan(
-	    context, transaction, scan,
-	    {StorageIndex(entry.GetColumn("view_name").StorageOid()), StorageIndex(COLUMN_IDENTIFIER_ROW_ID)});
-	DataChunk rows;
-	rows.Initialize(Allocator::Get(context), {LogicalType::VARCHAR, LogicalType::ROW_TYPE});
-	while (true) {
-		rows.Reset();
-		storage.Scan(transaction, rows, scan);
-		if (rows.size() == 0) {
-			throw CatalogException("Cannot update caller-visible metadata for materialized view '%s'", view_name);
-		}
-		for (idx_t row = 0; row < rows.size(); row++) {
-			if (rows.GetValue(0, row).ToString() != view_name) {
-				continue;
-			}
-			Vector row_ids(LogicalType::ROW_TYPE);
-			row_ids.SetValue(0, rows.GetValue(1, row));
-			DataChunk values;
-			values.Initialize(Allocator::Get(context), types);
-			values.SetCardinalityUnsafe(1);
-			for (idx_t col = 0; col < updates.size(); col++) {
-				values.data[col].SetValue(0, updates[col].second);
-			}
-			vector<unique_ptr<BoundConstraint>> constraints;
-			auto state = storage.InitializeUpdate(entry, context, constraints);
-			storage.Update(*state, context, entry.Cast<DuckTableEntry>(), row_ids, columns, values);
-			return;
-		}
-	}
-}
-
-static string UpdateViewSQL(const MetadataLocation &location, const string &view_name, const MetadataUpdates &updates) {
-	return "UPDATE " + location.Table(openivm::VIEWS_TABLE) + " SET " +
-	       StringUtil::Join(updates, updates.size(), ", ",
-	                        [](const pair<string, Value> &update) {
-		                        return SqlUtils::QuoteIdentifier(update.first) + " = " + update.second.ToSQLString();
-	                        }) +
-	       " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name);
-}
-
 // DuckDB cannot write two databases in one transaction, so an autocommit rename commits the metadata of a view
 // registered in another database before the ALTER. This restores it when the ALTER does not commit.
 class RenamedMetadataUndo : public ClientContextState {
@@ -490,8 +431,7 @@ public:
 		OPENIVM_DEBUG_PRINT("[SCHEMA EVOLUTION] Restoring metadata of %zu views\n", statements.size());
 		// Transaction callbacks must always release the mutation gate.
 		try {
-			Connection con(*context.db);
-			TransactionalMVLockState::ShareMutationOwner(context, *con.context);
+			HelperConnection con(context);
 			for (auto &sql : statements) {
 				SqlUtils::QueryOrThrow(con, sql, "%s");
 			}
@@ -517,7 +457,7 @@ void RenameColumnInDependentViews(ClientContext &context, const string &source_c
 	struct RenamedView {
 		MetadataLocation location;
 		string view_name;
-		MetadataUpdates updates;
+		MetadataUpdate updates;
 	};
 	auto qualified_source = SqlUtils::FullName(source_catalog, source_schema, table_name);
 	ColumnRename rename {qualified_source, old_name, new_name};
@@ -534,26 +474,25 @@ void RenameColumnInDependentViews(ClientContext &context, const string &source_c
 			                         "only write to a single attached database. Run it in autocommit mode",
 			                         RefreshMetadata::KeyDisplayName(view), location.catalog);
 		                     }
-		                     MetadataUpdates updates;
+		                     auto updates = MetadataUpdate::View(view);
 		                     RewriteStoredViewQuery(context, metadata, view, rename, updates);
 		                     VisitAuxMetadata(metadata, view, rename, updates);
 		                     if (metadata.GetViewType(view) == RefreshType::WINDOW_PARTITION) {
 			                     RewriteWindowGroupColumnSources(metadata, view, old_name, new_name, updates);
 		                     }
-		                     if (!updates.empty()) {
+		                     if (!updates.assignments.empty()) {
 			                     renamed.push_back({location, view, std::move(updates)});
 		                     }
 		                     return true;
 	                     });
-	Connection con(*context.db);
-	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
+	HelperConnection con(context);
 	for (auto &view : renamed) {
 		if (StringUtil::CIEquals(view.location.catalog, source_catalog)) {
-			UpdateCallerViewMetadata(context, view.location, view.view_name, view.updates);
+			view.updates.Apply(context, view.location);
 			continue;
 		}
 		MetadataRead read {openivm::VIEWS_TABLE, {}, {{"view_name", view.view_name}}, "", view.location};
-		for (auto &update : view.updates) {
+		for (auto &update : view.updates.assignments) {
 			read.columns.push_back(update.first);
 		}
 		auto before = ReadMetadata(con, read);
@@ -561,12 +500,12 @@ void RenameColumnInDependentViews(ClientContext &context, const string &source_c
 			throw CatalogException("Cannot read the metadata of materialized view '%s' before a column rename",
 			                       RefreshMetadata::KeyDisplayName(view.view_name));
 		}
-		MetadataUpdates restored;
-		for (idx_t i = 0; i < view.updates.size(); i++) {
-			restored.emplace_back(view.updates[i].first, before.rows[0][i]);
+		auto restored = MetadataUpdate::View(view.view_name);
+		for (idx_t i = 0; i < read.columns.size(); i++) {
+			restored.Set(read.columns[i], before.rows[0][i]);
 		}
-		RenamedMetadataUndo::Get(context).Add(UpdateViewSQL(view.location, view.view_name, restored));
-		SqlUtils::QueryOrThrow(con, UpdateViewSQL(view.location, view.view_name, view.updates),
+		RenamedMetadataUndo::Get(context).Add(restored.ToSQL(view.location));
+		SqlUtils::QueryOrThrow(con, view.updates.ToSQL(view.location),
 		                       "Cannot persist renamed materialized view metadata: %s");
 	}
 }

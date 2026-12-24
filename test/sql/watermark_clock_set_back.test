@@ -1,0 +1,185 @@
+# name: test/sql/watermark_clock_set_back.test
+# description: a clock that is set back between change capture and refresh neither skips nor repeats changes
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+CREATE TABLE t(k INTEGER, v INTEGER);
+
+statement ok
+CREATE TABLE d(k INTEGER, name VARCHAR);
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20);
+
+statement ok
+INSERT INTO d VALUES (1, 'a'), (2, 'b');
+
+statement ok
+SET openivm_cascade_refresh = 'off';
+
+statement ok
+CREATE MATERIALIZED VIEW joined AS SELECT t.k, d.name, t.v FROM t JOIN d USING (k);
+
+statement ok
+CREATE MATERIALIZED VIEW totals AS SELECT name, SUM(v) AS total, COUNT(*) AS n FROM joined GROUP BY name;
+
+statement ok
+CREATE MATERIALIZED VIEW lagging AS SELECT k, SUM(v) AS total FROM t GROUP BY k;
+
+# Every round refreshes with one clock and then captures changes with an earlier one.
+loop round 0 6
+
+statement ok
+SET openivm_test_clock_offset = -({round} * 3600);
+
+statement ok
+INSERT INTO t VALUES (1, {round}), (3, {round});
+
+statement ok
+UPDATE t SET v = v + 1 WHERE k = 2;
+
+statement ok
+DELETE FROM d WHERE k = 3;
+
+statement ok
+INSERT INTO d VALUES (3, 'c{round}');
+
+statement ok
+PRAGMA refresh('joined');
+
+query III
+(SELECT * FROM joined EXCEPT ALL SELECT t.k, d.name, t.v FROM t JOIN d USING (k))
+UNION ALL
+(SELECT t.k, d.name, t.v FROM t JOIN d USING (k) EXCEPT ALL SELECT * FROM joined);
+----
+
+statement ok
+PRAGMA refresh('totals');
+
+query III
+(SELECT * FROM totals EXCEPT ALL SELECT name, SUM(v), COUNT(*) FROM t JOIN d USING (k) GROUP BY name)
+UNION ALL
+(SELECT name, SUM(v), COUNT(*) FROM t JOIN d USING (k) GROUP BY name EXCEPT ALL SELECT * FROM totals);
+----
+
+# Changes, refreshes and a further step back in one transaction.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO t VALUES (2, 100);
+
+statement ok
+PRAGMA refresh('joined');
+
+statement ok
+SET openivm_test_clock_offset = -({round} * 3600 + 1800);
+
+statement ok
+DELETE FROM t WHERE v = 100;
+
+statement ok
+PRAGMA refresh('joined');
+
+statement ok
+PRAGMA refresh('totals');
+
+query III
+(SELECT * FROM totals EXCEPT ALL SELECT name, SUM(v), COUNT(*) FROM t JOIN d USING (k) GROUP BY name)
+UNION ALL
+(SELECT name, SUM(v), COUNT(*) FROM t JOIN d USING (k) GROUP BY name EXCEPT ALL SELECT * FROM totals);
+----
+
+statement ok
+COMMIT;
+
+endloop
+
+# This view kept the change rows of every round.
+statement ok
+PRAGMA refresh('lagging');
+
+query II
+(SELECT * FROM lagging EXCEPT ALL SELECT k, SUM(v) FROM t GROUP BY k)
+UNION ALL
+(SELECT k, SUM(v) FROM t GROUP BY k EXCEPT ALL SELECT * FROM lagging);
+----
+
+# A replacement publishes changes that its consumer still reads.
+statement ok
+SET openivm_test_clock_offset = -86400;
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW joined AS SELECT t.k, d.name, t.v FROM t JOIN d USING (k) WHERE t.k > 1;
+
+statement ok
+PRAGMA refresh('totals');
+
+query III
+(SELECT * FROM totals EXCEPT ALL SELECT name, SUM(v), COUNT(*) FROM joined GROUP BY name)
+UNION ALL
+(SELECT name, SUM(v), COUNT(*) FROM joined GROUP BY name EXCEPT ALL SELECT * FROM totals);
+----
+
+query I
+SELECT COUNT(*) > 0 FROM totals;
+----
+true
+
+# Full recomputes emit changes and move the watermark too.
+statement ok
+SET openivm_refresh_mode = 'full';
+
+statement ok
+INSERT INTO t VALUES (2, 7);
+
+statement ok
+SET openivm_test_clock_offset = -172800;
+
+statement ok
+PRAGMA refresh('joined');
+
+statement ok
+SET openivm_refresh_mode = 'incremental';
+
+statement ok
+INSERT INTO t VALUES (2, 8);
+
+statement ok
+PRAGMA refresh('joined');
+
+statement ok
+PRAGMA refresh('totals');
+
+query III
+(SELECT * FROM totals EXCEPT ALL SELECT name, SUM(v), COUNT(*) FROM t JOIN d USING (k) WHERE t.k > 1 GROUP BY name)
+UNION ALL
+(SELECT name, SUM(v), COUNT(*) FROM t JOIN d USING (k) WHERE t.k > 1 GROUP BY name EXCEPT ALL SELECT * FROM totals);
+----
+
+# Window views look for changed partitions in the source's change rows themselves.
+statement ok
+RESET openivm_test_clock_offset;
+
+statement ok
+CREATE MATERIALIZED VIEW ranked AS SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS rn FROM t;
+
+statement ok
+SET openivm_test_clock_offset = -3600;
+
+statement ok
+INSERT INTO t VALUES (2, 100);
+
+statement ok
+PRAGMA refresh('ranked');
+
+query III
+(FROM ranked EXCEPT ALL SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) FROM t)
+UNION ALL
+(SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) FROM t EXCEPT ALL FROM ranked);
+----

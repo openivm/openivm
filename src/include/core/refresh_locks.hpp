@@ -36,7 +36,7 @@ public:
 	// InterruptException once that context is interrupted or exceeds max_execution_time.
 	// PRAGMA refresh and transactional refresh waits run while DuckDB expands the
 	// pragma, before the query deadline is set, so only an interrupt ends them.
-	// Waits on helper connections (ShareMutationOwner) check the helper's own context,
+	// Waits on helper connections (HelperConnection) check the helper's own context,
 	// which the caller's interrupt or deadline does not reach.
 	void Lock(const void *owner, bool capture = false, ClientContext *interrupt_context = nullptr);
 	bool TryLock(const void *owner);
@@ -65,6 +65,10 @@ public:
 	void EndOwnershipWrite();
 	bool FindCachedSourceDelta(const string &key, idx_t epoch, CachedSourceDelta &result);
 	void CacheSourceDelta(const string &key, idx_t epoch, CachedSourceDelta entry);
+	// The highest watermark committed for a delta table. Watermarks are ownership registry rows, so the same epoch
+	// guards them.
+	bool FindCachedWatermark(const string &key, idx_t epoch, timestamp_t &result);
+	void CacheWatermark(const string &key, idx_t epoch, timestamp_t watermark);
 
 private:
 	friend class MutationGateTestAccess;
@@ -101,6 +105,8 @@ private:
 	idx_t ownership_writers = 0;
 	idx_t cached_epoch = 0;
 	unordered_map<string, CachedSourceDelta> source_deltas;
+	idx_t watermark_epoch = 0;
+	unordered_map<string, timestamp_t> watermarks;
 	unordered_map<idx_t, unordered_map<string, unique_ptr<SourceAdmission>>> sources;
 	unordered_map<const void *, idx_t> admitted_writers;
 };
@@ -183,6 +189,9 @@ public:
 	                                                        const string &table);
 	void MarkSourceWriteExecuted(const string &catalog, const string &schema, const string &table,
 	                             const string &planned_delta);
+	// The timestamp for rows written to a delta table now: the wall clock, but never below the watermark of a view that
+	// reads the table, because a refresh skips such rows. Requires the mutation gate, so no watermark moves meanwhile.
+	timestamp_t NextDeltaTimestamp(const string &catalog, const string &schema, const string &delta_table);
 	void AcquireSourcePublicationLock(const string &catalog, const string &schema, const string &table);
 	void VerifySourceSnapshot(const string &catalog, const string &schema, const string &table);
 	void VerifyRefreshSourceSnapshot(const string &catalog, const string &schema, const string &table);
@@ -201,12 +210,6 @@ public:
 	// Reused helpers may reassert the same owner while their guard is held.
 	void SetMutationOwner(const void *owner_token);
 	const void *GetMutationOwner();
-	// Let a helper connection act under the caller's mutation ownership. Only the owner
-	// token is shared: the helper's waits are not interruptible from the caller.
-	static void ShareMutationOwner(ClientContext &from, ClientContext &to) {
-		Get(to).SetMutationOwner(Get(from).GetMutationOwner());
-	}
-
 	void TransactionBegin(MetaTransaction &transaction, ClientContext &context) override;
 	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override;
 	void TransactionRollback(MetaTransaction &transaction, ClientContext &context) override;
@@ -238,6 +241,17 @@ private:
 	vector<RefreshMetadata::DeltaSource> deferred_source_delta_cleanup;
 	vector<RefreshMetadata::DeltaSource> allocated_source_deltas;
 	unordered_set<string> dropped_source_deltas;
+};
+
+// A second connection that works for a running statement, in a transaction of its own. It acts under the statement's
+// ownership of the mutation gate, so tracked DML on it re-enters the gate instead of waiting for its caller. Only the
+// owner is shared: its waits cannot be interrupted from the caller.
+class HelperConnection : public Connection {
+public:
+	explicit HelperConnection(ClientContext &caller) : Connection(*caller.db) {
+		TransactionalMVLockState::Get(*context).SetMutationOwner(
+		    TransactionalMVLockState::Get(caller).GetMutationOwner());
+	}
 };
 
 } // namespace duckdb

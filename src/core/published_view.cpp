@@ -1,3 +1,4 @@
+#include "core/refresh_locks.hpp"
 #include "core/published_view.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
@@ -59,7 +60,7 @@ void WarnSnapshotHistoryDeletion(ClientContext &context, LogicalOperator &plan) 
 	}
 	D_ASSERT(!get.parameters.empty());
 	auto catalog = get.parameters[0].ToString();
-	Connection con(*context.db);
+	HelperConnection con(context);
 	vector<string> affected;
 	for (auto &views_table : RefreshMetadata::MetadataTables(con, openivm::VIEWS_TABLE)) {
 		// Publications live in the MV's internal location; report the user-facing name.

@@ -1,4 +1,5 @@
 #include "upsert/refresh.hpp"
+#include "core/metadata_writes.hpp"
 #include "core/mv_profiler.hpp"
 
 #include "core/compiled_sql_archive.hpp"
@@ -168,7 +169,7 @@ static DuckLakeSourcePins PinDuckLakeSources(Connection &con, RefreshMetadata &m
 // refresh's own commits to its backing, delta and aux tables.
 static unordered_map<string, int64_t> RequireUnchangedSources(ClientContext &context, const DuckLakeSourcePins &pins,
                                                               const string &display_name) {
-	Connection con(*context.db.get());
+	HelperConnection con(context);
 	RefreshMetadata metadata(con);
 	unordered_map<string, int64_t> current;
 	for (auto &source : pins.sources) {
@@ -224,6 +225,76 @@ static void InjectConcurrentCommit(ClientContext &context, const string &point, 
 	}
 }
 
+// Gives every change row and watermark a refresh statement writes the refresh's own timestamp instead of now(), which
+// is fixed when the transaction starts and follows the wall clock when that is set back.
+static void StampRefreshStatement(ClientContext &context, const ParserOptions &options, const string &view_name,
+                                  const string &timestamp, unique_ptr<SQLStatement> &statement, string &sql) {
+	if (statement->type == StatementType::INSERT_STATEMENT) {
+		auto &insert = *statement->Cast<InsertStatement>().node;
+		if (StringUtil::CIEquals(insert.qualified_name.Name().GetIdentifierName(), SqlUtils::DeltaName(view_name)) &&
+		    std::find(insert.columns.begin(), insert.columns.end(), openivm::TIMESTAMP_COL) == insert.columns.end()) {
+			string projection = "openivm_rows.*";
+			string aliases;
+			if (insert.columns.empty()) {
+				// Signed snapshot deltas already include a positional timestamp. Replace
+				// that value rather than adding a seventh value to a six-column target.
+				auto &delta = Catalog::GetEntry<TableCatalogEntry>(context, insert.qualified_name);
+				auto columns = delta.GetColumns().GetColumnNames();
+				insert.columns = StringsToIdentifiers(columns);
+				aliases = "(" + SqlUtils::JoinQuotedColumns(columns) + ")";
+				projection += " EXCLUDE (" + string(openivm::TIMESTAMP_COL) + ")";
+			} else {
+				insert.columns.push_back(openivm::TIMESTAMP_COL);
+			}
+			Parser select_parser(options);
+			select_parser.ParseQuery("SELECT " + projection + ", " + timestamp + " FROM (SELECT 1) openivm_rows" +
+			                         aliases);
+			auto stamped = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(select_parser.statements[0]));
+			stamped->node->Cast<SelectNode>().from_table->Cast<SubqueryRef>().subquery =
+			    std::move(insert.select_statement);
+			insert.select_statement = std::move(stamped);
+			sql = statement->ToString();
+		}
+	}
+	if (statement->type == StatementType::UPDATE_STATEMENT ||
+	    (statement->type == StatementType::INSERT_STATEMENT &&
+	     StringUtil::CIEquals(statement->Cast<InsertStatement>().node->qualified_name.Name().GetIdentifierName(),
+	                          SqlUtils::DeltaName(PublishedViewName(view_name))))) {
+		auto stamped = SqlUtils::ReplaceAllOccurrences(sql, openivm::UTC_NOW_SQL, timestamp);
+		if (stamped != sql) {
+			sql = std::move(stamped);
+			Parser stamped_parser(options);
+			stamped_parser.ParseQuery(sql);
+			statement = std::move(stamped_parser.statements[0]);
+		}
+	}
+}
+
+// The same for a staged program. Its transient change rows are temporary or inline, and also carry the timestamp.
+static string StampRefreshProgram(Connection &con, const string &program, const string &view_name,
+                                  const string &timestamp) {
+	string result;
+	con.context->RunFunctionInTransaction([&]() {
+		ParserOptions options = SqlUtils::BuiltinParserOptions(*con.context);
+		options.extensions = nullptr;
+		for (auto &sql : SqlUtils::SplitSQLStatements(program)) {
+			Parser parser(options);
+			parser.ParseQuery(sql);
+			if (parser.statements.empty()) {
+				continue;
+			}
+			D_ASSERT(parser.statements.size() == 1);
+			StampRefreshStatement(*con.context, options, view_name, timestamp, parser.statements[0], sql);
+			if (sql.find("openivm_inline_delta") != string::npos ||
+			    sql.find("openivm_refresh_delta_" + view_name) != string::npos) {
+				sql = SqlUtils::ReplaceAllOccurrences(sql, openivm::UTC_NOW_SQL, timestamp);
+			}
+			result += sql + "\n;\n";
+		}
+	});
+	return result;
+}
+
 // Test-only: whether a refresh statement inserts into the view's own delta table (delta_<mv>).
 // Parse qualified identifiers so whitespace inside quoted namespaces is preserved.
 static bool WritesViewDelta(const string &statement, const string &view_name) {
@@ -253,9 +324,9 @@ struct ViewUpgrade {
 };
 
 static string RecordViewVersionSQL(const MetadataLocation &location, const string &view_name) {
-	return "UPDATE " + location.Table(openivm::VIEWS_TABLE) +
-	       " SET classification_version = " + Value(OpenivmExtension().Version()).ToSQLString() + " WHERE " +
-	       RefreshMetadata::ViewKeyPredicate(view_name);
+	return MetadataUpdate::View(view_name)
+	    .Set("classification_version", Value(OpenivmExtension().Version()))
+	    .ToSQL(location);
 }
 
 static optional<ViewUpgrade> PlanViewUpgrade(ClientContext &context, RefreshMetadata &metadata,
@@ -305,8 +376,7 @@ static void RunViewUpgrade(ClientContext &context, ViewUpgrade &upgrade, bool ke
 	if (upgrade.failure.HasError()) {
 		return;
 	}
-	Connection replacement(*context.db);
-	TransactionalMVLockState::ShareMutationOwner(context, *replacement.context);
+	HelperConnection replacement(context);
 	replacement.context->config.user_settings = context.config.user_settings;
 	Settings::Set<DefaultCollationSetting>(*replacement.context, SetScope::SESSION, upgrade.collation);
 	ScopedTimeZone creation_timezone(*replacement.context, upgrade.time_zone);
@@ -438,7 +508,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	const bool cross_system = target.cross_system;
 	MVProfiler profiler(context, "total_refresh", vn, view_catalog_name);
 	profiler.AddMeasuredStep("acquire_locks", 0, "database mutation gate pre-acquired");
-	Connection probe_con(*context.db.get());
+	HelperConnection probe_con(context);
 	auto metadata_location = RefreshMetadata::UseCatalog(context, probe_con, view_catalog_name);
 	RefreshMetadata probe_meta(probe_con);
 	if (metadata_location.read_only) {
@@ -540,13 +610,12 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	// Connection destructor, which can leak uncommitted writes into the WAL under some
 	// failure modes (e.g. rebinding errors thrown by Query itself, not reported as
 	// HasError()). Rollback-then-throw keeps the WAL clean and leaves the DB valid.
-	Connection exec_con(*context.db);
+	HelperConnection exec_con(context);
 	SqlUtils::CopyTimeZone(context, *exec_con.context);
 	SqlUtils::CopyExpressionDepth(context, *exec_con.context);
 	// The program runs under the view's creation-time collation and TimeZone; GenerateRefreshSQL plans under them too.
 	ScopedDefaultCollation creation_collation(*exec_con.context, probe_meta.GetRefreshCollation(vn, context));
 	ScopedTimeZone creation_timezone(*exec_con.context, probe_meta.GetCreationTimeZone(vn));
-	TransactionalMVLockState::ShareMutationOwner(context, *exec_con.context);
 	RefreshMetadata::UseCatalog(context, exec_con, view_catalog_name);
 	ScopedViewSearchPath search_path(*exec_con.context, probe_meta.GetCreationSearchPath(vn));
 	bool tx_open = false;
@@ -564,8 +633,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	// Metadata statements of the split protocol run in one fenced metadata transaction.
 	// Returns the error, or an empty string once committed.
 	auto run_metadata = [&](const string &statements) -> string {
-		Connection meta_con(*context.db.get());
-		TransactionalMVLockState::ShareMutationOwner(context, *meta_con.context);
+		HelperConnection meta_con(context);
 		if (!split_protocol) {
 			auto result = meta_con.Query(statements);
 			return result->HasError() ? result->GetError() : string();
@@ -620,6 +688,12 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		                       /*facts=*/nullptr, /*metadata_connection=*/nullptr, &delete_retry_plan,
 		                       /*write_query_file=*/true, collect_cleanup ? &deferred_cleanup : nullptr, view_record,
 		                       /*guard_nonfinite_repair=*/true, &disable_row_group_pruner);
+		const auto refresh_time = probe_meta.NextRefreshTimestamp(context, vn);
+		const auto refresh_timestamp = Value::TIMESTAMP(refresh_time).ToSQLString() + "::TIMESTAMP";
+		sql = StampRefreshProgram(exec_con, sql, vn, refresh_timestamp);
+		delete_retry_plan.fallback_program =
+		    StampRefreshProgram(exec_con, delete_retry_plan.fallback_program, vn, refresh_timestamp);
+		meta_post_sql = SqlUtils::ReplaceAllOccurrences(meta_post_sql, openivm::UTC_NOW_SQL, refresh_timestamp);
 		// The ranked rowid program is compiled with the primary one, before refresh_in_progress is set.
 		// It only runs when DuckLake reports that the exhaustive tuple delete removed more rows than the
 		// negative delta requested, and defers the same cleanup, so it never writes outside the data
@@ -877,13 +951,11 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			// catalog DDL cannot leave a proof for a different materialized result.
 			D_ASSERT(tx_open && !delete_retry_plan.IsActive());
 			auto actual_plan = ReadFullRefreshPlanSignature(context, exec_con, probe_meta, vn, view_catalog_name);
-			auto timestamp = MetaTransaction::Get(*exec_con.context).GetCurrentTransactionStartTimestamp();
-			auto proof = actual_plan.empty() ? "" : to_string(timestamp.value) + "/" + actual_plan;
+			auto proof = actual_plan.empty() ? "" : to_string(refresh_time.value) + "/" + actual_plan;
 			if (proof != StringValue::Get(previous_plan)) {
 				// A replay carries this literal timestamp rather than attesting the replay's binding.
-				sql += "\nUPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) +
-				       " SET full_refresh_plan = " + Value(proof).ToSQLString() + " WHERE " +
-				       RefreshMetadata::ViewKeyPredicate(vn) + ";\n";
+				sql += "\n" + MetadataUpdate::View(vn).Set("full_refresh_plan", Value(proof)).ToSQL(metadata_location) +
+				       ";\n";
 				set_archived_program();
 			}
 		}
@@ -1072,12 +1144,12 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 					// if the new owner already cleared the marker.
 					string poison_error;
 					try {
-						Connection poison_con(*context.db.get());
+						HelperConnection poison_con(context);
 						auto poisoned = poison_con.Query(
-						    "UPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) +
-						    " SET refresh_in_progress = true, refresh_epoch = COALESCE(refresh_epoch, 0) + 1 "
-						    "WHERE " +
-						    RefreshMetadata::ViewKeyPredicate(vn));
+						    MetadataUpdate::View(vn)
+						        .Set("refresh_in_progress", Value::BOOLEAN(true))
+						        .Set("refresh_epoch", MetadataValue::Expression("COALESCE(refresh_epoch, 0) + 1"))
+						        .ToSQL(metadata_location));
 						if (poisoned->HasError()) {
 							poison_error = poisoned->GetError();
 						}
@@ -1099,8 +1171,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		if (!post_watermark_cleanup.empty()) {
 			// Housekeeping after the watermarks advanced: delete delta rows every consumer
 			// has committed. Failures only retain rows that later refreshes exclude.
-			Connection cleanup_con(*context.db.get());
-			TransactionalMVLockState::ShareMutationOwner(context, *cleanup_con.context);
+			HelperConnection cleanup_con(context);
 			for (auto &cleanup : post_watermark_cleanup) {
 				auto cleaned = cleanup_con.Query(cleanup);
 				if (cleaned->HasError()) {
@@ -1164,8 +1235,8 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			// rather than force a full recompute. Best effort; a set marker is still safe.
 			// Under a lease the fence refuses this after a takeover, keeping the new
 			// owner's marker.
-			string retraction = "UPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) +
-			                    " SET refresh_in_progress = false WHERE " + RefreshMetadata::ViewKeyPredicate(vn);
+			auto retraction =
+			    MetadataUpdate::View(vn).Set("refresh_in_progress", Value::BOOLEAN(false)).ToSQL(metadata_location);
 			if (lease.Active()) {
 				// A client that overran its lease marks the view and bumps the epoch after its
 				// late data commit, possibly while this client holds the lease. That marker must
@@ -1366,8 +1437,7 @@ static bool OwesAfterHook(const RefreshHook &hook, const RefreshMetadata::ViewRe
 }
 
 static string MarkAfterHookSQL(const string &views_table, const string &view_name, bool pending) {
-	return "UPDATE " + views_table + " SET pending_after_hook = " + (pending ? "true" : "false") + " WHERE " +
-	       RefreshMetadata::ViewKeyPredicate(view_name);
+	return MetadataUpdate::View(view_name).Set("pending_after_hook", Value::BOOLEAN(pending)).ToSQL(views_table);
 }
 
 // PRAGMA refresh arguments: (view), (catalog, schema, view), or (catalog, schema, attached catalog,
@@ -1451,7 +1521,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 		return DisplayViewName(metadata, target.view_schema_name, view_name);
 	};
 	// Hooks and the refresh they wrap share one lease on remote metadata.
-	Connection lease_con(*context.db);
+	HelperConnection lease_con(context);
 	RefreshLease lease(context, MetadataLocator::Resolve(context, lease_con, target.view_catalog_name), view_name);
 	const auto hook = ReadRefreshHook(con, view_name);
 	// Hooks are user SQL under the caller's collation and TimeZone, re-pinned for each so one hook's SET reaches no
@@ -1720,15 +1790,11 @@ static void BindPipelineViews(Connection &con, RefreshMetadata &metadata, const 
 
 static void RefreshViewsLocked(ClientContext &context, const vector<Value> &arguments, bool pipeline) {
 	OPENIVM_DEBUG_PRINT("[UPSERT] RefreshViewsLocked START\n");
-	Connection con(*context.db.get());
+	HelperConnection con(context);
 	SqlUtils::CopyTimeZone(context, *con.context);
 	SqlUtils::CopyDefaultCollation(context, *con.context);
 	// The pipeline preflight binds each stored query on this connection.
 	SqlUtils::CopyExpressionDepth(context, *con.context);
-	// Hooks run through this helper connection while the caller owns the
-	// database-wide mutation gate. Give tracked DML in the hook the same logical
-	// owner so delta capture re-enters the gate instead of waiting on its caller.
-	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
 	auto target = ParseRefreshTarget(context, con, arguments, pipeline);
 
 	// A newly configured openivm_metadata_schema takes effect for this refresh.
@@ -2068,7 +2134,7 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	// DEFAULT now() is transaction-stable. Stamp this invocation's emitted MV deltas
 	// explicitly, and use the same boundary for its metadata, so subsequent refreshes
 	// can distinguish them from deltas retained for other consumers.
-	const auto refresh_time = Timestamp::GetCurrentTimestamp();
+	const auto refresh_time = metadata.NextRefreshTimestamp(context, view_name);
 	auto timestamp = Value::TIMESTAMP(refresh_time).ToSQLString() + "::TIMESTAMP";
 	if (view_record && !run->has_hook && ReadSkippablePlan(metadata, *view_record) &&
 	    HasNoPendingChanges(sources, CallerTransactionDeltaStats(context, sources, *view_record))) {
@@ -2077,9 +2143,11 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 		auto signature = ReadTransactionalPlanSignature(context, metadata, target);
 		auto proof = signature.empty() ? "" : to_string(refresh_time.value) + "/" + signature;
 		if (proof != StringValue::Get(metadata.GetFullRefreshPlan(view_name))) {
-			program += "\nUPDATE " + RefreshMetadata::CurrentLocation(metadata_con).Table(openivm::VIEWS_TABLE) +
-			           " SET full_refresh_plan = " + Value(proof).ToSQLString() + " WHERE " +
-			           RefreshMetadata::ViewKeyPredicate(view_name) + ";\n";
+			program += "\n" +
+			           MetadataUpdate::View(view_name)
+			               .Set("full_refresh_plan", Value(proof))
+			               .ToSQL(RefreshMetadata::CurrentLocation(metadata_con)) +
+			           ";\n";
 		}
 	}
 	ParserOptions options = SqlUtils::BuiltinParserOptions(context);
@@ -2120,47 +2188,7 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 		D_ASSERT(parser.statements.size() == 1);
 		auto &statement = parser.statements[0];
 		auto sql = statement_sql;
-		if (statement->type == StatementType::INSERT_STATEMENT) {
-			auto &insert = *statement->Cast<InsertStatement>().node;
-			if (StringUtil::CIEquals(insert.qualified_name.Name().GetIdentifierName(),
-			                         SqlUtils::DeltaName(view_name)) &&
-			    std::find(insert.columns.begin(), insert.columns.end(), openivm::TIMESTAMP_COL) ==
-			        insert.columns.end()) {
-				string projection = "openivm_rows.*";
-				string aliases;
-				if (insert.columns.empty()) {
-					// Signed snapshot deltas already include a positional timestamp. Replace
-					// that value rather than adding a seventh value to a six-column target.
-					auto &delta = Catalog::GetEntry<TableCatalogEntry>(context, insert.qualified_name);
-					auto columns = delta.GetColumns().GetColumnNames();
-					insert.columns = StringsToIdentifiers(columns);
-					aliases = "(" + SqlUtils::JoinQuotedColumns(columns) + ")";
-					projection += " EXCLUDE (" + string(openivm::TIMESTAMP_COL) + ")";
-				} else {
-					insert.columns.push_back(openivm::TIMESTAMP_COL);
-				}
-				Parser select_parser(options);
-				select_parser.ParseQuery("SELECT " + projection + ", " + timestamp + " FROM (SELECT 1) openivm_rows" +
-				                         aliases);
-				auto stamped = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(select_parser.statements[0]));
-				stamped->node->Cast<SelectNode>().from_table->Cast<SubqueryRef>().subquery =
-				    std::move(insert.select_statement);
-				insert.select_statement = std::move(stamped);
-				sql = statement->ToString();
-			}
-		}
-		if (statement->type == StatementType::UPDATE_STATEMENT ||
-		    (statement->type == StatementType::INSERT_STATEMENT &&
-		     StringUtil::CIEquals(statement->Cast<InsertStatement>().node->qualified_name.Name().GetIdentifierName(),
-		                          SqlUtils::DeltaName(PublishedViewName(view_name))))) {
-			auto stamped = SqlUtils::ReplaceAllOccurrences(sql, openivm::UTC_NOW_SQL, timestamp);
-			if (stamped != sql) {
-				sql = std::move(stamped);
-				Parser stamped_parser(options);
-				stamped_parser.ParseQuery(sql);
-				statement = std::move(stamped_parser.statements[0]);
-			}
-		}
+		StampRefreshStatement(context, options, view_name, timestamp, statement, sql);
 		shared_ptr<SQLStatement> parsed = std::move(statement);
 		if (StringUtil::StartsWith(statement_sql, NONFINITE_REPAIR_MARKER)) {
 			auto repair = step;
@@ -2403,8 +2431,7 @@ static TransactionProgram RefreshStaged(ClientContext &context, Connection &meta
 	for (auto &upgrade : PlanViewUpgrades(context, metadata_con, nodes)) {
 		RunViewUpgrade(context, upgrade, /*keep=*/true);
 		if (upgrade.failure.HasError()) {
-			Connection con(*context.db);
-			TransactionalMVLockState::ShareMutationOwner(context, *con.context);
+			HelperConnection con(context);
 			SqlUtils::QueryOrThrow(con, RecordViewVersionSQL(location, upgrade.view_name),
 			                       "Could not record the reclassification attempt for %s: %s", upgrade.target);
 			WarnFailedUpgrade(upgrade);
@@ -2421,7 +2448,7 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 	// gate: a cross-system refresh delegates to a helper that acquires its own, non-recursive view lock.
 	TransactionalMVLockState::Get(context).AcquireMutationLock();
 	// Shared with the steps that compile a view when its turn comes.
-	auto session = make_shared_ptr<Connection>(*context.db);
+	shared_ptr<Connection> session = make_shared_ptr<HelperConnection>(context);
 	RefreshMetadata::ReadThroughTransaction(context, *session);
 	auto &metadata_con = *session;
 	SqlUtils::CopyDefaultCollation(context, *metadata_con.context);
@@ -2453,7 +2480,7 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 	{
 		// The staged cross-catalog path below commits outside the caller's transaction.
 		// With an explicitly placed metadata catalog that would silently break atomicity.
-		Connection location_con(*context.db);
+		HelperConnection location_con(context);
 		auto location = MetadataLocator::Resolve(context, location_con, target.view_catalog_name);
 		MetadataLocator::RejectExplicitTransaction(context, location, target.view_catalog_name,
 		                                           pipeline ? "PRAGMA refresh_pipeline" : "PRAGMA refresh");
@@ -2539,8 +2566,7 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		// A newly configured openivm_metadata_schema takes effect for this refresh. Moving the metadata commits, so it
 		// comes before the refresh takes its snapshot.
 		MutationLockGuard mutation_guard(context);
-		Connection con(*context.db);
-		TransactionalMVLockState::ShareMutationOwner(context, *con.context);
+		HelperConnection con(context);
 		auto target = ParseRefreshTarget(context, con, parameters.values, pipeline);
 		RefreshMetadata::PrepareMetadataSchema(context, target.view_catalog_name, false);
 	}
