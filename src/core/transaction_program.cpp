@@ -303,10 +303,7 @@ private:
 				// A PRAGMA in a hook expands only when its turn comes, like one the session runs.
 				auto expanded = StatementPreprocessor(client).ExpandStatement(std::move(statement));
 				for (auto &part : expanded.statements) {
-					if (part->type == StatementType::TRANSACTION_STATEMENT) {
-						throw InvalidInputException(
-						    "A refresh hook cannot start or end a transaction: it runs in the refresh transaction");
-					}
+					RejectTransactionControl(*part);
 					RunStatement(client, state, std::move(part));
 				}
 			}
@@ -497,6 +494,13 @@ unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex ta
 	// created by earlier ones. Never pre-bind the entire program here.
 	binder.GetStatementProperties().always_require_rebind = true;
 	return make_uniq<LogicalTransactionProgram>(table_index, std::move(compile));
+}
+
+void RejectTransactionControl(const SQLStatement &statement) {
+	if (statement.type == StatementType::TRANSACTION_STATEMENT) {
+		throw InvalidInputException(
+		    "A refresh hook cannot start or end a transaction: it runs in the refresh transaction");
+	}
 }
 
 bool OwnsTransaction(ClientContext &context) {

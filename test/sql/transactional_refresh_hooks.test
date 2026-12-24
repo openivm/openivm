@@ -746,3 +746,198 @@ SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'p'), (SELECT count
        (SELECT count(*) FROM ((FROM p EXCEPT ALL FROM c) UNION ALL (FROM c EXCEPT ALL FROM p)));
 ----
 0	3	0	0	0
+
+# A hook can replace, or drop, a later view of the same refresh. An upgrade planned before must not undo that.
+statement ok
+DELETE FROM openivm_refresh_hooks;
+CREATE TABLE us(i INT);
+INSERT INTO us VALUES (1);
+CREATE MATERIALIZED VIEW first AS SELECT count(*) AS n FROM us;
+INSERT INTO us VALUES (2);
+CREATE MATERIALIZED VIEW later AS SELECT i FROM us WHERE random() < 1;
+UPDATE openivm_views SET classification_version = 'previous', reclassification_query = 'SELECT i FROM memory.main.us'
+WHERE view_sql_name = 'later';
+CREATE TABLE observed(i INT);
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'DROP MATERIALIZED VIEW later', 'before' FROM openivm_views WHERE view_sql_name = 'first';
+
+statement error
+PRAGMA refresh_pipeline('first', 'later');
+----
+does not exist
+
+query III
+SELECT (SELECT n FROM first), type, classification_version FROM openivm_views WHERE view_sql_name = 'later';
+----
+1	3	previous
+
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql =
+    'CREATE OR REPLACE MATERIALIZED VIEW later AS SELECT i FROM us WHERE i > 1; INSERT INTO observed SELECT * FROM later';
+BEGIN;
+PRAGMA refresh_pipeline('first', 'later');
+ROLLBACK;
+
+query II
+SELECT count(*), (SELECT count(*) FROM observed) FROM later;
+----
+2	0
+
+statement ok
+PRAGMA refresh_pipeline('first', 'later');
+
+query III
+SELECT (SELECT list(i) FROM observed), (SELECT list(i) FROM later), contains(sql_string, 'WHERE')
+FROM openivm_views WHERE view_sql_name = 'later';
+----
+[2]	[2]	true
+
+# Without a hook before it, the view is upgraded.
+statement ok
+DELETE FROM openivm_refresh_hooks;
+CREATE OR REPLACE MATERIALIZED VIEW later AS SELECT i FROM us WHERE random() < 1;
+UPDATE openivm_views SET classification_version = 'previous', reclassification_query = 'SELECT i FROM memory.main.us'
+WHERE view_sql_name = 'later';
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'ALTER TABLE us ADD COLUMN extra INT', 'before' FROM openivm_views WHERE view_sql_name = 'first';
+INSERT INTO us VALUES (3);
+PRAGMA refresh_pipeline('first', 'later');
+
+query II
+SELECT type, (SELECT count(*) FROM later) FROM openivm_views WHERE view_sql_name = 'later';
+----
+3	3
+
+statement ok
+PRAGMA refresh('later');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM later EXCEPT ALL SELECT * FROM (SELECT i FROM us) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT i FROM us) q EXCEPT ALL SELECT * FROM later));
+----
+0	0
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'later';
+----
+2
+
+# A staged hook is one transaction: a failed attempt leaves nothing that the retry would write again.
+statement ok
+DELETE FROM openivm_refresh_hooks;
+DELETE FROM other.log;
+INSERT INTO us VALUES (4, 4);
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO other.log VALUES (1); SELECT error(''stop'')', 'after' FROM openivm_views WHERE view_sql_name = 'first';
+
+statement error
+PRAGMA refresh('first');
+----
+stop
+
+query III
+SELECT (SELECT count(*) FROM other.log), n, coalesce(pending_after_hook, false)
+FROM first, openivm_views WHERE view_sql_name = 'first';
+----
+0	4	true
+
+statement error
+PRAGMA refresh('first');
+----
+stop
+
+query III
+SELECT (SELECT count(*) FROM other.log), n, coalesce(pending_after_hook, false)
+FROM first, openivm_views WHERE view_sql_name = 'first';
+----
+0	4	true
+
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql = 'INSERT INTO other.log VALUES (1)';
+PRAGMA refresh('first');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM first EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM us) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM us) q EXCEPT ALL SELECT * FROM first));
+----
+0	0
+
+query III
+SELECT (SELECT count(*) FROM other.log), n, coalesce(pending_after_hook, false)
+FROM first, openivm_views WHERE view_sql_name = 'first';
+----
+1	4	false
+
+# It cannot control that transaction, or write to two databases. The first is known before anything runs.
+statement ok
+INSERT INTO us VALUES (5, 5);
+UPDATE openivm_refresh_hooks SET hook_sql = 'BEGIN; INSERT INTO other.log VALUES (1); COMMIT; SELECT error(''stop'')';
+
+statement error
+PRAGMA refresh('first');
+----
+cannot start or end a transaction
+
+query III
+SELECT (SELECT count(*) FROM other.log), n, coalesce(pending_after_hook, false)
+FROM first, openivm_views WHERE view_sql_name = 'first';
+----
+1	4	false
+
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql = 'INSERT INTO other.log VALUES (1); INSERT INTO observed VALUES (9)';
+
+statement error
+PRAGMA refresh('first');
+----
+single attached database
+
+query III
+SELECT (SELECT count(*) FROM other.log), n, coalesce(pending_after_hook, false)
+FROM first, openivm_views WHERE view_sql_name = 'first';
+----
+1	5	true
+
+query I
+SELECT count(*) FROM observed WHERE i = 9;
+----
+0
+
+# An invalid hook of another view does not matter, in either mode, also when a view is upgraded.
+statement ok
+DELETE FROM openivm_refresh_hooks;
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'SELECT 1', 'afterwards' FROM openivm_views WHERE view_sql_name = 'first';
+CREATE OR REPLACE MATERIALIZED VIEW later AS SELECT i FROM us WHERE random() < 1;
+UPDATE openivm_views SET classification_version = 'previous', reclassification_query = 'SELECT i FROM memory.main.us'
+WHERE view_sql_name = 'later';
+INSERT INTO us VALUES (6, 6);
+BEGIN;
+PRAGMA refresh('later');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM later EXCEPT ALL SELECT * FROM (SELECT i FROM us) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT i FROM us) q EXCEPT ALL SELECT * FROM later));
+----
+0	0
+
+statement ok
+ROLLBACK;
+PRAGMA refresh('later');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM later EXCEPT ALL SELECT * FROM (SELECT i FROM us) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT i FROM us) q EXCEPT ALL SELECT * FROM later));
+----
+0	0
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'later';
+----
+2
+
+statement error
+PRAGMA refresh('first');
+----
+has mode 'afterwards'
+
+statement error
+PRAGMA refresh_pipeline('later', 'first');
+----
+has mode 'afterwards'

@@ -53,7 +53,8 @@ cascade applies the rebuilt parent's output changes to its descendants.
 
 For a native view the upgrade is a step of the refresh: it commits or rolls back with it. OpenIVM first tries
 the upgrade in a transaction that it rolls back, so the first refresh after a version change builds such a view
-twice. A refresh inside an explicit transaction does not upgrade views.
+twice. A refresh inside an explicit transaction does not upgrade views, and neither does one that runs a hook
+before it reaches the view, because the hook can change the view or its sources.
 
 If an upgrade fails and the original view is intact, OpenIVM emits a warning, records the
 attempt for the current version, and runs a full refresh. An error after DuckLake replacement

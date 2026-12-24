@@ -58,6 +58,9 @@ using ProgramCompiler = std::function<TransactionProgram(ClientContext &context)
 // statement ends that transaction once an earlier one wrote.
 unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex table_index, ProgramCompiler compile);
 
+// Throws for a statement of a hook that starts or ends a transaction: the hook runs in one of the refresh.
+void RejectTransactionControl(const SQLStatement &statement);
+
 // Whether the running statement is a transaction of its own that has written nothing yet: autocommit, and not a step of
 // a running program. Only then may work commit apart from it on another connection, and is the committed state the
 // state the statement sees.

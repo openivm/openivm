@@ -57,7 +57,9 @@ The examples below register hooks by selecting the key this way. A hook row whos
 - **Hooks that write to another database:** DuckDB cannot write two databases in one transaction.
   If a hook statement binds before the refresh starts and writes to another database than the view's,
   an autocommit refresh is staged: it commits view by view, and such an after-hook runs after its
-  view's commit. DuckLake MVs with native metadata are always staged. OpenIVM records
+  view's commit. Each hook is then one transaction of its own on another connection: if it fails,
+  nothing it wrote stays. It cannot write to two databases, or use the caller's temporary tables.
+  DuckLake MVs with native metadata are always staged. OpenIVM records
   `openivm_views.pending_after_hook` and retries the hook on the next refresh until it succeeds,
   even when no input changes remain. A crash after the hook commits but before the flag is cleared
   can repeat the hook, so use idempotent SQL. If the hook no longer writes to another database, the

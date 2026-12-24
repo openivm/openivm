@@ -197,6 +197,25 @@ static unordered_map<string, int64_t> RequireUnchangedSources(ClientContext &con
 	return current;
 }
 
+// The statements of a hook that runs on a helper connection. Checked before any of them, or of the refresh, runs.
+static vector<unique_ptr<SQLStatement>> ParseHook(Connection &con, const string &sql) {
+	auto statements = con.ExtractStatements(sql);
+	for (auto &statement : statements) {
+		RejectTransactionControl(*statement);
+	}
+	return statements;
+}
+
+// Runs a hook in the open transaction of `con`, one statement after the other, and throws at the first error.
+static void RunHook(Connection &con, vector<unique_ptr<SQLStatement>> statements) {
+	for (auto &statement : statements) {
+		auto result = con.Query(std::move(statement));
+		if (result->HasError()) {
+			result->ThrowError();
+		}
+	}
+}
+
 // Test-only: at `point` of the first attempt, commit openivm_test_concurrent_sql from another
 // connection, as a concurrent client would.
 static void InjectConcurrentCommit(ClientContext &context, const string &point, idx_t attempt) {
@@ -916,11 +935,10 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			auto view_timezone = SessionTimeZone::Capture(*exec_con.context);
 			SessionTimeZone::Capture(context).Restore(*exec_con.context);
 			try {
-				SqlUtils::QueryOrThrow<InvalidInputException>(exec_con, after_hook, "after-hook for '%s' failed: %s",
-				                                              display_name);
-			} catch (...) {
+				RunHook(exec_con, ParseHook(exec_con, after_hook));
+			} catch (const std::exception &ex) {
 				view_timezone.Restore(*exec_con.context);
-				throw;
+				throw InvalidInputException("after-hook for '%s' failed: %s", display_name, ErrorData(ex).Message());
 			}
 			view_timezone.Restore(*exec_con.context);
 		}
@@ -1307,12 +1325,12 @@ struct RefreshHook {
 	}
 };
 
-// The hooks of all views, or of one. A registry that exists but cannot be read is an error: a refresh that leaves out
-// its hook would report success for incomplete work.
-static unordered_map<string, RefreshHook> ReadRefreshHooks(Connection &con, const string &only_view = string()) {
+// The hooks of the given views. A registry that exists but cannot be read is an error: a refresh that leaves out its
+// hook would report success for incomplete work. Hooks of other views do not matter to this refresh, valid or not.
+static unordered_map<string, RefreshHook> ReadRefreshHooks(Connection &con, const unordered_set<string> &views) {
 	MetadataRead read {"openivm_refresh_hooks", {"view_name", "hook_sql", "mode"}, {}};
-	if (!only_view.empty()) {
-		read.keys.emplace_back("view_name", only_view);
+	if (views.size() == 1) {
+		read.keys.emplace_back("view_name", *views.begin());
 	}
 	auto stored = ReadMetadata(con, read);
 	// Metadata from before hooks has no such table.
@@ -1322,6 +1340,9 @@ static unordered_map<string, RefreshHook> ReadRefreshHooks(Connection &con, cons
 	}
 	unordered_map<string, RefreshHook> hooks;
 	for (auto &row : stored.rows) {
+		if (!views.count(row[0].ToString())) {
+			continue;
+		}
 		RefreshHook hook {row[1].ToString(), StringUtil::Lower(row[2].ToString())};
 		if (hook.Exists() && hook.mode != "before" && hook.mode != "after" && hook.mode != "replace") {
 			throw InvalidInputException("The refresh hook of '%s' has mode '%s'; expected 'before', 'after' or "
@@ -1334,7 +1355,7 @@ static unordered_map<string, RefreshHook> ReadRefreshHooks(Connection &con, cons
 }
 
 static RefreshHook ReadRefreshHook(Connection &con, const string &view_name) {
-	return ReadRefreshHooks(con, view_name)[view_name];
+	return ReadRefreshHooks(con, {view_name})[view_name];
 }
 
 // Whether an earlier staged refresh committed but still owes its after-hook.
@@ -1436,16 +1457,28 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	// Hooks are user SQL under the caller's collation and TimeZone, re-pinned for each so one hook's SET reaches no
 	// other. A failing hook fails the refresh: before/replace hooks leave the view unchanged, and a
 	// staged after-hook stays pending so the next refresh retries it.
+	auto hook_statements = ParseHook(con, hook.sql);
 	auto run_hook = [&]() {
 		Value collation(Settings::Get<DefaultCollationSetting>(context));
 		auto time_zone = SessionTimeZone::Capture(context);
 		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
 		time_zone.Restore(*con.context);
-		auto result = con.Query(hook.sql);
+		ErrorData error;
+		// One transaction for the whole hook, so a retry repeats nothing that a failed attempt already wrote.
+		con.BeginTransaction();
+		try {
+			RunHook(con, std::move(hook_statements));
+			con.Commit();
+		} catch (const std::exception &ex) {
+			error = ErrorData(ex);
+			if (con.HasActiveTransaction()) {
+				con.Rollback();
+			}
+		}
 		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
 		time_zone.Restore(*con.context);
-		if (result->HasError()) {
-			throw InvalidInputException("%s-hook for '%s' failed: %s", hook.mode, display_name(), result->GetError());
+		if (error.HasError()) {
+			throw InvalidInputException("%s-hook for '%s' failed: %s", hook.mode, display_name(), error.Message());
 		}
 	};
 	const bool has_refresh_hook = hook.Exists();
@@ -2303,17 +2336,22 @@ static vector<ViewUpgrade> PlanViewUpgrades(ClientContext &context, Connection &
 	    stored.error.Type() != ExceptionType::CATALOG) {
 		stored.error.Throw("Could not read the materialized views to upgrade: ");
 	}
+	unordered_set<string> selected;
+	for (auto &node : nodes) {
+		selected.insert(node.view_name);
+	}
 	unordered_set<string> outdated;
 	for (auto &row : stored.rows) {
-		if (!row[1].IsNull() && row[1].GetValue<int64_t>() == static_cast<int64_t>(RefreshType::FULL_REFRESH) &&
-		    !row[2].IsNull() && row[2].ToString() != version) {
+		if (selected.count(row[0].ToString()) && !row[1].IsNull() &&
+		    row[1].GetValue<int64_t>() == static_cast<int64_t>(RefreshType::FULL_REFRESH) && !row[2].IsNull() &&
+		    row[2].ToString() != version) {
 			outdated.insert(row[0].ToString());
 		}
 	}
 	if (outdated.empty()) {
 		return upgrades;
 	}
-	auto hooks = ReadRefreshHooks(con);
+	auto hooks = ReadRefreshHooks(con, outdated);
 	for (auto &node : nodes) {
 		if (!outdated.count(node.view_name) || hooks[node.view_name].Exists()) {
 			continue;
@@ -2330,7 +2368,7 @@ static vector<ViewUpgrade> PlanViewUpgrades(ClientContext &context, Connection &
 
 // The step that upgrades a view as part of the refresh. An upgrade can fail halfway, which would end the refresh, and
 // the refresh does not depend on it. So it is tried first, before the program writes, and undone. The mutation gate is
-// held from here on, so the step finds the same metadata.
+// held from here on and no hook runs before the step, so the step finds the same definition and sources.
 static ProgramStep UpgradeViewStep(ClientContext &context, const MetadataLocation &location, ViewUpgrade upgrade) {
 	RunViewUpgrade(context, upgrade, /*keep=*/false);
 	ProgramStep step;
@@ -2439,11 +2477,19 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 			                         "' is in another database than its OpenIVM metadata");
 		}
 	}
+	// The views that no hook precedes. A hook can replace or drop a later view or change its sources, after which the
+	// planned upgrade would put back an old definition. Such a view is upgraded when a refresh reaches it first.
+	vector<RefreshTarget> upgradable;
 	if (OwnsTransaction(context)) {
 		// Elsewhere such a hook stays in the caller's transaction, where DuckDB refuses the second database.
-		auto hooks = ReadRefreshHooks(metadata_con);
+		auto hooks = ReadRefreshHooks(metadata_con, seen);
+		bool after_hook = false;
 		for (auto &node : nodes) {
 			auto &hook = hooks[node.view_name];
+			after_hook |= hook.Exists();
+			if (!after_hook) {
+				upgradable.push_back(node);
+			}
 			if (hook.Exists() && HookNeedsStaging(metadata_con, hook.sql, node.view_catalog_name)) {
 				return RefreshStaged(context, metadata_con, nodes, arguments, pipeline,
 				                     "a refresh hook writes to another database");
@@ -2456,7 +2502,7 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 	if (OwnsTransaction(context)) {
 		// The trial of an upgrade cannot see what an enclosing transaction changed.
 		auto location = RefreshMetadata::CurrentLocation(metadata_con);
-		for (auto &upgrade : PlanViewUpgrades(context, metadata_con, nodes)) {
+		for (auto &upgrade : PlanViewUpgrades(context, metadata_con, upgradable)) {
 			auto view_name = upgrade.view_name;
 			upgrades[view_name] = UpgradeViewStep(context, location, std::move(upgrade));
 		}
