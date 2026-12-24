@@ -1193,13 +1193,14 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			            current + " UNION ALL SELECT " + columns + ", -1::INTEGER FROM " + data_table +
 			            ") openivm_bags";
 			auto rewriting = "(SELECT openivm_rewrite FROM " + rewrite + ")";
-			auto choose = "CREATE TEMP TABLE " + rewrite + " AS SELECT (SELECT COUNT(*) FROM " + net +
-			              ") > (SELECT COUNT(*) FROM " + current + ") / 4 AS openivm_rewrite;\nDELETE FROM " + net +
-			              " WHERE " + rewriting + ";\n";
+			// Stop collecting differences once there are too many to be worth applying one by one.
+			auto limit = "((SELECT COUNT(*) FROM " + current + ") // 4 + 1)";
+			auto choose = "CREATE TEMP TABLE " + rewrite + " AS SELECT (SELECT COUNT(*) FROM " + net + ") >= " + limit +
+			              " AS openivm_rewrite;\nDELETE FROM " + net + " WHERE " + rewriting + ";\n";
 			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION writes the changed rows of '%s'\n", view_name.c_str());
 			return "CREATE TEMP TABLE " + current + " AS\n" + view_query_sql + ";\n" +
 			       CompileProjectionDelta(data_table, bags, column_names, column_types, "", false, nullptr, identity,
-			                              true, net, choose) +
+			                              true, net, limit, choose) +
 			       "DELETE FROM " + data_table + " WHERE " + rewriting + ";\nINSERT INTO " + data_table + " (" +
 			       columns + ") SELECT " + columns + " FROM " + current + " WHERE " + rewriting +
 			       ";\nDROP TABLE IF EXISTS " + net + ";\nDROP TABLE IF EXISTS " + rewrite +

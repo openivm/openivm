@@ -2465,7 +2465,7 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 string CompileProjectionDelta(const string &data_table, const string &delta_view, const vector<string> &column_names,
                               const vector<LogicalType> &column_types, const string &delta_ts_filter, bool insert_only,
                               string *appended_rows, const RowIdentity &identity, bool name_insert_columns,
-                              const string &net_table, const string &after_net_sql) {
+                              const string &net_table, const string &net_limit, const string &after_net_sql) {
 	string mul = string(openivm::MULTIPLICITY_COL);
 	string ts_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 
@@ -2562,7 +2562,9 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 	string prepare_net;
 	if (!net_table.empty()) {
 		// Shared publication consumes the same net tuples that drive this upsert.
-		prepare_net = "CREATE TEMP TABLE " + net_table + " AS " + cte_body + ";\n" + after_net_sql;
+		// A caller that abandons a large net caps it, then decides in `after_net_sql` whether to apply it.
+		prepare_net = "CREATE TEMP TABLE " + net_table + " AS " + cte_body +
+		              (net_limit.empty() ? "" : "\n  LIMIT " + net_limit) + ";\n" + after_net_sql;
 		cte_body = "SELECT * FROM " + net_table;
 	}
 
