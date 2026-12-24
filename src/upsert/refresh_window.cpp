@@ -878,11 +878,17 @@ static string BuildChangedWindowPartitionsSQL(const string &data_table, const st
 		previous_rows = projection + " FROM " + data_table + " openivm_old_rows";
 	}
 	// Compare the two bags with witnesses for values that SQL equality merges.
-	return "WITH openivm_window_current AS (" + current_rows + "), openivm_window_previous AS (" + previous_rows +
-	       ") SELECT DISTINCT " + key_cols +
-	       " FROM ((SELECT * FROM openivm_window_current EXCEPT ALL SELECT * FROM openivm_window_previous) UNION ALL "
-	       "(SELECT * FROM openivm_window_previous EXCEPT ALL SELECT * FROM openivm_window_current)) "
-	       "openivm_changed_rows";
+	string bags = "WITH openivm_window_current AS (" + current_rows + "), openivm_window_previous AS (" +
+	              previous_rows + ") SELECT DISTINCT " + key_cols + " FROM (";
+	if (output.dialect == SqlDialect::DUCKDB) {
+		// One grouping pass over both bags; EXCEPT ALL in each direction hashes them twice.
+		return bags + "SELECT * EXCLUDE (openivm_bag_weight) FROM (SELECT *, 1 AS openivm_bag_weight FROM "
+		              "openivm_window_current UNION ALL SELECT *, -1 FROM openivm_window_previous) GROUP BY ALL "
+		              "HAVING SUM(openivm_bag_weight) <> 0) openivm_changed_rows";
+	}
+	return bags + "(SELECT * FROM openivm_window_current EXCEPT ALL SELECT * FROM openivm_window_previous) UNION ALL "
+	              "(SELECT * FROM openivm_window_previous EXCEPT ALL SELECT * FROM openivm_window_current)) "
+	              "openivm_changed_rows";
 }
 
 struct WindowResultDiff {
