@@ -93,6 +93,21 @@ static string ApplyWindowKeyCollation(const string &expression, const string &co
 	return collation.empty() ? expression : "(" + expression + ") COLLATE " + SqlUtils::QuoteIdentifier(collation);
 }
 
+// Keeps the rows of source `alias` whose key column names a partition in the affected-keys table.
+static string AffectedSourceKeyFilter(const string &alias, const string &affected_table, const string &source_col,
+                                      const string &collation) {
+	// A local struct column named like the outer alias can capture alias.column.
+	string key_alias = "openivm_window_source_key";
+	if (StringUtil::CIEquals(alias, key_alias)) {
+		key_alias += "_";
+	}
+	return SqlUtils::BuildNullSafeKeyMembership(
+	    ApplyWindowKeyCollation(SqlUtils::QuoteIdentifier(alias) + "." + SqlUtils::QuoteIdentifier(source_col),
+	                            collation),
+	    affected_table + " AS openivm_window_source_keys(" + key_alias + ")",
+	    ApplyWindowKeyCollation(key_alias, collation));
+}
+
 static string ProjectWindowKey(const string &expression, const string &output_col, const string &collation) {
 	return ApplyWindowKeyCollation(expression, collation) + " AS " + SqlUtils::QuoteIdentifier(output_col);
 }
@@ -207,12 +222,15 @@ static LineageAffectedKeysResult
 BuildLinearAffectedKeysSQL(RefreshMetadata &metadata, ClientContext &context, const string &view_name,
                            const string &view_query_sql, const vector<string> &delta_table_names,
                            const vector<RefreshMetadata::WindowPartitionLineageOp> &key_ops, const string &key_col,
-                           const string &delta_ts_filter, const TrackedSources &sources, string &affected_keys_sql) {
+                           const string &delta_ts_filter, const TrackedSources &sources, const string &key_collation,
+                           string &affected_keys_sql, AffectedScopedQuery &scoped_query) {
 	auto decline = [&view_name](LineageAffectedKeysResult result, const char *reason) {
 		OPENIVM_DEBUG_PRINT("[LINEAR WINDOW] affected keys declined for '%s': %s\n", view_name.c_str(), reason);
 		return result;
 	};
 	string scoped = view_query_sql;
+	// Sources that scan the key itself: rows of other keys contribute nothing to an affected partition.
+	vector<std::pair<string, string>> keyed_sources;
 	case_insensitive_map_t<string> replaced_tables;
 	unordered_set<string> seen_sources;
 	unordered_set<string> covered_sources;
@@ -234,6 +252,9 @@ BuildLinearAffectedKeysSQL(RefreshMetadata &metadata, ClientContext &context, co
 		}
 		auto delta_rows = BuildStandardDeltaRowsSQL(delta_table, "", delta_ts_filter);
 		scoped = SqlUtils::ReplaceTableReferences(scoped, base_ref, delta_rows);
+		if (!op.source_col.empty()) {
+			keyed_sources.emplace_back(base_ref, op.source_col);
+		}
 		auto base_name = QualifiedName::Parse(base_table).Name().GetIdentifierName();
 		auto delta_name = QualifiedName::Parse(delta_table).Name().GetIdentifierName();
 		if (!replaced_tables.emplace(std::move(base_name), std::move(delta_name)).second) {
@@ -280,6 +301,18 @@ BuildLinearAffectedKeysSQL(RefreshMetadata &metadata, ClientContext &context, co
 		return decline(LineageAffectedKeysResult::UNAVAILABLE, "no covered sources");
 	}
 	affected_keys_sql = ChangedPartitionKeysSQL(SqlUtils::QuoteIdentifier(key_col), {scoped});
+	if (!keyed_sources.empty()) {
+		scoped_query = [view_query_sql, keyed_sources, key_collation](const string &affected_table) {
+			auto filtered = view_query_sql;
+			for (auto &source : keyed_sources) {
+				filtered = SqlUtils::ReplaceTableReferences(
+				    filtered, source.first,
+				    "(SELECT * FROM " + source.first + " AS openivm_source WHERE " +
+				        AffectedSourceKeyFilter("openivm_source", affected_table, source.second, key_collation) + ")");
+			}
+			return filtered;
+		};
+	}
 	return LineageAffectedKeysResult::AVAILABLE;
 }
 
@@ -311,13 +344,12 @@ static LineageAffectedKeysResult BuildLineageAffectedKeyArms(
 	return covered && !arms.empty() ? LineageAffectedKeysResult::AVAILABLE : LineageAffectedKeysResult::UNAVAILABLE;
 }
 
-static LineageAffectedKeysResult
-BuildLineageStandardAffectedKeysSQL(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
-                                    const string &view_query_sql, const vector<string> &delta_table_names,
-                                    const string &output_col, const string &key_collation,
-                                    const string &delta_ts_filter, const string &data_table, bool require_proof,
-                                    optional_ptr<const DeltaActivityResult> activity,
-                                    const RefreshMetadata::WindowPartitionLineage &lineage, string &affected_keys_sql) {
+static LineageAffectedKeysResult BuildLineageStandardAffectedKeysSQL(
+    RefreshMetadata &metadata, Connection &con, const RefreshTarget &target, const string &view_query_sql,
+    const vector<string> &delta_table_names, const string &output_col, const string &key_collation,
+    const string &delta_ts_filter, const string &data_table, bool require_proof,
+    optional_ptr<const DeltaActivityResult> activity, const RefreshMetadata::WindowPartitionLineage &lineage,
+    string &affected_keys_sql, AffectedScopedQuery &scoped_query) {
 	const auto &view_name = target.view_name;
 	if (lineage.ops.empty()) {
 		return LineageAffectedKeysResult::UNAVAILABLE;
@@ -339,7 +371,8 @@ BuildLineageStandardAffectedKeysSQL(RefreshMetadata &metadata, Connection &con, 
 	TrackedSources sources {metadata, view_name, delta_table_names, target.SourceCatalog(), target.SourceSchema()};
 	if (has_linear) {
 		return BuildLinearAffectedKeysSQL(metadata, *con.context, view_name, view_query_sql, delta_table_names, key_ops,
-		                                  output_col, delta_ts_filter, sources, affected_keys_sql);
+		                                  output_col, delta_ts_filter, sources, key_collation, affected_keys_sql,
+		                                  scoped_query);
 	}
 	const auto trim_data_table =
 	    SqlUtils::GetBoolSetting(*con.context, "openivm_late_append_window_trim", false) ? data_table : "";
@@ -369,6 +402,23 @@ BuildLineageStandardAffectedKeysSQL(RefreshMetadata &metadata, Connection &con, 
 	}
 
 	affected_keys_sql = ChangedPartitionKeysSQL(key_cols, arms);
+	if (proven && delta_table_names.size() == 1 && key_ops.size() == 1 &&
+	    key_ops[0].kind == WindowLineageKind::DIRECT && key_ops[0].source_cast.empty()) {
+		// The key proof covers every window, so untouched keys contribute no rows to any affected
+		// partition. Filter the one source before running the windows.
+		auto source = QualifiedName::Parse(sources.Resolve(key_ops[0].source, /*delta_table=*/false));
+		auto public_source =
+		    ResolvePublicRefreshSource(metadata, source.Name().GetIdentifierName(),
+		                               source.Catalog().GetIdentifierName(), source.Schema().GetIdentifierName());
+		auto source_col = key_ops[0].source_col;
+		scoped_query = [=](const string &affected_table) {
+			auto filtered =
+			    SqlUtils::TryAddSingleSourceFilter(view_query_sql, source, public_source, [&](const string &alias) {
+				    return AffectedSourceKeyFilter(alias, affected_table, source_col, key_collation);
+			    });
+			return filtered ? *filtered : view_query_sql;
+		};
+	}
 	return LineageAffectedKeysResult::AVAILABLE;
 }
 
@@ -461,6 +511,16 @@ struct WindowOutput {
 		return ApplyWindowKeyCollation(prefix + SqlUtils::QuoteIdentifier(column), KeyCollation(column));
 	}
 
+	// Rows under `prefix` whose partition keys name a row of the affected-partitions table.
+	string AffectedFilter(const vector<string> &keys, const string &affected_table, const string &prefix) const {
+		auto affected = affected_table + " openivm_aff";
+		if (keys.size() == 1) {
+			return SqlUtils::BuildNullSafeKeyMembership(PartitionKey(keys[0], prefix), affected,
+			                                            PartitionKey(keys[0], "openivm_aff."));
+		}
+		return "EXISTS (SELECT 1 FROM " + affected + " WHERE " + MatchPartitionKeys(keys, "openivm_aff.", prefix) + ")";
+	}
+
 	string MatchPartitionKeys(const vector<string> &keys, const string &left_prefix, const string &right_prefix) const {
 		return StringUtil::Join(keys, keys.size(), " AND ", [&](const string &key) {
 			return PartitionKey(key, left_prefix) + " IS NOT DISTINCT FROM " + PartitionKey(key, right_prefix);
@@ -521,7 +581,7 @@ static string BuildAffectedPartitionRefreshSQL(const string &view_name, const st
 		    data_table, view_query_sql, output.cascade_delta,
 		    SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name),
 		    SqlUtils::QuoteIdentifier("openivm_new_" + view_name),
-		    "EXISTS (SELECT 1 FROM " + affected_temp_table + " openivm_aff WHERE " + target_match + ")", false);
+		    output.AffectedFilter(output_columns, affected_temp_table, "openivm_target."), false);
 		auto cleanup = "DROP TABLE IF EXISTS " + affected_temp_table + ";\n";
 		if (!publication_scope) {
 			return sql + cleanup;
@@ -560,7 +620,6 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 	string recompute_table = SqlUtils::QuoteIdentifier("openivm_window_recompute_" + view_name);
 	string changed_table = SqlUtils::QuoteIdentifier("openivm_window_changed_" + view_name);
 	auto partition_output_columns = PartitionOutputColumns(partition_cols);
-	string target_affected = output.MatchPartitionKeys(partition_output_columns, "openivm_aff.", "openivm_target.");
 	string row_key_match = output.MatchPartitionKeys(row_keys, "openivm_old.", "openivm_new.");
 	string old_columns = SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_target");
 	string new_columns = SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_recompute");
@@ -614,15 +673,15 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 	sql += "CREATE OR REPLACE TEMP TABLE " + recompute_table + " AS\nSELECT * FROM (" + view_query_sql +
 	       ") openivm_recompute";
 	if (!source_filtered) {
-		sql += "\nWHERE EXISTS (SELECT 1 FROM " + affected_table + " openivm_aff WHERE " +
-		       output.MatchPartitionKeys(partition_output_columns, "openivm_aff.", "openivm_recompute.") + ")";
+		sql += "\nWHERE " + output.AffectedFilter(partition_output_columns, affected_table, "openivm_recompute.");
 	}
 	sql += ";\n\n";
 	sql += "CREATE OR REPLACE TEMP TABLE " + changed_table + " AS\nWITH openivm_old AS (\n  SELECT " + old_columns +
 	       ", openivm_target.rowid AS openivm_old_rowid,\n    ROW_NUMBER() OVER (PARTITION BY " + old_partition_by +
-	       ") AS openivm_match_id\n  FROM " + data_table + " openivm_target\n  WHERE EXISTS (SELECT 1 FROM " +
-	       affected_table + " openivm_aff WHERE " + target_affected + ")\n), openivm_new AS (\n  SELECT " +
-	       new_columns + ", TRUE AS openivm_new_present,\n    ROW_NUMBER() OVER (PARTITION BY " + new_partition_by +
+	       ") AS openivm_match_id\n  FROM " + data_table + " openivm_target\n  WHERE " +
+	       output.AffectedFilter(partition_output_columns, affected_table, "openivm_target.") +
+	       "\n), openivm_new AS (\n  SELECT " + new_columns +
+	       ", TRUE AS openivm_new_present,\n    ROW_NUMBER() OVER (PARTITION BY " + new_partition_by +
 	       ") AS openivm_match_id\n  FROM " + recompute_table + " openivm_recompute\n)\nSELECT " +
 	       "openivm_old.openivm_old_rowid, openivm_new.openivm_new_present, " + old_publication_columns +
 	       changed_new_columns + "\nFROM openivm_old\nFULL OUTER JOIN openivm_new ON " + row_key_match +
@@ -798,21 +857,7 @@ static string BuildSingleSourceDuckLakeWindowRefresh(RefreshMetadata &metadata, 
 			    ResolvePublicRefreshSource(metadata, loc.table_name, loc.catalog_name, loc.schema_name);
 			filtered_query =
 			    SqlUtils::TryAddSingleSourceFilter(view_query_sql, source, public_source, [&](const string &alias) {
-				    string keys_alias = "openivm_window_source_keys";
-				    if (StringUtil::CIEquals(alias, keys_alias)) {
-					    keys_alias += "_";
-				    }
-				    // A local struct column named like the outer alias can capture alias.column.
-				    string key_alias = "openivm_window_source_key";
-				    if (StringUtil::CIEquals(alias, key_alias)) {
-					    key_alias += "_";
-				    }
-				    auto collation = output.KeyCollation(key.first);
-				    auto source_key = ApplyWindowKeyCollation(
-				        SqlUtils::QuoteIdentifier(alias) + "." + SqlUtils::QuoteIdentifier(key.second), collation);
-				    auto affected_key = ApplyWindowKeyCollation(keys_alias + "." + key_alias, collation);
-				    return "EXISTS (SELECT 1 FROM " + affected + " AS " + keys_alias + "(" + key_alias + ") WHERE " +
-				           affected_key + " IS NOT DISTINCT FROM " + source_key + ")";
+				    return AffectedSourceKeyFilter(alias, affected, key.second, output.KeyCollation(key.first));
 			    });
 			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION %s source partition filter for '%s'\n",
 			                    filtered_query ? "added" : "skipped", view_name.c_str());
@@ -1103,6 +1148,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			return CompileFullRecompute(view_name, view_query_sql, internal_catalog_prefix, emit_cascade_delta);
 		}
 		string affected_keys_sql;
+		AffectedScopedQuery scoped_query;
 		auto lineage_result = LineageAffectedKeysResult::UNAVAILABLE;
 		string composite_scope;
 		bool composite = partition_cols.size() > 1;
@@ -1124,7 +1170,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 					auto result = BuildLineageStandardAffectedKeysSQL(
 					    metadata, con, target, view_query_sql, delta_table_names, output_col,
 					    output.KeyCollation(output_col), delta_ts_filter, data_table, require_lineage, activity,
-					    lineage, affected_keys_sql);
+					    lineage, affected_keys_sql, scoped_query);
 					if (!composite || result == LineageAffectedKeysResult::AVAILABLE) {
 						lineage_result = result;
 						if (composite) {
@@ -1176,7 +1222,8 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		                              internal_catalog_prefix, partition_cols, partition_delta_specs,
 		                              emit_cascade_delta, affected_keys_sql, running_window_column_names,
 		                              running_window_incremental, uses_running_suffix, use_data_modifying_ctes(),
-		                              caller_transaction && dialect == SqlDialect::DUCKDB) +
+		                              caller_transaction && dialect == SqlDialect::DUCKDB,
+		                              dialect == SqlDialect::DUCKDB ? scoped_query : nullptr) +
 		       result_diff.cleanup;
 	};
 	return program() + recovered_metadata_sql;
