@@ -2,6 +2,7 @@
 #define OPENIVM_DELTA_COMPILER_HPP
 
 #include "core/ivm_view_classifier.hpp"
+#include "delta/delta_helpers.hpp"
 #include "delta/delta_plan_fragment.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
@@ -25,6 +26,10 @@ struct DeltaCompileContext {
 	//! scope_key_root, the plan root or the join term a nested join group is compiled in.
 	vector<idx_t> scope_key_positions;
 	const LogicalOperator *scope_key_root = nullptr;
+	//! Source watermarks and delta tables, read once per compile: a nested join group is compiled once per term.
+	DeltaSourceCache sources;
+	//! Whether a pending-changes query found nothing, by query.
+	unordered_map<string, bool> empty_changes;
 };
 
 class DeltaCompiler {

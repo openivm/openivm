@@ -974,7 +974,8 @@ bool FactsProveSourceUnchanged(const openivm::CompileFacts &facts, TableCatalogE
 /// Also records each catalog leaf's watermark and physical delta in probe_sources for key-domain probes.
 // Whether the pending changes of a scan's source cancel out on the columns the scan reads, as when a change
 // only touches other columns.
-static bool DeltaNetsToNothing(Connection &con, LogicalGet &get, const JoinProbeSource &source) {
+static bool DeltaNetsToNothing(Connection &con, LogicalGet &get, const JoinProbeSource &source,
+                               unordered_map<string, bool> &known) {
 	vector<string> columns;
 	auto collation = Settings::Get<DefaultCollationSetting>(*con.context);
 	for (auto &id : get.GetColumnIds()) {
@@ -988,16 +989,21 @@ static bool DeltaNetsToNothing(Connection &con, LogicalGet &get, const JoinProbe
 		columns.push_back(exact.empty() ? column : column + ", " + exact);
 	}
 	auto mul = string(openivm::MULTIPLICITY_COL);
-	auto result = con.Query("SELECT 1 FROM " + source.delta_table_sql + " WHERE " +
-	                        SqlUtils::DeltaSinceWatermarkSQL(source.last_update) +
-	                        (columns.empty() ? "" : " GROUP BY " + StringUtil::Join(columns, ", ")) + " HAVING SUM(" +
-	                        mul + ") <> 0 LIMIT 1");
-	return !result->HasError() && result->RowCount() == 0;
+	auto changes = "SELECT 1 FROM " + source.delta_table_sql + " WHERE " +
+	               SqlUtils::DeltaSinceWatermarkSQL(source.last_update) +
+	               (columns.empty() ? "" : " GROUP BY " + StringUtil::Join(columns, ", ")) + " HAVING SUM(" + mul +
+	               ") <> 0 LIMIT 1";
+	auto entry = known.find(changes);
+	if (entry == known.end()) {
+		auto result = con.Query(changes);
+		entry = known.emplace(changes, !result->HasError() && result->RowCount() == 0).first;
+	}
+	return entry->second;
 }
 
 static DeltaStatus DetectDeltaStatus(Connection &con, const string &view_name, const vector<JoinLeafInfo> &leaves,
-                                     DeltaSourceCache &cache, vector<JoinProbeSource> &probe_sources,
-                                     const openivm::CompileFacts &facts) {
+                                     DeltaSourceCache &cache, unordered_map<string, bool> &empty_changes,
+                                     vector<JoinProbeSource> &probe_sources, const openivm::CompileFacts &facts) {
 	DeltaStatus status = {0, 0, 0, 0};
 	// Compile-only plans run later against deltas this compiler cannot see.
 	const bool compile_only = facts.compile_only;
@@ -1088,7 +1094,8 @@ static DeltaStatus DetectDeltaStatus(Connection &con, const string &view_name, c
 				status.insert_only_mask |= (1ULL << i);
 				OPENIVM_DEBUG_PRINT("[DeltaJoin] Leaf %zu (%s) has insert-only delta\n", i,
 				                    table_ref.get()->name.c_str());
-			} else if (facts.left_join_scope_keys_only && DeltaNetsToNothing(con, *get, probe_sources[i])) {
+			} else if (facts.left_join_scope_keys_only &&
+			           DeltaNetsToNothing(con, *get, probe_sources[i], empty_changes)) {
 				// Every pending change cancels on the columns this scan reads: the leaf did not change. A
 				// scope-key delta would still match it against every current row.
 				status.empty_mask |= (1ULL << i);
@@ -2427,14 +2434,13 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	bool regular_nterm_allowed = !all_ducklake && input.context.model.type == RefreshType::SIMPLE_PROJECTION &&
 	                             SqlUtils::GetBoolSetting(context, "openivm_regular_nterm", true);
 	bool regular_nterm_base = regular_nterm_allowed && compile_facts.compile_only;
-	// Source watermarks and delta tables are read once per compile, not once per term and leaf.
-	DeltaSourceCache source_cache;
+	DeltaSourceCache &source_cache = input.context.sources;
 	// Each leaf's pending-delta status too, shared by the native cutoff and inclusion-exclusion.
 	DeltaStatus delta_status = {0, 0, 0, 0};
 	vector<JoinProbeSource> probe_sources(N);
 	if (!all_ducklake) {
 		delta_status = DetectDeltaStatus(input.context.metadata_con, input.context.view, leaves, source_cache,
-		                                 probe_sources, compile_facts);
+		                                 input.context.empty_changes, probe_sources, compile_facts);
 	}
 	// A native refresh knows which deltas are pending: inclusion-exclusion builds 2^k - 1 terms for k changed leaves,
 	// telescoping k. Below the cutoff inclusion-exclusion keeps its FK and key-domain pruning. A DuckLake leaf, even
