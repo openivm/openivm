@@ -1164,6 +1164,10 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			*uses_running_suffix = false;
 		}
 		auto dialect = identity.dialect;
+		auto *key_scope = publication_scope && publication_scope->keys_replace_delta && dialect == SqlDialect::DUCKDB &&
+		                          !target.cross_system
+		                      ? publication_scope
+		                      : nullptr;
 		const WindowOutput output {column_names, column_types, dialect, identity.collation,
 		                           emit_cascade_delta ? internal_catalog_prefix +
 		                                                    SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name))
@@ -1245,7 +1249,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			return CompileWindowRecompute(view_name, view_query_sql, delta_ts_filter, internal_catalog_prefix,
 			                              partition_cols, {}, emit_cascade_delta, affected_keys, column_names, false,
 			                              uses_running_suffix, use_data_modifying_ctes(),
-			                              caller_transaction && dialect == SqlDialect::DUCKDB);
+			                              caller_transaction && dialect == SqlDialect::DUCKDB, nullptr, key_scope);
 		}
 		if (top_k_scope == WindowLineageKind::DIRECT && saved_result_diff && !*saved_result_diff &&
 		    HasLegacyWindowTopK(con, view_query_sql)) {
@@ -1401,7 +1405,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		                              emit_cascade_delta, affected_keys_sql, running_window_column_names,
 		                              running_window_incremental, uses_running_suffix, use_data_modifying_ctes(),
 		                              caller_transaction && dialect == SqlDialect::DUCKDB,
-		                              dialect == SqlDialect::DUCKDB ? scoped_query : nullptr) +
+		                              dialect == SqlDialect::DUCKDB ? scoped_query : nullptr, key_scope) +
 		       result_diff.cleanup;
 	};
 	return program() + recovered_metadata_sql;

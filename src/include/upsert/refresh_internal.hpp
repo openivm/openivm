@@ -56,6 +56,8 @@ struct RefreshPublicationScope {
 	string rows;
 	string cleanup_sql;
 	string signed_rows;
+	// Nothing but publication reads the view's delta: a window recompute hands over its affected keys.
+	bool keys_replace_delta = false;
 };
 
 //! Resolves the (catalog, schema, cross_system) tuple for `view_name` by

@@ -2063,6 +2063,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	}
 	case RefreshType::WINDOW_PARTITION: {
 		bool has_join = refresh_delta_activity ? refresh_delta_activity->has_join : metadata.HasJoin(view_name);
+		retained_publication_scope.keys_replace_delta =
+		    !has_downstream && !active_facts.force_view_delta_cascade && !window_publication_keys.empty();
 		upsert_query = BuildWindowPartitionRefresh(
 		    metadata, con, target, view_query_sql, delta_table_names, column_names, column_types, data_table,
 		    delta_ts_filter, internal_catalog_prefix, has_join,
