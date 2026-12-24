@@ -80,6 +80,14 @@ SELECT count(*) FROM ((FROM ucr_ranked EXCEPT ALL
 statement ok
 PRAGMA refresh('ucr_ranked');
 
+query I
+SELECT count(*) FROM ((FROM ucr_ranked EXCEPT ALL
+    SELECT ROW_NUMBER() OVER (ORDER BY id NULLS FIRST, tag, amount), id, tag, amount FROM ucr_src)
+  UNION ALL ((SELECT ROW_NUMBER() OVER (ORDER BY id NULLS FIRST, tag, amount), id, tag, amount FROM ucr_src)
+    EXCEPT ALL FROM ucr_ranked));
+----
+0
+
 query II
 SELECT count(*), count(DISTINCT position) FROM ucr_ranked;
 ----
@@ -95,6 +103,14 @@ INSERT INTO ucr_src VALUES (6000, 'tail', 1.0);
 
 statement ok
 PRAGMA refresh('ucr_ranked');
+
+query I
+SELECT count(*) FROM ((FROM ucr_ranked EXCEPT ALL
+    SELECT ROW_NUMBER() OVER (ORDER BY id NULLS FIRST, tag, amount), id, tag, amount FROM ucr_src)
+  UNION ALL ((SELECT ROW_NUMBER() OVER (ORDER BY id NULLS FIRST, tag, amount), id, tag, amount FROM ucr_src)
+    EXCEPT ALL FROM ucr_ranked));
+----
+0
 
 statement ok
 PRAGMA refresh('ucr_tags');
@@ -114,6 +130,14 @@ INSERT INTO ucr_src VALUES (-7, 'front', 1.0);
 
 statement ok
 PRAGMA refresh('ucr_ranked');
+
+query I
+SELECT count(*) FROM ((FROM ucr_ranked EXCEPT ALL
+    SELECT ROW_NUMBER() OVER (ORDER BY id NULLS FIRST, tag, amount), id, tag, amount FROM ucr_src)
+  UNION ALL ((SELECT ROW_NUMBER() OVER (ORDER BY id NULLS FIRST, tag, amount), id, tag, amount FROM ucr_src)
+    EXCEPT ALL FROM ucr_ranked));
+----
+0
 
 statement ok
 PRAGMA refresh('ucr_tags');
