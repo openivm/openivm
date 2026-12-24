@@ -1243,7 +1243,9 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
                                               const vector<string> &delta_table_names, const string &data_table,
                                               const string &view_query_sql, const string &qdv,
                                               const string &delta_ts_filter, const string &lk,
-                                              const string &negative_delta_guard) {
+                                              const string &negative_delta_guard,
+                                              const vector<string> &column_names,
+                                              RefreshPublicationScope *signed_scope) {
 	bool all_ducklake = AllDuckLakeSources(metadata, view_name, delta_table_names);
 	string affected_where = BuildGuardedDeltaWhere(delta_ts_filter, negative_delta_guard);
 	string affected_cte =
@@ -1265,6 +1267,33 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 	                    key_source.table.c_str(), static_cast<unsigned long long>(key_source.occurrence),
 	                    key_source.column.c_str());
 	string insert_where = all_ducklake ? "TRUE" : affected + "openivm_lj." + lk + ")";
+	if (signed_scope && negative_delta_guard.empty()) {
+		// Keep the rows the scope keys lose and gain: publication applies their net difference instead of
+		// diffing the whole view.
+		auto old_rows = SqlUtils::QuoteIdentifier("openivm_lj_old_" + view_name);
+		auto new_rows = SqlUtils::QuoteIdentifier("openivm_lj_new_" + view_name);
+		vector<string> visible_columns;
+		for (auto &column : column_names) {
+			if (!IncrementalTableNames::IsInternalColumn(column)) {
+				visible_columns.push_back(column);
+			}
+		}
+		auto visible = SqlUtils::JoinQuotedColumns(visible_columns);
+		auto mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
+		signed_scope->signed_rows = "(SELECT " + visible + ", -1::INTEGER AS " + mul + " FROM " + old_rows +
+		                            " UNION ALL SELECT " + visible + ", 1::INTEGER FROM " + new_rows + ")";
+		signed_scope->cleanup_sql =
+		    "DROP TABLE IF EXISTS " + old_rows + ";\nDROP TABLE IF EXISTS " + new_rows + ";\n";
+		OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN scope rows retained for publication of %s\n", view_name.c_str());
+		return "CREATE OR REPLACE TEMP TABLE " + old_rows + " AS\n" + affected_cte +
+		       "SELECT openivm_delete_target.* FROM " + data_table +
+		       " AS openivm_delete_target\nWHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE " + delete_match +
+		       ");\n" + "CREATE OR REPLACE TEMP TABLE " + new_rows + " AS\n" + affected_cte + "SELECT * FROM (" +
+		       pushed_query + ") openivm_lj\nWHERE " + insert_where + ";\n" + affected_cte + "DELETE FROM " +
+		       data_table +
+		       " AS openivm_delete_target\nWHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE " + delete_match +
+		       ");\nINSERT INTO " + data_table + " SELECT * FROM " + new_rows + ";\n";
+	}
 	return affected_cte + "DELETE FROM " + data_table +
 	       " AS openivm_delete_target\nWHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE " + delete_match + ");\n" +
 	       affected_cte + "INSERT INTO " + data_table + "\nSELECT * FROM (" + pushed_query + ") openivm_lj\nWHERE " +
@@ -1439,7 +1468,7 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
                                              const string &view_query_sql, const string &delta_ts_filter,
                                              const string &catalog_prefix, bool can_use_runtime_delta_shape,
                                              bool nullable_side_quiet, ProjectionDeleteRetryPlan *delete_retry_plan,
-                                             const RowIdentity &identity) {
+                                             const RowIdentity &identity, RefreshPublicationScope *signed_scope) {
 	string qdv = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string lk = SqlUtils::QuoteIdentifier(string(openivm::LEFT_KEY_COL));
 	string mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
@@ -1464,7 +1493,7 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
 	string affected = "EXISTS (SELECT 1 FROM " + qdv + " _d WHERE _d." + lk + " IS NOT DISTINCT FROM ";
 	auto pushed_refresh =
 	    TryBuildLeftJoinLineagePushdown(metadata, view_name, delta_table_names, data_table, view_query_sql, qdv,
-	                                    delta_ts_filter, lk, negative_delta_guard);
+	                                    delta_ts_filter, lk, negative_delta_guard, column_names, signed_scope);
 	if (pushed_refresh.empty()) {
 		pushed_refresh = BuildDeleteInsertRefreshSQL(data_table, view_query_sql, "openivm_lj",
 		                                             affected + data_table + "." + lk + delta_where + ")",
@@ -1518,7 +1547,8 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
                                 const string &catalog_prefix, bool has_full_outer, bool has_left_join,
                                 bool skip_proj_delete, bool insert_only, const vector<string> &active_delta_table_names,
                                 bool can_use_runtime_delta_shape, ProjectionDeleteRetryPlan *delete_retry_plan,
-                                string *appended_rows, const RowIdentity &identity) {
+                                string *appended_rows, const RowIdentity &identity,
+                                RefreshPublicationScope *left_join_signed_scope) {
 	if (has_full_outer) {
 		return BuildFullOuterProjectionRefresh(metadata, view_name, delta_table_names, data_table, view_query_sql,
 		                                       delta_ts_filter, catalog_prefix);
@@ -1528,7 +1558,8 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
 		if (!insert_only || !nullable_side_quiet) {
 			return BuildLeftJoinProjectionRefresh(
 			    metadata, view_name, identity.columns, delta_table_names, data_table, view_query_sql, delta_ts_filter,
-			    catalog_prefix, can_use_runtime_delta_shape, nullable_side_quiet, delete_retry_plan, identity);
+			    catalog_prefix, can_use_runtime_delta_shape, nullable_side_quiet, delete_retry_plan, identity,
+			    left_join_signed_scope);
 		}
 		OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN insert-only append for %s (nullable side quiet)\n", view_name.c_str());
 		skip_proj_delete = true;

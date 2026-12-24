@@ -2026,7 +2026,10 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				                                delta_ts_filter, internal_catalog_prefix, has_full_outer, has_left_join,
 				                                skip_proj_delete, insert_only, fast_paths.active_delta_table_names,
 				                                cross_system && !active_facts.compile_only, retry, appended_rows,
-				                                row_identity);
+				                                row_identity,
+				                                inner_facts_slot_facts->left_join_scope_keys_only
+				                                    ? &retained_publication_scope
+				                                    : nullptr);
 			};
 			// Natively every LEFT JOIN projection refresh but the insert-only append deletes and recomputes the
 			// delta's scope keys, and reads nothing else from it.
@@ -2852,8 +2855,16 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			auto visible = publication_prefix + SqlUtils::QuoteIdentifier(PublishedViewName(view_name));
 			auto visible_delta = "(SELECT *, CAST(0 AS BIGINT) AS " + string(openivm::PUBLISHED_ORDINAL_COL) +
 			                     " FROM " + signed_publication_rows + ")";
+			// A native publication also records the net rows for its consumers.
+			auto net = target_is_ducklake ? string() : SqlUtils::QuoteIdentifier("openivm_publish_net_" + view_name);
 			publication_sql = CompileProjectionDelta(visible, visible_delta, publication_columns, publication_types,
-			                                         signed_publication_filter, false, nullptr, row_identity);
+			                                         signed_publication_filter, false, nullptr, row_identity, false, net);
+			if (!net.empty()) {
+				publication_sql += BuildSharedProjectionDeltaSQL(
+				    view_name, publication_prefix, "", publication_columns, delta_metadata_table,
+				    delta_metadata_tables, net, publication_consumers_absent, true);
+				retained_publication_scope.cleanup_sql += "DROP TABLE IF EXISTS " + net + ";\n";
+			}
 			OPENIVM_DEBUG_PRINT("[PUBLISH] Applying exact signed row changes for %s\n", view_name.c_str());
 		} else {
 			publication_sql = BuildPublishViewSQL(

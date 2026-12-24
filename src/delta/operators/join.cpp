@@ -1983,6 +1983,82 @@ struct ScopeKeyWalk {
 	}
 };
 
+// Empties, inside the term's `current` leaves (nested subtrees read in their current state), every LEFT JOIN lookup
+// that feeds no binding read above it. `needed` holds the bindings read above `node`.
+static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &node, column_binding_set_t &needed, vector<size_t> &path,
+                               const vector<JoinLeafInfo> &leaves, uint64_t current, bool inside) {
+	for (size_t leaf = 0; !inside && leaf < leaves.size(); leaf++) {
+		if (leaves[leaf].path == path) {
+			if (!(current & (1ULL << leaf))) {
+				return;
+			}
+			inside = true;
+		}
+	}
+	auto child = [&](idx_t index) {
+		path.push_back(index);
+		EmptyUnreadLookups(node->children[index], needed, path, leaves, current, inside);
+		path.pop_back();
+	};
+	switch (node->type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto &projection = node->Cast<LogicalProjection>();
+		for (idx_t i = 0; i < projection.expressions.size(); i++) {
+			if (needed.count(ColumnBinding(projection.table_index, ProjectionIndex(i)))) {
+				ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+				    *projection.expressions[i],
+				    [&](const BoundColumnRefExpression &ref) { needed.insert(ref.Binding()); });
+			}
+		}
+		child(0);
+		return;
+	}
+	case LogicalOperatorType::LOGICAL_FILTER:
+		if (!IsEmptiedLeaf(*node)) {
+			AddReferencedBindings(*node, needed);
+			child(0);
+		}
+		return;
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+		auto join_type = node->Cast<LogicalComparisonJoin>().join_type;
+		if (join_type != JoinType::LEFT && join_type != JoinType::RIGHT && join_type != JoinType::INNER) {
+			return;
+		}
+		idx_t lookup = join_type == JoinType::RIGHT ? 0 : 1;
+		if (join_type != JoinType::INNER && !ExposesNeeded(*node->children[lookup], needed)) {
+			auto &lookup_node = node->children[lookup];
+			if (inside && !IsEmptiedLeaf(*lookup_node)) {
+				auto empty = make_uniq<LogicalFilter>(make_uniq<BoundConstantExpression>(Value::BOOLEAN(false)));
+				empty->children.push_back(std::move(lookup_node));
+				empty->ResolveOperatorTypes();
+				lookup_node = std::move(empty);
+			}
+			if (IsEmptiedLeaf(*lookup_node)) {
+				child(1 - lookup);
+				return;
+			}
+		}
+		AddReferencedBindings(*node, needed);
+		child(0);
+		child(1);
+		return;
+	}
+	default:
+		return;
+	}
+}
+
+static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &term, const vector<idx_t> &positions,
+                               const vector<JoinLeafInfo> &leaves, uint64_t current) {
+	column_binding_set_t needed;
+	auto bindings = term->GetColumnBindings();
+	for (auto position : positions) {
+		needed.insert(bindings[position]);
+	}
+	vector<size_t> path;
+	EmptyUnreadLookups(term, needed, path, leaves, current, false);
+}
+
 // The positions of the group's output that a scope-key delta's consumer reads, when the refresh reads only scope keys
 // and nothing but projections, filters and inner or LEFT joins lies between the scope root and the group.
 static bool ScopeKeyGroupPositions(const DeltaOperatorInput &input, vector<idx_t> &positions) {
@@ -2065,6 +2141,7 @@ BuildRegularJoinTerms(DeltaOperatorInput input, ClientContext &context, Binder &
 		auto term = std::move(renumbered.op);
 		LogicalOperator *term_root = term.get();
 		EmptyLeaves(term, leaves, prunable & ~probe);
+		EmptyUnreadLookups(term, group_positions, leaves, ~prunable);
 		auto &scope = input.context;
 		auto outer_scope_root = scope.scope_key_root;
 		scope.scope_key_root = term_root;
@@ -2125,6 +2202,11 @@ BuildRegularJoinTerms(DeltaOperatorInput input, ClientContext &context, Binder &
 		}
 
 		EmptyLeaves(term, leaves, prunable);
+		if (scope_key_positions) {
+			// Leaves before the delta and unchanged leaves are read in their current state.
+			EmptyUnreadLookups(term, group_positions, leaves,
+			                   (((1ULL << delta_leaf) - 1) | unchanged_mask) & ~prunable & ~(1ULL << delta_leaf));
+		}
 		// A join group under the delta leaf prunes against this term.
 		auto &scope = input.context;
 		auto outer_scope_root = scope.scope_key_root;
