@@ -1,0 +1,130 @@
+# name: test/sql/refresh_unseen_source_write.test
+# description: A refresh leaves source changes that its transaction cannot see to the next refresh
+# group: [sql]
+
+require openivm
+
+load {TEST_DIR}/refresh_unseen_source_write.db
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+CREATE TABLE a(id INTEGER, k INTEGER, v INTEGER);
+
+statement ok
+CREATE TABLE b(id INTEGER, k INTEGER);
+
+statement ok
+INSERT INTO a SELECT i, i % 3, i FROM range(9) r(i);
+
+statement ok
+INSERT INTO b SELECT i, i % 4 FROM range(8) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW win AS SELECT id, k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM a;
+
+statement ok
+CREATE MATERIALIZED VIEW lookup AS SELECT a.id, b.k, ROW_NUMBER() OVER (PARTITION BY b.k ORDER BY a.id, b.id) AS rn FROM a JOIN b ON a.k = b.k;
+
+statement ok
+CREATE MATERIALIZED VIEW foj AS SELECT a.id, a.k, b.id AS bid FROM a FULL OUTER JOIN b ON a.k = b.k;
+
+statement ok
+CREATE MATERIALIZED VIEW foj_groups AS SELECT a.k, COUNT(*) AS n, SUM(a.v) AS s FROM a FULL OUTER JOIN b ON a.k = b.k GROUP BY a.k;
+
+statement ok
+INSERT INTO a VALUES (50, 2, 5);
+
+statement ok
+INSERT INTO b VALUES (50, 2);
+
+statement ok reader
+BEGIN;
+
+query I reader
+SELECT COUNT(*) FROM a;
+----
+10
+
+# Committed before the refresh runs, but after its transaction took a snapshot.
+statement ok
+INSERT INTO a VALUES (100, 1, 5), (101, 7, 5);
+
+statement ok
+INSERT INTO b VALUES (100, 1), (101, 8);
+
+statement ok reader
+PRAGMA refresh('win');
+
+query IIII reader
+(FROM win EXCEPT ALL SELECT id, k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM a)
+UNION ALL
+(SELECT id, k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM a EXCEPT ALL FROM win);
+----
+
+statement ok reader
+PRAGMA refresh('lookup');
+
+query III reader
+(FROM lookup EXCEPT ALL SELECT a.id, b.k, ROW_NUMBER() OVER (PARTITION BY b.k ORDER BY a.id, b.id) AS rn FROM a JOIN b ON a.k = b.k)
+UNION ALL
+(SELECT a.id, b.k, ROW_NUMBER() OVER (PARTITION BY b.k ORDER BY a.id, b.id) AS rn FROM a JOIN b ON a.k = b.k EXCEPT ALL FROM lookup);
+----
+
+statement ok reader
+PRAGMA refresh('foj');
+
+query III reader
+(FROM foj EXCEPT ALL SELECT a.id, a.k, b.id AS bid FROM a FULL OUTER JOIN b ON a.k = b.k)
+UNION ALL
+(SELECT a.id, a.k, b.id AS bid FROM a FULL OUTER JOIN b ON a.k = b.k EXCEPT ALL FROM foj);
+----
+
+statement ok reader
+PRAGMA refresh('foj_groups');
+
+query III reader
+(FROM foj_groups EXCEPT ALL SELECT a.k, COUNT(*) AS n, SUM(a.v) AS s FROM a FULL OUTER JOIN b ON a.k = b.k GROUP BY a.k)
+UNION ALL
+(SELECT a.k, COUNT(*) AS n, SUM(a.v) AS s FROM a FULL OUTER JOIN b ON a.k = b.k GROUP BY a.k EXCEPT ALL FROM foj_groups);
+----
+
+statement ok reader
+COMMIT;
+
+statement ok
+PRAGMA refresh('win');
+
+query IIII
+(FROM win EXCEPT ALL SELECT id, k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM a)
+UNION ALL
+(SELECT id, k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM a EXCEPT ALL FROM win);
+----
+
+statement ok
+PRAGMA refresh('lookup');
+
+query III
+(FROM lookup EXCEPT ALL SELECT a.id, b.k, ROW_NUMBER() OVER (PARTITION BY b.k ORDER BY a.id, b.id) AS rn FROM a JOIN b ON a.k = b.k)
+UNION ALL
+(SELECT a.id, b.k, ROW_NUMBER() OVER (PARTITION BY b.k ORDER BY a.id, b.id) AS rn FROM a JOIN b ON a.k = b.k EXCEPT ALL FROM lookup);
+----
+
+statement ok
+PRAGMA refresh('foj');
+
+query III
+(FROM foj EXCEPT ALL SELECT a.id, a.k, b.id AS bid FROM a FULL OUTER JOIN b ON a.k = b.k)
+UNION ALL
+(SELECT a.id, a.k, b.id AS bid FROM a FULL OUTER JOIN b ON a.k = b.k EXCEPT ALL FROM foj);
+----
+
+statement ok
+PRAGMA refresh('foj_groups');
+
+query III
+(FROM foj_groups EXCEPT ALL SELECT a.k, COUNT(*) AS n, SUM(a.v) AS s FROM a FULL OUTER JOIN b ON a.k = b.k GROUP BY a.k)
+UNION ALL
+(SELECT a.k, COUNT(*) AS n, SUM(a.v) AS s FROM a FULL OUTER JOIN b ON a.k = b.k GROUP BY a.k EXCEPT ALL FROM foj_groups);
+----

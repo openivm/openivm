@@ -51,14 +51,14 @@ static string BuildAffectedTableFilter(const vector<string> &columns, const stri
 }
 
 static string BuildDeltaAffectedFilter(const vector<WindowPartitionDeltaSpec> &partition_delta_specs,
-                                       const string &delta_where, const string &outer_alias) {
+                                       const string &outer_alias) {
 	return StringUtil::Join(partition_delta_specs, " OR ", [&](const WindowPartitionDeltaSpec &spec) {
 		string output_col = SqlUtils::QuoteIdentifier(spec.output_column);
 		string source_col = SqlUtils::QuoteIdentifier(spec.source_column);
 		string delta_table =
 		    spec.delta_table_sql.empty() ? SqlUtils::QuoteIdentifier(spec.delta_table) : spec.delta_table_sql;
-		string affected_keys =
-		    "SELECT DISTINCT " + source_col + " AS " + output_col + " FROM " + delta_table + delta_where;
+		string affected_keys = "SELECT DISTINCT " + source_col + " AS " + output_col + " FROM " + delta_table +
+		                       " WHERE " + SqlUtils::DeltaSinceWatermarkSQL(spec.last_update);
 		return "EXISTS (SELECT 1 FROM (" + affected_keys + ") openivm_aff WHERE " + outer_alias + "." + output_col +
 		       " IS NOT DISTINCT FROM openivm_aff." + output_col + ")";
 	});
@@ -405,8 +405,7 @@ static string RunningAdjustedExpr(const RunningWindowExpr &expr, const RunningWi
 }
 
 static string BuildRunningWindowSuffixRefreshSQL(const string &view_name, const string &view_query_sql,
-                                                 const string &delta_ts_filter, const string &catalog_prefix,
-                                                 const vector<string> &partition_columns,
+                                                 const string &catalog_prefix, const vector<string> &partition_columns,
                                                  const vector<WindowPartitionDeltaSpec> &partition_delta_specs,
                                                  const vector<string> &column_names, bool emit_cascade_delta) {
 	if (partition_delta_specs.size() != 1 || partition_columns.size() != 1) {
@@ -453,9 +452,8 @@ static string BuildRunningWindowSuffixRefreshSQL(const string &view_name, const 
 	string delta_table = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string old_temp_table = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name);
 	string new_temp_table = SqlUtils::QuoteIdentifier(string("openivm_new_") + view_name);
-	string portable_delta_ts_filter = SparkPortableRefreshSQL(delta_ts_filter);
-	string delta_filter = portable_delta_ts_filter.empty() ? "" : " AND " + portable_delta_ts_filter;
-	string delta_positive = QualifiedColumn("d", openivm::MULTIPLICITY_COL) + " > 0" + delta_filter;
+	string delta_positive = QualifiedColumn("d", openivm::MULTIPLICITY_COL) + " > 0 AND " +
+	                        SparkPortableRefreshSQL(SqlUtils::DeltaSinceWatermarkSQL(spec.last_update));
 	string part_q = SqlUtils::QuoteIdentifier(plan.partition_column);
 	string order_q = SqlUtils::QuoteIdentifier(plan.order_column);
 	string key_match_d_fk = SqlUtils::BuildNullSafeMatch(vector<string> {plan.partition_column}, "d", "fk");
@@ -2375,8 +2373,8 @@ string CompileFilteredGroupCount(const string &view_name, const RefreshMetadata:
 	return sql;
 }
 
-string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &delta_ts_filter,
-                              const string &catalog_prefix, const vector<string> &partition_columns,
+string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &catalog_prefix,
+                              const vector<string> &partition_columns,
                               const vector<WindowPartitionDeltaSpec> &partition_delta_specs, bool emit_cascade_delta,
                               const string &affected_keys_sql, const vector<string> &column_names,
                               bool running_window_incremental, bool *uses_running_suffix, bool use_data_modifying_ctes,
@@ -2392,9 +2390,9 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
 		return CompileFullRecompute(view_name, view_query_sql, catalog_prefix, emit_cascade_delta);
 	}
 	if (running_window_incremental) {
-		auto suffix_sql = BuildRunningWindowSuffixRefreshSQL(view_name, view_query_sql, delta_ts_filter, catalog_prefix,
-		                                                     partition_columns, partition_delta_specs, column_names,
-		                                                     emit_cascade_delta);
+		auto suffix_sql =
+		    BuildRunningWindowSuffixRefreshSQL(view_name, view_query_sql, catalog_prefix, partition_columns,
+		                                       partition_delta_specs, column_names, emit_cascade_delta);
 		if (!suffix_sql.empty()) {
 			if (uses_running_suffix) {
 				*uses_running_suffix = true;
@@ -2403,7 +2401,6 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
 		}
 	}
 	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
-	string delta_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 	string affected_temp_table;
 	if (have_affected_keys) {
 		// An explicit transaction shares the caller's temporary catalog.
@@ -2420,8 +2417,8 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
 	    emit_cascade_delta ? "enabled" : "disabled");
 	if (!emit_cascade_delta) {
 		if (!have_affected_keys) {
-			string target_filter = BuildDeltaAffectedFilter(partition_delta_specs, delta_where, "openivm_target");
-			string recompute_filter = BuildDeltaAffectedFilter(partition_delta_specs, delta_where, "openivm_recompute");
+			string target_filter = BuildDeltaAffectedFilter(partition_delta_specs, "openivm_target");
+			string recompute_filter = BuildDeltaAffectedFilter(partition_delta_specs, "openivm_recompute");
 			return "DELETE FROM " + data_table + " AS openivm_target WHERE " + target_filter + ";\n" + "INSERT INTO " +
 			       data_table + "\nSELECT * FROM (" + view_query_sql + ") openivm_recompute\nWHERE " +
 			       recompute_filter + ";\n";
@@ -2443,7 +2440,7 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
 		sql += affected_temp_table + " AS\n" + affected_keys_sql + ";\n\n";
 	}
 	string filter = have_affected_keys ? BuildAffectedTableFilter(output_columns, "openivm_target", affected_temp_table)
-	                                   : BuildDeltaAffectedFilter(partition_delta_specs, delta_where, "openivm_target");
+	                                   : BuildDeltaAffectedFilter(partition_delta_specs, "openivm_target");
 	sql += BuildSnapshotDeltaRefreshSQL(data_table, view_query_sql, delta_table, old_temp_table, new_temp_table, filter,
 	                                    use_data_modifying_ctes);
 	if (have_affected_keys) {

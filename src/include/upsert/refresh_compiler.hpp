@@ -65,6 +65,8 @@ struct WindowPartitionDeltaSpec {
 	string delta_table_sql;
 	string output_column;
 	string source_column;
+	// The view's watermark on this source. Only later change rows belong to the refresh.
+	string last_update;
 };
 
 enum class NonFiniteRepairGuard { NONE, RETURNING, PROBE };
@@ -133,8 +135,8 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
                               const string &net_table = "");
 vector<string> PartitionOutputColumns(const vector<string> &partition_columns);
 
-string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &delta_ts_filter = "",
-                              const string &catalog_prefix = "", const vector<string> &partition_columns = {},
+string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &catalog_prefix = "",
+                              const vector<string> &partition_columns = {},
                               const vector<WindowPartitionDeltaSpec> &partition_delta_specs = {},
                               bool emit_cascade_delta = false, const string &affected_keys_sql = "",
                               const vector<string> &column_names = {}, bool running_window_incremental = false,

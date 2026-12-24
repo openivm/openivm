@@ -145,10 +145,12 @@ struct FojJoinInfo {
 		return FojJoinInfo();
 	}
 
-	// A DuckLake change feed already covers exactly the refreshed snapshot range.
-	string DeltaWhere(RefreshMetadata &metadata, const string &view_name, const string &delta_name,
-	                  const string &delta_where) const {
-		return !delta_name.empty() && metadata.IsDuckLakeTable(view_name, delta_name) ? "" : delta_where;
+	// Selects the change rows of a source that the view has not read yet. A DuckLake change feed already covers
+	// exactly the refreshed snapshot range.
+	static string Unread(RefreshMetadata &metadata, const string &view_name, const string &delta_name) {
+		return delta_name.empty() || metadata.IsDuckLakeTable(view_name, delta_name)
+		           ? ""
+		           : " WHERE " + SqlUtils::DeltaSinceWatermarkSQL(metadata.GetLastUpdate(view_name, delta_name));
 	}
 };
 
@@ -285,8 +287,8 @@ static string BuildFullOuterAffectedGroupsSubquery(RefreshMetadata &metadata, co
                                                    const string &delta_ts_filter, const string &catalog_prefix) {
 	auto foj = FojJoinInfo::Parse(metadata, view_name, delta_table_names);
 	string delta_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
-	string delta_where_left = foj.DeltaWhere(metadata, view_name, foj.dt_left_name, delta_where);
-	string delta_where_right = foj.DeltaWhere(metadata, view_name, foj.dt_right_name, delta_where);
+	string delta_where_left = FojJoinInfo::Unread(metadata, view_name, foj.dt_left_name);
+	string delta_where_right = FojJoinInfo::Unread(metadata, view_name, foj.dt_right_name);
 
 	string keys_tuple = SqlUtils::JoinQuotedColumns(group_cols);
 	string qdv = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
@@ -980,8 +982,7 @@ struct FullOuterScopeRows {
 
 static FullOuterScopeRows ReadScopeRows(RefreshMetadata &metadata, const string &view_name,
                                         const vector<string> &delta_table_names, const string &query,
-                                        const RefreshMetadata::FullOuterScopeInput &input,
-                                        const string &delta_ts_filter) {
+                                        const RefreshMetadata::FullOuterScopeInput &input) {
 	auto name = FindSourceDeltaName(metadata, view_name, delta_table_names, input.table);
 	if (name.empty()) {
 		throw InternalException("Missing FULL JOIN delta source for '%s'", input.table);
@@ -996,8 +997,10 @@ static FullOuterScopeRows ReadScopeRows(RefreshMetadata &metadata, const string 
 		        ResolveFullOuterDeltaSource(metadata, view_name, name)};
 	}
 	auto delta = metadata.ResolveDeltaQualifiedName(view_name, name);
-	return {current, SqlUtils::BuildPreviousSourceRowsSQL(current, delta, delta_ts_filter),
-	        BuildStandardDeltaRowsSQL(delta, "", delta_ts_filter)};
+	auto last_update = metadata.GetLastUpdate(view_name, name);
+	return {current,
+	        SqlUtils::BuildPreviousSourceRowsSQL(current, delta, SqlUtils::DeltaSinceWatermarkSQL(last_update)),
+	        BuildStandardDeltaRowsSQL(delta, last_update)};
 }
 
 static string BuildScopeChanges(const FullOuterScopeRelation &relation,
@@ -1053,8 +1056,7 @@ static string ReadScopePredicate(const SelectNode &view, const FullOuterScopeRel
 }
 
 static string BuildNestedFullOuterKeys(RefreshMetadata &metadata, const string &view_name,
-                                       const vector<string> &delta_table_names, const string &view_query_sql,
-                                       const string &delta_ts_filter) {
+                                       const vector<string> &delta_table_names, const string &view_query_sql) {
 	auto scopes = metadata.GetFullOuterScopes(view_name);
 	if (scopes.empty()) {
 		return "";
@@ -1071,8 +1073,8 @@ static string BuildNestedFullOuterKeys(RefreshMetadata &metadata, const string &
 			auto &source = side == 0 ? scope.left : scope.right;
 			vector<string> previous_inputs;
 			for (auto &input : source.inputs) {
-				rows[side].push_back(ReadScopeRows(metadata, view_name, delta_table_names, relations[side].query, input,
-				                                   delta_ts_filter));
+				rows[side].push_back(
+				    ReadScopeRows(metadata, view_name, delta_table_names, relations[side].query, input));
 				previous_inputs.push_back(rows[side].back().previous);
 			}
 			endpoints[side][0] = relations[side].query;
@@ -1136,13 +1138,12 @@ static string BuildFullOuterProjectionRefresh(RefreshMetadata &metadata, const s
                                               const vector<string> &delta_table_names, const string &data_table,
                                               const string &view_query_sql, const string &delta_ts_filter,
                                               const string &catalog_prefix) {
-	string delta_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 	string lk = SqlUtils::QuoteIdentifier(string(openivm::LEFT_KEY_COL));
 	string rk = SqlUtils::QuoteIdentifier(string(openivm::RIGHT_KEY_COL));
 
 	auto foj = FojJoinInfo::Parse(metadata, view_name, delta_table_names);
-	string delta_where_left = foj.DeltaWhere(metadata, view_name, foj.dt_left_name, delta_where);
-	string delta_where_right = foj.DeltaWhere(metadata, view_name, foj.dt_right_name, delta_where);
+	string delta_where_left = FojJoinInfo::Unread(metadata, view_name, foj.dt_left_name);
+	string delta_where_right = FojJoinInfo::Unread(metadata, view_name, foj.dt_right_name);
 
 	string union_parts;
 	if (!foj.dt_left_name.empty() && !foj.left_col.empty()) {
@@ -1159,8 +1160,7 @@ static string BuildFullOuterProjectionRefresh(RefreshMetadata &metadata, const s
 		    "SELECT DISTINCT " + SqlUtils::QuoteIdentifier(foj.right_col) + " AS _k FROM " + dt + delta_where_right;
 	}
 
-	string padding_keys =
-	    BuildNestedFullOuterKeys(metadata, view_name, delta_table_names, view_query_sql, delta_ts_filter);
+	string padding_keys = BuildNestedFullOuterKeys(metadata, view_name, delta_table_names, view_query_sql);
 	if (!padding_keys.empty()) {
 		if (!union_parts.empty()) {
 			union_parts += "\nUNION\n";

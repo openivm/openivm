@@ -2062,11 +2062,10 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		bool has_join = refresh_delta_activity ? refresh_delta_activity->has_join : metadata.HasJoin(view_name);
 		upsert_query = BuildWindowPartitionRefresh(
 		    metadata, con, target, view_query_sql, delta_table_names, column_names, column_types, data_table,
-		    delta_ts_filter, internal_catalog_prefix, has_join,
-		    !active_facts.compile_only ? refresh_delta_activity : nullptr, caller_transaction,
-		    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix, publication_scope,
-		    !cross_system && !portable_program && duckdb_target ? views_metadata_table : string(), row_identity,
-		    render_window_partition_keys);
+		    internal_catalog_prefix, has_join, !active_facts.compile_only ? refresh_delta_activity : nullptr,
+		    caller_transaction, emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix,
+		    publication_scope, !cross_system && !portable_program && duckdb_target ? views_metadata_table : string(),
+		    row_identity, render_window_partition_keys);
 		break;
 	}
 	case RefreshType::COUNT_DISTINCT_INCREMENTAL: {
