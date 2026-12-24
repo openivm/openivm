@@ -1176,6 +1176,35 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 				running_window_column_names = std::move(data_cols);
 			}
 		}
+		if (affected_keys_sql.empty() && (partition_cols.empty() || partition_delta_specs.empty()) &&
+		    !emit_cascade_delta && !running_window_incremental && dialect == SqlDialect::DUCKDB &&
+		    !target.cross_system) {
+			// Nothing scopes the recompute, but most rows usually survive it. Compute the result once
+			// and write only the rows that differ; rewrite the table when a quarter of it changed.
+			auto id = NewCompilationId(view_name);
+			auto temp_table = [&](const char *prefix) {
+				return SqlUtils::FullName(TEMP_CATALOG, DEFAULT_SCHEMA, prefix + id);
+			};
+			auto current = temp_table("openivm_window_current_");
+			auto net = temp_table("openivm_window_net_");
+			auto rewrite = temp_table("openivm_window_rewrite_");
+			auto columns = SqlUtils::JoinQuotedColumns(SqlUtils::WithoutMultiplicity(column_names));
+			auto bags = "(SELECT " + columns + ", 1::INTEGER AS " + string(openivm::MULTIPLICITY_COL) + " FROM " +
+			            current + " UNION ALL SELECT " + columns + ", -1::INTEGER FROM " + data_table +
+			            ") openivm_bags";
+			auto rewriting = "(SELECT openivm_rewrite FROM " + rewrite + ")";
+			auto choose = "CREATE TEMP TABLE " + rewrite + " AS SELECT (SELECT COUNT(*) FROM " + net +
+			              ") > (SELECT COUNT(*) FROM " + current + ") / 4 AS openivm_rewrite;\nDELETE FROM " + net +
+			              " WHERE " + rewriting + ";\n";
+			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION writes the changed rows of '%s'\n", view_name.c_str());
+			return "CREATE TEMP TABLE " + current + " AS\n" + view_query_sql + ";\n" +
+			       CompileProjectionDelta(data_table, bags, column_names, column_types, "", false, nullptr, identity,
+			                              true, net, choose) +
+			       "DELETE FROM " + data_table + " WHERE " + rewriting + ";\nINSERT INTO " + data_table + " (" +
+			       columns + ") SELECT " + columns + " FROM " + current + " WHERE " + rewriting +
+			       ";\nDROP TABLE IF EXISTS " + net + ";\nDROP TABLE IF EXISTS " + rewrite +
+			       ";\nDROP TABLE IF EXISTS " + current + ";\n";
+		}
 		// result_diff stays empty unless use_result_diff.
 		return result_diff.setup +
 		       CompileWindowRecompute(view_name, use_result_diff ? result_diff.query : view_query_sql, delta_ts_filter,

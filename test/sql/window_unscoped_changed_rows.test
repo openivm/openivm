@@ -1,0 +1,129 @@
+# name: test/sql/window_unscoped_changed_rows.test
+# description: An unscoped window recompute writes only the rows that changed, or rewrites the table when many did
+# group: [sql]
+
+require openivm
+
+statement ok
+PRAGMA enable_verification
+
+statement ok
+SET openivm_files_path='__TEST_DIR__';
+
+statement ok
+CREATE TABLE ucr_src (id INT, tag VARCHAR, amount DOUBLE);
+
+statement ok
+INSERT INTO ucr_src SELECT i * 10, 't' || (i % 7), i * 1.5 FROM range(1, 201) t(i);
+
+statement ok
+INSERT INTO ucr_src VALUES (NULL, 'null-id', NULL), (500, 'dup', 1.0), (500, 'dup', 1.0);
+
+# A global row number has no partition key, so nothing scopes the recompute.
+
+statement ok
+CREATE MATERIALIZED VIEW ucr_ranked AS
+SELECT ROW_NUMBER() OVER (ORDER BY id NULLS FIRST, tag, amount) AS position, id, tag, amount FROM ucr_src;
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_net_%') > 0,
+       count(*) FILTER (WHERE regexp_full_match(trim(sql), 'DELETE FROM \S*openivm_data_\S+;?'))
+FROM openivm_compile_with_facts('ucr_ranked', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true	0
+
+# Appended rows leave every earlier position alone: few rows change.
+
+statement ok
+INSERT INTO ucr_src VALUES (5000, 'tail', 9.0), (5001, 'tail', NULL), (5001, 'tail', NULL);
+
+statement ok
+UPDATE ucr_src SET tag = 'renamed' WHERE id = 2000;
+
+statement ok
+PRAGMA refresh('ucr_ranked');
+
+query I
+SELECT count(*) FROM ((FROM ucr_ranked EXCEPT ALL
+    SELECT ROW_NUMBER() OVER (ORDER BY id NULLS FIRST, tag, amount), id, tag, amount FROM ucr_src)
+  UNION ALL ((SELECT ROW_NUMBER() OVER (ORDER BY id NULLS FIRST, tag, amount), id, tag, amount FROM ucr_src)
+    EXCEPT ALL FROM ucr_ranked));
+----
+0
+
+query I
+SELECT count(*) FROM ucr_ranked;
+----
+206
+
+# A row at the front shifts every position: the table is rewritten.
+
+statement ok
+INSERT INTO ucr_src VALUES (-1, 'front', 0.0);
+
+statement ok
+DELETE FROM ucr_src WHERE id = 500 AND rowid = (SELECT min(rowid) FROM ucr_src WHERE id = 500);
+
+statement ok
+PRAGMA refresh('ucr_ranked');
+
+query I
+SELECT count(*) FROM ((FROM ucr_ranked EXCEPT ALL
+    SELECT ROW_NUMBER() OVER (ORDER BY id NULLS FIRST, tag, amount), id, tag, amount FROM ucr_src)
+  UNION ALL ((SELECT ROW_NUMBER() OVER (ORDER BY id NULLS FIRST, tag, amount), id, tag, amount FROM ucr_src)
+    EXCEPT ALL FROM ucr_ranked));
+----
+0
+
+# A refresh with no source change keeps the stored rows.
+
+statement ok
+PRAGMA refresh('ucr_ranked');
+
+query II
+SELECT count(*), count(DISTINCT position) FROM ucr_ranked;
+----
+206	206
+
+# A downstream view sees the changes of both modes.
+
+statement ok
+CREATE MATERIALIZED VIEW ucr_tags AS SELECT tag, count(*) AS n, max(position) AS last_position FROM ucr_ranked GROUP BY tag;
+
+statement ok
+INSERT INTO ucr_src VALUES (6000, 'tail', 1.0);
+
+statement ok
+PRAGMA refresh('ucr_ranked');
+
+statement ok
+PRAGMA refresh('ucr_tags');
+
+query I
+SELECT count(*) FROM ((FROM ucr_tags EXCEPT ALL
+    SELECT tag, count(*), max(position) FROM (
+      SELECT ROW_NUMBER() OVER (ORDER BY id NULLS FIRST, tag, amount) AS position, tag FROM ucr_src) GROUP BY tag)
+  UNION ALL ((SELECT tag, count(*), max(position) FROM (
+      SELECT ROW_NUMBER() OVER (ORDER BY id NULLS FIRST, tag, amount) AS position, tag FROM ucr_src) GROUP BY tag)
+    EXCEPT ALL FROM ucr_tags));
+----
+0
+
+statement ok
+INSERT INTO ucr_src VALUES (-7, 'front', 1.0);
+
+statement ok
+PRAGMA refresh('ucr_ranked');
+
+statement ok
+PRAGMA refresh('ucr_tags');
+
+query I
+SELECT count(*) FROM ((FROM ucr_tags EXCEPT ALL
+    SELECT tag, count(*), max(position) FROM (
+      SELECT ROW_NUMBER() OVER (ORDER BY id NULLS FIRST, tag, amount) AS position, tag FROM ucr_src) GROUP BY tag)
+  UNION ALL ((SELECT tag, count(*), max(position) FROM (
+      SELECT ROW_NUMBER() OVER (ORDER BY id NULLS FIRST, tag, amount) AS position, tag FROM ucr_src) GROUP BY tag)
+    EXCEPT ALL FROM ucr_tags));
+----
+0
