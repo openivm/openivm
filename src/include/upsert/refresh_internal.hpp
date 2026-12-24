@@ -50,12 +50,25 @@ constexpr const char *DUCKLAKE_SNAPSHOT_PLACEHOLDER = "__OPENIVM_DUCKLAKE_SNAPSH
 // Precedes the synthetic timestamp of DuckLake signed delta rows, so every row in the range counts.
 constexpr const char *DUCKLAKE_SYNTHETIC_LAST_UPDATE = "1970-01-01 00:00:00";
 
+// A LEFT JOIN lookup with pending changes that holds one row per changed key, before and after them.
+struct LeftJoinLookupPatch {
+	RefreshMetadata::LeftJoinKeySource::LookupPatch patch;
+	//! Qualified name of the lookup table.
+	string source;
+	//! Its pending delta rows: a table and a WHERE clause.
+	string changes;
+};
+
 // A maintenance compiler may retain its affected rows until publication finishes.
 struct RefreshPublicationScope {
 	vector<string> columns;
 	string rows;
 	string cleanup_sql;
 	string signed_rows;
+	//! In: the lookups a LEFT JOIN projection refresh may patch. Out: the signed rows its patch changed, in the
+	//! shape of `signed_rows` and already applied to the data table.
+	vector<LeftJoinLookupPatch> lookup_patches;
+	string patched_signed_rows;
 };
 
 //! Resolves the (catalog, schema, cross_system) tuple for `view_name` by
@@ -251,6 +264,15 @@ string BuildSnapshotDeltaRefreshSQL(const string &data_table, const string &quer
                                     const string &old_table, const string &new_table, const string &filter,
                                     bool use_data_modifying_ctes = false, SqlDialect dialect = SqlDialect::DUCKDB);
 // Resolve a logical source to its metadata key using catalog and schema as well as its name.
+/// The view's patchable lookups that changed and hold one row per changed key, before and after the changes.
+vector<LeftJoinLookupPatch> VerifiedLeftJoinLookupPatches(RefreshMetadata &metadata, Connection &con,
+                                                          const string &view_name,
+                                                          const vector<string> &delta_table_names,
+                                                          const DeltaActivityResult &activity);
+/// Statements that give `table` the patched lookups' current outputs in every row their changed keys reach.
+/// `column` names the table's column for a view column.
+string BuildLookupPatchUpdateSQL(const vector<LeftJoinLookupPatch> &lookups, const string &view_name,
+                                 const string &table, const std::function<string(const string &)> &column);
 string ResolveDeltaMetadataKey(RefreshMetadata &metadata, const string &view_name, const string &table_name,
                                const vector<string> &delta_table_names);
 string BaseTableNameFromDeltaKey(const string &delta_key);

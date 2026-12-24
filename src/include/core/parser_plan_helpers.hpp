@@ -239,6 +239,10 @@ bool BuildProjectionKeyLineage(const CreateMVPlanFacts &facts, const vector<stri
 pair<string, string> DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names);
 pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts, const vector<string> &output_names);
 bool BuildLeftJoinKeySource(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinKeySource &out);
+/// Records in `out` the lookups of an identity-scoped LEFT JOIN projection `plan` whose changes can rewrite the
+/// stored rows.
+void BuildLeftJoinLookupPatches(ClientContext &context, LogicalOperator &plan, const CreateMVPlanFacts &facts,
+                                const vector<string> &output_names, RefreshMetadata::LeftJoinKeySource &out);
 bool BuildLeftJoinNullableSources(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinNullableSources &out);
 bool PlanNeedsOriginalSqlForLpts(const CreateMVPlanFacts &facts);
 void ResolveAggregateGroupColumnsThroughJoinKeys(const CreateMVPlanFacts &facts, vector<string> &aggregate_columns,

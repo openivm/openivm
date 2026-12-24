@@ -949,7 +949,15 @@ static optional_ptr<const openivm::SourceDeltaActivity> FactDeltaActivity(const 
 	return nullptr;
 }
 
+static bool FactsPatchSource(const openivm::CompileFacts &facts, TableCatalogEntry &table) {
+	return std::any_of(facts.left_join_patched_sources.begin(), facts.left_join_patched_sources.end(),
+	                   [&](const string &source) { return SourceFactMatches(source, table); });
+}
+
 bool FactsProveSourceUnchanged(const openivm::CompileFacts &facts, TableCatalogEntry &table) {
+	if (FactsPatchSource(facts, table)) {
+		return true;
+	}
 	// Only a fully qualified key proves it: a bare name can belong to a same-named table in another schema.
 	bool qualified_unchanged = false;
 	for (auto &entry : facts.delta_shape) {
@@ -1028,6 +1036,13 @@ static DeltaStatus DetectDeltaStatus(Connection &con, const string &view_name, c
 			continue;
 		}
 		auto table_ref = get->GetTable();
+		if (FactsPatchSource(facts, *table_ref)) {
+			status.empty_mask |= (1ULL << i);
+			status.insert_only_mask |= (1ULL << i);
+			OPENIVM_DEBUG_PRINT("[DeltaJoin] Leaf %zu (%s) changes are applied to the stored rows\n", i,
+			                    table_ref->name.c_str());
+			continue;
+		}
 		int64_t total_count, delete_count, base_count;
 		auto activity = FactDeltaActivity(facts, *table_ref);
 		auto storage_rows = SqlUtils::StorageRowCount(*table_ref);

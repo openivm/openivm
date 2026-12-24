@@ -2504,6 +2504,15 @@ static void Fields(IO &io, typename IO::template Field<RefreshMetadata::LeftJoin
 }
 
 template <class IO>
+static void Fields(IO &io, typename IO::template Field<RefreshMetadata::LeftJoinKeySource::LookupPatch> &m) {
+	io.Str("table", m.table);
+	io.Arr("view_keys", m.view_keys);
+	io.Arr("lookup_keys", m.lookup_keys);
+	io.Arr("columns", m.columns);
+	io.Arr("expressions", m.expressions);
+}
+
+template <class IO>
 static void Fields(IO &io, typename IO::template Field<RefreshMetadata::FullOuterScopeInput> &m) {
 	io.Str("table", m.table);
 	io.Index("occ", m.occurrence);
@@ -2671,13 +2680,22 @@ string RefreshMetadata::DistinctAuxMetaToJson(const DistinctAuxMeta &meta) {
 	return writer.Finish();
 }
 
+template <>
+string RefreshMetadata::ToJson(const LeftJoinKeySource &meta) {
+	MetadataJson::Writer writer;
+	Fields(writer, meta);
+	if (!meta.patches.empty()) {
+		writer.Objects("patches", WriteEach(meta.patches));
+	}
+	return writer.Finish();
+}
+
 template <class T>
 string RefreshMetadata::ToJson(const T &meta) {
 	return MetadataJson::Write(meta);
 }
 template string RefreshMetadata::ToJson(const CountDistinctAuxMeta &);
 template string RefreshMetadata::ToJson(const SemiAntiAuxMeta &);
-template string RefreshMetadata::ToJson(const LeftJoinKeySource &);
 template string RefreshMetadata::ToJson(const LeftJoinNullableSources &);
 template string RefreshMetadata::ToJson(const FilteredGroupCountAuxMeta &);
 template string RefreshMetadata::ToJson(const LeftJoinSecondaryMeta &);
@@ -2792,8 +2810,12 @@ string RefreshMetadata::ProjectionKeyLineageToJson(const ProjectionKeyLineage &l
 }
 
 bool RefreshMetadata::GetLeftJoinKeySource(const string &view_name, LeftJoinKeySource &out) {
-	return MetadataJson::Read(
-	    ReadRefreshLineageEntry(ReadViewString(view_name, "lineage_json"), "left_join_key_source"), out);
+	auto json = ReadRefreshLineageEntry(ReadViewString(view_name, "lineage_json"), "left_join_key_source");
+	if (!MetadataJson::Read(json, out)) {
+		return false;
+	}
+	ReadLineagePath(json, "patches", out.patches);
+	return true;
 }
 
 vector<RefreshMetadata::FullOuterScope> RefreshMetadata::GetFullOuterScopes(const string &view_name) {

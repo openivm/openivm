@@ -2997,6 +2997,203 @@ bool BuildLeftJoinKeySource(const CreateMVPlanFacts &facts, RefreshMetadata::Lef
 	return true;
 }
 
+// The scan and other bindings an expression reads, through the plan's projections.
+static void CollectLeafBindings(Expression &expr, const CreateMVPlanFacts &facts, column_binding_set_t &leaves,
+                                column_binding_set_t &active) {
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(expr, [&](const BoundColumnRefExpression &ref) {
+		auto binding = ref.Binding();
+		auto *projection = LookupOperator(facts.projections_by_index, binding.table_index);
+		if (!projection || binding.column_index >= projection->expressions.size() || !active.insert(binding).second) {
+			leaves.insert(binding);
+			return;
+		}
+		CollectLeafBindings(*projection->expressions[binding.column_index], facts, leaves, active);
+		active.erase(binding);
+	});
+}
+
+static bool ReadsScan(Expression &expr, const CreateMVPlanFacts &facts, TableIndex scan, bool *only_scan = nullptr) {
+	column_binding_set_t leaves;
+	column_binding_set_t active;
+	CollectLeafBindings(expr, facts, leaves, active);
+	idx_t from_scan = 0;
+	for (auto &leaf : leaves) {
+		from_scan += leaf.table_index == scan;
+	}
+	if (only_scan) {
+		*only_scan = from_scan == leaves.size();
+	}
+	return from_scan > 0;
+}
+
+// Records `join`'s lookup when nothing in `above` reads it but outputs computed from it alone, and its key
+// compares stored outputs with its columns.
+static void TryBuildLookupPatch(ClientContext &context, LogicalOperator &root, const CreateMVPlanFacts &facts,
+                                const vector<string> &output_names, LogicalComparisonJoin &join,
+                                const vector<LogicalOperator *> &above, RefreshMetadata::LeftJoinKeySource &out) {
+	// A projection that only renames columns is NULL where the join pads the scan. One that computes a value is not.
+	auto *lookup_node = join.children[1].get();
+	while (lookup_node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		for (auto &expression : lookup_node->expressions) {
+			if (expression->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+				return;
+			}
+		}
+		lookup_node = lookup_node->children[0].get();
+	}
+	if (lookup_node->type != LogicalOperatorType::LOGICAL_GET) {
+		return;
+	}
+	auto &scan = lookup_node->Cast<LogicalGet>();
+	auto occurrence = facts.occurrence_by_index.find(scan.table_index);
+	if (!scan.GetTable().get() || scan.table_filters.HasFilters() || occurrence == facts.occurrence_by_index.end()) {
+		return;
+	}
+	auto uses = facts.source_name_counts.find(occurrence->second.table);
+	if (uses == facts.source_name_counts.end() || uses->second != 1) {
+		return;
+	}
+	auto column_name = [&](ColumnBinding binding, string &name) {
+		auto &ids = scan.GetColumnIds();
+		if (binding.column_index >= ids.size() || ids[binding.column_index].IsVirtualColumn() ||
+		    ids[binding.column_index].GetPrimaryIndex() >= scan.names.size()) {
+			return false;
+		}
+		name = scan.names[ids[binding.column_index].GetPrimaryIndex()].GetIdentifierName();
+		return true;
+	};
+	for (auto *node : above) {
+		vector<reference<Expression>> read;
+		if (node->type == LogicalOperatorType::LOGICAL_FILTER) {
+			for (auto &expression : node->expressions) {
+				read.push_back(*expression);
+			}
+		} else if (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+			for (auto &condition : node->Cast<LogicalComparisonJoin>().conditions) {
+				if (!condition.IsComparison()) {
+					return;
+				}
+				read.push_back(*condition.LeftReference());
+				read.push_back(*condition.RightReference());
+			}
+		}
+		for (auto &expression : read) {
+			if (ReadsScan(expression.get(), facts, scan.table_index)) {
+				return;
+			}
+		}
+	}
+
+	RefreshMetadata::LeftJoinKeySource::LookupPatch patch;
+	patch.table = occurrence->second.table;
+	for (auto &condition : join.conditions) {
+		if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
+			return;
+		}
+		auto *stored = condition.LeftReference().get();
+		auto *lookup = condition.RightReference().get();
+		if (stored->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+		    lookup->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return;
+		}
+		// The lookup's side renames a scan column, possibly through projections.
+		auto scan_column = [&](Expression &side) {
+			auto binding = side.Cast<BoundColumnRefExpression>().Binding();
+			while (auto *projection = LookupOperator(facts.projections_by_index, binding.table_index)) {
+				if (binding.column_index >= projection->expressions.size() ||
+				    projection->expressions[binding.column_index]->GetExpressionClass() !=
+				        ExpressionClass::BOUND_COLUMN_REF) {
+					break;
+				}
+				binding = projection->expressions[binding.column_index]->Cast<BoundColumnRefExpression>().Binding();
+			}
+			return binding;
+		};
+		if (scan_column(*stored).table_index == scan.table_index) {
+			std::swap(stored, lookup);
+		}
+		string lookup_key;
+		auto lookup_binding = scan_column(*lookup);
+		if (lookup_binding.table_index != scan.table_index || !column_name(lookup_binding, lookup_key)) {
+			return;
+		}
+		auto view_key =
+		    ResolvePlanOutputColumn(stored->Cast<BoundColumnRefExpression>().Binding(), root, facts, output_names);
+		if (view_key.empty() || IncrementalTableNames::IsInternalColumn(view_key)) {
+			return;
+		}
+		patch.view_keys.push_back(std::move(view_key));
+		patch.lookup_keys.push_back(std::move(lookup_key));
+	}
+
+	bool resolved = true;
+	column_binding_set_t active;
+	LptsExpressionRenderer *self = nullptr;
+	LptsExpressionRenderer renderer(context, SqlDialect::DUCKDB, [&](const ColumnBinding &binding, const char *) {
+		string name;
+		if (binding.table_index == scan.table_index) {
+			resolved = resolved && column_name(binding, name);
+			return string(RefreshMetadata::LeftJoinKeySource::LOOKUP_ALIAS) + "." + SqlUtils::QuoteIdentifier(name);
+		}
+		auto *projection = LookupOperator(facts.projections_by_index, binding.table_index);
+		if (!projection || binding.column_index >= projection->expressions.size() || !active.insert(binding).second) {
+			resolved = false;
+			return string("NULL");
+		}
+		auto sql = self->ExpressionToAliasedString(*projection->expressions[binding.column_index]);
+		active.erase(binding);
+		return sql;
+	});
+	self = &renderer;
+	auto bindings = root.GetColumnBindings();
+	if (bindings.size() > output_names.size() || bindings.size() != root.types.size()) {
+		return;
+	}
+	for (idx_t i = 0; i < bindings.size(); i++) {
+		BoundColumnRefExpression output(root.types[i], bindings[i]);
+		bool only_lookup = false;
+		if (!ReadsScan(output, facts, scan.table_index, &only_lookup)) {
+			continue;
+		}
+		string sql;
+		try {
+			sql = renderer.ExpressionToAliasedString(output);
+		} catch (const NotImplementedException &) {
+			resolved = false;
+		}
+		if (!only_lookup || !resolved || IncrementalTableNames::IsInternalColumn(output_names[i])) {
+			return;
+		}
+		patch.columns.push_back(output_names[i]);
+		patch.expressions.push_back(std::move(sql));
+	}
+	if (!patch.view_keys.empty() && !patch.columns.empty()) {
+		out.patches.push_back(std::move(patch));
+	}
+}
+
+void BuildLeftJoinLookupPatches(ClientContext &context, LogicalOperator &plan, const CreateMVPlanFacts &facts,
+                                const vector<string> &output_names, RefreshMetadata::LeftJoinKeySource &out) {
+	if (out.identity_columns.empty()) {
+		return;
+	}
+	plan.ResolveOperatorTypes();
+	vector<LogicalOperator *> above;
+	for (auto *node = &plan; node; node = node->children[0].get()) {
+		if (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+			auto &join = node->Cast<LogicalComparisonJoin>();
+			if (join.join_type != JoinType::LEFT) {
+				return;
+			}
+			TryBuildLookupPatch(context, plan, facts, output_names, join, above, out);
+		} else if (node->type != LogicalOperatorType::LOGICAL_PROJECTION &&
+		           node->type != LogicalOperatorType::LOGICAL_FILTER) {
+			return;
+		}
+		above.push_back(node);
+	}
+}
+
 static string NullableGetTableName(LogicalGet &get) {
 	auto table = get.GetTable();
 	if (table.get() && !table.get()->name.empty()) {
