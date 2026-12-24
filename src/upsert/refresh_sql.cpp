@@ -2362,6 +2362,11 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				output.render_query = render_spark_group_query;
 			}
 		}
+		if (!emit_cascade_delta_for_recompute && duckdb_target && !publication_query.empty() && !global_publication &&
+		    !group_cols.empty() && can_publish(group_cols)) {
+			// Only the recomputed groups can change what is published.
+			output.publication_scope = &retained_publication_scope;
+		}
 		upsert_query = compile_group_recompute(group_cols, affected_mode,
 		                                       target_view_query(metadata.GetGroupRecomputeAffectedQuery(view_name)),
 		                                       emit_cascade_delta_for_recompute, output);
