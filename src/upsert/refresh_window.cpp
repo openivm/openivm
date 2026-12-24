@@ -923,11 +923,17 @@ static string BuildChangedWindowPartitionsSQL(const string &data_table, const st
 		previous_rows = projection + " FROM " + data_table + " openivm_old_rows";
 	}
 	// Compare the two bags with witnesses for values that SQL equality merges.
-	return "WITH openivm_window_current AS (" + current_rows + "), openivm_window_previous AS (" + previous_rows +
-	       ") SELECT DISTINCT " + key_cols +
-	       " FROM ((SELECT * FROM openivm_window_current EXCEPT ALL SELECT * FROM openivm_window_previous) UNION ALL "
-	       "(SELECT * FROM openivm_window_previous EXCEPT ALL SELECT * FROM openivm_window_current)) "
-	       "openivm_changed_rows";
+	string bags = "WITH openivm_window_current AS (" + current_rows + "), openivm_window_previous AS (" +
+	              previous_rows + ") SELECT DISTINCT " + key_cols + " FROM (";
+	if (output.dialect == SqlDialect::DUCKDB) {
+		// One grouping pass over both bags; EXCEPT ALL in each direction hashes them twice.
+		return bags + "SELECT * EXCLUDE (openivm_bag_weight) FROM (SELECT *, 1 AS openivm_bag_weight FROM "
+		              "openivm_window_current UNION ALL SELECT *, -1 FROM openivm_window_previous) GROUP BY ALL "
+		              "HAVING SUM(openivm_bag_weight) <> 0) openivm_changed_rows";
+	}
+	return bags + "(SELECT * FROM openivm_window_current EXCEPT ALL SELECT * FROM openivm_window_previous) UNION ALL "
+	              "(SELECT * FROM openivm_window_previous EXCEPT ALL SELECT * FROM openivm_window_current)) "
+	              "openivm_changed_rows";
 }
 
 struct WindowResultDiff {
@@ -1215,6 +1221,50 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			if (!data_cols.empty()) {
 				running_window_column_names = std::move(data_cols);
 			}
+		}
+		if (affected_keys_sql.empty() && (partition_cols.empty() || partition_delta_specs.empty()) &&
+		    !emit_cascade_delta && !running_window_incremental && dialect == SqlDialect::DUCKDB &&
+		    !target.cross_system) {
+			// Nothing scopes the recompute, but most rows usually survive it. Compute the result once
+			// and write only the rows that differ; rewrite the table when a quarter of it changed.
+			auto id = NewCompilationId(view_name);
+			auto temp_table = [&](const char *prefix) {
+				return SqlUtils::FullName(TEMP_CATALOG, DEFAULT_SCHEMA, prefix + id);
+			};
+			auto current = temp_table("openivm_window_current_");
+			auto net = temp_table("openivm_window_net_");
+			auto rewrite = temp_table("openivm_window_rewrite_");
+			auto columns = SqlUtils::JoinQuotedColumns(SqlUtils::WithoutMultiplicity(column_names));
+			auto bags = "(SELECT " + columns + ", 1::INTEGER AS " + string(openivm::MULTIPLICITY_COL) + " FROM " +
+			            current + " UNION ALL SELECT " + columns + ", -1::INTEGER FROM " + data_table +
+			            ") openivm_bags";
+			auto rewriting = "(SELECT openivm_rewrite FROM " + rewrite + ")";
+			// Stop collecting differences once there are too many to be worth applying one by one.
+			auto limit = "((SELECT COUNT(*) FROM " + current + ") // 4 + 1)";
+			auto choose = "CREATE TEMP TABLE " + rewrite + " AS SELECT (SELECT COUNT(*) FROM " + net + ") >= " + limit +
+			              " AS openivm_rewrite;\n";
+			auto visible = SqlUtils::WithoutMultiplicity(column_names);
+			if (publication_scope && !visible.empty() && !IncrementalTableNames::IsInternalColumn(visible.front())) {
+				// Publication compares only rows that share a first-column value with a changed row.
+				auto key = SqlUtils::QuoteIdentifier(visible.front());
+				auto scope = temp_table("openivm_window_scope_");
+				choose += "CREATE TEMP TABLE " + scope + " AS SELECT DISTINCT " + key + " FROM (SELECT " + key +
+				          " FROM " + net + " WHERE NOT " + rewriting + " UNION ALL SELECT " + key + " FROM " + current +
+				          " WHERE " + rewriting + " UNION ALL SELECT " + key + " FROM " + data_table + " WHERE " +
+				          rewriting + ");\n";
+				publication_scope->columns = {visible.front()};
+				publication_scope->rows = scope;
+				publication_scope->cleanup_sql = "DROP TABLE IF EXISTS " + scope + ";\n";
+			}
+			choose += "DELETE FROM " + net + " WHERE " + rewriting + ";\n";
+			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION writes the changed rows of '%s'\n", view_name.c_str());
+			return "CREATE TEMP TABLE " + current + " AS\n" + view_query_sql + ";\n" +
+			       CompileProjectionDelta(data_table, bags, column_names, column_types, "", false, nullptr, identity,
+			                              true, net, limit, choose) +
+			       "DELETE FROM " + data_table + " WHERE " + rewriting + ";\nINSERT INTO " + data_table + " (" +
+			       columns + ") SELECT " + columns + " FROM " + current + " WHERE " + rewriting +
+			       ";\nDROP TABLE IF EXISTS " + net + ";\nDROP TABLE IF EXISTS " + rewrite +
+			       ";\nDROP TABLE IF EXISTS " + current + ";\n";
 		}
 		// result_diff stays empty unless use_result_diff.
 		return result_diff.setup +

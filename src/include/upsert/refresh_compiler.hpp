@@ -130,7 +130,8 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
                               const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
                               bool insert_only = false, string *appended_rows = nullptr,
                               const RowIdentity &identity = {}, bool name_insert_columns = false,
-                              const string &net_table = "");
+                              const string &net_table = "", const string &net_limit = "",
+                              const string &after_net_sql = "");
 vector<string> PartitionOutputColumns(const vector<string> &partition_columns);
 
 /// The view query with source scans narrowed to the keys in the given affected-partitions table.
