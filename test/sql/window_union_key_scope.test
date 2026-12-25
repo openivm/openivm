@@ -688,7 +688,7 @@ SELECT entity, origin, ts FROM (
 ) WHERE rn = 1;
 
 query I
-SELECT count(*) FILTER (WHERE sql LIKE '%FROM %uks_profile WHERE %IN (SELECT % FROM %openivm_affected_%')
+SELECT count(*) FILTER (WHERE sql LIKE '%FROM %uks_profile WHERE %= ANY(SELECT % FROM %openivm_affected_%')
 FROM openivm_compile_with_facts('uks_single', '{"target_dialect":"duckdb","compile_only":true}');
 ----
 1

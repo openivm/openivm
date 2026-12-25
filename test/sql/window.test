@@ -669,7 +669,7 @@ SELECT count(*) FROM (
 ----
 0
 
-# DML CTEs snapshot affected partitions before replacing rows and publishing deltas.
+# A partition replace that nothing but publication observes hands its affected keys to publication.
 statement ok
 SET openivm_cascade_refresh='downstream';
 SET openivm_disable_daemon=true;
@@ -705,7 +705,7 @@ SELECT count(*) FROM (
 
 query I
 SELECT count(*)>0 FROM openivm_compiled_statements
-WHERE operation='refresh' AND sql LIKE '%AS MATERIALIZED (DELETE FROM%';
+WHERE operation='refresh' AND sql LIKE '%SEMI JOIN %openivm_affected_%';
 ----
 true
 

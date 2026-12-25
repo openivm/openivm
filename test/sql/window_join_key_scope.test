@@ -1,0 +1,1469 @@
+# name: test/sql/window_join_key_scope.test
+# description: Windows joined on their common partition key refresh the keys of every source's delta
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_files_path='__TEST_DIR__';
+
+statement ok
+CREATE TABLE wjk_a (k VARCHAR, ts INT, v INT);
+
+statement ok
+CREATE TABLE wjk_b (k VARCHAR, ts INT, w INT);
+
+statement ok
+CREATE TABLE wjk_c (k INT, ts INT, w INT);
+
+statement ok
+INSERT INTO wjk_a VALUES
+    ('a', 1, 10), ('a', 2, 20), ('b', 1, 5), ('c', 3, 7), ('d', 1, 1), ('1', 1, 11), ('2', 4, 12),
+    (NULL, 1, 100), (NULL, 2, 200);
+
+statement ok
+INSERT INTO wjk_b VALUES
+    ('a', 3, 30), ('b', 1, 4), ('b', 1, 6), ('c', 2, 2), ('e', 1, 8), (NULL, 2, 300);
+
+statement ok
+INSERT INTO wjk_c VALUES (1, 1, 41), (1, 2, 42), (3, 1, 43), (NULL, 1, 44);
+
+# Both sides are deduplicated per key and joined on that key.
+
+statement ok
+CREATE MATERIALIZED VIEW wjk_inner AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT la.k, la.v, lb.w FROM la INNER JOIN lb ON la.k = lb.k;
+
+statement ok
+CREATE VIEW wjk_inner_expected AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT la.k, la.v, lb.w FROM la INNER JOIN lb ON la.k = lb.k;
+
+# A null-safe key equality joins the NULL keys; the other conjunct relates rows of one key.
+
+statement ok
+CREATE MATERIALIZED VIEW wjk_nd AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT lb.k, la.v, lb.w FROM la INNER JOIN lb ON la.k IS NOT DISTINCT FROM lb.k AND la.ts <= lb.ts;
+
+statement ok
+CREATE VIEW wjk_nd_expected AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT lb.k, la.v, lb.w FROM la INNER JOIN lb ON la.k IS NOT DISTINCT FROM lb.k AND la.ts <= lb.ts;
+
+# The key of a LEFT JOIN comes from its preserved side.
+
+statement ok
+CREATE MATERIALIZED VIEW wjk_left AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT la.k, la.v, lb.w FROM la LEFT JOIN lb ON la.k = lb.k;
+
+statement ok
+CREATE VIEW wjk_left_expected AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT la.k, la.v, lb.w FROM la LEFT JOIN lb ON la.k = lb.k;
+
+# A SEMI JOIN plans as a comparison join.
+
+statement ok
+CREATE MATERIALIZED VIEW wjk_semi AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT la.k, la.v FROM la SEMI JOIN lb ON la.k = lb.k;
+
+statement ok
+CREATE VIEW wjk_semi_expected AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT la.k, la.v FROM la SEMI JOIN lb ON la.k = lb.k;
+
+# An ANTI JOIN plans as a comparison join.
+
+statement ok
+CREATE MATERIALIZED VIEW wjk_anti AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT la.k, la.v FROM la ANTI JOIN lb ON la.k = lb.k;
+
+statement ok
+CREATE VIEW wjk_anti_expected AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT la.k, la.v FROM la ANTI JOIN lb ON la.k = lb.k;
+
+# Both occurrences of a self-joined source scan the key in the same column.
+
+statement ok
+CREATE MATERIALIZED VIEW wjk_self AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     fa AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts, v) AS rn FROM wjk_a) WHERE rn = 1)
+SELECT la.k, la.v, fa.v AS first_v FROM la INNER JOIN fa ON la.k = fa.k;
+
+statement ok
+CREATE VIEW wjk_self_expected AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     fa AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts, v) AS rn FROM wjk_a) WHERE rn = 1)
+SELECT la.k, la.v, fa.v AS first_v FROM la INNER JOIN fa ON la.k = fa.k;
+
+# Joined on another column, a key reads rows of other keys.
+
+statement ok
+CREATE MATERIALIZED VIEW wjk_nonkey AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT la.k, la.v, lb.w FROM la INNER JOIN lb ON la.ts = lb.ts;
+
+statement ok
+CREATE VIEW wjk_nonkey_expected AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT la.k, la.v, lb.w FROM la INNER JOIN lb ON la.ts = lb.ts;
+
+# A cast key equality is not the stored key.
+
+statement ok
+CREATE MATERIALIZED VIEW wjk_cast AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lc AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_c) WHERE rn = 1)
+SELECT la.k, la.v, lc.w FROM la INNER JOIN lc ON la.k = lc.k::VARCHAR;
+
+statement ok
+CREATE VIEW wjk_cast_expected AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lc AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_c) WHERE rn = 1)
+SELECT la.k, la.v, lc.w FROM la INNER JOIN lc ON la.k = lc.k::VARCHAR;
+
+# The nullable side of a LEFT JOIN pads the key with NULL.
+
+statement ok
+CREATE MATERIALIZED VIEW wjk_rkey AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT lb.k, la.v, lb.w FROM la LEFT JOIN lb ON la.k = lb.k;
+
+statement ok
+CREATE VIEW wjk_rkey_expected AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT lb.k, la.v, lb.w FROM la LEFT JOIN lb ON la.k = lb.k;
+
+# A FULL JOIN pads either key.
+
+statement ok
+CREATE MATERIALIZED VIEW wjk_full AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT la.k, la.v, lb.w FROM la FULL JOIN lb ON la.k = lb.k;
+
+statement ok
+CREATE VIEW wjk_full_expected AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT la.k, la.v, lb.w FROM la FULL JOIN lb ON la.k = lb.k;
+
+# An aggregate above the join is out of scope.
+
+statement ok
+CREATE MATERIALIZED VIEW wjk_agg AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT la.k, sum(lb.w) AS w FROM la INNER JOIN lb ON la.k = lb.k GROUP BY la.k;
+
+statement ok
+CREATE VIEW wjk_agg_expected AS
+WITH la AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, v DESC) AS rn FROM wjk_a) WHERE rn = 1),
+     lb AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, w DESC) AS rn FROM wjk_b) WHERE rn = 1)
+SELECT la.k, sum(lb.w) AS w FROM la INNER JOIN lb ON la.k = lb.k GROUP BY la.k;
+
+# Each source names its changed keys through its own key column; no other shape is marked.
+
+query TT
+SELECT view_sql_name, lineage_json FROM openivm_views
+WHERE lineage_json LIKE '%keyed_sources%' ORDER BY view_sql_name;
+----
+wjk_anti	{"v":1,"items":[{"k":"window_partition","ops":[{"k":"direct","out":"k","source":"wjk_a","source_col":"k"},{"k":"direct","out":"k","source":"wjk_b","source_col":"k"}],"keyed_sources":"true","proven_columns":["k"]}]}
+wjk_inner	{"v":1,"items":[{"k":"window_partition","ops":[{"k":"direct","out":"k","source":"wjk_a","source_col":"k"},{"k":"direct","out":"k","source":"wjk_b","source_col":"k"}],"keyed_sources":"true","proven_columns":["k"]}]}
+wjk_left	{"v":1,"items":[{"k":"window_partition","ops":[{"k":"direct","out":"k","source":"wjk_a","source_col":"k"},{"k":"direct","out":"k","source":"wjk_b","source_col":"k"}],"keyed_sources":"true","proven_columns":["k"]}]}
+wjk_nd	{"v":1,"items":[{"k":"window_partition","ops":[{"k":"direct","out":"k","source":"wjk_a","source_col":"k"},{"k":"direct","out":"k","source":"wjk_b","source_col":"k"}],"keyed_sources":"true","proven_columns":["k"]}]}
+wjk_self	{"v":1,"items":[{"k":"window_partition","ops":[{"k":"direct","out":"k","source":"wjk_a","source_col":"k"}],"keyed_sources":"true","proven_columns":["k"]}]}
+wjk_semi	{"v":1,"items":[{"k":"window_partition","ops":[{"k":"direct","out":"k","source":"wjk_a","source_col":"k"},{"k":"direct","out":"k","source":"wjk_b","source_col":"k"}],"keyed_sources":"true","proven_columns":["k"]}]}
+
+query I
+SELECT count(*) FROM openivm_views WHERE lineage_json NOT LIKE '%keyed_sources%';
+----
+5
+
+# Nothing changed.
+
+statement ok
+PRAGMA refresh('wjk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wjk_inner EXCEPT ALL SELECT * FROM wjk_inner_expected)
+  UNION ALL ((SELECT * FROM wjk_inner_expected) EXCEPT ALL FROM wjk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nd EXCEPT ALL SELECT * FROM wjk_nd_expected)
+  UNION ALL ((SELECT * FROM wjk_nd_expected) EXCEPT ALL FROM wjk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_left');
+
+query I
+SELECT count(*) FROM ((FROM wjk_left EXCEPT ALL SELECT * FROM wjk_left_expected)
+  UNION ALL ((SELECT * FROM wjk_left_expected) EXCEPT ALL FROM wjk_left));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_semi');
+
+query I
+SELECT count(*) FROM ((FROM wjk_semi EXCEPT ALL SELECT * FROM wjk_semi_expected)
+  UNION ALL ((SELECT * FROM wjk_semi_expected) EXCEPT ALL FROM wjk_semi));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_anti');
+
+query I
+SELECT count(*) FROM ((FROM wjk_anti EXCEPT ALL SELECT * FROM wjk_anti_expected)
+  UNION ALL ((SELECT * FROM wjk_anti_expected) EXCEPT ALL FROM wjk_anti));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_self');
+
+query I
+SELECT count(*) FROM ((FROM wjk_self EXCEPT ALL SELECT * FROM wjk_self_expected)
+  UNION ALL ((SELECT * FROM wjk_self_expected) EXCEPT ALL FROM wjk_self));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nonkey EXCEPT ALL SELECT * FROM wjk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wjk_nonkey_expected) EXCEPT ALL FROM wjk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wjk_cast EXCEPT ALL SELECT * FROM wjk_cast_expected)
+  UNION ALL ((SELECT * FROM wjk_cast_expected) EXCEPT ALL FROM wjk_cast));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_rkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_rkey EXCEPT ALL SELECT * FROM wjk_rkey_expected)
+  UNION ALL ((SELECT * FROM wjk_rkey_expected) EXCEPT ALL FROM wjk_rkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_full');
+
+query I
+SELECT count(*) FROM ((FROM wjk_full EXCEPT ALL SELECT * FROM wjk_full_expected)
+  UNION ALL ((SELECT * FROM wjk_full_expected) EXCEPT ALL FROM wjk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wjk_agg EXCEPT ALL SELECT * FROM wjk_agg_expected)
+  UNION ALL ((SELECT * FROM wjk_agg_expected) EXCEPT ALL FROM wjk_agg));
+----
+0
+
+statement ok
+INSERT INTO wjk_a VALUES ('a', 9, 90);
+
+statement ok
+INSERT INTO wjk_c VALUES (1, 9, 49);
+
+# The affected keys are the union of both delta tables, every scan is filtered to them and the
+# whole result is never computed.
+
+query III
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%openivm_delta_wjk_b%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wjk_a WHERE ((wjk_a.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%main.wjk_b WHERE ((wjk_b.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%')
+FROM openivm_compile_with_facts('wjk_inner', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1	1
+
+query III
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%openivm_delta_wjk_b%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wjk_a WHERE ((wjk_a.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%main.wjk_b WHERE ((wjk_b.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%')
+FROM openivm_compile_with_facts('wjk_nd', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1	1
+
+query III
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%openivm_delta_wjk_b%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wjk_a WHERE ((wjk_a.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%main.wjk_b WHERE ((wjk_b.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%')
+FROM openivm_compile_with_facts('wjk_left', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1	1
+
+query III
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%openivm_delta_wjk_b%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wjk_a WHERE ((wjk_a.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%main.wjk_b WHERE ((wjk_b.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%')
+FROM openivm_compile_with_facts('wjk_semi', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1	1
+
+query III
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%openivm_delta_wjk_b%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wjk_a WHERE ((wjk_a.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%main.wjk_b WHERE ((wjk_b.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%')
+FROM openivm_compile_with_facts('wjk_anti', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1	1
+
+query III
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wjk_a WHERE ((wjk_a.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%main.wjk_a WHERE ((wjk_a.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%')
+FROM openivm_compile_with_facts('wjk_self', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1	1
+
+# The other shapes keep filtering no source.
+
+query I
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_source_key%')
+FROM openivm_compile_with_facts('wjk_nonkey', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0
+
+query I
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_source_key%')
+FROM openivm_compile_with_facts('wjk_cast', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0
+
+query I
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_source_key%')
+FROM openivm_compile_with_facts('wjk_rkey', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0
+
+query I
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_source_key%')
+FROM openivm_compile_with_facts('wjk_full', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0
+
+query I
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_source_key%')
+FROM openivm_compile_with_facts('wjk_agg', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0
+
+# A newer left row replaces the winner of its key.
+
+statement ok
+PRAGMA refresh('wjk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wjk_inner EXCEPT ALL SELECT * FROM wjk_inner_expected)
+  UNION ALL ((SELECT * FROM wjk_inner_expected) EXCEPT ALL FROM wjk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nd EXCEPT ALL SELECT * FROM wjk_nd_expected)
+  UNION ALL ((SELECT * FROM wjk_nd_expected) EXCEPT ALL FROM wjk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_left');
+
+query I
+SELECT count(*) FROM ((FROM wjk_left EXCEPT ALL SELECT * FROM wjk_left_expected)
+  UNION ALL ((SELECT * FROM wjk_left_expected) EXCEPT ALL FROM wjk_left));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_semi');
+
+query I
+SELECT count(*) FROM ((FROM wjk_semi EXCEPT ALL SELECT * FROM wjk_semi_expected)
+  UNION ALL ((SELECT * FROM wjk_semi_expected) EXCEPT ALL FROM wjk_semi));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_anti');
+
+query I
+SELECT count(*) FROM ((FROM wjk_anti EXCEPT ALL SELECT * FROM wjk_anti_expected)
+  UNION ALL ((SELECT * FROM wjk_anti_expected) EXCEPT ALL FROM wjk_anti));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_self');
+
+query I
+SELECT count(*) FROM ((FROM wjk_self EXCEPT ALL SELECT * FROM wjk_self_expected)
+  UNION ALL ((SELECT * FROM wjk_self_expected) EXCEPT ALL FROM wjk_self));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nonkey EXCEPT ALL SELECT * FROM wjk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wjk_nonkey_expected) EXCEPT ALL FROM wjk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wjk_cast EXCEPT ALL SELECT * FROM wjk_cast_expected)
+  UNION ALL ((SELECT * FROM wjk_cast_expected) EXCEPT ALL FROM wjk_cast));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_rkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_rkey EXCEPT ALL SELECT * FROM wjk_rkey_expected)
+  UNION ALL ((SELECT * FROM wjk_rkey_expected) EXCEPT ALL FROM wjk_rkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_full');
+
+query I
+SELECT count(*) FROM ((FROM wjk_full EXCEPT ALL SELECT * FROM wjk_full_expected)
+  UNION ALL ((SELECT * FROM wjk_full_expected) EXCEPT ALL FROM wjk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wjk_agg EXCEPT ALL SELECT * FROM wjk_agg_expected)
+  UNION ALL ((SELECT * FROM wjk_agg_expected) EXCEPT ALL FROM wjk_agg));
+----
+0
+
+statement ok
+UPDATE wjk_b SET w = w + 1 WHERE k = 'b';
+
+statement ok
+UPDATE wjk_c SET w = w + 1 WHERE k = 3;
+
+# Only the right source changed.
+
+statement ok
+PRAGMA refresh('wjk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wjk_inner EXCEPT ALL SELECT * FROM wjk_inner_expected)
+  UNION ALL ((SELECT * FROM wjk_inner_expected) EXCEPT ALL FROM wjk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nd EXCEPT ALL SELECT * FROM wjk_nd_expected)
+  UNION ALL ((SELECT * FROM wjk_nd_expected) EXCEPT ALL FROM wjk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_left');
+
+query I
+SELECT count(*) FROM ((FROM wjk_left EXCEPT ALL SELECT * FROM wjk_left_expected)
+  UNION ALL ((SELECT * FROM wjk_left_expected) EXCEPT ALL FROM wjk_left));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_semi');
+
+query I
+SELECT count(*) FROM ((FROM wjk_semi EXCEPT ALL SELECT * FROM wjk_semi_expected)
+  UNION ALL ((SELECT * FROM wjk_semi_expected) EXCEPT ALL FROM wjk_semi));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_anti');
+
+query I
+SELECT count(*) FROM ((FROM wjk_anti EXCEPT ALL SELECT * FROM wjk_anti_expected)
+  UNION ALL ((SELECT * FROM wjk_anti_expected) EXCEPT ALL FROM wjk_anti));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_self');
+
+query I
+SELECT count(*) FROM ((FROM wjk_self EXCEPT ALL SELECT * FROM wjk_self_expected)
+  UNION ALL ((SELECT * FROM wjk_self_expected) EXCEPT ALL FROM wjk_self));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nonkey EXCEPT ALL SELECT * FROM wjk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wjk_nonkey_expected) EXCEPT ALL FROM wjk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wjk_cast EXCEPT ALL SELECT * FROM wjk_cast_expected)
+  UNION ALL ((SELECT * FROM wjk_cast_expected) EXCEPT ALL FROM wjk_cast));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_rkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_rkey EXCEPT ALL SELECT * FROM wjk_rkey_expected)
+  UNION ALL ((SELECT * FROM wjk_rkey_expected) EXCEPT ALL FROM wjk_rkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_full');
+
+query I
+SELECT count(*) FROM ((FROM wjk_full EXCEPT ALL SELECT * FROM wjk_full_expected)
+  UNION ALL ((SELECT * FROM wjk_full_expected) EXCEPT ALL FROM wjk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wjk_agg EXCEPT ALL SELECT * FROM wjk_agg_expected)
+  UNION ALL ((SELECT * FROM wjk_agg_expected) EXCEPT ALL FROM wjk_agg));
+----
+0
+
+statement ok
+INSERT INTO wjk_a VALUES ('c', 4, 70), ('b', 0, 1);
+
+statement ok
+INSERT INTO wjk_b VALUES ('c', 5, 50), ('d', 1, 9);
+
+# Both sources changed, for shared and for different keys.
+
+statement ok
+PRAGMA refresh('wjk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wjk_inner EXCEPT ALL SELECT * FROM wjk_inner_expected)
+  UNION ALL ((SELECT * FROM wjk_inner_expected) EXCEPT ALL FROM wjk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nd EXCEPT ALL SELECT * FROM wjk_nd_expected)
+  UNION ALL ((SELECT * FROM wjk_nd_expected) EXCEPT ALL FROM wjk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_left');
+
+query I
+SELECT count(*) FROM ((FROM wjk_left EXCEPT ALL SELECT * FROM wjk_left_expected)
+  UNION ALL ((SELECT * FROM wjk_left_expected) EXCEPT ALL FROM wjk_left));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_semi');
+
+query I
+SELECT count(*) FROM ((FROM wjk_semi EXCEPT ALL SELECT * FROM wjk_semi_expected)
+  UNION ALL ((SELECT * FROM wjk_semi_expected) EXCEPT ALL FROM wjk_semi));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_anti');
+
+query I
+SELECT count(*) FROM ((FROM wjk_anti EXCEPT ALL SELECT * FROM wjk_anti_expected)
+  UNION ALL ((SELECT * FROM wjk_anti_expected) EXCEPT ALL FROM wjk_anti));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_self');
+
+query I
+SELECT count(*) FROM ((FROM wjk_self EXCEPT ALL SELECT * FROM wjk_self_expected)
+  UNION ALL ((SELECT * FROM wjk_self_expected) EXCEPT ALL FROM wjk_self));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nonkey EXCEPT ALL SELECT * FROM wjk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wjk_nonkey_expected) EXCEPT ALL FROM wjk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wjk_cast EXCEPT ALL SELECT * FROM wjk_cast_expected)
+  UNION ALL ((SELECT * FROM wjk_cast_expected) EXCEPT ALL FROM wjk_cast));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_rkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_rkey EXCEPT ALL SELECT * FROM wjk_rkey_expected)
+  UNION ALL ((SELECT * FROM wjk_rkey_expected) EXCEPT ALL FROM wjk_rkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_full');
+
+query I
+SELECT count(*) FROM ((FROM wjk_full EXCEPT ALL SELECT * FROM wjk_full_expected)
+  UNION ALL ((SELECT * FROM wjk_full_expected) EXCEPT ALL FROM wjk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wjk_agg EXCEPT ALL SELECT * FROM wjk_agg_expected)
+  UNION ALL ((SELECT * FROM wjk_agg_expected) EXCEPT ALL FROM wjk_agg));
+----
+0
+
+statement ok
+INSERT INTO wjk_a VALUES ('n', 1, 1), ('3', 1, 13);
+
+# A key new to one source has no partner yet.
+
+statement ok
+PRAGMA refresh('wjk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wjk_inner EXCEPT ALL SELECT * FROM wjk_inner_expected)
+  UNION ALL ((SELECT * FROM wjk_inner_expected) EXCEPT ALL FROM wjk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nd EXCEPT ALL SELECT * FROM wjk_nd_expected)
+  UNION ALL ((SELECT * FROM wjk_nd_expected) EXCEPT ALL FROM wjk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_left');
+
+query I
+SELECT count(*) FROM ((FROM wjk_left EXCEPT ALL SELECT * FROM wjk_left_expected)
+  UNION ALL ((SELECT * FROM wjk_left_expected) EXCEPT ALL FROM wjk_left));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_semi');
+
+query I
+SELECT count(*) FROM ((FROM wjk_semi EXCEPT ALL SELECT * FROM wjk_semi_expected)
+  UNION ALL ((SELECT * FROM wjk_semi_expected) EXCEPT ALL FROM wjk_semi));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_anti');
+
+query I
+SELECT count(*) FROM ((FROM wjk_anti EXCEPT ALL SELECT * FROM wjk_anti_expected)
+  UNION ALL ((SELECT * FROM wjk_anti_expected) EXCEPT ALL FROM wjk_anti));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_self');
+
+query I
+SELECT count(*) FROM ((FROM wjk_self EXCEPT ALL SELECT * FROM wjk_self_expected)
+  UNION ALL ((SELECT * FROM wjk_self_expected) EXCEPT ALL FROM wjk_self));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nonkey EXCEPT ALL SELECT * FROM wjk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wjk_nonkey_expected) EXCEPT ALL FROM wjk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wjk_cast EXCEPT ALL SELECT * FROM wjk_cast_expected)
+  UNION ALL ((SELECT * FROM wjk_cast_expected) EXCEPT ALL FROM wjk_cast));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_rkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_rkey EXCEPT ALL SELECT * FROM wjk_rkey_expected)
+  UNION ALL ((SELECT * FROM wjk_rkey_expected) EXCEPT ALL FROM wjk_rkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_full');
+
+query I
+SELECT count(*) FROM ((FROM wjk_full EXCEPT ALL SELECT * FROM wjk_full_expected)
+  UNION ALL ((SELECT * FROM wjk_full_expected) EXCEPT ALL FROM wjk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wjk_agg EXCEPT ALL SELECT * FROM wjk_agg_expected)
+  UNION ALL ((SELECT * FROM wjk_agg_expected) EXCEPT ALL FROM wjk_agg));
+----
+0
+
+statement ok
+INSERT INTO wjk_b VALUES ('n', 1, 2);
+
+statement ok
+INSERT INTO wjk_c VALUES (2, 1, 45);
+
+# Its partner arrives.
+
+statement ok
+PRAGMA refresh('wjk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wjk_inner EXCEPT ALL SELECT * FROM wjk_inner_expected)
+  UNION ALL ((SELECT * FROM wjk_inner_expected) EXCEPT ALL FROM wjk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nd EXCEPT ALL SELECT * FROM wjk_nd_expected)
+  UNION ALL ((SELECT * FROM wjk_nd_expected) EXCEPT ALL FROM wjk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_left');
+
+query I
+SELECT count(*) FROM ((FROM wjk_left EXCEPT ALL SELECT * FROM wjk_left_expected)
+  UNION ALL ((SELECT * FROM wjk_left_expected) EXCEPT ALL FROM wjk_left));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_semi');
+
+query I
+SELECT count(*) FROM ((FROM wjk_semi EXCEPT ALL SELECT * FROM wjk_semi_expected)
+  UNION ALL ((SELECT * FROM wjk_semi_expected) EXCEPT ALL FROM wjk_semi));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_anti');
+
+query I
+SELECT count(*) FROM ((FROM wjk_anti EXCEPT ALL SELECT * FROM wjk_anti_expected)
+  UNION ALL ((SELECT * FROM wjk_anti_expected) EXCEPT ALL FROM wjk_anti));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_self');
+
+query I
+SELECT count(*) FROM ((FROM wjk_self EXCEPT ALL SELECT * FROM wjk_self_expected)
+  UNION ALL ((SELECT * FROM wjk_self_expected) EXCEPT ALL FROM wjk_self));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nonkey EXCEPT ALL SELECT * FROM wjk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wjk_nonkey_expected) EXCEPT ALL FROM wjk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wjk_cast EXCEPT ALL SELECT * FROM wjk_cast_expected)
+  UNION ALL ((SELECT * FROM wjk_cast_expected) EXCEPT ALL FROM wjk_cast));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_rkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_rkey EXCEPT ALL SELECT * FROM wjk_rkey_expected)
+  UNION ALL ((SELECT * FROM wjk_rkey_expected) EXCEPT ALL FROM wjk_rkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_full');
+
+query I
+SELECT count(*) FROM ((FROM wjk_full EXCEPT ALL SELECT * FROM wjk_full_expected)
+  UNION ALL ((SELECT * FROM wjk_full_expected) EXCEPT ALL FROM wjk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wjk_agg EXCEPT ALL SELECT * FROM wjk_agg_expected)
+  UNION ALL ((SELECT * FROM wjk_agg_expected) EXCEPT ALL FROM wjk_agg));
+----
+0
+
+statement ok
+DELETE FROM wjk_b WHERE k = 'a';
+
+statement ok
+DELETE FROM wjk_c WHERE k = 1;
+
+# A key leaves one source.
+
+statement ok
+PRAGMA refresh('wjk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wjk_inner EXCEPT ALL SELECT * FROM wjk_inner_expected)
+  UNION ALL ((SELECT * FROM wjk_inner_expected) EXCEPT ALL FROM wjk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nd EXCEPT ALL SELECT * FROM wjk_nd_expected)
+  UNION ALL ((SELECT * FROM wjk_nd_expected) EXCEPT ALL FROM wjk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_left');
+
+query I
+SELECT count(*) FROM ((FROM wjk_left EXCEPT ALL SELECT * FROM wjk_left_expected)
+  UNION ALL ((SELECT * FROM wjk_left_expected) EXCEPT ALL FROM wjk_left));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_semi');
+
+query I
+SELECT count(*) FROM ((FROM wjk_semi EXCEPT ALL SELECT * FROM wjk_semi_expected)
+  UNION ALL ((SELECT * FROM wjk_semi_expected) EXCEPT ALL FROM wjk_semi));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_anti');
+
+query I
+SELECT count(*) FROM ((FROM wjk_anti EXCEPT ALL SELECT * FROM wjk_anti_expected)
+  UNION ALL ((SELECT * FROM wjk_anti_expected) EXCEPT ALL FROM wjk_anti));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_self');
+
+query I
+SELECT count(*) FROM ((FROM wjk_self EXCEPT ALL SELECT * FROM wjk_self_expected)
+  UNION ALL ((SELECT * FROM wjk_self_expected) EXCEPT ALL FROM wjk_self));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nonkey EXCEPT ALL SELECT * FROM wjk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wjk_nonkey_expected) EXCEPT ALL FROM wjk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wjk_cast EXCEPT ALL SELECT * FROM wjk_cast_expected)
+  UNION ALL ((SELECT * FROM wjk_cast_expected) EXCEPT ALL FROM wjk_cast));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_rkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_rkey EXCEPT ALL SELECT * FROM wjk_rkey_expected)
+  UNION ALL ((SELECT * FROM wjk_rkey_expected) EXCEPT ALL FROM wjk_rkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_full');
+
+query I
+SELECT count(*) FROM ((FROM wjk_full EXCEPT ALL SELECT * FROM wjk_full_expected)
+  UNION ALL ((SELECT * FROM wjk_full_expected) EXCEPT ALL FROM wjk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wjk_agg EXCEPT ALL SELECT * FROM wjk_agg_expected)
+  UNION ALL ((SELECT * FROM wjk_agg_expected) EXCEPT ALL FROM wjk_agg));
+----
+0
+
+statement ok
+INSERT INTO wjk_a VALUES (NULL, 5, 500);
+
+statement ok
+DELETE FROM wjk_b WHERE k IS NULL;
+
+statement ok
+INSERT INTO wjk_c VALUES (NULL, 2, 46);
+
+# NULL keys change on both sides.
+
+statement ok
+PRAGMA refresh('wjk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wjk_inner EXCEPT ALL SELECT * FROM wjk_inner_expected)
+  UNION ALL ((SELECT * FROM wjk_inner_expected) EXCEPT ALL FROM wjk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nd EXCEPT ALL SELECT * FROM wjk_nd_expected)
+  UNION ALL ((SELECT * FROM wjk_nd_expected) EXCEPT ALL FROM wjk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_left');
+
+query I
+SELECT count(*) FROM ((FROM wjk_left EXCEPT ALL SELECT * FROM wjk_left_expected)
+  UNION ALL ((SELECT * FROM wjk_left_expected) EXCEPT ALL FROM wjk_left));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_semi');
+
+query I
+SELECT count(*) FROM ((FROM wjk_semi EXCEPT ALL SELECT * FROM wjk_semi_expected)
+  UNION ALL ((SELECT * FROM wjk_semi_expected) EXCEPT ALL FROM wjk_semi));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_anti');
+
+query I
+SELECT count(*) FROM ((FROM wjk_anti EXCEPT ALL SELECT * FROM wjk_anti_expected)
+  UNION ALL ((SELECT * FROM wjk_anti_expected) EXCEPT ALL FROM wjk_anti));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_self');
+
+query I
+SELECT count(*) FROM ((FROM wjk_self EXCEPT ALL SELECT * FROM wjk_self_expected)
+  UNION ALL ((SELECT * FROM wjk_self_expected) EXCEPT ALL FROM wjk_self));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nonkey EXCEPT ALL SELECT * FROM wjk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wjk_nonkey_expected) EXCEPT ALL FROM wjk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wjk_cast EXCEPT ALL SELECT * FROM wjk_cast_expected)
+  UNION ALL ((SELECT * FROM wjk_cast_expected) EXCEPT ALL FROM wjk_cast));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_rkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_rkey EXCEPT ALL SELECT * FROM wjk_rkey_expected)
+  UNION ALL ((SELECT * FROM wjk_rkey_expected) EXCEPT ALL FROM wjk_rkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_full');
+
+query I
+SELECT count(*) FROM ((FROM wjk_full EXCEPT ALL SELECT * FROM wjk_full_expected)
+  UNION ALL ((SELECT * FROM wjk_full_expected) EXCEPT ALL FROM wjk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wjk_agg EXCEPT ALL SELECT * FROM wjk_agg_expected)
+  UNION ALL ((SELECT * FROM wjk_agg_expected) EXCEPT ALL FROM wjk_agg));
+----
+0
+
+statement ok
+INSERT INTO wjk_b VALUES (NULL, 9, 900);
+
+statement ok
+DELETE FROM wjk_a WHERE k = 'a' AND ts = 9;
+
+# Deleting a winner promotes the next row of its key.
+
+statement ok
+PRAGMA refresh('wjk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wjk_inner EXCEPT ALL SELECT * FROM wjk_inner_expected)
+  UNION ALL ((SELECT * FROM wjk_inner_expected) EXCEPT ALL FROM wjk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nd EXCEPT ALL SELECT * FROM wjk_nd_expected)
+  UNION ALL ((SELECT * FROM wjk_nd_expected) EXCEPT ALL FROM wjk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_left');
+
+query I
+SELECT count(*) FROM ((FROM wjk_left EXCEPT ALL SELECT * FROM wjk_left_expected)
+  UNION ALL ((SELECT * FROM wjk_left_expected) EXCEPT ALL FROM wjk_left));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_semi');
+
+query I
+SELECT count(*) FROM ((FROM wjk_semi EXCEPT ALL SELECT * FROM wjk_semi_expected)
+  UNION ALL ((SELECT * FROM wjk_semi_expected) EXCEPT ALL FROM wjk_semi));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_anti');
+
+query I
+SELECT count(*) FROM ((FROM wjk_anti EXCEPT ALL SELECT * FROM wjk_anti_expected)
+  UNION ALL ((SELECT * FROM wjk_anti_expected) EXCEPT ALL FROM wjk_anti));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_self');
+
+query I
+SELECT count(*) FROM ((FROM wjk_self EXCEPT ALL SELECT * FROM wjk_self_expected)
+  UNION ALL ((SELECT * FROM wjk_self_expected) EXCEPT ALL FROM wjk_self));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nonkey EXCEPT ALL SELECT * FROM wjk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wjk_nonkey_expected) EXCEPT ALL FROM wjk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wjk_cast EXCEPT ALL SELECT * FROM wjk_cast_expected)
+  UNION ALL ((SELECT * FROM wjk_cast_expected) EXCEPT ALL FROM wjk_cast));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_rkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_rkey EXCEPT ALL SELECT * FROM wjk_rkey_expected)
+  UNION ALL ((SELECT * FROM wjk_rkey_expected) EXCEPT ALL FROM wjk_rkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_full');
+
+query I
+SELECT count(*) FROM ((FROM wjk_full EXCEPT ALL SELECT * FROM wjk_full_expected)
+  UNION ALL ((SELECT * FROM wjk_full_expected) EXCEPT ALL FROM wjk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wjk_agg EXCEPT ALL SELECT * FROM wjk_agg_expected)
+  UNION ALL ((SELECT * FROM wjk_agg_expected) EXCEPT ALL FROM wjk_agg));
+----
+0
+
+statement ok
+UPDATE wjk_a SET k = 'e' WHERE k = 'd';
+
+# A row moves to another key.
+
+statement ok
+PRAGMA refresh('wjk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wjk_inner EXCEPT ALL SELECT * FROM wjk_inner_expected)
+  UNION ALL ((SELECT * FROM wjk_inner_expected) EXCEPT ALL FROM wjk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nd EXCEPT ALL SELECT * FROM wjk_nd_expected)
+  UNION ALL ((SELECT * FROM wjk_nd_expected) EXCEPT ALL FROM wjk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_left');
+
+query I
+SELECT count(*) FROM ((FROM wjk_left EXCEPT ALL SELECT * FROM wjk_left_expected)
+  UNION ALL ((SELECT * FROM wjk_left_expected) EXCEPT ALL FROM wjk_left));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_semi');
+
+query I
+SELECT count(*) FROM ((FROM wjk_semi EXCEPT ALL SELECT * FROM wjk_semi_expected)
+  UNION ALL ((SELECT * FROM wjk_semi_expected) EXCEPT ALL FROM wjk_semi));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_anti');
+
+query I
+SELECT count(*) FROM ((FROM wjk_anti EXCEPT ALL SELECT * FROM wjk_anti_expected)
+  UNION ALL ((SELECT * FROM wjk_anti_expected) EXCEPT ALL FROM wjk_anti));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_self');
+
+query I
+SELECT count(*) FROM ((FROM wjk_self EXCEPT ALL SELECT * FROM wjk_self_expected)
+  UNION ALL ((SELECT * FROM wjk_self_expected) EXCEPT ALL FROM wjk_self));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nonkey EXCEPT ALL SELECT * FROM wjk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wjk_nonkey_expected) EXCEPT ALL FROM wjk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wjk_cast EXCEPT ALL SELECT * FROM wjk_cast_expected)
+  UNION ALL ((SELECT * FROM wjk_cast_expected) EXCEPT ALL FROM wjk_cast));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_rkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_rkey EXCEPT ALL SELECT * FROM wjk_rkey_expected)
+  UNION ALL ((SELECT * FROM wjk_rkey_expected) EXCEPT ALL FROM wjk_rkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_full');
+
+query I
+SELECT count(*) FROM ((FROM wjk_full EXCEPT ALL SELECT * FROM wjk_full_expected)
+  UNION ALL ((SELECT * FROM wjk_full_expected) EXCEPT ALL FROM wjk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wjk_agg EXCEPT ALL SELECT * FROM wjk_agg_expected)
+  UNION ALL ((SELECT * FROM wjk_agg_expected) EXCEPT ALL FROM wjk_agg));
+----
+0
+
+# Nothing changed.
+
+statement ok
+PRAGMA refresh('wjk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wjk_inner EXCEPT ALL SELECT * FROM wjk_inner_expected)
+  UNION ALL ((SELECT * FROM wjk_inner_expected) EXCEPT ALL FROM wjk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nd EXCEPT ALL SELECT * FROM wjk_nd_expected)
+  UNION ALL ((SELECT * FROM wjk_nd_expected) EXCEPT ALL FROM wjk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_left');
+
+query I
+SELECT count(*) FROM ((FROM wjk_left EXCEPT ALL SELECT * FROM wjk_left_expected)
+  UNION ALL ((SELECT * FROM wjk_left_expected) EXCEPT ALL FROM wjk_left));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_semi');
+
+query I
+SELECT count(*) FROM ((FROM wjk_semi EXCEPT ALL SELECT * FROM wjk_semi_expected)
+  UNION ALL ((SELECT * FROM wjk_semi_expected) EXCEPT ALL FROM wjk_semi));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_anti');
+
+query I
+SELECT count(*) FROM ((FROM wjk_anti EXCEPT ALL SELECT * FROM wjk_anti_expected)
+  UNION ALL ((SELECT * FROM wjk_anti_expected) EXCEPT ALL FROM wjk_anti));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_self');
+
+query I
+SELECT count(*) FROM ((FROM wjk_self EXCEPT ALL SELECT * FROM wjk_self_expected)
+  UNION ALL ((SELECT * FROM wjk_self_expected) EXCEPT ALL FROM wjk_self));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_nonkey EXCEPT ALL SELECT * FROM wjk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wjk_nonkey_expected) EXCEPT ALL FROM wjk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wjk_cast EXCEPT ALL SELECT * FROM wjk_cast_expected)
+  UNION ALL ((SELECT * FROM wjk_cast_expected) EXCEPT ALL FROM wjk_cast));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_rkey');
+
+query I
+SELECT count(*) FROM ((FROM wjk_rkey EXCEPT ALL SELECT * FROM wjk_rkey_expected)
+  UNION ALL ((SELECT * FROM wjk_rkey_expected) EXCEPT ALL FROM wjk_rkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_full');
+
+query I
+SELECT count(*) FROM ((FROM wjk_full EXCEPT ALL SELECT * FROM wjk_full_expected)
+  UNION ALL ((SELECT * FROM wjk_full_expected) EXCEPT ALL FROM wjk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wjk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wjk_agg EXCEPT ALL SELECT * FROM wjk_agg_expected)
+  UNION ALL ((SELECT * FROM wjk_agg_expected) EXCEPT ALL FROM wjk_agg));
+----
+0
+
+# The rows are the ones a recomputation yields.
+
+query TII
+SELECT k, v, w FROM wjk_inner ORDER BY k NULLS LAST, v, w;
+----
+b	5	7
+c	70	50
+e	1	8
+n	1	2
+
+query TII
+SELECT k, v, w FROM wjk_left ORDER BY k NULLS LAST, v, w;
+----
+1	11	NULL
+2	12	NULL
+3	13	NULL
+a	20	NULL
+b	5	7
+c	70	50
+e	1	8
+n	1	2
+NULL	500	NULL

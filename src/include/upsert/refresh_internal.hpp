@@ -64,6 +64,8 @@ struct RefreshPublicationScope {
 	string rows;
 	string cleanup_sql;
 	string signed_rows;
+	// Nothing but publication reads the view's delta: a window recompute hands over its affected keys.
+	bool keys_replace_delta = false;
 	//! In: the lookups a LEFT JOIN projection refresh may patch. Out: the signed rows its patch changed, in the
 	//! shape of `signed_rows` and already applied to the data table.
 	vector<LeftJoinLookupPatch> lookup_patches;
