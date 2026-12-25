@@ -188,7 +188,7 @@ PRAGMA refresh('scope_mv');
 query I con1
 SELECT list_sort(string_split(current_setting('disabled_optimizers'), ','));
 ----
-[deliminator, join_filter_pushdown]
+[deliminator, join_filter_pushdown, top_n_window_elimination]
 
 statement ok con2
 SET disabled_optimizers = 'filter_pushdown';
@@ -211,7 +211,7 @@ PRAGMA refresh('scope_join_mv');
 query I con1
 SELECT list_sort(string_split(current_setting('disabled_optimizers'), ','));
 ----
-[deliminator, filter_pushdown, join_filter_pushdown]
+[deliminator, filter_pushdown, join_filter_pushdown, top_n_window_elimination]
 
 query I con1
 SELECT count(*) FROM (
@@ -291,7 +291,7 @@ PRAGMA refresh('scope_join_mv');
 query I con2
 SELECT list_sort(string_split(current_setting('disabled_optimizers'), ','));
 ----
-[deliminator, filter_pushdown, join_filter_pushdown]
+[deliminator, filter_pushdown, join_filter_pushdown, top_n_window_elimination]
 
 statement ok con1
 COMMIT;
@@ -364,7 +364,7 @@ CREATE MATERIALIZED VIEW scope_probe AS
 query I
 SELECT DISTINCT list_sort(string_split(d, ',')) FROM scope_probe;
 ----
-[deliminator, filter_pushdown, join_filter_pushdown]
+[deliminator, filter_pushdown, join_filter_pushdown, top_n_window_elimination]
 
 statement ok
 CREATE MATERIALIZED VIEW scope_other.main.scope_probe_staged AS
@@ -373,7 +373,7 @@ CREATE MATERIALIZED VIEW scope_other.main.scope_probe_staged AS
 query I
 SELECT DISTINCT list_sort(string_split(d, ',')) FROM scope_other.main.scope_probe_staged;
 ----
-[deliminator, filter_pushdown, join_filter_pushdown]
+[deliminator, filter_pushdown, join_filter_pushdown, top_n_window_elimination]
 
 query I
 SELECT current_setting('disabled_optimizers');
