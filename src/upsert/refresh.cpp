@@ -1125,7 +1125,8 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 				separate->RequireLease(context);
 			}
 			if (test_data_error) {
-				throw IOException("openivm_test_fail_point 'concurrent_commit_then_data_error'");
+				throw IOException(
+				    "openivm_test_fail_point 'concurrent_commit_then_data_error' failed a data statement");
 			}
 		};
 	}
