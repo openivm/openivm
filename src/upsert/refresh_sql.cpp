@@ -2067,7 +2067,11 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		    metadata, con, target, view_query_sql, delta_table_names, column_names, column_types, data_table,
 		    delta_ts_filter, internal_catalog_prefix, has_join,
 		    active_facts.compile_only ? nullptr : refresh_delta_activity, !context.transaction.IsAutoCommit(),
-		    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix, publication_scope,
+		    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix,
+		    // A native whole-view recompute tells publication which keys it changed.
+		    publication_scope || publication_query.empty() || global_publication || !duckdb_target
+		        ? publication_scope
+		        : &retained_publication_scope,
 		    !cross_system && !active_facts.compile_only && duckdb_target ? views_metadata_table : string(),
 		    row_identity, render_window_partition_keys);
 		break;
@@ -2357,6 +2361,11 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			} else {
 				output.render_query = render_spark_group_query;
 			}
+		}
+		if (!emit_cascade_delta_for_recompute && duckdb_target && !publication_query.empty() && !global_publication &&
+		    !group_cols.empty() && can_publish(group_cols)) {
+			// Only the recomputed groups can change what is published.
+			output.publication_scope = &retained_publication_scope;
 		}
 		upsert_query = compile_group_recompute(group_cols, affected_mode,
 		                                       target_view_query(metadata.GetGroupRecomputeAffectedQuery(view_name)),

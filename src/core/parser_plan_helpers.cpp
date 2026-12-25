@@ -4518,20 +4518,84 @@ static bool RegisterLinearProjection(LogicalProjection &projection, const Create
 	       table_indexes.insert(projection.table_index).second && AllRowLocalDeterministic(projection.expressions);
 }
 
+// A single ROW_NUMBER over one plain partition column, ordered by row-local deterministic expressions.
+static const BoundWindowExpression *GetLinearRowNumber(const LogicalWindow &window) {
+	auto *row_number = GetSingleRowNumber(window);
+	if (!row_number || !HasSinglePartitionRowNumber(*row_number) || row_number->StartExpr() || row_number->EndExpr() ||
+	    !GetLocalIdentityRef(*row_number->Partitions()[0])) {
+		return nullptr;
+	}
+	for (auto &order : row_number->OrderBy()) {
+		if (!order.expression || !IsRowLocalDeterministicExpression(*order.expression)) {
+			return nullptr;
+		}
+	}
+	return row_number;
+}
+
+static bool ReadsWindow(const LogicalOperator &node) {
+	return node.type == LogicalOperatorType::LOGICAL_WINDOW ||
+	       std::any_of(node.children.begin(), node.children.end(), [](auto &child) { return ReadsWindow(*child); });
+}
+
+// `key` is the partition key of the window above, while it is still passed through unchanged. Rows of
+// one key then depend only on source rows of that key: a window below must partition by it, and a
+// filter above a window may only bound that window's row number.
+// `key_columns` receives, per source table, the scanned column that is the key itself; empty when
+// some scan of that table computes the key or reads it from another column.
 static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &facts,
-                                unordered_set<TableIndex> &table_indexes, idx_t &scans, idx_t depth) {
+                                unordered_set<TableIndex> &table_indexes, idx_t &scans, idx_t depth,
+                                optional<ColumnBinding> key, case_insensitive_map_t<string> &key_columns) {
 	if (depth > 256) {
 		return false;
 	}
 	switch (node.type) {
-	case LogicalOperatorType::LOGICAL_PROJECTION:
-		if (node.children.size() != 1 ||
-		    !RegisterLinearProjection(node.Cast<LogicalProjection>(), facts, table_indexes)) {
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto &projection = node.Cast<LogicalProjection>();
+		if (node.children.size() != 1 || !RegisterLinearProjection(projection, facts, table_indexes)) {
+			return false;
+		}
+		auto *ref =
+		    key && key->table_index == projection.table_index && key->column_index < projection.expressions.size()
+		        ? GetLocalIdentityRef(*projection.expressions[key->column_index])
+		        : nullptr;
+		key = ref ? optional<ColumnBinding>(ref->Binding()) : optional<ColumnBinding>();
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_FILTER: {
+		if (node.children.size() != 1) {
+			return false;
+		}
+		auto *ranked = node.children[0].get();
+		while (ranked->children.size() == 1 && (ranked->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+		                                        ranked->type == LogicalOperatorType::LOGICAL_FILTER)) {
+			ranked = ranked->children[0].get();
+		}
+		if (ranked->type != LogicalOperatorType::LOGICAL_WINDOW) {
+			if (ReadsWindow(node) || !AllRowLocalDeterministic(node.expressions)) {
+				return false;
+			}
+			break;
+		}
+		ColumnBinding row_number(ranked->Cast<LogicalWindow>().window_index, ProjectionIndex(0));
+		for (auto &expression : node.expressions) {
+			if (!expression || !KeepsFirstRowNumber(*expression, row_number, facts)) {
+				return false;
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_WINDOW: {
+		auto &window = node.Cast<LogicalWindow>();
+		auto *row_number = GetLinearRowNumber(window);
+		if (!key || node.children.size() != 1 || !row_number || !table_indexes.insert(window.window_index).second ||
+		    row_number->Partitions()[0]->Cast<BoundColumnRefExpression>().Binding() != *key) {
 			return false;
 		}
 		break;
-	case LogicalOperatorType::LOGICAL_FILTER:
-		if (node.children.size() != 1 || !AllRowLocalDeterministic(node.expressions)) {
+	}
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+		if (node.children.size() != 1 || node.Cast<LogicalDistinct>().distinct_type != DistinctType::DISTINCT) {
 			return false;
 		}
 		break;
@@ -4540,21 +4604,43 @@ static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &
 		if (!setop.setop_all || node.children.size() < 2 || !table_indexes.insert(setop.table_index).second) {
 			return false;
 		}
-		break;
+		for (auto &child : node.children) {
+			auto bindings = child->GetColumnBindings();
+			auto child_key = key && key->table_index == setop.table_index && key->column_index < bindings.size()
+			                     ? optional<ColumnBinding>(bindings[key->column_index])
+			                     : optional<ColumnBinding>();
+			if (!IsLinearWindowInput(*child, facts, table_indexes, scans, depth + 1, child_key, key_columns)) {
+				return false;
+			}
+		}
+		return true;
 	}
+	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+		// Constant rows never change; their keys are recomputed on every refresh.
+		return node.children.empty();
 	case LogicalOperatorType::LOGICAL_GET: {
 		auto &get = node.Cast<LogicalGet>();
 		scans++;
-		return node.children.empty() && node.expressions.empty() &&
-		       LookupOperator(facts.gets_by_index, get.table_index) == &get &&
-		       facts.occurrence_by_index.count(get.table_index) && table_indexes.insert(get.table_index).second;
+		auto occurrence = facts.occurrence_by_index.find(get.table_index);
+		if (!node.children.empty() || !node.expressions.empty() ||
+		    LookupOperator(facts.gets_by_index, get.table_index) != &get ||
+		    occurrence == facts.occurrence_by_index.end() || !table_indexes.insert(get.table_index).second) {
+			return false;
+		}
+		string column;
+		if (!key || key->table_index != get.table_index || !GetLogicalGetColumnName(get, key->column_index, column)) {
+			column.clear();
+		}
+		auto entry = key_columns.emplace(occurrence->second.table, column);
+		if (!entry.second && !StringUtil::CIEquals(entry.first->second, column)) {
+			entry.first->second.clear();
+		}
+		return true;
 	}
 	default:
 		return false;
 	}
-	return std::all_of(node.children.begin(), node.children.end(), [&](auto &child) {
-		return IsLinearWindowInput(*child, facts, table_indexes, scans, depth + 1);
-	});
+	return IsLinearWindowInput(*node.children[0], facts, table_indexes, scans, depth + 1, key, key_columns);
 }
 
 bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &partition_columns,
@@ -4565,29 +4651,26 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		return false;
 	};
 	vector<RefreshMetadata::WindowPartitionLineageOp> out;
-	if (!facts.root || !facts.first_projection || partition_columns.size() != 1 || facts.windows.size() != 1 ||
-	    facts.source_occurrences.empty() || !facts.comparison_joins.empty() || !facts.outer_joins.empty() ||
-	    !facts.aggregates.empty()) {
+	if (!facts.root || !facts.first_projection || partition_columns.size() != 1 || facts.source_occurrences.empty() ||
+	    !facts.comparison_joins.empty() || !facts.outer_joins.empty() || !facts.aggregates.empty()) {
 		return decline("unsupported plan shape");
 	}
-	auto &window = *facts.windows[0];
-	auto *row_number_expr = GetSingleRowNumber(window);
+	LogicalOperator *top = facts.first_projection;
+	while (top->type != LogicalOperatorType::LOGICAL_WINDOW && top->children.size() == 1) {
+		top = top->children[0].get();
+	}
+	if (top->type != LogicalOperatorType::LOGICAL_WINDOW) {
+		return decline("no window on the output path");
+	}
+	auto &window = top->Cast<LogicalWindow>();
+	auto *row_number_expr = GetLinearRowNumber(window);
 	if (!row_number_expr) {
-		return decline("window is not a single ROW_NUMBER");
+		return decline("window is not a single row-local ROW_NUMBER over one partition column");
 	}
 	auto &row_number = *row_number_expr;
-	if (!HasSinglePartitionRowNumber(row_number) || row_number.StartExpr() || row_number.EndExpr() ||
-	    row_number.Partitions()[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-		return decline("unsupported ROW_NUMBER specification");
-	}
-	for (auto &order : row_number.OrderBy()) {
-		if (!order.expression || !IsRowLocalDeterministicExpression(*order.expression)) {
-			return decline("ORDER BY is not row-local and deterministic");
-		}
-	}
 	auto &partition_ref = row_number.Partitions()[0]->Cast<BoundColumnRefExpression>();
 	auto partition_binding = partition_ref.Binding();
-	if (partition_ref.Depth() != 0 || !ChaseIdentityBinding(partition_binding, facts, LINEAR_BINDING_DEPTH)) {
+	if (!ChaseIdentityBinding(partition_binding, facts, LINEAR_BINDING_DEPTH)) {
 		return decline("cannot resolve partition binding");
 	}
 
@@ -4649,8 +4732,10 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		node = node->children[0].get();
 	}
 	idx_t scans = 0;
+	case_insensitive_map_t<string> key_columns;
 	if (!table_indexes.insert(window.window_index).second || window.children.size() != 1 ||
-	    !IsLinearWindowInput(*window.children[0], facts, table_indexes, scans, 0) ||
+	    !IsLinearWindowInput(*window.children[0], facts, table_indexes, scans, 0, partition_ref.Binding(),
+	                         key_columns) ||
 	    scans != facts.source_occurrences.size()) {
 		return decline("window input is not linear over all source occurrences");
 	}
@@ -4664,6 +4749,7 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		op.kind = WindowLineageKind::LINEAR;
 		op.output_col = output_col;
 		op.source = occurrence.table;
+		op.source_col = key_columns[occurrence.table];
 		out.push_back(std::move(op));
 	}
 	if (out.empty()) {
