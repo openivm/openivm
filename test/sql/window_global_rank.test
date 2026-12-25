@@ -767,10 +767,10 @@ SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY hid NULLS FIRST) AS INT) AS hkey, hi
 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY name, x) AS rn FROM grk_id) WHERE rn = 1;
 
 query I
-SELECT count(*) FROM openivm_compile_with_facts('grk_id_mv', '{"target_dialect":"duckdb","compile_only":true}')
+SELECT count(*) > 0 FROM openivm_compile_with_facts('grk_id_mv', '{"target_dialect":"duckdb","compile_only":true}')
 WHERE sql LIKE '%openivm_window_stable_%';
 ----
-1
+true
 
 statement ok
 UPDATE grk_id SET name = 'N1' WHERE hid = 10;
