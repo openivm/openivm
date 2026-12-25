@@ -1,0 +1,75 @@
+# name: test/sql/ducklake_concurrent_refresh.test
+# description: Views of a lake stay correct while writers and refreshes on other connections make DuckLake retry its commits
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+SET openivm_disable_daemon=true;
+ATTACH 'ducklake:{TEST_DIR}/concurrent_refresh.db' AS dl (DATA_PATH '{TEST_DIR}/concurrent_refresh');
+CREATE TABLE dl.t(g INTEGER, v INTEGER);
+INSERT INTO dl.t VALUES (0, 1), (0, 1), (NULL, NULL);
+CREATE MATERIALIZED VIEW dl.sums AS SELECT g, SUM(v) AS s, COUNT(*) AS n FROM dl.t GROUP BY g;
+CREATE MATERIALIZED VIEW dl.child AS SELECT n, COUNT(*) AS c FROM dl.sums GROUP BY n;
+
+concurrentloop i 0 9
+
+loop j 0 6
+
+# A refused commit leaves nothing behind.
+onlyif i<3
+statement maybe
+INSERT INTO dl.t VALUES ({i}, {j}), ({j}, NULL);
+----
+
+skipif i<3
+onlyif i<6
+statement maybe
+PRAGMA refresh('dl.sums');
+----
+
+onlyif i>=6
+statement maybe
+BEGIN; INSERT INTO dl.t VALUES ({j}, {i}); PRAGMA refresh('dl.sums'); COMMIT;
+----
+
+onlyif i>=6
+statement maybe
+ROLLBACK;
+----
+
+endloop
+
+endloop
+
+statement ok
+PRAGMA refresh('dl.sums');
+
+query III nosort concurrent_sums
+(FROM dl.sums EXCEPT ALL SELECT g, SUM(v), COUNT(*) FROM dl.t GROUP BY g);
+----
+
+query III nosort concurrent_sums
+(SELECT g, SUM(v), COUNT(*) FROM dl.t GROUP BY g EXCEPT ALL FROM dl.sums);
+----
+
+query II nosort concurrent_child
+(FROM dl.child EXCEPT ALL SELECT n, COUNT(*) FROM dl.sums GROUP BY n);
+----
+
+query II nosort concurrent_child
+(SELECT n, COUNT(*) FROM dl.sums GROUP BY n EXCEPT ALL FROM dl.child);
+----
+
+query I
+SELECT count(*) > 20 FROM dl.t;
+----
+true
