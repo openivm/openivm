@@ -393,13 +393,14 @@ unique_ptr<LogicalOperator> BindLifecycleProgram(Binder &binder, vector<Lifecycl
 		                              "writes to more than one database, which DuckDB cannot do in one transaction, so "
 		                              "it would commit on its own. Run it in autocommit mode");
 	}
-	return BindTransactionProgram(binder, binder.GenerateTableIndex(), [=](ClientContext &context) {
-		if (own_transactions) {
-			RunInOwnTransactions(context, programs);
-			return TransactionProgram();
-		}
-		return CompileLifecycle(context, programs);
-	});
+	return BindTransactionProgram(binder, binder.GenerateTableIndex(),
+	                              [programs = std::move(programs), own_transactions](ClientContext &context) {
+		                              if (own_transactions) {
+			                              RunInOwnTransactions(context, programs);
+			                              return TransactionProgram();
+		                              }
+		                              return CompileLifecycle(context, programs);
+	                              });
 }
 
 TableFunction ExecuteLifecycleFunction() {
