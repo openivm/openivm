@@ -217,3 +217,53 @@ WHERE v.view_sql_name = 'share' AND s.sql LIKE 'CREATE TEMP TABLE %openivm_windo
   AND s.version = (SELECT max(version) FROM openivm_compiled_statements WHERE view_name = v.view_name);
 ----
 1
+
+# A window view over an outer join stores no join key: its refresh recomputes rows from the query.
+statement ok
+CREATE TABLE tag AS SELECT 'v' || i AS v, i % 3 AS grp FROM range(0, 7, 2) t(i);
+CREATE VIEW joined_q AS
+SELECT d.id, d.v, tag.grp FROM (SELECT *, row_number() OVER (PARTITION BY v ORDER BY ts DESC, id) AS rn FROM e) d
+LEFT JOIN tag ON d.v = tag.v WHERE rn <= 2;
+CREATE MATERIALIZED VIEW joined AS
+SELECT d.id, d.v, tag.grp FROM (SELECT *, row_number() OVER (PARTITION BY v ORDER BY ts DESC, id) AS rn FROM e) d
+LEFT JOIN tag ON d.v = tag.v WHERE rn <= 2;
+CREATE MATERIALIZED VIEW joined_by_grp AS SELECT grp, count(*) AS n FROM joined GROUP BY grp;
+CREATE VIEW joined_by_grp_q AS SELECT grp, count(*) AS n FROM joined_q GROUP BY grp;
+
+query TI
+SELECT table_type, (SELECT count(*) FROM information_schema.columns c
+                    WHERE c.table_name = t.table_name AND c.column_name LIKE 'openivm%')
+FROM information_schema.tables t
+WHERE table_name = 'openivm_data___openivm_mv_6d656d6f7279_6d61696e_' || lower(hex('joined')) || '_';
+----
+VIEW	0
+
+statement ok
+UPDATE tag SET grp = 9 WHERE v = 'v2';
+DELETE FROM tag WHERE v = 'v4';
+INSERT INTO tag VALUES ('v1', 5), ('v1', 6);
+UPDATE e SET ts = ts + 1000 WHERE id % 7 = 0;
+PRAGMA refresh('joined');
+PRAGMA refresh('joined_by_grp');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM joined EXCEPT ALL FROM joined_q)),
+       (SELECT count(*) FROM (FROM joined_q EXCEPT ALL FROM joined)),
+       (SELECT count(*) FROM (FROM joined_by_grp EXCEPT ALL FROM joined_by_grp_q)),
+       (SELECT count(*) FROM (FROM joined_by_grp_q EXCEPT ALL FROM joined_by_grp));
+----
+0	0	0	0
+
+statement ok
+DELETE FROM e WHERE id % 5 = 0;
+INSERT INTO tag VALUES ('v4', 1);
+PRAGMA refresh('joined');
+PRAGMA refresh('joined_by_grp');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM joined EXCEPT ALL FROM joined_q)),
+       (SELECT count(*) FROM (FROM joined_q EXCEPT ALL FROM joined)),
+       (SELECT count(*) FROM (FROM joined_by_grp EXCEPT ALL FROM joined_by_grp_q)),
+       (SELECT count(*) FROM (FROM joined_by_grp_q EXCEPT ALL FROM joined_by_grp));
+----
+0	0	0	0

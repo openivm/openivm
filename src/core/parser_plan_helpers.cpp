@@ -937,6 +937,7 @@ static bool PrepareCtesForInlining(LogicalOperator *op, PlanRewriteNeeds &needs)
 			needs.derived_aggregates = needs.derived_aggregates || IsDerivedAggregate(bound_aggregate);
 		}
 	} else if (op->type == LogicalOperatorType::LOGICAL_WINDOW) {
+		needs.has_window = true;
 		for (auto &expression : op->expressions) {
 			auto &window = expression->Cast<BoundWindowExpression>();
 			needs.running_window_state = needs.running_window_state || IsRunningWindowCandidate(window);
