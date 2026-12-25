@@ -57,9 +57,6 @@ LogicalComparisonJoin *FindProjectionKeyJoin(LogicalOperator &plan);
 /// its refresh scope in place of the join's key; nullptr when the join's key stays. Structural, so the rewrite and
 /// the recorded lineage agree.
 LogicalGet *FindScopeIdentityScan(LogicalOperator &plan);
-//! The preserved side's key of each LEFT JOIN on `plan`'s output spine that compares columns, in the order their
-//! hidden outputs are numbered (openivm::LOOKUP_KEY_PREFIX).
-vector<std::pair<ColumnBinding, LogicalType>> LookupKeyBindings(LogicalOperator &plan);
 
 struct PlanRewriteNeeds {
 	bool inline_cte_refs = false;
