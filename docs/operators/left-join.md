@@ -181,5 +181,4 @@ The inclusion-exclusion generates 2^3 - 1 = 7 terms. Every term whose mask inclu
 | Setting | Default | Description |
 |---|---|---|
 | `openivm_left_join_merge` | `true` | Use incremental MERGE for supported LEFT/RIGHT JOIN aggregate views |
-| `openivm_left_join_stored_lookups` | `true` | For a chain of LEFT JOINs refreshed by the identity of its preserved rows: find the rows a changed lookup key reaches in the view's stored rows (which keep each lookup's join key, in a hidden column when the view does not output it) instead of joining the lookup's changes with the current sources, and rewrite in place the outputs of a lookup that holds one row per changed key and feeds nothing else |
 | `openivm_regular_nterm_left` | `true` | When compiling for an external engine (`compile_only`), or when an in-process refresh has three or more changed join inputs, use N-term telescoping instead of inclusion-exclusion for `SIMPLE_PROJECTION` views whose joins are only INNER/LEFT (see [inner join](inner-join.md#regular-table-n-term-compilation)) |
