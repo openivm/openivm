@@ -2684,9 +2684,6 @@ template <>
 string RefreshMetadata::ToJson(const LeftJoinKeySource &meta) {
 	MetadataJson::Writer writer;
 	Fields(writer, meta);
-	if (!meta.probes.empty()) {
-		writer.Objects("probes", WriteEach(meta.probes));
-	}
 	if (!meta.patches.empty()) {
 		writer.Objects("patches", WriteEach(meta.patches));
 	}
@@ -2836,7 +2833,6 @@ bool RefreshMetadata::GetLeftJoinKeySource(const string &view_name, LeftJoinKeyS
 		return false;
 	}
 	ReadLineagePath(json, "patches", out.patches);
-	ReadLineagePath(json, "probes", out.probes);
 	return true;
 }
 
