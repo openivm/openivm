@@ -491,10 +491,11 @@ SELECT COUNT(*) FROM ((SELECT f.id,c.label AS category_label,d.label AS detail_l
 ----
 0
 
+# The detail lookup holds one row per key, so its change rewrites the label in place: no backing row is replaced.
 query I
 SELECT COUNT(*) FROM scope_previous p JOIN openivm_data___openivm_mv_6d656d6f7279_6d61696e_73636f70655f6d76_ m ON p.id=m.id WHERE p.previous_rowid<>m.rowid;
 ----
-1
+0
 
 # Casts of preserved columns remain usable keys. Keep the same cast chain
 # when pushing affected keys into the source, including lossy/TRY casts.
