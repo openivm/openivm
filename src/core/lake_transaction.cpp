@@ -284,6 +284,14 @@ void LakeTransaction::RecordRefresh(ClientContext &caller, const MetadataLocatio
 	}
 }
 
+bool LakeTransaction::RefreshedAny(ClientContext &caller, const MetadataLocation &location,
+                                   const vector<string> &views) {
+	auto state = For(caller, location.catalog).registered_state->Get<LakeTransaction>(STATE);
+	return state && std::any_of(state->refreshed.begin(), state->refreshed.end(), [&](const auto &view) {
+		       return std::find(views.begin(), views.end(), view.second) != views.end();
+	       });
+}
+
 void LakeTransaction::TransactionBegin(MetaTransaction &transaction, ClientContext &context) {
 	if (!IsLakeConnection(context) || context.transaction.IsAutoCommit()) {
 		return;

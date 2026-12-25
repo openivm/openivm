@@ -141,19 +141,21 @@ OpenIVM discovers the graph from current source metadata on each call. No pipeli
 
 Every selected MV is visited once, with selected parents before their children, regardless of argument order or repeated names. Independent ready nodes are ordered by their internal view key (`openivm_views.view_name`). Shared dependencies are deduplicated across targets. Refreshes whose inputs have no pending changes may be skipped as usual. `downstream` assumes parents outside the selection are already current; `both` includes those co-parents. Ordinary views are expanded when source dependencies are captured.
 
-A native pipeline runs in one transaction: when any refresh or hook fails, every view keeps
-its previous contents. Pipelines that write more than one database (lakes
+A pipeline over views of one database, native or a lake with its metadata inside, runs in one transaction:
+when any refresh or hook fails, every view keeps its previous contents. DuckLake lists the changes of a table only once
+they committed, so a lake view over another view of the pipeline that was refreshed is recomputed. Other views stay
+incremental, unless the pipeline runs a hook or belongs to an explicit transaction that wrote to the lake. Pipelines that write more than one database (lakes
 beside native views, metadata outside the lake, or hooks that write elsewhere) are staged instead, and each view commits when it is done. For those,
 the default preflight binds all selected definitions and public views before the first
 refresh, so that a broken definition is found before anything commits. Set
 `openivm_pipeline_preflight = false` to skip that pass when binding large definitions is
 expensive.
 
-The run uses sequential refreshes under the existing OpenIVM mutation gate. The caller must finish ingestion before invoking it and keep ingestion paused until it returns; external DuckLake writers are not blocked by this gate. Readers see the result of a native pipeline all at once; a staged one appears view by view.
+The run uses sequential refreshes under the existing OpenIVM mutation gate. The caller must finish ingestion before invoking it and keep ingestion paused until it returns; external DuckLake writers are not blocked by this gate. Readers see the result of such a pipeline all at once; a staged one appears view by view.
 
 A run rejects unknown targets and dependency cycles before refreshing any node. The graph is rediscovered after DDL changes; compatible source schema evolution uses the existing schema-update machinery. A dropped target is an error, not silently omitted. Recreate invalidated MVs before retrying.
 
-Each selected node uses its normal refresh hooks, including cascaded dependencies. A refresh or hook failure stops the run and rolls a native one back. Inside an explicit transaction the run is part of that transaction.
+Each selected node uses its normal refresh hooks, including cascaded dependencies. A refresh or hook failure stops the run and rolls back a run that is not staged. Inside an explicit transaction the run is part of that transaction.
 
 `DROP VIEW ... CASCADE` and `DROP TABLE ... CASCADE` follow dependent materialized views across attached metadata databases. Legacy metadata without a source catalog belongs to its own registry, so a same-named view in another database is not dropped. A cascade that must write multiple native databases drops each view in a transaction of its own, dependent views first, in autocommit mode. In an explicit transaction it fails before cleanup and names the dependent view in the other database; run that cascade in autocommit mode or drop the dependent view first. A cascade confined to one native database can run in the caller's transaction, including in a multi-statement batch.
 

@@ -46,6 +46,8 @@ public:
 	                       unique_ptr<QueryResult> &result);
 	// The transaction of `caller` creates or refreshes a view with its metadata at `location`.
 	static void RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name);
+	// Whether the transaction of `caller` did that for one of `views`.
+	static bool RefreshedAny(ClientContext &caller, const MetadataLocation &location, const vector<string> &views);
 
 	void QueryBegin(ClientContext &context) override;
 	void TransactionBegin(MetaTransaction &transaction, ClientContext &context) override;

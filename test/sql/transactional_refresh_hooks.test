@@ -941,3 +941,66 @@ statement error
 PRAGMA refresh_pipeline('later', 'first');
 ----
 has mode 'afterwards'
+
+# A staged hook's search path does not reach the statement that marks it as delivered, so it runs once.
+statement ok
+ATTACH ':memory:' AS ext;
+CREATE TABLE ext.audit(i INT);
+CREATE TABLE src(i INT);
+INSERT INTO src VALUES (1);
+CREATE MATERIALIZED VIEW counted AS SELECT count(*) AS n FROM src;
+CREATE MATERIALIZED VIEW summed AS SELECT sum(i) AS n FROM src;
+INSERT INTO src VALUES (2);
+DELETE FROM openivm_refresh_hooks;
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'USE ext; INSERT INTO ext.audit VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'counted';
+PRAGMA refresh('counted');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM counted EXCEPT ALL SELECT count(*) FROM src)),
+       (SELECT count(*) FROM (SELECT count(*) FROM src EXCEPT ALL SELECT * FROM counted));
+----
+0	0
+
+statement ok
+PRAGMA refresh('counted');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM counted EXCEPT ALL SELECT count(*) FROM src)),
+       (SELECT count(*) FROM (SELECT count(*) FROM src EXCEPT ALL SELECT * FROM counted));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM ext.audit), coalesce(pending_after_hook, false) FROM openivm_views WHERE view_sql_name = 'counted';
+----
+1	false
+
+# A staged hook's session variable does not reach the hook of another view.
+statement ok
+DELETE FROM ext.audit;
+DELETE FROM openivm_refresh_hooks;
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'SET VARIABLE a = 42; INSERT INTO ext.audit VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'counted';
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO ext.audit VALUES (coalesce(getvariable(''a''), 0))', 'after' FROM openivm_views WHERE view_sql_name = 'summed';
+INSERT INTO src VALUES (3);
+PRAGMA refresh_pipeline('counted', 'summed');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM summed EXCEPT ALL SELECT sum(i) FROM src)),
+       (SELECT count(*) FROM (SELECT sum(i) FROM src EXCEPT ALL SELECT * FROM summed));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM counted EXCEPT ALL SELECT count(*) FROM src)),
+       (SELECT count(*) FROM (SELECT count(*) FROM src EXCEPT ALL SELECT * FROM counted));
+----
+0	0
+
+query I
+SELECT i FROM ext.audit ORDER BY i;
+----
+0
+1
+
+statement ok
+DELETE FROM openivm_refresh_hooks;

@@ -1,0 +1,222 @@
+# name: test/sql/ducklake_cascade_transaction.test
+# description: The views of one lake that a refresh reaches commit or roll back together, and only descendants recompute
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_archive_compiled_sql = true;
+ATTACH 'ducklake:{TEST_DIR}/cascade_transaction.db' AS dl (DATA_PATH '{TEST_DIR}/cascade_transaction');
+CREATE TABLE dl.t(g INT, v INT);
+INSERT INTO dl.t SELECT i % 5, i FROM range(20) r(i);
+CREATE MATERIALIZED VIEW dl.a AS SELECT g, sum(v) AS s FROM dl.t GROUP BY g;
+CREATE MATERIALIZED VIEW dl.b AS SELECT g, count(*) AS n FROM dl.t GROUP BY g;
+CREATE MATERIALIZED VIEW dl.c AS SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM dl.a;
+INSERT INTO dl.t VALUES (1, 1), (7, NULL);
+CREATE TABLE before AS SELECT max(snapshot_id) AS id FROM dl.snapshots();
+PRAGMA refresh_pipeline('dl.a', 'dl.b');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
+       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.b EXCEPT ALL SELECT g, count(*) AS n FROM dl.t GROUP BY g)),
+       (SELECT count(*) FROM (SELECT g, count(*) AS n FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.b));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
+----
+0	0
+
+# One commit for all three. The second view over the table reads only its changes, although the first one already wrote
+# to the lake. The view over a view is recomputed.
+query I
+SELECT count(*) FROM dl.snapshots() WHERE snapshot_id > (SELECT id FROM before);
+----
+1
+
+query II
+SELECT v.view_sql_name, bool_or(s.sql LIKE '%ducklake_table_insertions%')
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements s JOIN __ducklake_metadata_dl.openivm.openivm_views v USING (view_name)
+WHERE s.operation = 'refresh' GROUP BY ALL ORDER BY ALL;
+----
+a	true
+b	true
+c	false
+
+# The last view fails: nothing of the refresh stays, neither data nor metadata.
+statement ok
+INSERT INTO dl.t VALUES (2, 5000);
+CREATE TABLE a_before AS FROM dl.a;
+CREATE TABLE b_before AS FROM dl.b;
+CREATE TABLE c_before AS FROM dl.c;
+CREATE OR REPLACE TABLE before AS SELECT max(snapshot_id) AS id FROM dl.snapshots();
+
+statement error
+PRAGMA refresh('dl.a');
+----
+stop
+
+query III
+SELECT (SELECT count(*) FROM ((FROM dl.a EXCEPT ALL FROM a_before) UNION ALL (FROM a_before EXCEPT ALL FROM dl.a))),
+       (SELECT count(*) FROM ((FROM dl.b EXCEPT ALL FROM b_before) UNION ALL (FROM b_before EXCEPT ALL FROM dl.b))),
+       (SELECT count(*) FROM ((FROM dl.c EXCEPT ALL FROM c_before) UNION ALL (FROM c_before EXCEPT ALL FROM dl.c)));
+----
+0	0	0
+
+query I
+SELECT max(snapshot_id) = (SELECT id FROM before) FROM dl.snapshots();
+----
+true
+
+statement error
+PRAGMA refresh_pipeline('dl.b', 'dl.a');
+----
+stop
+
+query III
+SELECT (SELECT count(*) FROM ((FROM dl.a EXCEPT ALL FROM a_before) UNION ALL (FROM a_before EXCEPT ALL FROM dl.a))),
+       (SELECT count(*) FROM ((FROM dl.b EXCEPT ALL FROM b_before) UNION ALL (FROM b_before EXCEPT ALL FROM dl.b))),
+       (SELECT count(*) FROM ((FROM dl.c EXCEPT ALL FROM c_before) UNION ALL (FROM c_before EXCEPT ALL FROM dl.c)));
+----
+0	0	0
+
+query I
+SELECT max(snapshot_id) = (SELECT id FROM before) FROM dl.snapshots();
+----
+true
+
+# The same in an explicit transaction.
+statement ok
+BEGIN;
+
+statement error
+PRAGMA refresh('dl.a');
+----
+stop
+
+statement ok
+ROLLBACK;
+
+query III
+SELECT (SELECT count(*) FROM ((FROM dl.a EXCEPT ALL FROM a_before) UNION ALL (FROM a_before EXCEPT ALL FROM dl.a))),
+       (SELECT count(*) FROM ((FROM dl.b EXCEPT ALL FROM b_before) UNION ALL (FROM b_before EXCEPT ALL FROM dl.b))),
+       (SELECT count(*) FROM ((FROM dl.c EXCEPT ALL FROM c_before) UNION ALL (FROM c_before EXCEPT ALL FROM dl.c)));
+----
+0	0	0
+
+query I
+SELECT max(snapshot_id) = (SELECT id FROM before) FROM dl.snapshots();
+----
+true
+
+# A retry applies every change exactly once.
+statement ok
+DELETE FROM dl.t WHERE v = 5000;
+INSERT INTO dl.t VALUES (2, 50), (NULL, 3);
+PRAGMA refresh_pipeline('dl.b', 'dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
+       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.b EXCEPT ALL SELECT g, count(*) AS n FROM dl.t GROUP BY g)),
+       (SELECT count(*) FROM (SELECT g, count(*) AS n FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.b));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
+----
+0	0
+
+# Without changes, the recomputed view catches up once and is then skipped.
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
+       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.b EXCEPT ALL SELECT g, count(*) AS n FROM dl.t GROUP BY g)),
+       (SELECT count(*) FROM (SELECT g, count(*) AS n FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.b));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
+----
+0	0
+
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
+       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.b EXCEPT ALL SELECT g, count(*) AS n FROM dl.t GROUP BY g)),
+       (SELECT count(*) FROM (SELECT g, count(*) AS n FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.b));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
+----
+0	0
+
+query I
+SELECT coalesce(refresh_in_progress, false) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'c';
+----
+false
+
+# A hook may write to a source, so a later view cannot rely on the change feed.
+statement ok
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO dl.t VALUES (9, 9)', 'before' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+INSERT INTO dl.t VALUES (3, 1);
+PRAGMA refresh_pipeline('dl.a', 'dl.b');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
+       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.b EXCEPT ALL SELECT g, count(*) AS n FROM dl.t GROUP BY g)),
+       (SELECT count(*) FROM (SELECT g, count(*) AS n FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.b));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
+----
+0	0

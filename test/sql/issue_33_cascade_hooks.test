@@ -487,6 +487,7 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.dc EXCEPT ALL SELECT * FROM dc_ex
 
 statement ok
 CREATE TABLE dc_snapshot AS SELECT * FROM dl.dc;
+CREATE TABLE dp_snapshot AS SELECT * FROM dl.dp;
 
 statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELECT error(''issue 33 dc before failure'')', mode = 'before' WHERE view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'dc');
@@ -511,11 +512,17 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.dc EXCEPT ALL SELECT * FROM dc_sn
 ----
 0	0
 
+query II
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.dp EXCEPT ALL SELECT * FROM dp_snapshot)),
+       (SELECT COUNT(*) FROM (SELECT * FROM dp_snapshot EXCEPT ALL SELECT * FROM dl.dp));
+----
+0	0
+
 statement ok
 DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_hooks WHERE view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'dc');
 
 statement ok
-PRAGMA refresh('dl.dc');
+PRAGMA refresh('dl.dp');
 
 query II
 SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.dp EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM dl.ds GROUP BY k)),

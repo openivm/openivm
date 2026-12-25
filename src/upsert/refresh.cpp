@@ -935,12 +935,18 @@ static DeltaStatsBySource CallerTransactionDeltaStats(ClientContext &context,
 }
 
 // The pending changes of a view's sources as the caller's transaction sees them. A lake's change feed lacks what the
-// transaction itself wrote, so a source in a lake that it wrote to requires a full refresh.
+// transaction itself wrote, so a source that it may have written requires a full refresh: any in a lake that it wrote
+// to, or only the views it refreshed when nothing else writes in it.
 static DeltaActivityResult CallerTransactionActivity(ClientContext &context, RefreshMetadata &metadata, Connection &con,
                                                      const RefreshTarget &target, const DeltaStatsBySource &stats) {
 	const auto &view_name = target.view_name;
 	auto activity = BuildDeltaActivityResult(metadata, con, target, metadata.GetDeltaTables(view_name), &stats);
 	auto written = MetaTransaction::Get(context).ModifiedDatabase();
+	if (written && target.only_refreshes_write &&
+	    !LakeTransaction::RefreshedAny(context, RefreshMetadata::CurrentLocation(con),
+	                                   metadata.GetUpstreamViews(view_name))) {
+		written = nullptr;
+	}
 	for (auto &source : activity.sources) {
 		if (!source.ducklake) {
 			continue;
@@ -1512,13 +1518,6 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 			                         "' is in another database than its OpenIVM metadata");
 		}
 	}
-	if (OwnsTransaction(context) && nodes.size() > 1 &&
-	    std::any_of(nodes.begin(), nodes.end(),
-	                [&](const RefreshTarget &node) { return metadata.IsDuckLakeCatalog(node.view_catalog_name); })) {
-		// A lake lists the changes of a parent view only once they committed. In one transaction, every view over
-		// another view of this refresh would have to be recomputed, so each view gets its own.
-		return RefreshStaged(context, metadata_con, nodes, arguments, pipeline, "it refreshes several views in a lake");
-	}
 	// The views that no hook precedes. A hook can replace or drop a later view or change its sources, after which the
 	// planned upgrade would put back an old definition. Such a view is upgraded when a refresh reaches it first.
 	vector<RefreshTarget> upgradable;
@@ -1536,6 +1535,9 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 				return RefreshStaged(context, metadata_con, nodes, arguments, pipeline,
 				                     "a refresh hook writes to another database");
 			}
+		}
+		for (auto &node : nodes) {
+			node.only_refreshes_write = !after_hook || !run_hook;
 		}
 	}
 
