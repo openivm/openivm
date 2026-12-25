@@ -24,6 +24,15 @@ INSERT INTO b SELECT i, i % 4 FROM range(8) r(i);
 statement ok
 CREATE MATERIALIZED VIEW win AS SELECT id, k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM a;
 
+# The output shows only a function of the partition key.
+statement ok
+CREATE MATERIALIZED VIEW derived AS SELECT k + 1 AS next_k, v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id DESC) AS rn FROM a) WHERE rn = 1;
+
+query I
+SELECT bool_or(sql LIKE '%openivm_derived_keys%') FROM openivm_compile_with_facts('derived', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true
+
 statement ok
 CREATE MATERIALIZED VIEW lookup AS SELECT a.id, b.k, ROW_NUMBER() OVER (PARTITION BY b.k ORDER BY a.id, b.id) AS rn FROM a JOIN b ON a.k = b.k;
 
@@ -64,6 +73,15 @@ UNION ALL
 ----
 
 statement ok reader
+PRAGMA refresh('derived');
+
+query II reader
+(FROM derived EXCEPT ALL SELECT k + 1 AS next_k, v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id DESC) AS rn FROM a) WHERE rn = 1)
+UNION ALL
+(SELECT k + 1 AS next_k, v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id DESC) AS rn FROM a) WHERE rn = 1 EXCEPT ALL FROM derived);
+----
+
+statement ok reader
 PRAGMA refresh('lookup');
 
 query III reader
@@ -100,6 +118,15 @@ query IIII
 (FROM win EXCEPT ALL SELECT id, k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM a)
 UNION ALL
 (SELECT id, k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM a EXCEPT ALL FROM win);
+----
+
+statement ok
+PRAGMA refresh('derived');
+
+query II
+(FROM derived EXCEPT ALL SELECT k + 1 AS next_k, v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id DESC) AS rn FROM a) WHERE rn = 1)
+UNION ALL
+(SELECT k + 1 AS next_k, v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id DESC) AS rn FROM a) WHERE rn = 1 EXCEPT ALL FROM derived);
 ----
 
 statement ok

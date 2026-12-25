@@ -194,7 +194,7 @@ void BuildDeltaModelNodes(DeltaViewModel &model, const CreateMVPlanFacts &facts,
 	D_ASSERT(facts.plan_nodes_post_order.empty() || facts.plan_nodes_post_order.back() == facts.root);
 }
 
-void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFacts &facts,
+void PopulateDeltaViewModelLineage(ClientContext &context, DeltaViewModel &model, const CreateMVPlanFacts &facts,
                                    const vector<string> &output_names, bool has_ducklake_source,
                                    bool window_reads_top_k, const vector<string> &topk_window_partitions) {
 	const auto &analysis = facts.analysis;
@@ -271,6 +271,8 @@ void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFact
 			model.type = RefreshType::FULL_REFRESH;
 			model.full_refresh_reason = "a window over an ASOF join whose partitions do not trace to every source";
 			model.window_lineage = RefreshMetadata::WindowPartitionLineage();
+		} else {
+			BuildDerivedWindowKeys(context, facts, output_names, model.window_lineage.derived_keys);
 		}
 		return;
 	}

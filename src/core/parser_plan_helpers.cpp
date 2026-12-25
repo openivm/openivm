@@ -5425,6 +5425,136 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 	return true;
 }
 
+bool BuildDerivedWindowKeys(ClientContext &context, const CreateMVPlanFacts &facts, const vector<string> &output_names,
+                            vector<RefreshMetadata::WindowPartitionLineageOp> &keys) {
+	auto decline = [&keys](const char *reason) {
+		OPENIVM_DEBUG_PRINT("[DERIVED WINDOW KEY] declined: %s\n", reason);
+		keys.clear();
+		return false;
+	};
+	keys.clear();
+	if (!facts.root || !facts.first_projection || facts.source_occurrences.size() != 1 ||
+	    !facts.ducklake_table_info.empty()) {
+		return decline("not one native source under a top projection");
+	}
+	LogicalOperator *node = facts.root;
+	if (node->type == LogicalOperatorType::LOGICAL_CREATE_TABLE && node->children.size() == 1) {
+		node = node->children[0].get();
+	}
+	if (node != facts.first_projection) {
+		return decline("root does not expose the top projection");
+	}
+	// Row-local projections and filters around windows over one scan: every output row reads only source
+	// rows that share its value of each column all windows partition by.
+	unordered_set<TableIndex> table_indexes;
+	optional<column_binding_set_t> window_keys;
+	for (; node->type != LogicalOperatorType::LOGICAL_GET; node = node->children[0].get()) {
+		if (node->children.size() != 1) {
+			return decline("operator is not unary");
+		}
+		if (node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			if (!RegisterLinearProjection(node->Cast<LogicalProjection>(), facts, table_indexes)) {
+				return decline("projection is not row-local and deterministic");
+			}
+		} else if (node->type == LogicalOperatorType::LOGICAL_FILTER) {
+			if (!AllRowLocalDeterministic(node->expressions)) {
+				return decline("filter is not row-local and deterministic");
+			}
+		} else if (node->type == LogicalOperatorType::LOGICAL_WINDOW) {
+			for (auto &expression : node->expressions) {
+				if (!expression || expression->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
+					return decline("window operator computes something other than a window");
+				}
+				column_binding_set_t partitions;
+				for (auto &partition : expression->Cast<BoundWindowExpression>().Partitions()) {
+					auto *ref = GetLocalIdentityRef(*partition);
+					auto binding = ref ? ref->Binding() : ColumnBinding();
+					if (ref && ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH)) {
+						partitions.insert(binding);
+					}
+				}
+				if (window_keys) {
+					for (auto key = window_keys->begin(); key != window_keys->end();) {
+						key = partitions.count(*key) ? std::next(key) : window_keys->erase(key);
+					}
+				} else {
+					window_keys = std::move(partitions);
+				}
+			}
+		} else {
+			return decline("operator other than projection, filter and window");
+		}
+	}
+	auto &get = node->Cast<LogicalGet>();
+	auto occurrence = facts.occurrence_by_index.find(get.table_index);
+	if (occurrence == facts.occurrence_by_index.end() || !window_keys || window_keys->empty()) {
+		return decline("no scanned column partitions every window");
+	}
+
+	// Each output is rendered over the scan. It is a key when it reads one partition column and nothing else.
+	const auto placeholder = SqlUtils::ColumnPlaceholder();
+	optional<ColumnBinding> key;
+	idx_t reads = 0;
+	bool keyed = true;
+	LptsExpressionRenderer::BindingResolver resolve;
+	LptsExpressionRenderer renderer(context, SqlDialect::DUCKDB, [&](const ColumnBinding &binding, const char *where) {
+		return resolve(binding, where);
+	});
+	resolve = [&](const ColumnBinding &binding, const char *) -> string {
+		if (binding.table_index == get.table_index) {
+			keyed = keyed && window_keys->count(binding) && (!key || *key == binding);
+			key = binding;
+			reads++;
+			return string(placeholder);
+		}
+		auto *projection = LookupOperator(facts.projections_by_index, binding.table_index);
+		// The chain is acyclic, so the rendering ends at the scan or at a window result.
+		if (!keyed || !projection || !table_indexes.count(binding.table_index) ||
+		    binding.column_index >= projection->expressions.size()) {
+			keyed = false;
+			return "NULL";
+		}
+		auto &expression = *projection->expressions[binding.column_index];
+		auto rendered = renderer.ExpressionToAliasedString(expression);
+		return GetLocalIdentityRef(expression) ? rendered : "(" + rendered + ")";
+	};
+	bool derived = false;
+	auto &outputs = facts.first_projection->expressions;
+	for (idx_t i = 0; i < outputs.size() && i < output_names.size(); i++) {
+		key.reset();
+		reads = 0;
+		keyed = true;
+		string rendered;
+		try {
+			rendered = renderer.ExpressionToAliasedString(*outputs[i]);
+		} catch (const std::exception &) {
+			continue;
+		}
+		RefreshMetadata::WindowPartitionLineageOp op;
+		// A literal that spells the placeholder would be read as the column.
+		auto placeholders =
+		    (rendered.size() - StringUtil::Replace(rendered, placeholder, "").size()) / placeholder.size();
+		if (!keyed || !key || placeholders != reads || IncrementalTableNames::IsInternalColumn(output_names[i]) ||
+		    !GetLogicalGetColumnName(get, key->column_index, op.source_col)) {
+			continue;
+		}
+		if (std::count_if(output_names.begin(), output_names.end(),
+		                  [&](const string &name) { return StringUtil::CIEquals(name, output_names[i]); }) != 1) {
+			return decline("a key output name is ambiguous");
+		}
+		op.output_col = output_names[i];
+		op.source = occurrence->second.table;
+		if (rendered != placeholder) {
+			// The view may never evaluate the function on rows its filters drop. An error there is no key.
+			op.source_cast = SqlUtils::BuildColumnExpressionSpec("TRY(" + rendered + ")");
+			derived = true;
+		}
+		keys.push_back(std::move(op));
+	}
+	// Plain keys alone are what the partition columns already record.
+	return derived || decline("no output is a function of a partition column");
+}
+
 static bool ContainsTopK(const LogicalOperator &node) {
 	return node.type == LogicalOperatorType::LOGICAL_TOP_N || node.type == LogicalOperatorType::LOGICAL_LIMIT ||
 	       std::any_of(node.children.begin(), node.children.end(),
