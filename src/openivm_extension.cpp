@@ -151,6 +151,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    {"openivm_regular_nterm_left", "extend regular N-term telescoping to LEFT-join projection views",
 	     LogicalType::BOOLEAN, on},
 	    {"openivm_fk_pruning", "prune inclusion-exclusion join terms using FK constraints", LogicalType::BOOLEAN, on},
+	    {"openivm_left_join_stored_lookups",
+	     "refresh a LEFT JOIN projection from its stored rows where a changed lookup allows: find the rows a changed "
+	     "key reaches there, and rewrite the outputs of a one-row lookup in place",
+	     LogicalType::BOOLEAN, on},
 	    {"openivm_emit_spark_hints", "emit Spark optimizer hints in target_dialect=spark compiled refresh SQL",
 	     LogicalType::BOOLEAN, off},
 	    {"openivm_skip_aggregate_delete", "skip zero-row DELETE for grouped aggregates when deltas are insert-only",
