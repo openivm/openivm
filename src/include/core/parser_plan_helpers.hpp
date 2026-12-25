@@ -226,6 +226,12 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
                                           const vector<string> &output_names,
                                           RefreshMetadata::WindowPartitionLineage &lineage, bool global_rank = false,
                                           vector<string> *lookup_scope = nullptr);
+/// A view of row-local projections and filters around windows over a single native scan. `keys` receives the
+/// visible outputs that are each a deterministic function of one scanned column that every window partitions
+/// by: `source_cast` holds the function, empty for the column itself. Rows with one value of such an output
+/// read only source rows whose column maps to that value. False unless some output is a computed function.
+bool BuildDerivedWindowKeys(ClientContext &context, const CreateMVPlanFacts &facts, const vector<string> &output_names,
+                            vector<RefreshMetadata::WindowPartitionLineageOp> &keys);
 /// Whether a stored TOP_N/LIMIT reads a window or supplies its input.
 bool WindowNeedsTopKScope(const LogicalOperator &root);
 /// The window at the bottom of the view's output spine (projections, filters, orders), or nullptr.

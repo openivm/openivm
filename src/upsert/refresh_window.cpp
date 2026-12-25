@@ -819,6 +819,68 @@ static bool HasDirectDuckLakeWindowPartitionOps(const RefreshMetadata::WindowPar
 	return found;
 }
 
+// Scopes a refresh by outputs that are functions of the partition columns of one linear source: the
+// affected values are those functions over the delta rows, and only source rows that map to an affected
+// value of every key are read. Those are whole partitions, including untouched ones that share a value.
+static bool BuildDerivedKeyScope(RefreshMetadata &metadata, const RefreshTarget &target, const string &view_query_sql,
+                                 const vector<string> &delta_table_names,
+                                 const vector<RefreshMetadata::WindowPartitionLineageOp> &keys,
+                                 const WindowOutput &output, const string &delta_ts_filter,
+                                 vector<string> &partition_cols, string &affected_keys_sql,
+                                 AffectedScopedQuery &scoped_query) {
+	TrackedSources sources {metadata, target.view_name, delta_table_names, target.SourceCatalog(),
+	                        target.SourceSchema()};
+	auto delta_table = sources.Resolve(keys.front().source, /*delta_table=*/true);
+	auto base_table = sources.Resolve(keys.front().source, /*delta_table=*/false);
+	vector<string> changed, key_aliases;
+	// Per key: its function over a source alias, and its collation.
+	vector<std::pair<std::function<string(const string &)>, string>> functions;
+	for (auto &key : keys) {
+		if (!ContainsCI(output.column_names, key.output_col) ||
+		    !StringUtil::CIEquals(key.source, keys.front().source)) {
+			return false;
+		}
+		auto collation = output.KeyCollation(key.output_col);
+		changed.push_back(
+		    ProjectWindowKey(BuildLineageColumnExpr(key.source_col, key.source_cast), key.output_col, collation));
+		key_aliases.push_back("openivm_derived_key_" + to_string(key_aliases.size()));
+		functions.emplace_back(
+		    [key](const string &alias) { return BuildLineageColumnExpr(key.source_col, key.source_cast, alias); },
+		    collation);
+	}
+	if (delta_table.empty() || base_table.empty()) {
+		return false;
+	}
+	auto source = QualifiedName::Parse(base_table);
+	auto public_source =
+	    ResolvePublicRefreshSource(metadata, source.Name().GetIdentifierName(), source.Catalog().GetIdentifierName(),
+	                               source.Schema().GetIdentifierName());
+	auto restrict_source = [=](const string &affected_table) {
+		auto affected = affected_table + " AS openivm_derived_keys(" + StringUtil::Join(key_aliases, ", ") + ")";
+		return SqlUtils::TryAddSingleSourceFilter(view_query_sql, source, public_source, [&](const string &alias) {
+			vector<string> members;
+			for (idx_t i = 0; i < functions.size(); i++) {
+				members.push_back(SqlUtils::BuildNullSafeKeyMembership(
+				    ApplyWindowKeyCollation(functions[i].first(SqlUtils::QuoteIdentifier(alias)), functions[i].second),
+				    affected, ApplyWindowKeyCollation(key_aliases[i], functions[i].second)));
+			}
+			return StringUtil::Join(members, " AND ");
+		});
+	};
+	if (!restrict_source("openivm_derived_probe")) {
+		return false;
+	}
+	for (auto &key : keys) {
+		partition_cols.push_back(RefreshMetadata::SerializeWindowColumn(key.output_col, key.output_col));
+	}
+	affected_keys_sql = "SELECT DISTINCT " + StringUtil::Join(changed, ", ") + " FROM " + delta_table +
+	                    (delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter);
+	scoped_query = [=](const string &affected_table) {
+		return *restrict_source(affected_table);
+	};
+	return true;
+}
+
 struct ReboundWindowPartition {
 	RefreshMetadata::WindowPartitionLineage lineage;
 	bool requires_result_diff = true;
@@ -1330,6 +1392,24 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		}
 		string affected_keys_sql;
 		AffectedScopedQuery scoped_query;
+		vector<string> derived_cols;
+		if (!stored_lineage.derived_keys.empty() && delta_table_names.size() == 1 && !has_join &&
+		    dialect == SqlDialect::DUCKDB && !target.cross_system && !running_window_incremental &&
+		    top_k_scope == WindowLineageKind::DIRECT && saved_result_diff && !*saved_result_diff &&
+		    BuildDerivedKeyScope(metadata, target, view_query_sql, delta_table_names, stored_lineage.derived_keys,
+		                         output, delta_ts_filter, derived_cols, affected_keys_sql, scoped_query)) {
+			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION scoped by derived keys of '%s'\n", view_name.c_str());
+			if (emit_cascade_delta) {
+				return CompileWindowRecompute(view_name, view_query_sql, delta_ts_filter, internal_catalog_prefix,
+				                              derived_cols, {}, true, affected_keys_sql, column_names, false,
+				                              uses_running_suffix, use_data_modifying_ctes(), caller_transaction,
+				                              scoped_query, key_scope);
+			}
+			// Publication compares only the rows of the affected values.
+			return BuildAffectedPartitionRefreshSQL(view_name, data_table,
+			                                        scoped_query("temp.main." + AffectedPartitionsTempTable(view_name)),
+			                                        affected_keys_sql, derived_cols, output, publication_scope);
+		}
 		const bool changed_rows_refresh =
 		    !emit_cascade_delta && !running_window_incremental && dialect == SqlDialect::DUCKDB && !target.cross_system;
 		if (stored_lineage.global_rank && partition_cols.empty() && changed_rows_refresh &&

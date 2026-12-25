@@ -1348,8 +1348,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// The original SQL lacks the totalized top-k order and hidden keys used by the partition proof.
 		topk_window_partitions.clear();
 	}
-	PopulateDeltaViewModelLineage(view_model, facts, output_names, model_input.has_ducklake_source, window_reads_top_k,
-	                              topk_window_partitions);
+	PopulateDeltaViewModelLineage(context, view_model, facts, output_names, model_input.has_ducklake_source,
+	                              window_reads_top_k, topk_window_partitions);
 	RefreshType refresh_type = view_model.type;
 	// These strategies rewrite each join tree into per-input delta terms, which supports at most MAX_JOIN_TABLES
 	// inputs. Reject a larger join here rather than accept a view whose every refresh would fail. Group and

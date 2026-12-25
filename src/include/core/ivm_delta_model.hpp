@@ -10,7 +10,7 @@ DeltaModelNodeKind NodeKindForOperator(LogicalOperator &op);
 // incremental rule applies to any node (unsupported construct or unrecognized pattern).
 void BuildDeltaModelNodes(DeltaViewModel &model, const CreateMVPlanFacts &facts, bool full_only);
 // For a window over a nested top-k, topk_window_partitions (proven on the stored plan) replace source lineage.
-void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFacts &facts,
+void PopulateDeltaViewModelLineage(ClientContext &context, DeltaViewModel &model, const CreateMVPlanFacts &facts,
                                    const vector<string> &output_names, bool has_ducklake_source,
                                    bool window_reads_top_k, const vector<string> &topk_window_partitions);
 // The lineage_json metadata; entry_count receives the number of lineage entries it holds.

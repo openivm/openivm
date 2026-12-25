@@ -2720,7 +2720,8 @@ bool RefreshMetadata::GetWindowPartitionLineage(const string &view_name, WindowP
 		reader.Bool("rank_nulls_first", rank.nulls_first, MetadataJson::Presence::OPTIONAL);
 		out.global_rank = std::move(rank);
 	}
-	return ReadLineagePath(json, "ops", out.ops);
+	bool derived = ReadLineagePath(json, "derived_keys", out.derived_keys);
+	return ReadLineagePath(json, "ops", out.ops) || derived;
 }
 
 string RefreshMetadata::WindowPartitionLineageToJson(const WindowPartitionLineage &lineage) {
@@ -2739,6 +2740,9 @@ string RefreshMetadata::WindowPartitionLineageToJson(const WindowPartitionLineag
 	if (!lineage.coalesce_columns.empty()) {
 		writer.Arr("coalesce_columns", lineage.coalesce_columns);
 		writer.Str("coalesce_preserved_source", lineage.coalesce_preserved_source);
+	}
+	if (!lineage.derived_keys.empty()) {
+		writer.Objects("derived_keys", WriteEach(lineage.derived_keys));
 	}
 	if (lineage.global_rank) {
 		writer.Str("rank_col", lineage.global_rank->rank_col);
