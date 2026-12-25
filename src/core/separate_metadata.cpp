@@ -125,7 +125,7 @@ void SeparateMetadata::Prepare(ClientContext &refresh) {
 	if (statements.empty()) {
 		return;
 	}
-	RequireLease(refresh, "");
+	lease.Require(RefreshMetadata::KeyDisplayName(view_name));
 	if (MetadataLocator::TestPoint(refresh, "lease_lost_before_watermark")) {
 		// This client does not notice, so only the fence can stop it.
 		lease.SimulateTakeover(false);
