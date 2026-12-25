@@ -137,7 +137,9 @@ constexpr const char *TEMPLATE_DISABLED_OPTIMIZERS =
 // row indexes exceed the compact hash-vector capacity during generated
 // maintenance joins (notably Top-K publication diffs). Keep it out of refresh
 // execution until the native selection/capacity mismatch is fixed upstream.
-constexpr const char *REFRESH_DISABLED_OPTIMIZERS = "deliminator,join_filter_pushdown";
+// top_n_window_elimination turns a `ROW_NUMBER() ... = 1` dedup into an arg_min over a STRUCT of the row, and
+// DuckDB's aggregates over nested values return 0.0 for a stored -0.0.
+constexpr const char *REFRESH_DISABLED_OPTIMIZERS = "deliminator,join_filter_pushdown,top_n_window_elimination";
 
 // ComputeDelta mode: the partition keys of the rows a window's input gained or lost.
 constexpr const char *COMPUTE_DELTA_WINDOW_PARTITION_KEYS = "window_partition_keys";
