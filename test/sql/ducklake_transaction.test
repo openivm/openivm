@@ -119,7 +119,8 @@ SELECT string_agg(view_sql_name, ',' ORDER BY view_sql_name) FROM __ducklake_met
 v,w
 
 # A snapshot number cannot tell which of a transaction's own changes a view has read. A view that was refreshed or
-# created in a transaction that also wrote its source is recomputed by its next refresh. That includes dl.w above.
+# created in a transaction that also wrote its source is recomputed by its next refresh. That excludes dl.w above, whose
+# source is a view.
 statement ok
 BEGIN;
 INSERT INTO dl.t VALUES (6, 60);
@@ -140,7 +141,7 @@ query I
 SELECT string_agg(view_sql_name, ',' ORDER BY view_sql_name) FROM __ducklake_metadata_dl.openivm.openivm_views
 WHERE refresh_in_progress;
 ----
-v,w,x
+v,x
 
 statement ok
 PRAGMA refresh('dl.v');

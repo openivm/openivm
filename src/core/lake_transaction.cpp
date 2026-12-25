@@ -2,6 +2,7 @@
 
 #include "core/metadata_rows.hpp"
 #include "core/metadata_writes.hpp"
+#include "core/published_view.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/refresh_locks.hpp"
@@ -284,12 +285,10 @@ void LakeTransaction::RecordRefresh(ClientContext &caller, const MetadataLocatio
 	}
 }
 
-bool LakeTransaction::RefreshedAny(ClientContext &caller, const MetadataLocation &location,
-                                   const vector<string> &views) {
+bool LakeTransaction::Refreshed(ClientContext &caller, const MetadataLocation &location, const string &view_name) {
 	auto state = For(caller, location.catalog).registered_state->Get<LakeTransaction>(STATE);
-	return state && std::any_of(state->refreshed.begin(), state->refreshed.end(), [&](const auto &view) {
-		       return std::find(views.begin(), views.end(), view.second) != views.end();
-	       });
+	return state && std::any_of(state->refreshed.begin(), state->refreshed.end(),
+	                            [&](const auto &view) { return view.second == view_name; });
 }
 
 void LakeTransaction::TransactionBegin(MetaTransaction &transaction, ClientContext &context) {
@@ -318,36 +317,54 @@ void LakeTransaction::QueryBegin(ClientContext &context) {
 	if (images.empty() && StringUtil::Contains(query, "ducklake_snapshot VALUES")) {
 		Capture(context);
 	}
-	auto changes = query.find("ducklake_snapshot_changes VALUES");
+	static constexpr const char *CHANGES_INSERT = "ducklake_snapshot_changes VALUES (";
+	auto changes = query.find(CHANGES_INSERT);
 	if (changes != string::npos) {
-		RequireRecompute(context, query.substr(changes));
+		RecordOwnChanges(context, query.substr(changes + strlen(CHANGES_INSERT)));
 	}
 }
 
-// A view stores the lake snapshot up to which it includes each source. No snapshot describes a view that was computed
-// over changes of its own transaction: the one it read lacks them, and the one it commits can also hold rows that
-// another commit, or a later statement of this transaction, added after the refresh. So its next refresh recomputes it.
-void LakeTransaction::RequireRecompute(ClientContext &context, const string &commit) {
-	for (auto &view : refreshed) {
-		auto &location = view.first;
+// A view stores the lake snapshot up to which it includes each source. The one it read lacks the changes of its own
+// transaction. When such a source is a view that was refreshed before it and not again, the commit is that snapshot:
+// only OpenIVM writes views, and it holds the mutation gate. For any other source no snapshot fits, because the commit
+// can also hold rows that another commit, or a later statement of this transaction, added after the refresh. So the
+// next refresh of the view recomputes it.
+void LakeTransaction::RecordOwnChanges(ClientContext &context, const string &commit) {
+	const auto snapshot = Value(commit.substr(0, commit.find(','))).DefaultCastAs(LogicalType::BIGINT);
+	unordered_set<string> later;
+	for (idx_t i = refreshed.size(); i-- > 0;) {
+		auto &location = refreshed[i].first;
+		auto &view_name = refreshed[i].second;
+		if (!later.insert(view_name).second) {
+			continue;
+		}
+		vector<string> changed;
 		auto &sources = SqlUtils::GetTable(context, location.catalog, location.schema, openivm::DELTA_TABLES_TABLE);
-		bool changed = false;
-		ScanNativeTable(context, sources, {"view_name", "catalog_type", "source_table_id"}, nullptr,
+		ScanNativeTable(context, sources, {"view_name", "catalog_type", "source_table_id", "table_name"}, nullptr,
 		                [&](DataChunk &rows) {
 			                for (idx_t row = 0; row < rows.size(); row++) {
-				                if (rows.GetValue(0, row).ToString() != view.second ||
+				                if (rows.GetValue(0, row).ToString() != view_name ||
 				                    rows.GetValue(1, row).ToString() != "ducklake") {
 					                continue;
 				                }
 				                auto id = rows.GetValue(2, row);
 				                auto change = ":" + id.ToString();
-				                changed |= id.IsNull() || StringUtil::Contains(commit, change + ",") ||
-				                           StringUtil::Contains(commit, change + "'");
+				                if (id.IsNull() || StringUtil::Contains(commit, change + ",") ||
+				                    StringUtil::Contains(commit, change + "'")) {
+					                changed.push_back(rows.GetValue(3, row).ToString());
+				                }
 			                }
 		                });
-		if (changed) {
-			OPENIVM_DEBUG_PRINT("[LAKE] %s includes changes of its own transaction\n", view.second.c_str());
-			MetadataUpdate::View(view.second).Set("refresh_in_progress", Value::BOOLEAN(true)).Apply(context, location);
+		for (auto &source : changed) {
+			auto parent = PublishedSourceViewName(source);
+			const bool refreshed_before = std::any_of(refreshed.begin(), refreshed.begin() + NumericCast<int64_t>(i),
+			                                          [&](const auto &view) { return view.second == parent; });
+			if (refreshed_before && !later.count(parent)) {
+				MetadataUpdate::Source(view_name, source).Set("last_snapshot_id", snapshot).Apply(context, location);
+				continue;
+			}
+			OPENIVM_DEBUG_PRINT("[LAKE] %s includes changes of its own transaction\n", view_name.c_str());
+			MetadataUpdate::View(view_name).Set("refresh_in_progress", Value::BOOLEAN(true)).Apply(context, location);
 		}
 	}
 }

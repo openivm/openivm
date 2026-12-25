@@ -39,6 +39,8 @@ The examples below register hooks by selecting the key this way. A hook row whos
 - **Empty deltas:** with `openivm_skip_empty_deltas = true` (the default), a hook-bearing
   view whose source deltas are all empty is skipped entirely — its hook does not run.
   Cascade traversal continues to dependent views.
+  One exception: when a transaction both changes a lake table and refreshes a view over it, the next
+  refresh recomputes that view and runs its hook, even without further changes.
 - **Cascades:** every view a refresh reaches through `openivm_cascade_refresh` (ancestors and
   descendants) runs its own hook exactly as if it had been refreshed by name, including the
   empty-delta skip above.

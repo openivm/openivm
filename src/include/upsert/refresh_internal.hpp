@@ -89,8 +89,8 @@ struct RefreshTarget {
 	bool cross_system = false;
 	string attached_db_catalog_name;
 	string attached_db_schema_name;
-	//! The refresh has a transaction of its own and runs no hook, so only its views write in it.
-	bool only_refreshes_write = false;
+	//! Whether anything but a refresh may have written in the transaction so far. The views of a program share it.
+	shared_ptr<bool> other_writes;
 
 	const string &SourceCatalog() const {
 		return attached_db_catalog_name.empty() ? view_catalog_name : attached_db_catalog_name;

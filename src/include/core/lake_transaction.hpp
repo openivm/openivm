@@ -46,8 +46,8 @@ public:
 	                       unique_ptr<QueryResult> &result);
 	// The transaction of `caller` creates or refreshes a view with its metadata at `location`.
 	static void RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name);
-	// Whether the transaction of `caller` did that for one of `views`.
-	static bool RefreshedAny(ClientContext &caller, const MetadataLocation &location, const vector<string> &views);
+	// Whether the transaction of `caller` did that already.
+	static bool Refreshed(ClientContext &caller, const MetadataLocation &location, const string &view_name);
 
 	void QueryBegin(ClientContext &context) override;
 	void TransactionBegin(MetaTransaction &transaction, ClientContext &context) override;
@@ -61,9 +61,9 @@ private:
 	};
 	void Capture(ClientContext &context);
 	void Restore(ClientContext &context);
-	void RequireRecompute(ClientContext &context, const string &commit);
+	void RecordOwnChanges(ClientContext &context, const string &commit);
 
-	// The tables that OpenIVM wrote in this transaction, and the views it refreshed.
+	// The tables that OpenIVM wrote in this transaction, and the views it refreshed, in order.
 	vector<QualifiedName> written;
 	vector<pair<MetadataLocation, string>> refreshed;
 	vector<TableImage> images;

@@ -936,17 +936,12 @@ static DeltaStatsBySource CallerTransactionDeltaStats(ClientContext &context,
 
 // The pending changes of a view's sources as the caller's transaction sees them. A lake's change feed lacks what the
 // transaction itself wrote, so a source that it may have written requires a full refresh: any in a lake that it wrote
-// to, or only the views it refreshed when nothing else writes in it.
+// to, or only the views it refreshed while nothing else wrote in it.
 static DeltaActivityResult CallerTransactionActivity(ClientContext &context, RefreshMetadata &metadata, Connection &con,
                                                      const RefreshTarget &target, const DeltaStatsBySource &stats) {
 	const auto &view_name = target.view_name;
 	auto activity = BuildDeltaActivityResult(metadata, con, target, metadata.GetDeltaTables(view_name), &stats);
 	auto written = MetaTransaction::Get(context).ModifiedDatabase();
-	if (written && target.only_refreshes_write &&
-	    !LakeTransaction::RefreshedAny(context, RefreshMetadata::CurrentLocation(con),
-	                                   metadata.GetUpstreamViews(view_name))) {
-		written = nullptr;
-	}
 	for (auto &source : activity.sources) {
 		if (!source.ducklake) {
 			continue;
@@ -957,7 +952,9 @@ static DeltaActivityResult CallerTransactionActivity(ClientContext &context, Ref
 			                           DisplayViewName(metadata, target.view_schema_name, view_name));
 		}
 		activity.requires_full_refresh |=
-		    written && StringUtil::CIEquals(written->GetName().GetIdentifierName(), source.catalog_name);
+		    written && StringUtil::CIEquals(written->GetName().GetIdentifierName(), source.catalog_name) &&
+		    (*target.other_writes || LakeTransaction::Refreshed(context, RefreshMetadata::CurrentLocation(con),
+		                                                        PublishedSourceViewName(source.delta_table_name)));
 	}
 	return activity;
 }
@@ -1286,14 +1283,19 @@ static ProgramStep RecordTransactionalRefresh(const shared_ptr<Connection> &sess
 	return record;
 }
 
-static ProgramStep HookStep(const RefreshHook &hook, const string &display_name) {
+static ProgramStep HookStep(const RefreshHook &hook, const RefreshTarget &target, const string &display_name) {
 	ProgramStep step;
 	step.sql = hook.sql;
 	step.user_sql = true;
 	step.describe_error = [mode = hook.mode, display_name](const string &error) {
 		return mode + "-hook for '" + display_name + "' failed: " + error;
 	};
-	return step;
+	ProgramStep run;
+	run.expand = [step, other_writes = target.other_writes](ClientContext &) {
+		*other_writes = true;
+		return vector<ProgramStep> {step};
+	};
+	return run;
 }
 
 // The steps of one view, built when its turn comes: earlier views and hooks of the program may have changed the
@@ -1343,13 +1345,13 @@ static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context, const
 		steps.push_back(RecordTransactionalRefresh(session, target.view_name, run, true));
 	};
 	if (hook.Is("before") || hook.Is("replace")) {
-		steps.push_back(HookStep(hook, display_name));
+		steps.push_back(HookStep(hook, target, display_name));
 	}
 	if (!hook.Is("replace")) {
 		refresh();
 	}
 	if (hook.Is("after")) {
-		steps.push_back(HookStep(hook, display_name));
+		steps.push_back(HookStep(hook, target, display_name));
 		if (view_record && OwesAfterHook(hook, *view_record)) {
 			// Delivered: committed or rolled back together with what the hook wrote.
 			ProgramStep delivered;
@@ -1500,12 +1502,14 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 	}
 	ScopedDisabledOptimizers refresh_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
 	RefreshMetadata metadata(metadata_con);
+	auto other_writes = make_shared_ptr<bool>(!OwnsTransaction(context));
 	unordered_set<string> seen;
 	vector<RefreshTarget> nodes;
 	for (auto &node : cascade ? RefreshOrder(context, metadata_con, metadata, arguments, pipeline, target)
 	                          : vector<string> {target.view_name}) {
 		if (seen.insert(node).second) {
 			nodes.push_back(node == target.view_name ? target : target.ForView(metadata_con, node));
+			nodes.back().other_writes = other_writes;
 		}
 	}
 	auto separate = SeparateMetadata::TryGet(context);
@@ -1535,9 +1539,6 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 				return RefreshStaged(context, metadata_con, nodes, arguments, pipeline,
 				                     "a refresh hook writes to another database");
 			}
-		}
-		for (auto &node : nodes) {
-			node.only_refreshes_write = !after_hook || !run_hook;
 		}
 	}
 
