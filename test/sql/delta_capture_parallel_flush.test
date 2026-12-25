@@ -1,0 +1,66 @@
+# name: test/sql/delta_capture_parallel_flush.test
+# description: Parallel delta capture writes each thread's row groups before merging them under the append lock
+# group: [sql]
+
+require openivm
+
+load __TEST_DIR__/delta_capture_parallel_flush.db
+
+statement ok
+SET threads = 4;
+
+statement ok
+CREATE TABLE dcpf_stage AS SELECT i AS id, i % 1000 AS a, 'name_' || (i % 5000) AS e FROM range(700000) r(i);
+
+statement ok
+CREATE TABLE dcpf_base (id BIGINT, a BIGINT, e VARCHAR);
+
+statement ok
+CREATE MATERIALIZED VIEW dcpf_mv AS SELECT id, a, e FROM dcpf_base WHERE a < 900;
+
+# Several row groups per thread.
+statement ok
+INSERT INTO dcpf_base SELECT * FROM dcpf_stage;
+
+query I
+SELECT count(*) FROM openivm_delta_dcpf_base;
+----
+700000
+
+statement ok
+PRAGMA refresh('dcpf_mv');
+
+query I
+SELECT count(*) FROM (SELECT * FROM dcpf_mv EXCEPT ALL SELECT id, a, e FROM dcpf_base WHERE a < 900) UNION ALL SELECT count(*) FROM (SELECT id, a, e FROM dcpf_base WHERE a < 900 EXCEPT ALL SELECT * FROM dcpf_mv);
+----
+0
+0
+
+# A rolled-back parallel insert leaves nothing behind.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO dcpf_base SELECT id + 700000, a, e FROM dcpf_stage;
+
+statement ok
+ROLLBACK;
+
+# One thread below a row group, the others above, plus a parallel update and delete.
+statement ok
+INSERT INTO dcpf_base SELECT id + 1000000, a, e FROM dcpf_stage WHERE id < 400001;
+
+statement ok
+UPDATE dcpf_base SET a = a + 50 WHERE id % 3 = 0;
+
+statement ok
+DELETE FROM dcpf_base WHERE id % 7 = 0;
+
+statement ok
+PRAGMA refresh('dcpf_mv');
+
+query I
+SELECT count(*) FROM (SELECT * FROM dcpf_mv EXCEPT ALL SELECT id, a, e FROM dcpf_base WHERE a < 900) UNION ALL SELECT count(*) FROM (SELECT id, a, e FROM dcpf_base WHERE a < 900 EXCEPT ALL SELECT * FROM dcpf_mv);
+----
+0
+0
