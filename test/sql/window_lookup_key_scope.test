@@ -1,0 +1,1941 @@
+# name: test/sql/window_lookup_key_scope.test
+# description: Windows over a keyed input joined to lookups on other columns refresh the keys those lookups reach
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_files_path='__TEST_DIR__';
+
+statement ok
+CREATE TABLE wlk_spine (k INTEGER, l INTEGER, note VARCHAR);
+
+statement ok
+CREATE TABLE wlk_prof (k INTEGER, l INTEGER, h INTEGER, ts INTEGER);
+
+statement ok
+INSERT INTO wlk_spine VALUES
+    (1, 10, 'a'), (1, 10, 'aa'), (1, 11, 'b'), (2, 10, 'c'), (3, 12, 'd'), (4, NULL, 'e'), (NULL, 10, 'f'), (5, 13, 'g');
+
+statement ok
+INSERT INTO wlk_prof VALUES
+    (1, 10, 100, 1), (1, 10, 101, 2), (2, 10, 200, 3), (3, 12, 300, 1), (5, 10, 500, 9), (NULL, 12, 900, 5),
+    (4, NULL, 400, 1), (1, 11, 110, 4), (9, 13, 130, 1);
+
+# Three dedups of the profile: by (k, l) and by k join on the key, by l is a lookup.
+
+statement ok
+CREATE MATERIALIZED VIEW wlk_best AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p1 AS (SELECT k, l, h FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY k, l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     p2 AS (SELECT k, h FROM (SELECT k, h, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, p1.h AS h1, p2.h AS h2, p3.h AS h3 FROM a LEFT JOIN p1 ON a.k = p1.k AND a.l = p1.l
+           LEFT JOIN p2 ON a.k = p2.k LEFT JOIN p3 ON a.l = p3.l)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wlk_best_expected AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p1 AS (SELECT k, l, h FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY k, l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     p2 AS (SELECT k, h FROM (SELECT k, h, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, p1.h AS h1, p2.h AS h2, p3.h AS h3 FROM a LEFT JOIN p1 ON a.k = p1.k AND a.l = p1.l
+           LEFT JOIN p2 ON a.k = p2.k LEFT JOIN p3 ON a.l = p3.l)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+# Two windows over the key above the joins, as the lookup alone.
+
+statement ok
+CREATE MATERIALIZED VIEW wlk_two AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, p3.h AS h3 FROM a LEFT JOIN p3 ON a.l = p3.l),
+     r AS (SELECT k, l, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1)
+SELECT k, l, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY l NULLS FIRST, h3) AS rn2 FROM r) WHERE rn2 = 1;
+
+statement ok
+CREATE VIEW wlk_two_expected AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, p3.h AS h3 FROM a LEFT JOIN p3 ON a.l = p3.l),
+     r AS (SELECT k, l, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1)
+SELECT k, l, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY l NULLS FIRST, h3) AS rn2 FROM r) WHERE rn2 = 1;
+
+# An INNER join keeps the argument: a key's rows still read only lookup rows of its own join values.
+
+statement ok
+CREATE MATERIALIZED VIEW wlk_inner AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p2 AS (SELECT k, h FROM (SELECT k, h, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, CAST(NULL AS INTEGER) AS h1, p2.h AS h2, p3.h AS h3 FROM a INNER JOIN p3 ON a.l = p3.l
+           LEFT JOIN p2 ON a.k = p2.k)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wlk_inner_expected AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p2 AS (SELECT k, h FROM (SELECT k, h, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, CAST(NULL AS INTEGER) AS h1, p2.h AS h2, p3.h AS h3 FROM a INNER JOIN p3 ON a.l = p3.l
+           LEFT JOIN p2 ON a.k = p2.k)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+# A null-safe lookup join matches the NULL join values.
+
+statement ok
+CREATE MATERIALIZED VIEW wlk_nd AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, CAST(NULL AS INTEGER) AS h1, CAST(NULL AS INTEGER) AS h2, p3.h AS h3 FROM a LEFT JOIN p3 ON a.l IS NOT DISTINCT FROM p3.l)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wlk_nd_expected AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, CAST(NULL AS INTEGER) AS h1, CAST(NULL AS INTEGER) AS h2, p3.h AS h3 FROM a LEFT JOIN p3 ON a.l IS NOT DISTINCT FROM p3.l)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+# The keyed input aggregates within its key.
+
+statement ok
+CREATE MATERIALIZED VIEW wlk_agg AS
+WITH a AS (SELECT k, l, count(*) AS c, max(note) AS m FROM wlk_spine GROUP BY k, l),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, a.c AS h1, length(a.m) AS h2, p3.h AS h3 FROM a LEFT JOIN p3 ON a.l = p3.l)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wlk_agg_expected AS
+WITH a AS (SELECT k, l, count(*) AS c, max(note) AS m FROM wlk_spine GROUP BY k, l),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, a.c AS h1, length(a.m) AS h2, p3.h AS h3 FROM a LEFT JOIN p3 ON a.l = p3.l)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+# Shapes outside the rule keep recomputing the whole view.
+
+# The lookup is joined on a column that is not its partition key.
+
+statement ok
+CREATE MATERIALIZED VIEW wlk_nonpart AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, CAST(NULL AS INTEGER) AS h1, CAST(NULL AS INTEGER) AS h2, p3.l AS h3 FROM a LEFT JOIN p3 ON a.l = p3.h)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wlk_nonpart_expected AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, CAST(NULL AS INTEGER) AS h1, CAST(NULL AS INTEGER) AS h2, p3.l AS h3 FROM a LEFT JOIN p3 ON a.l = p3.h)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+# A FULL join pads the keyed input.
+
+statement ok
+CREATE MATERIALIZED VIEW wlk_full AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, CAST(NULL AS INTEGER) AS h1, CAST(NULL AS INTEGER) AS h2, p3.h AS h3 FROM a FULL JOIN p3 ON a.l = p3.l)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wlk_full_expected AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, CAST(NULL AS INTEGER) AS h1, CAST(NULL AS INTEGER) AS h2, p3.h AS h3 FROM a FULL JOIN p3 ON a.l = p3.l)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+# The output key comes from the lookup.
+
+statement ok
+CREATE MATERIALIZED VIEW wlk_lkey AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT p3.pk AS k, a.l, a.k AS h1, CAST(NULL AS INTEGER) AS h2, p3.h AS h3 FROM a LEFT JOIN p3 ON a.l = p3.l)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wlk_lkey_expected AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT p3.pk AS k, a.l, a.k AS h1, CAST(NULL AS INTEGER) AS h2, p3.h AS h3 FROM a LEFT JOIN p3 ON a.l = p3.l)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+# The join value comes from an input that an earlier join pads with NULLs.
+
+statement ok
+CREATE MATERIALIZED VIEW wlk_padded AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p2 AS (SELECT k, h FROM (SELECT k, h, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     p2l AS (SELECT k, l FROM (SELECT k, l, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, p2l.l, CAST(NULL AS INTEGER) AS h1, CAST(NULL AS INTEGER) AS h2, p3.h AS h3 FROM a LEFT JOIN p2l ON a.k = p2l.k
+           LEFT JOIN p3 ON p2l.l IS NOT DISTINCT FROM p3.l)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wlk_padded_expected AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p2 AS (SELECT k, h FROM (SELECT k, h, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     p2l AS (SELECT k, l FROM (SELECT k, l, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, p2l.l, CAST(NULL AS INTEGER) AS h1, CAST(NULL AS INTEGER) AS h2, p3.h AS h3 FROM a LEFT JOIN p2l ON a.k = p2l.k
+           LEFT JOIN p3 ON p2l.l IS NOT DISTINCT FROM p3.l)
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+# The lookup join compares a cast of the join value.
+
+statement ok
+CREATE MATERIALIZED VIEW wlk_cast AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, CAST(NULL AS INTEGER) AS h1, CAST(NULL AS INTEGER) AS h2, p3.h AS h3 FROM a LEFT JOIN p3 ON CAST(a.l AS BIGINT) = CAST(p3.l AS BIGINT))
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wlk_cast_expected AS
+WITH a AS (SELECT k, l FROM wlk_spine GROUP BY k, l),
+     p3 AS (SELECT l, h, k AS pk FROM (SELECT k, l, h, ROW_NUMBER() OVER (PARTITION BY l ORDER BY ts DESC, h DESC) AS rn FROM wlk_prof) WHERE rn = 1),
+     j AS (SELECT a.k, a.l, CAST(NULL AS INTEGER) AS h1, CAST(NULL AS INTEGER) AS h2, p3.h AS h3 FROM a LEFT JOIN p3 ON CAST(a.l AS BIGINT) = CAST(p3.l AS BIGINT))
+SELECT k, l, h1, h2, h3 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY h1 DESC NULLS LAST, h3 DESC NULLS LAST, l NULLS LAST) AS rn FROM j) WHERE rn = 1;
+
+# The lookup is recorded as the keys of the spine rows that carry a changed join value.
+
+query II
+SELECT view_sql_name, lineage_json FROM openivm_views WHERE view_sql_name IN ('wlk_best', 'wlk_agg') ORDER BY 1;
+----
+wlk_agg	{"v":1,"items":[{"k":"window_partition","ops":[{"k":"direct","out":"k","source":"wlk_spine","source_col":"k"},{"k":"lookup","out":"k","source":"wlk_prof","source_col":"l","lookup":"wlk_spine","lookup_col":"l","lookup_out":"k","null_safe":"true"}],"keyed_sources":"true","proven_columns":["k"]}]}
+wlk_best	{"v":1,"items":[{"k":"window_partition","ops":[{"k":"direct","out":"k","source":"wlk_spine","source_col":"k"},{"k":"direct","out":"k","source":"wlk_prof","source_col":"k"},{"k":"lookup","out":"k","source":"wlk_prof","source_col":"l","lookup":"wlk_spine","lookup_col":"l","lookup_out":"k","null_safe":"true"}],"keyed_sources":"true","proven_columns":["k"]}]}
+
+query ITT
+SELECT view_sql_name, lineage_json LIKE '%"k":"lookup"%', group_columns FROM openivm_views ORDER BY 1;
+----
+wlk_agg	true	json:{"window_columns":["k=k"],"requires_result_diff":"false"}
+wlk_best	true	json:{"window_columns":["k=k"],"requires_result_diff":"false"}
+wlk_cast	false	json:{"window_columns":[],"requires_result_diff":"false"}
+wlk_full	false	json:{"window_columns":[],"requires_result_diff":"false"}
+wlk_inner	true	json:{"window_columns":["k=k"],"requires_result_diff":"false"}
+wlk_lkey	false	json:{"window_columns":[],"requires_result_diff":"false"}
+wlk_nd	true	json:{"window_columns":["k=k"],"requires_result_diff":"false"}
+wlk_nonpart	false	json:{"window_columns":[],"requires_result_diff":"false"}
+wlk_padded	false	json:{"window_columns":[],"requires_result_diff":"false"}
+wlk_two	true	json:{"window_columns":["k=k"],"requires_result_diff":"false"}
+
+# A newer profile row for an existing key.
+
+statement ok
+INSERT INTO wlk_prof VALUES (1, 10, 150, 5);
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+# A profile row of a key no spine row has, whose join value several keys share.
+
+statement ok
+INSERT INTO wlk_prof VALUES (99, 10, 990, 20);
+
+# The affected keys include the spine keys of the changed join values, and only their rows are recomputed.
+
+query IIII
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wlk_spine%openivm_delta_wlk_prof%main.wlk_spine AS openivm_lookup JOIN (SELECT DISTINCT l AS openivm_join_key FROM %openivm_delta_wlk_prof%ON openivm_lookup.l IS NOT DISTINCT FROM openivm_changed.openivm_join_key%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wlk_spine WHERE ((wlk_spine.k = ANY(SELECT openivm_window_source_key%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wlk_prof WHERE ((wlk_prof.k = ANY(SELECT openivm_window_source_key%OR (wlk_prof.l = ANY(SELECT openivm_window_source_key FROM (SELECT l FROM memory.main.wlk_spine AS openivm_lookup WHERE ((openivm_lookup.k = ANY(SELECT openivm_window_source_key%')
+FROM openivm_compile_with_facts('wlk_best', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1	1	1
+
+query IIII
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wlk_spine%main.wlk_spine AS openivm_lookup JOIN (SELECT DISTINCT l AS openivm_join_key FROM %openivm_delta_wlk_prof%ON openivm_lookup.l IS NOT DISTINCT FROM openivm_changed.openivm_join_key%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wlk_spine WHERE ((wlk_spine.k = ANY(SELECT openivm_window_source_key%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wlk_prof WHERE ((wlk_prof.l = ANY(SELECT openivm_window_source_key FROM (SELECT l FROM memory.main.wlk_spine AS openivm_lookup WHERE ((openivm_lookup.k = ANY(SELECT openivm_window_source_key%')
+FROM openivm_compile_with_facts('wlk_two', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1	1	1
+
+query IIII
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wlk_spine%openivm_delta_wlk_prof%main.wlk_spine AS openivm_lookup JOIN (SELECT DISTINCT l AS openivm_join_key FROM %openivm_delta_wlk_prof%ON openivm_lookup.l IS NOT DISTINCT FROM openivm_changed.openivm_join_key%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wlk_spine WHERE ((wlk_spine.k = ANY(SELECT openivm_window_source_key%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wlk_prof WHERE ((wlk_prof.k = ANY(SELECT openivm_window_source_key%OR (wlk_prof.l = ANY(SELECT openivm_window_source_key FROM (SELECT l FROM memory.main.wlk_spine AS openivm_lookup WHERE ((openivm_lookup.k = ANY(SELECT openivm_window_source_key%')
+FROM openivm_compile_with_facts('wlk_inner', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1	1	1
+
+query IIII
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wlk_spine%main.wlk_spine AS openivm_lookup JOIN (SELECT DISTINCT l AS openivm_join_key FROM %openivm_delta_wlk_prof%ON openivm_lookup.l IS NOT DISTINCT FROM openivm_changed.openivm_join_key%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wlk_spine WHERE ((wlk_spine.k = ANY(SELECT openivm_window_source_key%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wlk_prof WHERE ((wlk_prof.l = ANY(SELECT openivm_window_source_key FROM (SELECT l FROM memory.main.wlk_spine AS openivm_lookup WHERE ((openivm_lookup.k = ANY(SELECT openivm_window_source_key%')
+FROM openivm_compile_with_facts('wlk_nd', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1	1	1
+
+query IIII
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wlk_spine%main.wlk_spine AS openivm_lookup JOIN (SELECT DISTINCT l AS openivm_join_key FROM %openivm_delta_wlk_prof%ON openivm_lookup.l IS NOT DISTINCT FROM openivm_changed.openivm_join_key%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wlk_spine WHERE ((wlk_spine.k = ANY(SELECT openivm_window_source_key%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wlk_prof WHERE ((wlk_prof.l = ANY(SELECT openivm_window_source_key FROM (SELECT l FROM memory.main.wlk_spine AS openivm_lookup WHERE ((openivm_lookup.k = ANY(SELECT openivm_window_source_key%')
+FROM openivm_compile_with_facts('wlk_agg', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1	1	1
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%') > 0,
+       count(*) FILTER (WHERE sql LIKE '%openivm_window_source_key%' OR sql LIKE '%openivm_affected_%')
+FROM openivm_compile_with_facts('wlk_nonpart', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true	0
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%') > 0,
+       count(*) FILTER (WHERE sql LIKE '%openivm_window_source_key%' OR sql LIKE '%openivm_affected_%')
+FROM openivm_compile_with_facts('wlk_full', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true	0
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%') > 0,
+       count(*) FILTER (WHERE sql LIKE '%openivm_window_source_key%' OR sql LIKE '%openivm_affected_%')
+FROM openivm_compile_with_facts('wlk_lkey', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true	0
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%') > 0,
+       count(*) FILTER (WHERE sql LIKE '%openivm_window_source_key%' OR sql LIKE '%openivm_affected_%')
+FROM openivm_compile_with_facts('wlk_padded', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true	0
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%') > 0,
+       count(*) FILTER (WHERE sql LIKE '%openivm_window_source_key%' OR sql LIKE '%openivm_affected_%')
+FROM openivm_compile_with_facts('wlk_cast', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true	0
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+query IIIII
+SELECT * FROM wlk_best ORDER BY ALL;
+----
+1	10	150	150	990
+2	10	200	200	990
+3	12	300	300	900
+4	NULL	NULL	400	NULL
+5	13	NULL	500	130
+NULL	10	NULL	NULL	990
+
+# A profile row for a join value no spine row has yet.
+
+statement ok
+INSERT INTO wlk_prof VALUES (98, 77, 770, 1);
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+# A spine row arrives with that join value.
+
+statement ok
+INSERT INTO wlk_spine VALUES (6, 77, 'x');
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+# A spine pair is added.
+
+statement ok
+INSERT INTO wlk_spine VALUES (1, 12, 'y');
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+# A spine pair is removed.
+
+statement ok
+DELETE FROM wlk_spine WHERE k = 3;
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+# A spine pair moves to another join value.
+
+statement ok
+UPDATE wlk_spine SET l = 12 WHERE k = 2;
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+# NULL keys and NULL join values in both sources.
+
+statement ok
+INSERT INTO wlk_spine VALUES (NULL, NULL, 'n'), (7, NULL, 'o');
+
+statement ok
+INSERT INTO wlk_prof VALUES (NULL, NULL, 800, 3), (NULL, 10, 801, 30);
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+# The NULL join value's profile rows change.
+
+statement ok
+UPDATE wlk_prof SET h = h + 1 WHERE l IS NULL;
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+# Deleting the winner of a join value hands it to the runner-up.
+
+statement ok
+DELETE FROM wlk_prof WHERE h = 801;
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+# A reordered row takes over its partitions.
+
+statement ok
+UPDATE wlk_prof SET ts = 100 WHERE h = 100;
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+# Both sources change at once.
+
+statement ok
+INSERT INTO wlk_spine VALUES (8, 12, 'p'), (2, 10, 'q');
+
+statement ok
+DELETE FROM wlk_prof WHERE k = 99;
+
+statement ok
+INSERT INTO wlk_prof VALUES (8, 12, 880, 40), (3, 77, 330, 9);
+
+statement ok
+DELETE FROM wlk_spine WHERE k = 6;
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+# A join value loses every profile row.
+
+statement ok
+DELETE FROM wlk_prof WHERE l = 12;
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+# A profile row moves between join values and keys.
+
+statement ok
+UPDATE wlk_prof SET l = 12, k = 7 WHERE h = 100;
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+# Nothing changed.
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+# Every spine row leaves, then some return.
+
+statement ok
+DELETE FROM wlk_spine;
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0
+
+# Rows return.
+
+statement ok
+INSERT INTO wlk_spine VALUES (1, 10, 'a'), (2, 10, 'b'), (NULL, 12, 'c');
+
+statement ok
+PRAGMA refresh('wlk_best');
+
+query I
+SELECT count(*) FROM ((FROM wlk_best EXCEPT ALL SELECT * FROM wlk_best_expected)
+  UNION ALL ((SELECT * FROM wlk_best_expected) EXCEPT ALL FROM wlk_best));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_two');
+
+query I
+SELECT count(*) FROM ((FROM wlk_two EXCEPT ALL SELECT * FROM wlk_two_expected)
+  UNION ALL ((SELECT * FROM wlk_two_expected) EXCEPT ALL FROM wlk_two));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_inner');
+
+query I
+SELECT count(*) FROM ((FROM wlk_inner EXCEPT ALL SELECT * FROM wlk_inner_expected)
+  UNION ALL ((SELECT * FROM wlk_inner_expected) EXCEPT ALL FROM wlk_inner));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nd');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nd EXCEPT ALL SELECT * FROM wlk_nd_expected)
+  UNION ALL ((SELECT * FROM wlk_nd_expected) EXCEPT ALL FROM wlk_nd));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_agg');
+
+query I
+SELECT count(*) FROM ((FROM wlk_agg EXCEPT ALL SELECT * FROM wlk_agg_expected)
+  UNION ALL ((SELECT * FROM wlk_agg_expected) EXCEPT ALL FROM wlk_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_nonpart');
+
+query I
+SELECT count(*) FROM ((FROM wlk_nonpart EXCEPT ALL SELECT * FROM wlk_nonpart_expected)
+  UNION ALL ((SELECT * FROM wlk_nonpart_expected) EXCEPT ALL FROM wlk_nonpart));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_full');
+
+query I
+SELECT count(*) FROM ((FROM wlk_full EXCEPT ALL SELECT * FROM wlk_full_expected)
+  UNION ALL ((SELECT * FROM wlk_full_expected) EXCEPT ALL FROM wlk_full));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_lkey');
+
+query I
+SELECT count(*) FROM ((FROM wlk_lkey EXCEPT ALL SELECT * FROM wlk_lkey_expected)
+  UNION ALL ((SELECT * FROM wlk_lkey_expected) EXCEPT ALL FROM wlk_lkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_padded');
+
+query I
+SELECT count(*) FROM ((FROM wlk_padded EXCEPT ALL SELECT * FROM wlk_padded_expected)
+  UNION ALL ((SELECT * FROM wlk_padded_expected) EXCEPT ALL FROM wlk_padded));
+----
+0
+
+statement ok
+PRAGMA refresh('wlk_cast');
+
+query I
+SELECT count(*) FROM ((FROM wlk_cast EXCEPT ALL SELECT * FROM wlk_cast_expected)
+  UNION ALL ((SELECT * FROM wlk_cast_expected) EXCEPT ALL FROM wlk_cast));
+----
+0

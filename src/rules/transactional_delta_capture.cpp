@@ -208,8 +208,8 @@ public:
 		auto transaction_data = TransactionData::Unversioned();
 		collection.FinalizeAppend(transaction_data, state.local_append_state);
 
-		lock_guard<mutex> guard(append_lock);
 		if (collection.GetTotalRows() < storage.GetRowGroupSize()) {
+			lock_guard<mutex> guard(append_lock);
 			vector<unique_ptr<BoundConstraint>> no_constraints;
 			LocalAppendState append_state;
 			storage.InitializeLocalAppend(append_state, delta_table.Cast<DuckTableEntry>(), context, no_constraints);
@@ -220,8 +220,10 @@ public:
 			storage.FinalizeLocalAppend(append_state);
 			return;
 		}
+		// Compress and write this thread's row groups before taking the lock, as DuckDB's insert does.
 		state.optimistic_writer->WriteUnflushedRowGroups(optimistic_collection);
 		state.optimistic_writer->FinalFlush();
+		lock_guard<mutex> guard(append_lock);
 		storage.LocalMerge(context, delta_table.Cast<DuckTableEntry>(), optimistic_collection);
 		storage.GetOptimisticWriter(context).Merge(*state.optimistic_writer);
 	}

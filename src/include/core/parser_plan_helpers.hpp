@@ -220,9 +220,19 @@ bool BuildWindowGroupScopeLineage(const CreateMVPlanFacts &facts, const vector<s
 /// With `global_rank`, the window on the output path must instead be an unpartitioned ROW_NUMBER ordered by
 /// the unique key of such a partition, exposed in one output column that nothing else reads. The key is then
 /// found by binding, `partition_columns` is unused, and the lineage records the rank.
+/// With `lookup_scope`, the windows share no partition key: the key is the partition key of the top window,
+/// each joined input either joins on it or is a lookup that is linear in another column of the keyed
+/// input, and `lookup_scope` receives the partition column to store.
 bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &partition_columns,
                                           const vector<string> &output_names,
-                                          RefreshMetadata::WindowPartitionLineage &lineage, bool global_rank = false);
+                                          RefreshMetadata::WindowPartitionLineage &lineage, bool global_rank = false,
+                                          vector<string> *lookup_scope = nullptr);
+/// A view of row-local projections and filters around windows over a single native scan. `keys` receives the
+/// visible outputs that are each a deterministic function of one scanned column that every window partitions
+/// by: `source_cast` holds the function, empty for the column itself. Rows with one value of such an output
+/// read only source rows whose column maps to that value. False unless some output is a computed function.
+bool BuildDerivedWindowKeys(ClientContext &context, const CreateMVPlanFacts &facts, const vector<string> &output_names,
+                            vector<RefreshMetadata::WindowPartitionLineageOp> &keys);
 /// Whether a stored TOP_N/LIMIT reads a window or supplies its input.
 bool WindowNeedsTopKScope(const LogicalOperator &root);
 /// The window at the bottom of the view's output spine (projections, filters, orders), or nullptr.

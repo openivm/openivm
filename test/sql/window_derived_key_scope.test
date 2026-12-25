@@ -1,0 +1,3151 @@
+# name: test/sql/window_derived_key_scope.test
+# description: Windows whose output exposes a function of the partition key refresh the affected values of that function
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_files_path='__TEST_DIR__';
+
+statement ok
+CREATE TABLE wdk_src (k VARCHAR, region VARCHAR, tag VARCHAR, v INTEGER, ts INTEGER, id INTEGER, live BOOLEAN);
+
+statement ok
+INSERT INTO wdk_src VALUES
+    ('A ', 'r1', ' x ', 1, 1, 1, true), ('a', 'r1', 'y', 2, 5, 2, true), ('a', 'r2', '', 3, 4, 3, true),
+    ('b', 'r1', 'z', 4, 1, 4, true), ('b', 'r1', 'zz', 5, 2, 5, true), (NULL, 'r1', NULL, 6, 1, 6, true),
+    ('  ', 'r2', ' ', 7, 1, 7, true), ('', NULL, 'e', 8, 2, 8, true), ('7', 'r1', 'n', 9, 1, 9, true),
+    (' 7', 'r1', 'n', 10, 2, 10, true), ('8', 'r2', 'n', 11, 1, 11, true), ('c', 'r1', 'hidden', 12, 1, 12, false),
+    ('D', NULL, 'd', 13, 1, 13, true), ('d', NULL, 'd', 14, 1, 14, true);
+
+# The shape: latest row per key, with the key cleaned up in the output.
+
+statement ok
+CREATE MATERIALIZED VIEW wdk_latest AS
+SELECT lower(trim(k)) AS k, CASE WHEN trim(tag) = '' THEN NULL ELSE trim(tag) END AS tag, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wdk_latest_expected AS
+SELECT lower(trim(k)) AS k, CASE WHEN trim(tag) = '' THEN NULL ELSE trim(tag) END AS tag, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+# The same view with a stored table of its own beside the published one.
+
+statement ok
+SET openivm_shared_native_publication = false;
+
+statement ok
+CREATE MATERIALIZED VIEW wdk_two AS
+SELECT lower(trim(k)) AS k, CASE WHEN trim(tag) = '' THEN NULL ELSE trim(tag) END AS tag, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+statement ok
+RESET openivm_shared_native_publication;
+
+# Several keys, the NULL key among them, map to a NULL output.
+
+statement ok
+CREATE MATERIALIZED VIEW wdk_nullf AS
+SELECT NULLIF(lower(trim(k)), '') AS k, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wdk_nullf_expected AS
+SELECT NULLIF(lower(trim(k)), '') AS k, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+# A two-column partition key with one plain and one derived output.
+
+statement ok
+CREATE MATERIALIZED VIEW wdk_pair AS
+SELECT region, lower(trim(k)) AS k, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY region, k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wdk_pair_expected AS
+SELECT region, lower(trim(k)) AS k, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY region, k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+# Only a function of one of the partition columns is exposed.
+
+statement ok
+CREATE MATERIALIZED VIEW wdk_part AS
+SELECT upper(k) AS k, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY region, k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wdk_part_expected AS
+SELECT upper(k) AS k, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY region, k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+# The key and a function of it.
+
+statement ok
+CREATE MATERIALIZED VIEW wdk_both AS
+SELECT k, lower(trim(k)) AS lk, v FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wdk_both_expected AS
+SELECT k, lower(trim(k)) AS lk, v FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live) WHERE rn = 1;
+
+# The function fails on rows the view's filter drops.
+
+statement ok
+CREATE MATERIALIZED VIEW wdk_num AS
+SELECT CAST(trim(k) AS INTEGER) AS n, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live AND try_cast(trim(k) AS INTEGER) IS NOT NULL) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wdk_num_expected AS
+SELECT CAST(trim(k) AS INTEGER) AS n, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live AND try_cast(trim(k) AS INTEGER) IS NOT NULL) WHERE rn = 1;
+
+# Negative: the function reads a column that is no partition key.
+
+statement ok
+CREATE MATERIALIZED VIEW wdk_nonkey AS
+SELECT lower(trim(k)) || coalesce(tag, '') AS k, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wdk_nonkey_expected AS
+SELECT lower(trim(k)) || coalesce(tag, '') AS k, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+# Negative: the function is volatile.
+
+statement ok
+CREATE MATERIALIZED VIEW wdk_volatile AS
+SELECT lower(trim(k)) || CASE WHEN random() > 2 THEN 'x' ELSE '' END AS k, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wdk_volatile_expected AS
+SELECT lower(trim(k)) || CASE WHEN random() > 2 THEN 'x' ELSE '' END AS k, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+# Negative: no output is a function of the key.
+
+statement ok
+CREATE MATERIALIZED VIEW wdk_nokey AS
+SELECT v, ts, tag FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+statement ok
+CREATE VIEW wdk_nokey_expected AS
+SELECT v, ts, tag FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+# A view over the first one reads its published changes.
+
+statement ok
+CREATE MATERIALIZED VIEW wdk_down AS
+SELECT k, count(*) AS c, sum(v) AS s FROM wdk_latest GROUP BY k;
+
+statement ok
+CREATE VIEW wdk_down_expected AS
+SELECT k, count(*) AS c, sum(v) AS s FROM wdk_latest_expected GROUP BY k;
+
+# A view over the two-key one reads its published changes.
+
+statement ok
+CREATE MATERIALIZED VIEW wdk_pair_down AS
+SELECT region, count(*) AS c, sum(v) AS s FROM wdk_pair GROUP BY region;
+
+statement ok
+CREATE VIEW wdk_pair_down_expected AS
+SELECT region, count(*) AS c, sum(v) AS s FROM wdk_pair_expected GROUP BY region;
+
+# A refresh without changes.
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+# The winner of one key flips.
+
+statement ok
+INSERT INTO wdk_src VALUES ('b', 'r1', 'new', 20, 9, 20, true);
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+# One of two keys that share an output value changes: the other's row stays.
+
+statement ok
+INSERT INTO wdk_src VALUES ('A ', 'r1', 'q', 21, 7, 21, true);
+
+# The source is restricted to the rows that map to an affected value, and no whole result is built.
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
+FROM openivm_compile_with_facts('wdk_latest', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
+FROM openivm_compile_with_facts('wdk_nullf', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
+FROM openivm_compile_with_facts('wdk_pair', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
+FROM openivm_compile_with_facts('wdk_part', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
+FROM openivm_compile_with_facts('wdk_both', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
+       count(*) FILTER (WHERE sql LIKE '%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
+FROM openivm_compile_with_facts('wdk_num', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1
+
+# Publication reads the affected values where the view keeps a stored table of its own, and the rows the
+# refresh replaced where it keeps one table.
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_publish_next%%SEMI JOIN%%affected%%'),
+       count(*) FILTER (WHERE sql LIKE 'INSERT INTO%%main.wdk_src WHERE%%TRY(%%= ANY(SELECT openivm_derived_key_%%')
+FROM openivm_compile_with_facts('wdk_two', '{"target_dialect":"duckdb","compile_only":true}');
+----
+1	1
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%%openivm_publish_next%%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_publish_net%%')
+FROM openivm_compile_with_facts('wdk_latest', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1
+
+# Both key columns restrict the source.
+
+query I
+SELECT count(*) FILTER (WHERE sql LIKE '%%main.wdk_src WHERE%%= ANY(SELECT openivm_derived_key_0%%= ANY(SELECT openivm_derived_key_1%%')
+FROM openivm_compile_with_facts('wdk_pair', '{"target_dialect":"duckdb","compile_only":true}');
+----
+1
+
+# The other shapes keep their refresh.
+
+query I
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_derived_key%')
+FROM openivm_compile_with_facts('wdk_nonkey', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0
+
+query I
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_derived_key%')
+FROM openivm_compile_with_facts('wdk_volatile', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0
+
+query I
+SELECT count(*) FILTER (WHERE sql LIKE '%openivm_derived_key%')
+FROM openivm_compile_with_facts('wdk_nokey', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+# Its partner is updated.
+
+statement ok
+UPDATE wdk_src SET v = 22, tag = '  ' WHERE id = 2;
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+# One partner disappears: the other's row is still there.
+
+statement ok
+DELETE FROM wdk_src WHERE k = 'A ';
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+# A new partner appears.
+
+statement ok
+INSERT INTO wdk_src VALUES ('A', 'r2', 'p', 23, 3, 23, true), (' a ', 'r1', 'p', 24, 8, 24, true);
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+# The other partner disappears.
+
+statement ok
+DELETE FROM wdk_src WHERE k = 'a';
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+# Keys with a NULL output: the NULL key, the empty key and the blank key.
+
+statement ok
+INSERT INTO wdk_src VALUES (NULL, 'r2', 'n1', 25, 5, 25, true);
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+statement ok
+UPDATE wdk_src SET v = 26 WHERE k = '  ';
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+statement ok
+DELETE FROM wdk_src WHERE k IS NULL;
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+statement ok
+INSERT INTO wdk_src VALUES (NULL, NULL, NULL, 27, 1, 27, true);
+
+statement ok
+DELETE FROM wdk_src WHERE k = '';
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+# A row moves from one key to another.
+
+statement ok
+UPDATE wdk_src SET k = 'B' WHERE id = 20;
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+statement ok
+UPDATE wdk_src SET k = NULL WHERE id = 5;
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+statement ok
+UPDATE wdk_src SET k = 'd ', region = 'r1' WHERE id = 13;
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+# Rows move out of and into the filter.
+
+statement ok
+UPDATE wdk_src SET live = false WHERE id = 14;
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+statement ok
+UPDATE wdk_src SET live = true WHERE id IN (12, 14);
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+statement ok
+UPDATE wdk_src SET live = false WHERE k = 'B' OR k IS NULL;
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+statement ok
+UPDATE wdk_src SET live = true WHERE k IS NULL;
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+# An older row becomes the winner.
+
+statement ok
+UPDATE wdk_src SET ts = 50 WHERE id = 4;
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+# Numeric keys collide under the cast; a key that does not cast changes too.
+
+statement ok
+INSERT INTO wdk_src VALUES ('7 ', 'r1', 'm', 28, 9, 28, true), ('zz', 'r1', 'm', 29, 1, 29, true);
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+statement ok
+DELETE FROM wdk_src WHERE k = '7 ' OR k = ' 7';
+
+statement ok
+UPDATE wdk_src SET k = '8' WHERE k = 'zz';
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+# Changes of several kinds in one batch.
+
+statement ok
+INSERT INTO wdk_src VALUES ('E', 'r1', 'e', 30, 1, 30, true), ('e ', 'r2', 'e', 31, 2, 31, true), ('7', 'r2', '', 32, 3, 32, true);
+
+statement ok
+UPDATE wdk_src SET region = 'r2' WHERE k = 'b';
+
+statement ok
+DELETE FROM wdk_src WHERE id = 24;
+
+statement ok
+UPDATE wdk_src SET k = 'E' WHERE id = 12;
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+# Every row of a key is deleted.
+
+statement ok
+DELETE FROM wdk_src WHERE lower(trim(k)) = 'e';
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+statement ok
+DELETE FROM wdk_src;
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+statement ok
+INSERT INTO wdk_src VALUES ('Z', 'r1', 'z', 40, 1, 40, true), ('z', 'r1', 'z', 41, 2, 41, true), (NULL, 'r1', 'z', 42, 3, 42, true);
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+statement ok
+INSERT INTO wdk_src VALUES ('x', 'r1', 'c', 50, 1, 50, true), ('y', 'r1', 'c', 51, 1, 51, true), ('x', 'r2', 'c', 52, 1, 52, true), ('y', 'r2', 'c', 53, 1, 53, true), ('X ', 'r1', 'c', 54, 0, 54, true);
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+# Two affected key tuples whose cross tuples are stored and unaffected: those rows are neither rewritten nor reported.
+
+statement ok
+INSERT INTO wdk_src VALUES ('x', 'r1', 'c', 60, 9, 60, true), ('y', 'r2', 'c', 61, 9, 61, true);
+
+# When the view's own delta is written, old and new rows are both taken by key tuple.
+
+query I
+SELECT count(*) FILTER (WHERE sql LIKE '%%openivm_old_%% AS MATERIALIZED (SELECT * FROM %%openivm_aff.region IS NOT DISTINCT FROM openivm_target.region AND openivm_aff.k IS NOT DISTINCT FROM openivm_target.k%%openivm_new_%% AS MATERIALIZED (SELECT * FROM (%%openivm_aff.region IS NOT DISTINCT FROM openivm_target.region AND openivm_aff.k IS NOT DISTINCT FROM openivm_target.k%%')
+FROM openivm_compile_with_facts('wdk_pair', '{"target_dialect":"duckdb","compile_only":true,"force_view_delta_cascade":true}');
+----
+1
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+statement ok
+DELETE FROM wdk_src WHERE id IN (60, 53);
+
+statement ok
+UPDATE wdk_src SET v = 62 WHERE id = 61;
+
+statement ok
+PRAGMA refresh('wdk_latest');
+
+query I
+SELECT count(*) FROM ((FROM wdk_latest EXCEPT ALL SELECT * FROM wdk_latest_expected)
+  UNION ALL ((SELECT * FROM wdk_latest_expected) EXCEPT ALL FROM wdk_latest));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nullf');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nullf EXCEPT ALL SELECT * FROM wdk_nullf_expected)
+  UNION ALL ((SELECT * FROM wdk_nullf_expected) EXCEPT ALL FROM wdk_nullf));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair EXCEPT ALL SELECT * FROM wdk_pair_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_expected) EXCEPT ALL FROM wdk_pair));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_part');
+
+query I
+SELECT count(*) FROM ((FROM wdk_part EXCEPT ALL SELECT * FROM wdk_part_expected)
+  UNION ALL ((SELECT * FROM wdk_part_expected) EXCEPT ALL FROM wdk_part));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_both');
+
+query I
+SELECT count(*) FROM ((FROM wdk_both EXCEPT ALL SELECT * FROM wdk_both_expected)
+  UNION ALL ((SELECT * FROM wdk_both_expected) EXCEPT ALL FROM wdk_both));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_num');
+
+query I
+SELECT count(*) FROM ((FROM wdk_num EXCEPT ALL SELECT * FROM wdk_num_expected)
+  UNION ALL ((SELECT * FROM wdk_num_expected) EXCEPT ALL FROM wdk_num));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nonkey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nonkey EXCEPT ALL SELECT * FROM wdk_nonkey_expected)
+  UNION ALL ((SELECT * FROM wdk_nonkey_expected) EXCEPT ALL FROM wdk_nonkey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_volatile');
+
+query I
+SELECT count(*) FROM ((FROM wdk_volatile EXCEPT ALL SELECT * FROM wdk_volatile_expected)
+  UNION ALL ((SELECT * FROM wdk_volatile_expected) EXCEPT ALL FROM wdk_volatile));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_nokey');
+
+query I
+SELECT count(*) FROM ((FROM wdk_nokey EXCEPT ALL SELECT * FROM wdk_nokey_expected)
+  UNION ALL ((SELECT * FROM wdk_nokey_expected) EXCEPT ALL FROM wdk_nokey));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_down EXCEPT ALL SELECT * FROM wdk_down_expected)
+  UNION ALL ((SELECT * FROM wdk_down_expected) EXCEPT ALL FROM wdk_down));
+----
+0
+
+statement ok
+PRAGMA refresh('wdk_pair_down');
+
+query I
+SELECT count(*) FROM ((FROM wdk_pair_down EXCEPT ALL SELECT * FROM wdk_pair_down_expected)
+  UNION ALL ((SELECT * FROM wdk_pair_down_expected) EXCEPT ALL FROM wdk_pair_down));
+----
+0
+
+# The final rows.
+
+query TTII
+SELECT * FROM wdk_latest ORDER BY ALL;
+----
+x	c	52	1
+x	c	54	0
+y	c	62	9
+z	z	40	1
+z	z	41	2
+NULL	z	42	3

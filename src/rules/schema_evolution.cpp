@@ -347,6 +347,9 @@ static bool VisitAuxMetadata(RefreshMetadata &metadata, const string &view, cons
 				changed |= rename.RenameFields(op.lookup, {&op.lookup_col, &op.lookup_out});
 			}
 		}
+		for (auto &key : window.derived_keys) {
+			changed |= rename.RenameFields(key.source, {&key.source_col});
+		}
 		if (!writer && changed) {
 			return true;
 		}

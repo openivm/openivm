@@ -2098,6 +2098,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			    row_identity, render_window_partition_keys);
 		};
 		if (!shared_recompute) {
+			retained_publication_scope.keys_replace_delta =
+			    !has_downstream && !active_facts.force_view_delta_cascade && !window_publication_keys.empty();
 			// A native whole-view recompute tells publication which keys it changed.
 			upsert_query =
 			    compile_window(publication_scope || publication_query.empty() || global_publication || !duckdb_target

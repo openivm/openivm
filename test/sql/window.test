@@ -669,7 +669,8 @@ SELECT count(*) FROM (
 ----
 0
 
-# DML CTEs snapshot affected partitions before replacing rows and publishing deltas.
+# A partition replace that nothing but publication observes hands its affected keys to publication. A view that
+# keeps one stored table has no publication step to hand them to.
 statement ok
 SET openivm_cascade_refresh='downstream';
 SET openivm_disable_daemon=true;
@@ -678,8 +679,10 @@ CREATE TABLE cte_window_source(id INTEGER,k INTEGER,v INTEGER);
 INSERT INTO cte_window_source VALUES (1,1,10),(2,1,20),(3,NULL,30),(4,2,NULL);
 CREATE VIEW cte_window_expected AS
 SELECT *,row_number() OVER(PARTITION BY k ORDER BY v NULLS LAST,id) rn FROM cte_window_source;
+SET openivm_shared_native_publication=false;
 CREATE MATERIALIZED VIEW cte_window_mv AS
 SELECT *,row_number() OVER(PARTITION BY k ORDER BY v NULLS LAST,id) rn FROM cte_window_source;
+RESET openivm_shared_native_publication;
 CREATE MATERIALIZED VIEW cte_window_child AS SELECT k,count(*) c FROM cte_window_mv GROUP BY k;
 
 statement ok
@@ -705,7 +708,7 @@ SELECT count(*) FROM (
 
 query I
 SELECT count(*)>0 FROM openivm_compiled_statements
-WHERE operation='refresh' AND sql LIKE '%AS MATERIALIZED (DELETE FROM%';
+WHERE operation='refresh' AND sql LIKE '%SEMI JOIN openivm_affected_%';
 ----
 true
 
@@ -2480,8 +2483,9 @@ DELETE FROM try_scope_src WHERE id=5;
 
 foreach prefix try_scope try_single
 
+# The single source is scoped by the values of the cast, which recomputes merged partitions together.
 query I
-SELECT bool_or(contains(sql, 'openivm_window_current'))
+SELECT bool_or(contains(sql, 'openivm_window_current')) = ('{prefix}' = 'try_scope')
 FROM openivm_compile_with_facts('{prefix}_mv', '{"target_dialect":"duckdb","compile_only":true}')
 WHERE stmt_kind = 'data';
 ----

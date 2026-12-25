@@ -2729,6 +2729,7 @@ bool RefreshMetadata::GetWindowPartitionLineage(const string &view_name, WindowP
 	idx_t proof_version = 0;
 	MetadataJson::Reader(json).Index("input_delta_proof_version", proof_version, MetadataJson::Presence::OPTIONAL);
 	out.input_delta_proven = proof_version == 2;
+	MetadataJson::Reader(json).Bool("keyed_sources", out.keyed_sources, MetadataJson::Presence::OPTIONAL);
 	WindowGlobalRank rank;
 	if (MetadataJson::ExtractJsonString(json, "rank_col", rank.rank_col) &&
 	    MetadataJson::ExtractJsonString(json, "rank_key", rank.key_col)) {
@@ -2738,7 +2739,8 @@ bool RefreshMetadata::GetWindowPartitionLineage(const string &view_name, WindowP
 		reader.Bool("rank_nulls_first", rank.nulls_first, MetadataJson::Presence::OPTIONAL);
 		out.global_rank = std::move(rank);
 	}
-	return ReadLineagePath(json, "ops", out.ops);
+	bool derived = ReadLineagePath(json, "derived_keys", out.derived_keys);
+	return ReadLineagePath(json, "ops", out.ops) || derived;
 }
 
 string RefreshMetadata::WindowPartitionLineageToJson(const WindowPartitionLineage &lineage) {
@@ -2750,12 +2752,16 @@ string RefreshMetadata::WindowPartitionLineageToJson(const WindowPartitionLineag
 		// Earlier proofs did not check whether a pre-cutoff aggregate could observe row order.
 		writer.Index("input_delta_proof_version", 2);
 	}
+	writer.Bool("keyed_sources", lineage.keyed_sources, MetadataJson::Presence::OMIT_EMPTY);
 	if (lineage.proven_columns) {
 		writer.Arr("proven_columns", *lineage.proven_columns);
 	}
 	if (!lineage.coalesce_columns.empty()) {
 		writer.Arr("coalesce_columns", lineage.coalesce_columns);
 		writer.Str("coalesce_preserved_source", lineage.coalesce_preserved_source);
+	}
+	if (!lineage.derived_keys.empty()) {
+		writer.Objects("derived_keys", WriteEach(lineage.derived_keys));
 	}
 	if (lineage.global_rank) {
 		writer.Str("rank_col", lineage.global_rank->rank_col);

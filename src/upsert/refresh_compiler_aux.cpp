@@ -2385,7 +2385,8 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
                               const vector<WindowPartitionDeltaSpec> &partition_delta_specs, bool emit_cascade_delta,
                               const string &affected_keys_sql, const vector<string> &column_names,
                               bool running_window_incremental, bool *uses_running_suffix, bool use_data_modifying_ctes,
-                              bool isolate_affected_table, const AffectedScopedQuery &scoped_query) {
+                              bool isolate_affected_table, const AffectedScopedQuery &scoped_query,
+                              RefreshPublicationScope *key_scope) {
 	if (uses_running_suffix) {
 		*uses_running_suffix = false;
 	}
@@ -2425,7 +2426,18 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
 	    "[CompileWindowRecompute] Partition columns: %zu, delta specs: %zu, lineage keys: %s, cascade delta: %s\n",
 	    partition_columns.size(), partition_delta_specs.size(), have_affected_keys ? "yes" : "no",
 	    emit_cascade_delta ? "enabled" : "disabled");
-	if (!emit_cascade_delta) {
+	// The delta rows would only tell publication which partitions changed; the affected keys already do.
+	const bool publish_keys = key_scope && emit_cascade_delta && have_affected_keys &&
+	                          std::all_of(output_columns.begin(), output_columns.end(), [&](const string &column) {
+		                          return !IncrementalTableNames::IsInternalColumn(column) &&
+		                                 std::any_of(column_names.begin(), column_names.end(), [&](const string &name) {
+			                                 return StringUtil::CIEquals(name, column);
+		                                 });
+	                          });
+	if (publish_keys) {
+		key_scope->columns = output_columns;
+	}
+	if (!emit_cascade_delta || publish_keys) {
 		if (!have_affected_keys) {
 			string target_filter = BuildDeltaAffectedFilter(partition_delta_specs, delta_where, "openivm_target");
 			string recompute_filter = BuildDeltaAffectedFilter(partition_delta_specs, delta_where, "openivm_recompute");
@@ -2437,8 +2449,8 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
 		string recompute_match = SqlUtils::BuildNullSafeMatch(output_columns, "openivm_aff", "openivm_recompute");
 		return BuildAffectedKeyRefreshSQL(data_table, recompute_query, affected_keys_sql, "openivm_target",
 		                                  "openivm_recompute", "openivm_aff", target_match, recompute_match,
-		                                  affected_temp_table, {}, "", nullptr, {}, SqlDialect::DUCKDB,
-		                                  !isolate_affected_table);
+		                                  affected_temp_table, {}, "", publish_keys ? key_scope : nullptr, {},
+		                                  SqlDialect::DUCKDB, !isolate_affected_table);
 	}
 
 	string delta_table = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));

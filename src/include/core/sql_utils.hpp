@@ -82,6 +82,15 @@ public:
 	static optional<string> TryAddSingleSourceFilter(const string &sql, const QualifiedName &source,
 	                                                 const optional<QualifiedName> &public_source,
 	                                                 const std::function<string(const string &)> &predicate);
+	struct SourceFilter {
+		QualifiedName source;
+		optional<QualifiedName> public_source;
+		// The predicate over the alias the source is read under.
+		std::function<string(const string &)> predicate;
+	};
+	// Add each source's predicate to every SELECT that reads only that base table; a source read in any
+	// other position stays unfiltered. Sound only where rows the predicates drop cannot reach the result.
+	static string AddSourceFilters(const string &sql, const vector<SourceFilter> &filters);
 	// Whether any query node of the SELECT has a LIMIT, OFFSET or LIMIT PERCENT; true when it does not parse.
 	static bool HasRowLimit(const string &query_sql, bool *has_set_operation = nullptr);
 	static bool HasRowLimit(SQLStatement &statement);
@@ -207,6 +216,9 @@ public:
 	                                        const string &right_prefix, SqlDialect dialect = SqlDialect::DUCKDB);
 	/// Cast specs retain the legacy single-target-type representation while encoding nested/TRY_CAST expressions.
 	static string BuildCastSpec(const string &target_type, bool try_cast);
+	/// A cast spec for any expression over one column, written with ColumnPlaceholder() wherever it reads the column.
+	static string ColumnPlaceholder();
+	static string BuildColumnExpressionSpec(const string &expression);
 	static string ComposeCastSpecs(const string &outer_cast_spec, const string &inner_cast_spec);
 	static string ApplyCastSpec(const string &column_expression, const string &cast_spec);
 	// Pass unique_keys + temp_table + the data table's columns and types when it carries a UNIQUE
