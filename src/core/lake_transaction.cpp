@@ -5,6 +5,7 @@
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/refresh_locks.hpp"
+#include "core/separate_metadata.hpp"
 #include "core/sql_utils.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -192,9 +193,10 @@ static QualifiedName WrittenObject(SQLStatement &statement) {
 	                                                              : QualifiedName();
 }
 
-// Whether a query reads one lake's metadata database at most. An empty `catalog` is set to it. Generated statements
-// qualify every table, so a name without a catalog is a CTE.
-static bool ReadsOnlyMetadata(SQLStatement &query, string &catalog) {
+// Whether a query reads metadata at most: tables of `separate` when set, else of one lake's metadata database. An empty
+// `catalog` is set to the latter. Generated statements qualify every table, so a name without a catalog is a CTE.
+static bool ReadsOnlyMetadata(SQLStatement &query, string &catalog,
+                              optional_ptr<const SeparateMetadata> separate = nullptr) {
 	bool other = false;
 	SqlUtils::VisitSourceReferences(
 	    query,
@@ -203,24 +205,27 @@ static bool ReadsOnlyMetadata(SQLStatement &query, string &catalog) {
 		    if (catalog.empty() && StringUtil::CIStartsWith(name, METADATA_PREFIX)) {
 			    catalog = name;
 		    }
-		    other |= !name.empty() && !StringUtil::CIEquals(catalog, name);
+		    other |= !name.empty() &&
+		             (separate ? !separate->Contains(table.GetQualifiedName()) : !StringUtil::CIEquals(catalog, name));
 	    },
 	    &other);
 	return !other;
 }
 
 static void EvaluateOutsideReads(unique_ptr<ParsedExpression> &expression, string &catalog,
+                                 optional_ptr<const SeparateMetadata> separate,
                                  const LakeTransaction::Evaluate &evaluate) {
 	if (!expression) {
 		return;
 	}
 	if (expression->GetExpressionClass() == ExpressionClass::SUBQUERY &&
-	    !ReadsOnlyMetadata(*expression->Cast<SubqueryExpression>().Subquery(), catalog)) {
+	    !ReadsOnlyMetadata(*expression->Cast<SubqueryExpression>().Subquery(), catalog, separate)) {
 		expression = ConstantExpression::FromValue(evaluate("SELECT " + expression->ToString()));
 		return;
 	}
-	ParsedExpressionIterator::EnumerateChildren(
-	    *expression, [&](unique_ptr<ParsedExpression> &child) { EvaluateOutsideReads(child, catalog, evaluate); });
+	ParsedExpressionIterator::EnumerateChildren(*expression, [&](unique_ptr<ParsedExpression> &child) {
+		EvaluateOutsideReads(child, catalog, separate, evaluate);
+	});
 }
 
 bool LakeTransaction::TryExecute(ClientContext &caller, SQLStatement &statement, const Evaluate &evaluate,
@@ -231,12 +236,16 @@ bool LakeTransaction::TryExecute(ClientContext &caller, SQLStatement &statement,
 	if (reads && !ReadsOnlyMetadata(statement, catalog)) {
 		return false;
 	}
+	auto separate = SeparateMetadata::TryGet(caller);
+	if (separate && !separate->Contains(target)) {
+		separate = nullptr;
+	}
 	auto &lake = For(caller, catalog);
-	if (&lake == &caller) {
+	if (&lake == &caller && !separate) {
 		return false;
 	}
 	auto evaluate_in = [&](unique_ptr<ParsedExpression> &expression) {
-		EvaluateOutsideReads(expression, catalog, evaluate);
+		EvaluateOutsideReads(expression, catalog, separate.get(), evaluate);
 	};
 	switch (statement.type) {
 	case StatementType::INSERT_STATEMENT:
@@ -250,6 +259,10 @@ bool LakeTransaction::TryExecute(ClientContext &caller, SQLStatement &statement,
 		break;
 	default:
 		break;
+	}
+	if (separate) {
+		separate->Defer(statement.Copy());
+		return true;
 	}
 	auto &written = lake.registered_state->GetOrCreate<LakeTransaction>(STATE)->written;
 	const bool exists = statement.type == StatementType::CREATE_STATEMENT && FindTable(lake, target);

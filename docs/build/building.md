@@ -221,32 +221,23 @@ ORDER BY s.stmt_order;
   IDs and catalog references are not normalized away. A refresh inside an explicit
   transaction, for example, stamps its own timestamp, and DuckLake refreshes embed
   snapshot IDs, so these usually store a new version. Refreshes skipped because
-  deltas are empty compile nothing and store nothing. If a DuckLake refresh rolls
-  back its first delete attempt and retries with ranked deletion, only the retried
-  program that committed is stored. For snapshot-published DuckLake views, the
-  executed publication statement is stored between the data statements and the
-  watermark update. Statements OpenIVM derives while it runs, such as DuckLake
-  delta-table definitions and pinned snapshot publications, are stored as the SQL
-  that actually ran. Cleanup of consumed delta rows after a refresh commits is
-  housekeeping and is not part of the stored program.
+  deltas are empty compile nothing and store nothing. Statements OpenIVM derives while
+  it runs, such as DuckLake delta-table definitions, are stored as the SQL that actually
+  ran. Cleanup of consumed delta rows after a refresh commits is housekeeping and is not
+  part of the stored program.
 - **Outcomes.** `last_outcome` describes the latest operation that ran the version:
-  `committed` (its transaction committed), `attempted` (it failed and rolled back,
-  so nothing was committed) or `unknown` (a cross-catalog refresh failed after its
-  first statements ran outside a transaction, or `COMMIT` itself failed, so some
-  effects may have committed). This includes a DuckLake refresh whose data statements
-  roll back, because its in-progress marker in the metadata location has already
-  committed.
+  `committed` (its transaction committed) or `attempted` (it failed and rolled back, so
+  nothing was committed). A refresh whose metadata is in another database than the view
+  writes the archive together with its watermarks, so a crash between the two commits
+  leaves no row.
   `committed_count` counts committed runs. Compile-only calls such as
   `openivm_compile_with_facts` are never archived, so a stored program has always
   been executed.
 - **Transactions.** Native CREATE and refresh write the archive in their own
   transaction, so it is visible only if they commit. A failed or rolled-back native
   operation in an explicit transaction leaves no row. An autocommit refresh that
-  fails is recorded as `attempted` (or `unknown`) in a separate metadata
-  transaction. DuckLake data cannot share a transaction with native metadata, so
-  cross-catalog operations write the archive on separate connections: refreshes
-  in one metadata transaction after they commit (or fail), even inside an explicit
-  transaction, and DuckLake CREATE with its native metadata.
+  fails is recorded as `attempted` in a separate metadata transaction. With the metadata
+  in another database than the view, the archive commits with the other metadata.
 - **Archive failures.** OpenIVM does not report success if the archive cannot be
   written. For native operations the archive write is part of the transaction, so
   a failed write rolls back the CREATE or refresh with an error. If a

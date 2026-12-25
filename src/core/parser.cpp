@@ -884,47 +884,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	bool stored_query_retains_top_k = !top_k_suffix.empty() && lpts_fallback;
 	// A row the stored query's top-k evicts belongs to a group no source delta row names.
 	stored_query_has_top_k = stored_query_has_top_k || stored_query_retains_top_k;
-	// A parent publication's historical scan is an implementation boundary, not
-	// a user pin. Keep the live publication reference in a child's stored query
-	// so its next refresh binds the parent's newly published snapshot.
-	for (const auto &entry : facts.source_table_info) {
-		const auto &source = entry.second;
-		if (StringUtil::StartsWith(source.table_name, openivm::DATA_TABLE_PREFIX) &&
-		    IsPinnedPublication(context, source.catalog_name, source.schema_name,
-		                        PublishedSourceViewName(source.table_name))) {
-			// The initial load reads the parent's publication, while this view's watermark is the lake's
-			// current snapshot. After an interrupted parent refresh those differ by maintenance changes the
-			// parent has not published, and its recovery would not repeat them for this view.
-			auto parent = PublishedSourceViewName(source.table_name);
-			if (!OwnsTransaction(context)) {
-				// The check below reads the parent's current state, which a transaction's older snapshot may predate.
-				throw NotImplementedException("CREATE MATERIALIZED VIEW over the snapshot-published materialized view "
-				                              "'%s' is not supported inside an explicit transaction",
-				                              RefreshMetadata::KeyDisplayName(parent));
-			}
-			HelperConnection parent_con(context);
-			// A source view registers with its own catalog, which can be another registry than this view's.
-			auto parent_location = StringUtil::CIEquals(source.catalog_name, internal_target_catalog)
-			                           ? metadata_location
-			                           : MetadataLocator::Resolve(context, parent_con, source.catalog_name);
-			auto interrupted =
-			    SqlUtils::QueryOrThrow(parent_con,
-			                           "SELECT 1 FROM " + parent_location.Table(openivm::VIEWS_TABLE) + " WHERE " +
-			                               RefreshMetadata::ViewKeyPredicate(parent) + " AND refresh_in_progress",
-			                           "Cannot read the refresh state of the source of '%s': %s", sql_view_name);
-			if (interrupted->RowCount() != 0) {
-				throw CatalogException("Cannot create materialized view '%s': its source materialized view '%s' has an "
-				                       "interrupted refresh. Refresh '%s' first",
-				                       sql_view_name, RefreshMetadata::KeyDisplayName(parent),
-				                       RefreshMetadata::KeyDisplayName(parent));
-			}
-			view_query = SqlUtils::ReplaceTableReferences(
-			    view_query, entry.first,
-			    SqlUtils::FullName(source.catalog_name, source.schema_name,
-			                       PublishedViewName(PublishedSourceViewName(source.table_name))));
-		}
-	}
-
 	DeltaViewModelInput model_input;
 	model_input.facts = &facts;
 	model_input.output_names = &output_names;
@@ -2354,24 +2313,16 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		bool snapshot_publication = target_is_ducklake && !spark_schema_only && !parse_data_ref.is_replace &&
 		                            having_where.empty() && top_k_view_suffix.empty() &&
 		                            SqlUtils::GetBoolSetting(context, "openivm_snapshot_publication", false);
-		if (snapshot_publication && !staged_lake) {
+		if (snapshot_publication) {
 			// One transaction maintains the table and commits it, so the view over it needs no pin.
 			ddl.push_back("CREATE VIEW " + published + " AS " + published_query);
-		} else if (snapshot_publication) {
-			// Time travel reads within a maintenance write transaction see pending
-			// changes. Pin only committed maintenance, then create the public
-			// objects.
-			ddl.push_back("COMMIT");
-			ddl.push_back("BEGIN TRANSACTION");
-			ddl.push_back(EncodeDDLOperation(OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX,
-			                                 {view_target_catalog, published, qdt, published_query}));
 		} else if (!share_native_storage) {
 			ddl.push_back(string(staged_cross_catalog_replace && !has_downstream_views
 			                         ? "CREATE OR REPLACE TABLE "
 			                         : "CREATE TABLE IF NOT EXISTS ") +
 			              published + " AS " + published_query);
 		}
-		if (target_is_ducklake && (staged_lake || !snapshot_publication)) {
+		if (target_is_ducklake && !snapshot_publication) {
 			// Derive the empty companion schema directly, as for the maintenance
 			// delta table, without running another DuckLake CTAS pipeline.
 			ddl.push_back(BuildCreateDeltaFromDataOperation(published_delta, published,
@@ -2660,9 +2611,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (i < system_ddl_end) {
 			system_tables_sql += ddl[i] + ";\n\n";
 			continue;
-		} else if (StringUtil::StartsWith(ddl[i], OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX)) {
-			executor_note = "-- OpenIVM pins publication to its own committed "
-			                "DuckLake snapshot at execution time.";
 		} else if (StringUtil::StartsWith(ddl[i], OPENIVM_DDL_CREATE_DELTA_FROM_DATA_PREFIX)) {
 			executor_note = "-- OpenIVM derives the MV delta-table schema from the "
 			                "physical data table "

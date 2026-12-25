@@ -363,7 +363,7 @@ public:
 			return RunStatement(client, state, std::move(statement), result_column);
 		}
 		state.wrote = GetStatementState(client).wrote = true;
-		return KeepsRows(result_column, result->GetNames()) ? result->TakeCollection() : nullptr;
+		return result && KeepsRows(result_column, result->GetNames()) ? result->TakeCollection() : nullptr;
 	}
 
 	// Returns the statement's rows when it returns a single column named result_column, or when that is "*".

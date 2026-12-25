@@ -18,11 +18,7 @@ enum class CompiledProgramOutcome : uint8_t {
 	ATTEMPTED,
 	// The operation's transaction committed. Written inside that transaction where
 	// possible, so the row only becomes visible if the operation commits.
-	COMMITTED,
-	// Execution started, but OpenIVM cannot tell whether its effects committed (for
-	// example, a cross-catalog refresh that failed after its own-connection metadata
-	// or data statements ran).
-	UNKNOWN
+	COMMITTED
 };
 
 const char *CompiledProgramOutcomeName(CompiledProgramOutcome outcome);

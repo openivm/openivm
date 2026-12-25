@@ -7,6 +7,7 @@
 #include "core/lake_transaction.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/refresh_locks.hpp"
+#include "core/separate_metadata.hpp"
 #include "core/sql_utils.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -394,6 +395,9 @@ void MetadataLocator::ConcurrentCommit(ClientContext &context, const string &poi
 void MetadataLocator::FailPoint(ClientContext &context, const string &point) {
 	if (TestPoint(context, point)) {
 		OPENIVM_DEBUG_PRINT("[METADATA] Fail point %s reached\n", point.c_str());
+		if (auto metadata = SeparateMetadata::TryGet(context)) {
+			metadata->Abandon();
+		}
 		throw SimulatedCrashException(point);
 	}
 }

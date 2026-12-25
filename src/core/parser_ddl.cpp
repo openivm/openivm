@@ -470,22 +470,6 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 			program_timezone = make_uniq<ScopedTimeZone>(*conn->context, ProgramCreationTimeZone({Value(q)}));
 			continue;
 		}
-		if (StringUtil::StartsWith(q, OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX)) {
-			flush_pending();
-			auto fields = DecodeDDLFields(q, OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX);
-			if (fields.size() != 4) {
-				fail_ddl("malformed snapshot-publication payload");
-			}
-			try {
-				auto publication_sql = BuildSnapshotPublicationSQL(*conn, fields[0], fields[1], fields[2], fields[3]);
-				executed_operations[q] = publication_sql;
-				pending_ddl.push_back(std::move(publication_sql));
-			} catch (std::exception &ex) {
-				fail_ddl(ex.what());
-			}
-			flush_pending();
-			continue;
-		}
 		ProfileOperation profile_op;
 		if (TryParseProfileOperation(q, profile_op)) {
 			flush_pending();
@@ -561,8 +545,7 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 					auto executed = executed_operations.find(statement);
 					if (executed != executed_operations.end()) {
 						program.statements.push_back(executed->second);
-					} else if (StringUtil::StartsWith(statement, OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX) ||
-					           StringUtil::StartsWith(statement, OPENIVM_DDL_CREATE_DELTA_FROM_DATA_PREFIX)) {
+					} else if (StringUtil::StartsWith(statement, OPENIVM_DDL_CREATE_DELTA_FROM_DATA_PREFIX)) {
 						return "the compiled program references an executor operation that did not run";
 					} else {
 						program.statements.push_back(statement);

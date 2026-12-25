@@ -1,5 +1,5 @@
 # name: test/sql/ducklake_interrupted_parent.test
-# description: Views over a snapshot-published DuckLake view refuse to refresh or be created while that view has an interrupted refresh
+# description: Views over a DuckLake view stay correct when a refresh of that view stops between its data and its metadata commit
 # group: [sql]
 
 # SQLite stores the lake's metadata, so OpenIVM keeps its own in the views' registry outside the lake and commits it
@@ -43,7 +43,7 @@ CREATE MATERIALIZED VIEW dl.big_regions AS SELECT region, total, cnt FROM dl.reg
 CREATE MATERIALIZED VIEW side.main.side_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
 CREATE MATERIALIZED VIEW local_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
 
-# The parent stops after its maintenance commit, before it moves its pin.
+# The parent stops after its data commit, before its watermark commits.
 statement ok
 INSERT INTO dl.sales VALUES (1000, 'east', 1000), (1001, 'west', 7), (1002, 'centre', 500);
 DELETE FROM dl.sales WHERE id % 9 = 0;
@@ -62,65 +62,81 @@ SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'region_tota
 ----
 true
 
-# Consuming the unpublished maintenance history would skip changes the parent's recovery does not repeat.
+# The lake committed the parent's rows, their change history and their publication together, so the children can use
+# them at once.
 foreach view dl.big_regions side.main.side_regions local_regions
 
-statement error
+statement ok
 PRAGMA refresh('{view}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM expected)), (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM {view}));
 ----
-source materialized view 'main.region_totals' has an interrupted refresh
+0	0
 
 endloop
 
-# No hook of a refused refresh runs.
 statement ok
-CREATE TABLE hook_log (msg VARCHAR);
-INSERT INTO openivm_refresh_hooks
-SELECT view_name, 'INSERT INTO hook_log VALUES (''big_regions'')', 'replace'
-FROM openivm_views WHERE view_sql_name = 'big_regions';
+CREATE MATERIALIZED VIEW dl.late_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
 
-statement error
-PRAGMA refresh('dl.big_regions');
+query II
+SELECT (SELECT count(*) FROM (FROM dl.late_regions EXCEPT ALL FROM expected)), (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.late_regions));
 ----
-source materialized view 'main.region_totals' has an interrupted refresh
+0	0
+
+# The parent recomputes itself. Its children read only the difference that makes, also with new source changes.
+statement ok
+INSERT INTO dl.sales VALUES (1003, 'centre', 1), (1004, 'south', 900), (1005, 'north', -5000);
+DELETE FROM dl.sales WHERE id = 1000;
+
+statement ok
+PRAGMA refresh('dl.region_totals');
 
 query I
-SELECT count(*) FROM hook_log;
+SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'region_totals';
 ----
-0
+false
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.region_totals EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region)),
+       (SELECT count(*) FROM (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region EXCEPT ALL SELECT * FROM dl.region_totals));
+----
+0	0
+
+foreach view dl.big_regions side.main.side_regions local_regions dl.late_regions
 
 statement ok
-DELETE FROM openivm_refresh_hooks;
+PRAGMA refresh('{view}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM expected)), (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+# A metadata statement that fails undoes the data too, and leaves nothing to recover.
+statement ok
+INSERT INTO dl.sales VALUES (1006, 'east', 4000);
+CREATE TABLE before_refresh AS FROM dl.region_totals;
+CREATE UNIQUE INDEX one_snapshot ON openivm_delta_tables ((CASE WHEN contains(table_name, 'sales') THEN last_snapshot_id END));
+INSERT INTO openivm_delta_tables (view_name, table_name, last_snapshot_id)
+SELECT 'other', 'sales', id FROM dl.current_snapshot();
 
 statement error
-CREATE MATERIALIZED VIEW dl.late_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
+PRAGMA refresh('dl.region_totals');
 ----
-has an interrupted refresh
+<REGEX>:(?i).*duplicate key.*
 
-# The parent's state is read as committed, which an explicit transaction's snapshot may predate.
-statement ok
-BEGIN;
-
-statement error
-CREATE MATERIALIZED VIEW late_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
+query III
+SELECT (SELECT count(*) FROM (FROM dl.region_totals EXCEPT ALL FROM before_refresh)), (SELECT count(*) FROM (FROM before_refresh EXCEPT ALL FROM dl.region_totals)), (SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'region_totals');
 ----
-not supported inside an explicit transaction
+0	0	false
 
 statement ok
-ROLLBACK;
+DELETE FROM openivm_delta_tables WHERE view_name = 'other';
+DROP INDEX one_snapshot;
 
-statement ok
-BEGIN;
-
-statement error
-PRAGMA refresh('local_regions');
-----
-not supported inside an explicit transaction
-
-statement ok
-ROLLBACK;
-
-# Recovery publishes the parent, and the children then catch up.
 statement ok
 PRAGMA refresh('dl.region_totals');
 
@@ -129,61 +145,3 @@ SELECT (SELECT count(*) FROM (SELECT * FROM dl.region_totals EXCEPT ALL SELECT r
        (SELECT count(*) FROM (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region EXCEPT ALL SELECT * FROM dl.region_totals));
 ----
 0	0
-
-statement ok
-PRAGMA refresh('dl.big_regions');
-
-query II
-SELECT (SELECT count(*) FROM (FROM dl.big_regions EXCEPT ALL FROM expected)), (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.big_regions));
-----
-0	0
-
-statement ok
-PRAGMA refresh('side.main.side_regions');
-
-query II
-SELECT (SELECT count(*) FROM (FROM side.main.side_regions EXCEPT ALL FROM expected)), (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM side.main.side_regions));
-----
-0	0
-
-statement ok
-PRAGMA refresh('local_regions');
-
-query II
-SELECT (SELECT count(*) FROM (FROM local_regions EXCEPT ALL FROM expected)), (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM local_regions));
-----
-0	0
-
-# The refusal holds however the refresh is dispatched, and no hook runs.
-statement ok
-INSERT INTO openivm_refresh_hooks
-SELECT view_name, 'INSERT INTO hook_log VALUES (''local_regions'')', 'replace'
-FROM openivm_views WHERE view_sql_name = 'local_regions';
-SET openivm_skip_empty_deltas = false;
-
-foreach call refresh_options('MEMORY','main','local_regions') refresh_cross_system('memory','main','dl','main','local_regions')
-
-statement ok
-BEGIN;
-
-statement error
-PRAGMA {call};
-----
-not supported inside an explicit transaction
-
-statement ok
-ROLLBACK;
-
-endloop
-
-statement ok
-RESET openivm_skip_empty_deltas;
-DELETE FROM openivm_refresh_hooks;
-
-query I
-SELECT count(*) FROM hook_log;
-----
-0
-
-statement ok
-CREATE MATERIALIZED VIEW dl.late_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;

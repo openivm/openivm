@@ -37,7 +37,8 @@ public:
 	// else `caller` itself. DuckLake keeps the connection for as long as the transaction of `caller` lasts. Without
 	// `join`, a lake that the transaction did not use yet stays unused.
 	static ClientContext &For(ClientContext &caller, const string &catalog, bool join = true);
-	// Runs a generated statement on DuckLake's connection when it writes metadata in a lake, or reads nothing else.
+	// Runs a generated statement on DuckLake's connection when it writes metadata in a lake, or reads nothing else, and
+	// holds it back, without a result, when it writes the SeparateMetadata of `caller`.
 	// What such a write reads from other databases comes from `evaluate`, which runs a query in the transaction of
 	// `caller`. False when the statement is one for `caller`.
 	using Evaluate = std::function<Value(const string &query)>;

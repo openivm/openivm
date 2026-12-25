@@ -296,40 +296,23 @@ SELECT customer_id, SUM(amount) AS total FROM dl.main.orders GROUP BY customer_i
 PRAGMA refresh('sales');
 ```
 
-New unordered DuckLake MVs without a publication HAVING filter can expose a view
-pinned to committed maintenance instead of writing a second complete table. This
-retains duplicate and NULL semantics, hides maintenance columns, and uses the
-maintenance table's DuckLake change feed for chained consumers. A child's stored
-query resolves the parent's current publication, rather than retaining its first
-snapshot. Turning the setting off affects future creation, not existing MVs.
+New unordered DuckLake MVs without a publication HAVING filter can expose a plain view
+over the maintenance table instead of writing a second complete table. This retains
+duplicate and NULL semantics, hides maintenance columns, and uses the maintenance
+table's DuckLake change feed for chained consumers. Turning the setting off affects
+future creation, not existing MVs.
 
-This first implementation requires retaining snapshot history: do not expire
-snapshots referenced by these views. DuckLake does not protect view references
-from explicit snapshot expiration. With OpenIVM loaded, expiration and old-file
-cleanup calls warn when the catalog contains snapshot-published MVs. The warning
-is conservative, names the dependent MVs, and does not block deletion; dry runs
-and ordinary row DELETEs do not warn. HAVING and ordered/limited publication retain
-the physical-table path. CREATE OR REPLACE of a snapshot-published MV is explicitly
-unsupported; use DROP VIEW and CREATE. Snapshot advancement is performed by the
-native refresh executor; exported refresh SQL alone does not perform publication.
-The option defaults to false and does not enable snapshot publication in Spark.
-
-Users who opt in must serialize snapshot expiry, `DETACH`/`ATTACH` of the lake, and
-refreshes or creation of these views; OpenIVM does not coordinate them. While a
-parent's refresh is interrupted (after its maintenance commit, before it moves its
-pin), refreshing a child or creating a view over the parent fails with
-`Refresh '<parent>' first` before any child hook runs; refresh the parent first.
-Neither creating a view over a snapshot-published view nor refreshing a native child
-of one is supported inside an explicit transaction, whose snapshot can predate the
-parent's state.
+HAVING and ordered/limited publication retain the physical-table path. CREATE OR REPLACE
+of a snapshot-published MV is explicitly unsupported; use DROP VIEW and CREATE. The option
+defaults to false and does not enable snapshot publication in Spark.
 
 ## Limitations
 
-- **Metadata and data commit separately.** View data is published atomically in DuckLake. OpenIVM commits control
-  metadata and source watermarks in a separate transaction. CREATE and `DROP VIEW` are also staged across catalogs.
+- **Metadata outside the lake commits separately.** A DuckLake whose own metadata is in a DuckDB database keeps the
+  OpenIVM metadata there too, and both commit in one transaction. When the lake's metadata is in another system, or
+  `openivm_metadata_catalog` selects another place, OpenIVM commits its metadata right after the data, `CREATE` and
+  `DROP VIEW` are staged, explicit transactions are refused, and `CREATE OR REPLACE` of an existing view is refused.
   See [concurrency and operations](concurrency.md) and [metadata placement](internals/metadata-placement.md).
-- **`CREATE OR REPLACE` of an existing DuckLake view is refused.** Its data and its metadata commit separately, so a
-  replacement could stop between them. Run `DROP MATERIALIZED VIEW` and then `CREATE MATERIALIZED VIEW`.
 - **MotherDuck is unverified.** There is no integration coverage for managed DuckLake on MotherDuck; local success
   does not establish it.
 

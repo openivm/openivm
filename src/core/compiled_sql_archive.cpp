@@ -17,14 +17,7 @@ bool CompiledSQLArchiveEnabled(ClientContext &context) {
 }
 
 const char *CompiledProgramOutcomeName(CompiledProgramOutcome outcome) {
-	switch (outcome) {
-	case CompiledProgramOutcome::ATTEMPTED:
-		return "attempted";
-	case CompiledProgramOutcome::COMMITTED:
-		return "committed";
-	default:
-		return "unknown";
-	}
+	return outcome == CompiledProgramOutcome::COMMITTED ? "committed" : "attempted";
 }
 
 static string ArchiveTableName(const string &catalog, const string &schema, const char *table) {

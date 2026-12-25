@@ -123,7 +123,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    {openivm::TEST_FAIL_POINT_SETTING,
 	     "testing only: simulate a crash at a refresh protocol step (after_intent, after_view_delta, "
 	     "before_data_commit, after_data_commit), a failing "
-	     "data statement (data_statement_error), a lease takeover "
+	     "statement (program_statement_<number>), a lease takeover "
 	     "(lease_lost_before_data, lease_lost_mid_data, lease_lost_before_watermark) or a concurrent commit "
 	     "(concurrent_commit_before_data, concurrent_commit_after_data, concurrent_commit_then_data_error after the "
 	     "interruption marker, followed by a failing data statement, or concurrent_commit_before_create between "
@@ -133,8 +133,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "testing only: seconds added to the clock that stamps change rows and refreshes", LogicalType::BIGINT,
 	     Value::BIGINT(0)},
 	    {openivm::TEST_CONCURRENT_SQL_SETTING,
-	     "testing only: SQL that a concurrent_commit_* fail point commits from another connection during the first "
-	     "refresh attempt",
+	     "testing only: SQL that a concurrent_commit_* fail point commits from another connection during a "
+	     "refresh",
 	     LogicalType::VARCHAR, Value("")},
 	    // Native refresh can optimize the finished incremental plan against the current deltas because the
 	    // generated SQL is executed immediately. The reusable base-view template always stays data-independent.

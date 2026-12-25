@@ -23,7 +23,6 @@ static constexpr const char *OPENIVM_DDL_COLLATION_PREFIX = "openivm_creation_co
 // The TimeZone a CREATE program was planned and recorded under; its executors pin it, with the Gregorian calendar.
 static constexpr const char *OPENIVM_DDL_TIMEZONE_PREFIX = "openivm_creation_timezone:";
 static constexpr const char *OPENIVM_DDL_CREATE_DELTA_FROM_DATA_PREFIX = "openivm_create_delta_from_data:";
-static constexpr const char *OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX = "openivm_snapshot_publication:";
 static constexpr const char *OPENIVM_DDL_RECLASSIFICATION_PUBLISH = "openivm_reclassification_publish";
 // One statement of a staged program to archive, as compiled. Executor operations
 // above are archived as the SQL they executed.

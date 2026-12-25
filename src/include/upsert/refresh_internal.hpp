@@ -46,7 +46,6 @@ string BuildGroupSignFixupSQL(const string &data_table, const vector<string> &ke
                               const GroupSignCounts &counts, const string &group_count_column, const string &delta_rows,
                               SqlDialect dialect, const DerivedKeyOutput &derive = nullptr);
 
-constexpr const char *DUCKLAKE_SNAPSHOT_PLACEHOLDER = "__OPENIVM_DUCKLAKE_SNAPSHOT_ID__";
 // Precedes the synthetic timestamp of DuckLake signed delta rows, so every row in the range counts.
 constexpr const char *DUCKLAKE_SYNTHETIC_LAST_UPDATE = "1970-01-01 00:00:00";
 
@@ -184,20 +183,6 @@ struct RefreshCompileProfile {
 	}
 };
 
-// Native DuckLake refreshes can try an exhaustive tuple delete first and retry
-// with ranked rowid deletion when the changed-row count proves that the target
-// contained more copies than the delta removes.
-struct ProjectionDeleteRetryPlan {
-	string expected_count_statement;
-	string delete_statement;
-	//! The complete refresh program that runs the ranked deletion instead.
-	string fallback_program;
-
-	bool IsActive() const {
-		return !expected_count_statement.empty() && !delete_statement.empty();
-	}
-};
-
 // Mirrors the caller's session-scoped OpenIVM planning settings onto a fresh connection.
 void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to);
 // Rewrites DuckDB-only casts, now() and IS NOT DISTINCT FROM into Spark-portable SQL.
@@ -263,8 +248,8 @@ string SnapshotDeltaWatermarkSQL(const string &delta_table_sql);
 // `upsert_columns` and `upsert_types` describe the data table when it carries a unique key index.
 string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, const string &view_query_sql,
                            const string &ducklake_checkpoints, const vector<string> &upsert_columns,
-                           const vector<LogicalType> &upsert_types, bool cross_system, bool caller_transaction,
-                           SqlDialect dialect, const string &attached_catalog = "", const string &attached_schema = "",
+                           const vector<LogicalType> &upsert_types, bool caller_transaction, SqlDialect dialect,
+                           const string &attached_catalog = "", const string &attached_schema = "",
                            const string &catalog_prefix = "", const string &metadata_prefix = "",
                            string *out_post_meta = nullptr, vector<string> *deferred_cleanup = nullptr,
                            const vector<string> &delta_metadata_tables = {}, const string &data_catalog = "",
@@ -283,8 +268,7 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
                                 const string &view_query_sql, const string &delta_ts_filter,
                                 const string &catalog_prefix, bool has_full_outer, bool has_left_join,
                                 bool skip_proj_delete, bool insert_only, const vector<string> &active_delta_table_names,
-                                bool can_use_runtime_delta_shape, ProjectionDeleteRetryPlan *delete_retry_plan,
-                                string *appended_rows, const RowIdentity &identity);
+                                bool can_use_runtime_delta_shape, string *appended_rows, const RowIdentity &identity);
 bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
                                           const vector<string> &delta_table_names, const string &data_table,
                                           const string &view_query_sql, string &upsert_query,
@@ -299,7 +283,6 @@ optional<QualifiedName> ResolvePublicRefreshSource(RefreshMetadata &metadata, co
                                                    const string &catalog_name, const string &schema_name);
 openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const RefreshTarget &target, string &view_query_sql,
                                                 const vector<RefreshMetadata::DeltaSource> &delta_sources);
-string DuckLakeSnapshotPlaceholder(const string &catalog_name);
 
 DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMetadata &metadata, Connection &con,
                                              const RefreshTarget &target, RefreshType view_type,
@@ -318,11 +301,6 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, C
                                                     const string &table_name, const string &catalog_name,
                                                     const string &schema_name, int64_t last_snapshot_id,
                                                     int64_t current_snapshot_id);
-// Whether the DuckLake table at `loc` (id `table_id`, -1 if unknown) changed in a snapshot
-// after `after_snapshot_id` up to `through_snapshot_id`. `ok` is false when unverifiable.
-DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeSourceLocation &loc, int64_t table_id,
-                                                int64_t after_snapshot_id, int64_t through_snapshot_id);
-
 string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
                                    const string &view_query_sql, const vector<string> &delta_table_names,
                                    const vector<string> &column_names, const vector<LogicalType> &column_types,
@@ -333,15 +311,17 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
                                    RefreshPublicationScope *publication_scope = nullptr,
                                    const string &views_metadata_table = "", const RowIdentity &identity = {},
                                    const std::function<string()> &window_input_delta_keys = nullptr);
-string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, string *out_pre_meta = nullptr,
-                          string *out_post_meta = nullptr, RefreshCompileProfile *compile_profile = nullptr,
+// With both outputs, the metadata statements of a view whose metadata is in another database go there instead of into
+// the program.
+string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
+                          RefreshCompileProfile *compile_profile = nullptr,
                           const DeltaActivityResult *precomputed_delta_activity = nullptr,
                           RefreshCostEstimate *out_adaptive_estimate = nullptr,
                           const openivm::CompileFacts *facts = nullptr, Connection *metadata_connection = nullptr,
-                          ProjectionDeleteRetryPlan *delete_retry_plan = nullptr, bool write_query_file = true,
-                          vector<string> *deferred_cleanup = nullptr,
+                          bool write_query_file = true, vector<string> *deferred_cleanup = nullptr,
                           shared_ptr<const RefreshMetadata::ViewRecord> view_record = nullptr,
-                          bool guard_nonfinite_repair = false, bool *disable_row_group_pruner = nullptr);
+                          bool guard_nonfinite_repair = false, bool *disable_row_group_pruner = nullptr,
+                          string *out_pre_meta = nullptr, string *out_post_meta = nullptr);
 
 } // namespace duckdb
 

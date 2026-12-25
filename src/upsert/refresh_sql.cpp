@@ -691,27 +691,19 @@ static bool SameColumnNames(const vector<string> &left, const vector<string> &ri
 
 } // namespace
 
-string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, string *out_pre_meta,
-                          string *out_post_meta, RefreshCompileProfile *compile_profile,
+string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, RefreshCompileProfile *compile_profile,
                           const DeltaActivityResult *precomputed_delta_activity,
                           RefreshCostEstimate *out_adaptive_estimate, const openivm::CompileFacts *facts_in,
-                          Connection *metadata_connection, ProjectionDeleteRetryPlan *delete_retry_plan,
-                          bool write_query_file, vector<string> *deferred_cleanup,
+                          Connection *metadata_connection, bool write_query_file, vector<string> *deferred_cleanup,
                           shared_ptr<const RefreshMetadata::ViewRecord> view_record, bool guard_nonfinite_repair,
-                          bool *disable_row_group_pruner) {
+                          bool *disable_row_group_pruner, string *out_pre_meta, string *out_post_meta) {
 	const auto &view_catalog_name = target.view_catalog_name;
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &view_name = target.view_name;
 	const bool cross_system = target.cross_system;
-	// Cross-system programs journal refresh_in_progress only through these outputs.
-	if (cross_system && (!out_pre_meta || !out_post_meta)) {
-		throw InternalException("OpenIVM cross-system refresh compilation requires pre/post metadata outputs");
-	}
+	const bool split_metadata = cross_system && out_pre_meta && out_post_meta;
 	// Generated refresh plans are deep; plan them with the refresh optimizer overrides.
 	ScopedDisabledOptimizers refresh_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
-	if (delete_retry_plan) {
-		*delete_retry_plan = {};
-	}
 	// Resolve the active CompileFacts. Three sources, in priority order:
 	//   1. Explicit `facts_in` (set by direct C++ callers that own a facts
 	//      instance — e.g. the openivm_compile_with_facts table function
@@ -1220,8 +1212,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			loc = ResolveDuckLakeSourceLocation(con, target, source.table_name);
 		}
 		string snapshot_expr =
-		    cross_system ? DuckLakeSnapshotPlaceholder(loc.catalog_name)
-		                 : "(SELECT id FROM " + SqlUtils::QuoteIdentifier(loc.catalog_name) + ".current_snapshot())";
+		    "(SELECT id FROM " + SqlUtils::QuoteIdentifier(loc.catalog_name) + ".current_snapshot())";
 		string source_table_id;
 		if (update_identity) {
 			source_table_id = "(" +
@@ -1273,17 +1264,17 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			}
 		}
 		read_upsert_columns();
-		auto query =
-		    aux_rebuild + BuildRecomputeQuery(metadata, view_name, source_sql, ducklake_checkpoints, upsert_columns,
-		                                      upsert_types, cross_system, caller_transaction, target_dialect,
-		                                      target.attached_db_catalog_name, target.attached_db_schema_name,
-		                                      internal_catalog_prefix, metadata_prefix, out_post_meta, deferred_cleanup,
-		                                      delta_metadata_tables, cleanup_data_catalog,
-		                                      shared_storage ? data_table : string());
-		if (cross_system && out_pre_meta && out_post_meta) {
+		auto query = aux_rebuild + BuildRecomputeQuery(metadata, view_name, source_sql, ducklake_checkpoints,
+		                                               upsert_columns, upsert_types, caller_transaction, target_dialect,
+		                                               target.attached_db_catalog_name, target.attached_db_schema_name,
+		                                               internal_catalog_prefix, metadata_prefix,
+		                                               split_metadata ? out_post_meta : nullptr, deferred_cleanup,
+		                                               delta_metadata_tables, cleanup_data_catalog,
+		                                               shared_storage ? data_table : string());
+		if (split_metadata) {
 			*out_pre_meta = in_progress_sql(true);
 			*out_post_meta += in_progress_sql(false);
-		} else if (recovering) {
+		} else if (recovering || cross_system) {
 			query += "\n" + in_progress_sql(false);
 		}
 		return split_storage_sql + query;
@@ -1538,8 +1529,6 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 
 	string upsert_query;
 	string shared_projection_net;
-	// The ranked rowid-delete program that replaces an exhaustive tuple delete removing too many rows.
-	string fallback_upsert_query;
 	string appended_projection_rows;
 	bool window_uses_suffix = false;
 	string delta_ts_filter = BuildDeltaTimestampFilter(con, view_name, has_ts_col);
@@ -2020,17 +2009,11 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		                                                view_query_sql, upsert_query, publication_scope)) {
 			delta_skip_reason = "SIMPLE_PROJECTION_KEY";
 		} else {
-			auto compile_projection = [&](ProjectionDeleteRetryPlan *retry, string *appended_rows) {
-				return CompileProjectionRefresh(metadata, view_name, delta_table_names, data_table, view_query_sql,
-				                                delta_ts_filter, internal_catalog_prefix, has_full_outer, has_left_join,
-				                                skip_proj_delete, insert_only, fast_paths.active_delta_table_names,
-				                                target_is_ducklake && !active_facts.compile_only, retry, appended_rows,
-				                                row_identity);
-			};
-			upsert_query = compile_projection(delete_retry_plan, &appended_projection_rows);
-			if (delete_retry_plan && delete_retry_plan->IsActive()) {
-				fallback_upsert_query = compile_projection(nullptr, nullptr);
-			}
+			upsert_query = CompileProjectionRefresh(
+			    metadata, view_name, delta_table_names, data_table, view_query_sql, delta_ts_filter,
+			    internal_catalog_prefix, has_full_outer, has_left_join, skip_proj_delete, insert_only,
+			    fast_paths.active_delta_table_names, target_is_ducklake && !active_facts.compile_only,
+			    &appended_projection_rows, row_identity);
 		}
 		break;
 	}
@@ -2646,15 +2629,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		                         SqlUtils::QuoteIdentifier(string(openivm::TIMESTAMP_COL)) + " FROM (" +
 		                         inline_delta_select_query + ") openivm_inline_delta)";
 		auto inline_variants = SqlUtils::ReplaceEachPlainOccurrence(upsert_query, delta_view_name, inline_relation);
-		auto fallback_variants =
-		    SqlUtils::ReplaceEachPlainOccurrence(fallback_upsert_query, delta_view_name, inline_relation);
 		if (!inline_delta_select_query.empty() && inline_variants.size() == 1 && companion_query.empty() &&
-		    pre_companion.empty() && post_companion.empty() &&
-		    (fallback_upsert_query.empty() || fallback_variants.size() == 1)) {
+		    pre_companion.empty() && post_companion.empty()) {
 			upsert_query = std::move(inline_variants[0]);
-			if (!fallback_upsert_query.empty()) {
-				fallback_upsert_query = std::move(fallback_variants[0]);
-			}
 			delta_query.clear();
 			inline_mv_delta = true;
 			OPENIVM_DEBUG_PRINT("[UPSERT] Inlining single-use native delta for leaf DuckLake view %s\n",
@@ -2668,7 +2645,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			}
 			transient_delta_preamble += SqlUtils::QuoteIdentifier(string(openivm::TIMESTAMP_COL)) +
 			                            " TIMESTAMP DEFAULT " + string(openivm::UTC_NOW_SQL) + ");\n";
-			for (auto sql : {&delta_query, &companion_query, &upsert_query, &fallback_upsert_query, &post_companion}) {
+			for (auto sql : {&delta_query, &companion_query, &upsert_query, &post_companion}) {
 				*sql = StringUtil::Replace(*sql, delta_view_name, transient_delta_name);
 			}
 			OPENIVM_DEBUG_PRINT("[UPSERT] Using transient native delta table %s for leaf DuckLake view %s\n",
@@ -2867,29 +2844,22 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	if (target_dialect == SqlDialect::SPARK) {
 		meta_post_sql = SparkPortableRefreshSQL(meta_post_sql);
 	}
-	bool split_metadata = cross_system && out_pre_meta != nullptr && out_post_meta != nullptr;
 	if (split_metadata) {
 		*out_pre_meta = meta_pre_sql;
 		*out_post_meta = meta_post_sql;
 	}
-	auto build_program = [&](const string &upsert) {
-		string data_sql = split_storage_sql + aux_repair_sql + transient_delta_preamble + pre_companion + delta_query +
-		                  "\n" + companion_query + "\n" + upsert + "\n" + post_companion + publication_sql +
-		                  compact_delta_view_query + delete_from_view_query + "\n";
-		if (use_full_recompute) {
-			data_sql = publish_shared_full_refresh(std::move(data_sql));
-		}
-		if (target_dialect == SqlDialect::SPARK) {
-			data_sql = SparkPortableRefreshSQL(data_sql);
-		}
-		// A window-partition program recomputes partitions from the stored query text.
-		return finalize_refresh_sql(split_metadata ? data_sql : meta_pre_sql + data_sql + meta_post_sql, false,
-		                            dispatch_refresh_type == RefreshType::WINDOW_PARTITION);
-	};
-	string clean_query = build_program(upsert_query);
-	if (!fallback_upsert_query.empty()) {
-		delete_retry_plan->fallback_program = build_program(fallback_upsert_query);
+	string data_sql = split_storage_sql + aux_repair_sql + transient_delta_preamble + pre_companion + delta_query +
+	                  "\n" + companion_query + "\n" + upsert_query + "\n" + post_companion + publication_sql +
+	                  compact_delta_view_query + delete_from_view_query + "\n";
+	if (use_full_recompute) {
+		data_sql = publish_shared_full_refresh(std::move(data_sql));
 	}
+	if (target_dialect == SqlDialect::SPARK) {
+		data_sql = SparkPortableRefreshSQL(data_sql);
+	}
+	// A window-partition program recomputes partitions from the stored query text.
+	string clean_query = finalize_refresh_sql(split_metadata ? data_sql : meta_pre_sql + data_sql + meta_post_sql,
+	                                          false, dispatch_refresh_type == RefreshType::WINDOW_PARTITION);
 	auto files_path = SqlUtils::GetStringSetting(context, "openivm_files_path");
 	if (write_query_file && !files_path.empty()) {
 		string refresh_file_path = files_path + "/openivm_upsert_queries_" + view_name + ".sql";
