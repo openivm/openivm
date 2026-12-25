@@ -31,9 +31,12 @@ statement ok
 PRAGMA refresh('dcpf_mv');
 
 query I
-SELECT count(*) FROM (SELECT * FROM dcpf_mv EXCEPT ALL SELECT id, a, e FROM dcpf_base WHERE a < 900) UNION ALL SELECT count(*) FROM (SELECT id, a, e FROM dcpf_base WHERE a < 900 EXCEPT ALL SELECT * FROM dcpf_mv);
+SELECT count(*) FROM ((FROM dcpf_mv EXCEPT ALL
+    SELECT id, a, e FROM dcpf_base WHERE a < 900)
+    UNION ALL
+    (SELECT id, a, e FROM dcpf_base WHERE a < 900
+    EXCEPT ALL FROM dcpf_mv));
 ----
-0
 0
 
 # A rolled-back parallel insert leaves nothing behind.
@@ -60,7 +63,10 @@ statement ok
 PRAGMA refresh('dcpf_mv');
 
 query I
-SELECT count(*) FROM (SELECT * FROM dcpf_mv EXCEPT ALL SELECT id, a, e FROM dcpf_base WHERE a < 900) UNION ALL SELECT count(*) FROM (SELECT id, a, e FROM dcpf_base WHERE a < 900 EXCEPT ALL SELECT * FROM dcpf_mv);
+SELECT count(*) FROM ((FROM dcpf_mv EXCEPT ALL
+    SELECT id, a, e FROM dcpf_base WHERE a < 900)
+    UNION ALL
+    (SELECT id, a, e FROM dcpf_base WHERE a < 900
+    EXCEPT ALL FROM dcpf_mv));
 ----
-0
 0
