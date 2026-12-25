@@ -230,9 +230,19 @@ void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFact
 			has_lineage = BuildLinearWindowPartitionLineageOps(facts, lineage_partition_columns, output_names,
 			                                                   model.window_lineage, /*global_rank=*/true);
 		}
+		vector<string> lookup_scope;
+		if (!has_lineage && lineage_partition_columns.empty()) {
+			// Lookups partition by their own join columns. The top window's key scopes the view only when
+			// every source row is proven to reach the keys it changes.
+			has_lineage = BuildLinearWindowPartitionLineageOps(facts, lineage_partition_columns, output_names,
+			                                                   model.window_lineage, false, &lookup_scope);
+		}
 		// Linear lineage proves the visible binding even when the key is computed above a UNION ALL.
-		model.window_partition_columns = ProjectedWindowPartitionColumns(
-		    lineage_partition_columns, output_names, facts.first_projection != nullptr && !has_linear_lineage);
+		model.window_partition_columns =
+		    !lookup_scope.empty()
+		        ? std::move(lookup_scope)
+		        : ProjectedWindowPartitionColumns(lineage_partition_columns, output_names,
+		                                          facts.first_projection != nullptr && !has_linear_lineage);
 		if (!analysis.found_asof_join) {
 			// A visible output merely named like the partition key is not proof that it carries
 			// that key once the aggregate regroups by another column, so this builder wins.

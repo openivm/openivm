@@ -404,25 +404,53 @@ static LineageAffectedKeysResult BuildLineageStandardAffectedKeysSQL(
 	affected_keys_sql = ChangedPartitionKeysSQL(key_cols, arms);
 	if (proven && lineage.keyed_sources &&
 	    std::all_of(key_ops.begin(), key_ops.end(), [](const RefreshMetadata::WindowPartitionLineageOp &op) {
-		    return op.kind == WindowLineageKind::DIRECT && op.source_cast.empty() && !op.source_col.empty();
+		    return op.source_cast.empty() && !op.source_col.empty() &&
+		           (op.kind == WindowLineageKind::DIRECT || (op.kind == WindowLineageKind::LOOKUP && op.null_safe &&
+		                                                     op.lookup_cast.empty() && op.lookup_out_cast.empty()));
 	    })) {
-		// Rows of an affected key read only source rows of that key, so every source is filtered.
-		vector<std::pair<SqlUtils::SourceFilter, string>> keyed_sources;
-		for (auto &op : key_ops) {
+		// Rows of an affected key read only source rows of that key, and lookup rows of a join value that
+		// a current row of that key carries. Every scan of a source keeps the rows any of its scans needs:
+		// the others belong to keys or join values that reach no affected key.
+		vector<std::pair<SqlUtils::SourceFilter, vector<RefreshMetadata::WindowPartitionLineageOp>>> keyed_sources;
+		for (auto op : key_ops) {
+			if (op.kind == WindowLineageKind::LOOKUP) {
+				op.lookup = sources.Resolve(op.lookup, /*delta_table=*/false);
+			}
+			auto known = std::find_if(keyed_sources.begin(), keyed_sources.end(), [&](const auto &source) {
+				return StringUtil::CIEquals(source.second.front().source, op.source);
+			});
+			if (known != keyed_sources.end()) {
+				known->second.push_back(op);
+				continue;
+			}
 			auto source = QualifiedName::Parse(sources.Resolve(op.source, /*delta_table=*/false));
 			auto public_source =
 			    ResolvePublicRefreshSource(metadata, source.Name().GetIdentifierName(),
 			                               source.Catalog().GetIdentifierName(), source.Schema().GetIdentifierName());
 			keyed_sources.emplace_back(SqlUtils::SourceFilter {std::move(source), std::move(public_source), nullptr},
-			                           op.source_col);
+			                           vector<RefreshMetadata::WindowPartitionLineageOp> {op});
 		}
 		scoped_query = [=](const string &affected_table) {
 			vector<SqlUtils::SourceFilter> filters;
 			for (auto &source : keyed_sources) {
 				filters.push_back(source.first);
-				auto source_col = source.second;
+				auto ops = source.second;
 				filters.back().predicate = [=](const string &alias) {
-					return AffectedSourceKeyFilter(alias, affected_table, source_col, key_collation);
+					vector<string> needed;
+					for (auto &op : ops) {
+						if (op.kind == WindowLineageKind::DIRECT) {
+							needed.push_back(
+							    AffectedSourceKeyFilter(alias, affected_table, op.source_col, key_collation));
+							continue;
+						}
+						auto join_values =
+						    "(SELECT " + SqlUtils::QuoteIdentifier(op.lookup_col) + " FROM " + op.lookup +
+						    " AS openivm_lookup WHERE " +
+						    AffectedSourceKeyFilter("openivm_lookup", affected_table, op.lookup_out, key_collation) +
+						    ")";
+						needed.push_back(AffectedSourceKeyFilter(alias, join_values, op.source_col, ""));
+					}
+					return "(" + StringUtil::Join(needed, " OR ") + ")";
 				};
 			}
 			return SqlUtils::AddSourceFilters(view_query_sql, filters);
