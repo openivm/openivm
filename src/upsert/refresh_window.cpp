@@ -1003,6 +1003,125 @@ BuildDuckLakeWindowRefreshWithLineage(RefreshMetadata &metadata, Connection &con
 	                                          publication_scope);
 }
 
+// Computes the new result once in a temp table and writes only the rows that differ, or rewrites the table
+// when a quarter of it changed. With `skip`, a one-row boolean subquery, nothing is compared or written when
+// it holds; `scope_sources` are FROM clauses of rows the caller changes itself in that case.
+static string BuildChangedRowsRefresh(const string &id, const string &data_table, const string &current_query,
+                                      const vector<string> &column_names, const vector<LogicalType> &column_types,
+                                      const RowIdentity &identity, RefreshPublicationScope *publication_scope,
+                                      const string &skip = "", const vector<string> &scope_sources = {}) {
+	auto temp_table = [&](const char *prefix) {
+		return SqlUtils::FullName(TEMP_CATALOG, DEFAULT_SCHEMA, prefix + id);
+	};
+	auto current = temp_table("openivm_window_current_");
+	auto net = temp_table("openivm_window_net_");
+	auto rewrite = temp_table("openivm_window_rewrite_");
+	auto columns = SqlUtils::JoinQuotedColumns(SqlUtils::WithoutMultiplicity(column_names));
+	auto compared = skip.empty() ? "" : " WHERE NOT " + skip;
+	auto bags = "(SELECT " + columns + ", 1::INTEGER AS " + string(openivm::MULTIPLICITY_COL) + " FROM " + current +
+	            compared + " UNION ALL SELECT " + columns + ", -1::INTEGER FROM " + data_table + compared +
+	            ") openivm_bags";
+	auto rewriting = "(SELECT openivm_rewrite FROM " + rewrite + ")";
+	// Stop collecting differences once there are too many to be worth applying one by one.
+	auto limit = "((SELECT COUNT(*) FROM " + current + ") // 4 + 1)";
+	auto choose = "CREATE TEMP TABLE " + rewrite + " AS SELECT (SELECT COUNT(*) FROM " + net + ") >= " + limit +
+	              " AS openivm_rewrite;\n";
+	auto visible = SqlUtils::WithoutMultiplicity(column_names);
+	if (publication_scope && !visible.empty() && !IncrementalTableNames::IsInternalColumn(visible.front())) {
+		// Publication compares only rows that share a first-column value with a changed row.
+		auto key = SqlUtils::QuoteIdentifier(visible.front());
+		auto scope = temp_table("openivm_window_scope_");
+		choose += "CREATE TEMP TABLE " + scope + " AS SELECT DISTINCT " + key + " FROM (SELECT " + key + " FROM " +
+		          net + " WHERE NOT " + rewriting + " UNION ALL SELECT " + key + " FROM " + current + " WHERE " +
+		          rewriting + " UNION ALL SELECT " + key + " FROM " + data_table + " WHERE " + rewriting;
+		for (auto &source : scope_sources) {
+			choose += " UNION ALL SELECT " + key + " FROM " + source;
+		}
+		choose += ");\n";
+		publication_scope->columns = {visible.front()};
+		publication_scope->rows = scope;
+		publication_scope->cleanup_sql = "DROP TABLE IF EXISTS " + scope + ";\n";
+	}
+	choose += "DELETE FROM " + net + " WHERE " + rewriting + ";\n";
+	return "CREATE TEMP TABLE " + current + " AS\n" + current_query + ";\n" +
+	       CompileProjectionDelta(data_table, bags, column_names, column_types, "", false, nullptr, identity, true, net,
+	                              limit, choose) +
+	       "DELETE FROM " + data_table + " WHERE " + rewriting + ";\nINSERT INTO " + data_table + " (" + columns +
+	       ") SELECT " + columns + " FROM " + current + " WHERE " + rewriting + ";\nDROP TABLE IF EXISTS " + net +
+	       ";\nDROP TABLE IF EXISTS " + rewrite + ";\nDROP TABLE IF EXISTS " + current + ";\n";
+}
+
+// Refreshes a view whose rows are numbered by their unique key. `scoped_query` yields the new rows of the
+// affected keys with a rank that only holds within that scope. While the affected keys neither appear nor
+// disappear, no rank changes: their rows are replaced and keep the stored rank. Otherwise the unaffected
+// stored rows and the new rows are numbered again and only the rows that differ are written.
+static string BuildGlobalRankRefresh(const string &id, const string &data_table,
+                                     const RefreshMetadata::WindowGlobalRank &rank, const string &affected_keys_sql,
+                                     const AffectedScopedQuery &scoped_query, const vector<string> &column_names,
+                                     const vector<LogicalType> &column_types, const RowIdentity &identity,
+                                     RefreshPublicationScope *publication_scope) {
+	auto visible = SqlUtils::WithoutMultiplicity(column_names);
+	string rank_type;
+	bool has_key = false;
+	for (idx_t i = 0; i < visible.size() && i < column_types.size(); i++) {
+		if (StringUtil::CIEquals(visible[i], rank.rank_col)) {
+			rank_type = column_types[i].ToString();
+		}
+		has_key = has_key || StringUtil::CIEquals(visible[i], rank.key_col);
+	}
+	if (rank_type.empty() || !has_key) {
+		return "";
+	}
+	auto temp_table = [&](const char *prefix) {
+		return SqlUtils::FullName(TEMP_CATALOG, DEFAULT_SCHEMA, prefix + id);
+	};
+	auto affected = temp_table("openivm_window_affected_");
+	auto scoped = temp_table("openivm_window_scoped_");
+	auto stable = temp_table("openivm_window_stable_");
+	auto replaced = temp_table("openivm_window_replaced_");
+	auto columns = SqlUtils::JoinQuotedColumns(visible);
+	auto key = SqlUtils::QuoteIdentifier(rank.key_col);
+	auto rank_col = SqlUtils::QuoteIdentifier(rank.rank_col);
+	auto keyed_by = [&](const string &keys) {
+		return SqlUtils::BuildNullSafeKeyMembership(key, keys + " AS openivm_rank_keys(openivm_rank_key)",
+		                                            "openivm_rank_key");
+	};
+	auto is_affected = keyed_by(affected);
+	auto is_replaced = keyed_by("(SELECT " + key + " FROM " + replaced + ")");
+	auto is_stable = "(SELECT openivm_stable FROM " + stable + ")";
+	auto stored_affected = data_table + " WHERE " + is_affected;
+	auto sql = "CREATE TEMP TABLE " + affected + " AS\n" + affected_keys_sql + ";\nCREATE TEMP TABLE " + scoped +
+	           " AS SELECT " + columns + " FROM (\n" + scoped_query(affected) + "\n) openivm_scoped WHERE " +
+	           is_affected + ";\n";
+	// Ranks are positions in the ordered key set, so they stand while that set does: every affected key
+	// has one stored row and one new row.
+	sql += "CREATE TEMP TABLE " + stable + " AS SELECT COUNT(*) = 0 AS openivm_stable FROM (SELECT openivm_rank_key" +
+	       " FROM (SELECT " + key + " AS openivm_rank_key, 1 AS openivm_new, 0 AS openivm_old FROM " + scoped +
+	       " UNION ALL SELECT " + key + ", 0, 1 FROM " + stored_affected +
+	       ") GROUP BY openivm_rank_key HAVING SUM(openivm_new) <> 1 OR SUM(openivm_old) <> 1);\n";
+	// Every affected row is replaced: SQL equality cannot tell a changed row from a stored one ('n1' and 'N1'
+	// under NOCASE, 0.0 and -0.0).
+	sql += "CREATE TEMP TABLE " + replaced + " AS SELECT openivm_new.* REPLACE (openivm_old.openivm_rank_value AS " +
+	       rank_col + ") FROM " + scoped + " openivm_new JOIN (SELECT " + key + " AS openivm_rank_key, " + rank_col +
+	       " AS openivm_rank_value FROM " + stored_affected + ") openivm_old ON openivm_new." + key +
+	       " IS NOT DISTINCT FROM openivm_old.openivm_rank_key WHERE " + is_stable + ";\n";
+	auto numbered = string(rank.try_cast ? "TRY_CAST" : "CAST") + "(ROW_NUMBER() OVER (ORDER BY " + key +
+	                (rank.descending ? " DESC" : " ASC") + (rank.nulls_first ? " NULLS FIRST" : " NULLS LAST") +
+	                ") AS " + rank_type + ")";
+	auto current = "SELECT * REPLACE (" + numbered + " AS " + rank_col + ") FROM (SELECT " + columns + " FROM " +
+	               data_table + " WHERE " + is_affected + " IS NOT TRUE AND NOT " + is_stable + " UNION ALL SELECT " +
+	               columns + " FROM " + scoped + " WHERE NOT " + is_stable + ") openivm_ranked";
+	sql += BuildChangedRowsRefresh(id, data_table, current, column_names, column_types, identity, publication_scope,
+	                               is_stable, {replaced, data_table + " WHERE " + is_replaced});
+	// `replaced` is empty unless the keys are stable.
+	sql += "DELETE FROM " + data_table + " WHERE " + is_replaced + ";\nINSERT INTO " + data_table + " (" + columns +
+	       ") SELECT " + columns + " FROM " + replaced + ";\n";
+	for (auto &table : {replaced, stable, scoped, affected}) {
+		sql += "DROP TABLE IF EXISTS " + table + ";\n";
+	}
+	return sql;
+}
+
 string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
                                    const string &view_query_sql, const vector<string> &delta_table_names,
                                    const vector<string> &column_names, const vector<LogicalType> &column_types,
@@ -1155,6 +1274,28 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		}
 		string affected_keys_sql;
 		AffectedScopedQuery scoped_query;
+		const bool changed_rows_refresh =
+		    !emit_cascade_delta && !running_window_incremental && dialect == SqlDialect::DUCKDB && !target.cross_system;
+		if (stored_lineage.global_rank && partition_cols.empty() && changed_rows_refresh &&
+		    top_k_scope == WindowLineageKind::DIRECT) {
+			auto &rank = *stored_lineage.global_rank;
+			auto result = BuildLineageStandardAffectedKeysSQL(metadata, con, target, view_query_sql, delta_table_names,
+			                                                  rank.key_col, output.KeyCollation(rank.key_col),
+			                                                  delta_ts_filter, data_table, true, activity,
+			                                                  stored_lineage, affected_keys_sql, scoped_query);
+			auto sql =
+			    result == LineageAffectedKeysResult::AVAILABLE && scoped_query
+			        ? BuildGlobalRankRefresh(NewCompilationId(view_name), data_table, rank, affected_keys_sql,
+			                                 scoped_query, column_names, column_types, identity, publication_scope)
+			        : "";
+			if (!sql.empty()) {
+				OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION renumbers the global rank of '%s'\n", view_name.c_str());
+				return sql;
+			}
+			// Without partition columns the view is refreshed as an unscoped window.
+			affected_keys_sql.clear();
+			scoped_query = nullptr;
+		}
 		auto lineage_result = LineageAffectedKeysResult::UNAVAILABLE;
 		string composite_scope;
 		bool composite = partition_cols.size() > 1;
@@ -1223,48 +1364,11 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			}
 		}
 		if (affected_keys_sql.empty() && (partition_cols.empty() || partition_delta_specs.empty()) &&
-		    !emit_cascade_delta && !running_window_incremental && dialect == SqlDialect::DUCKDB &&
-		    !target.cross_system) {
-			// Nothing scopes the recompute, but most rows usually survive it. Compute the result once
-			// and write only the rows that differ; rewrite the table when a quarter of it changed.
-			auto id = NewCompilationId(view_name);
-			auto temp_table = [&](const char *prefix) {
-				return SqlUtils::FullName(TEMP_CATALOG, DEFAULT_SCHEMA, prefix + id);
-			};
-			auto current = temp_table("openivm_window_current_");
-			auto net = temp_table("openivm_window_net_");
-			auto rewrite = temp_table("openivm_window_rewrite_");
-			auto columns = SqlUtils::JoinQuotedColumns(SqlUtils::WithoutMultiplicity(column_names));
-			auto bags = "(SELECT " + columns + ", 1::INTEGER AS " + string(openivm::MULTIPLICITY_COL) + " FROM " +
-			            current + " UNION ALL SELECT " + columns + ", -1::INTEGER FROM " + data_table +
-			            ") openivm_bags";
-			auto rewriting = "(SELECT openivm_rewrite FROM " + rewrite + ")";
-			// Stop collecting differences once there are too many to be worth applying one by one.
-			auto limit = "((SELECT COUNT(*) FROM " + current + ") // 4 + 1)";
-			auto choose = "CREATE TEMP TABLE " + rewrite + " AS SELECT (SELECT COUNT(*) FROM " + net + ") >= " + limit +
-			              " AS openivm_rewrite;\n";
-			auto visible = SqlUtils::WithoutMultiplicity(column_names);
-			if (publication_scope && !visible.empty() && !IncrementalTableNames::IsInternalColumn(visible.front())) {
-				// Publication compares only rows that share a first-column value with a changed row.
-				auto key = SqlUtils::QuoteIdentifier(visible.front());
-				auto scope = temp_table("openivm_window_scope_");
-				choose += "CREATE TEMP TABLE " + scope + " AS SELECT DISTINCT " + key + " FROM (SELECT " + key +
-				          " FROM " + net + " WHERE NOT " + rewriting + " UNION ALL SELECT " + key + " FROM " + current +
-				          " WHERE " + rewriting + " UNION ALL SELECT " + key + " FROM " + data_table + " WHERE " +
-				          rewriting + ");\n";
-				publication_scope->columns = {visible.front()};
-				publication_scope->rows = scope;
-				publication_scope->cleanup_sql = "DROP TABLE IF EXISTS " + scope + ";\n";
-			}
-			choose += "DELETE FROM " + net + " WHERE " + rewriting + ";\n";
+		    changed_rows_refresh) {
+			// Nothing scopes the recompute, but most rows usually survive it.
 			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION writes the changed rows of '%s'\n", view_name.c_str());
-			return "CREATE TEMP TABLE " + current + " AS\n" + view_query_sql + ";\n" +
-			       CompileProjectionDelta(data_table, bags, column_names, column_types, "", false, nullptr, identity,
-			                              true, net, limit, choose) +
-			       "DELETE FROM " + data_table + " WHERE " + rewriting + ";\nINSERT INTO " + data_table + " (" +
-			       columns + ") SELECT " + columns + " FROM " + current + " WHERE " + rewriting +
-			       ";\nDROP TABLE IF EXISTS " + net + ";\nDROP TABLE IF EXISTS " + rewrite +
-			       ";\nDROP TABLE IF EXISTS " + current + ";\n";
+			return BuildChangedRowsRefresh(NewCompilationId(view_name), data_table, view_query_sql, column_names,
+			                               column_types, identity, publication_scope);
 		}
 		// result_diff stays empty unless use_result_diff.
 		return result_diff.setup +

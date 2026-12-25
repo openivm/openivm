@@ -1,0 +1,802 @@
+# name: test/sql/window_global_rank.test
+# description: A global ROW_NUMBER over the unique key of a linear dedup is refreshed by affected keys
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_files_path='__TEST_DIR__';
+
+statement ok
+CREATE TABLE grk_src (hid INT, name VARCHAR, a1 INT, a2 VARCHAR);
+
+statement ok
+INSERT INTO grk_src SELECT (i % 30 + 1) * 10, 'n' || (i % 4), i % 3, 'x' || (i % 5) FROM range(300) t(i);
+
+statement ok
+CREATE MATERIALIZED VIEW grk_mv AS
+WITH counted AS (
+    SELECT hid, name, a1, a2,
+           COUNT(*) OVER (PARTITION BY hid, name) AS cnt_name,
+           COUNT(*) OVER (PARTITION BY hid, name, a1, a2) AS cnt_combo
+    FROM grk_src
+), best AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY cnt_name DESC, cnt_combo DESC, name, a1, a2) AS rn
+    FROM counted
+), picked AS (
+    SELECT hid, name, a1, a2, 1 AS src_priority FROM best WHERE rn = 1
+    UNION ALL
+    SELECT TRY_CAST(-2147483648 AS INT), 'Unknown', NULL, NULL, 2
+), deduped AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY src_priority) AS rn FROM picked
+), final AS (
+    SELECT hid, name, a1, a2, 1000 - hid::BIGINT AS neg FROM deduped WHERE rn = 1
+)
+SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY hid NULLS FIRST) AS INT) AS hkey, hid, name, upper(name) AS uname, a1, a2
+FROM final;
+
+statement ok
+CREATE VIEW grk_mv_expected AS
+WITH counted AS (
+    SELECT hid, name, a1, a2,
+           COUNT(*) OVER (PARTITION BY hid, name) AS cnt_name,
+           COUNT(*) OVER (PARTITION BY hid, name, a1, a2) AS cnt_combo
+    FROM grk_src
+), best AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY cnt_name DESC, cnt_combo DESC, name, a1, a2) AS rn
+    FROM counted
+), picked AS (
+    SELECT hid, name, a1, a2, 1 AS src_priority FROM best WHERE rn = 1
+    UNION ALL
+    SELECT TRY_CAST(-2147483648 AS INT), 'Unknown', NULL, NULL, 2
+), deduped AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY src_priority) AS rn FROM picked
+), final AS (
+    SELECT hid, name, a1, a2, 1000 - hid::BIGINT AS neg FROM deduped WHERE rn = 1
+)
+SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY hid NULLS FIRST) AS INT) AS hkey, hid, name, upper(name) AS uname, a1, a2
+FROM final;
+
+# The unpartitioned rank leaves the view without partition columns; the lineage records the key that
+# every other window partitions by and how the rank is derived from it.
+
+query TT
+SELECT group_columns,
+       lineage_json
+FROM openivm_views WHERE view_sql_name = 'grk_mv';
+----
+json:{"window_columns":[],"requires_result_diff":"true"}	{"v":1,"items":[{"k":"window_partition","ops":[{"k":"linear","out":"hid","source":"grk_src","source_col":"hid"}],"proven_columns":["hid"],"rank_col":"hkey","rank_key":"hid","rank_try_cast":"true","rank_descending":"false","rank_nulls_first":"true"}]}
+
+# Every read of the source is narrowed to the affected keys, and a flag chooses between replacing
+# their rows and numbering the result again.
+
+query IIII
+SELECT count(*) FILTER (WHERE sql LIKE '%main.grk_src%' AND sql NOT LIKE '%openivm_window_affected_%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE %openivm_window_affected_%openivm_delta_grk_src%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE "temp".main.openivm_window_stable_%'),
+       count(*) FILTER (WHERE regexp_full_match(trim(sql), 'DELETE FROM \S*openivm_data_\S+;?'))
+FROM openivm_compile_with_facts('grk_mv', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	1	1	0
+
+# A refresh with no source change keeps the stored rows.
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+query III
+SELECT count(*), min(hkey), max(hkey) FROM grk_mv;
+----
+31	1	31
+
+# Changed attributes of an existing key: the key set stands, so the row keeps its rank.
+
+statement ok
+UPDATE grk_src SET a2 = 'changed' WHERE hid = 50;
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+query IIT
+SELECT hkey, hid, a2 FROM grk_mv WHERE hid = 50;
+----
+6	50	changed
+
+# More rows of the losing name flip which row of a key wins the dedup.
+
+query T
+SELECT name FROM grk_mv WHERE hid = 40;
+----
+n1
+
+statement ok
+INSERT INTO grk_src SELECT 40, 'flipped', 7, 'f' FROM range(20);
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+query IT
+SELECT hkey, name FROM grk_mv WHERE hid = 40;
+----
+5	flipped
+
+# A new key in the middle of the order shifts every later rank.
+
+statement ok
+INSERT INTO grk_src VALUES (155, 'mid', 1, 'm');
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+query II
+SELECT hkey, hid FROM grk_mv WHERE hid IN (150, 155, 160) ORDER BY hid;
+----
+16	150
+17	155
+18	160
+
+# Deleting every row of a key removes it and closes the gap.
+
+statement ok
+DELETE FROM grk_src WHERE hid = 20;
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+query II
+SELECT count(*), max(hkey) FROM grk_mv;
+----
+31	31
+
+# The NULL key sorts first, is updated in place, and leaves again.
+
+statement ok
+INSERT INTO grk_src VALUES (NULL, 'nokey', 1, 'n'), (NULL, 'nokey', 1, 'n');
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+query IIT
+SELECT hkey, hid, name FROM grk_mv ORDER BY hkey LIMIT 2;
+----
+1	NULL	nokey
+2	-2147483648	Unknown
+
+statement ok
+UPDATE grk_src SET a2 = 'still-null' WHERE hid IS NULL;
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+query IT
+SELECT hkey, a2 FROM grk_mv WHERE hid IS NULL;
+----
+1	still-null
+
+statement ok
+DELETE FROM grk_src WHERE hid IS NULL;
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+# Several kinds of change in one refresh.
+
+statement ok
+INSERT INTO grk_src VALUES (-5, 'low', 0, 'l'), (100, 'n0', 0, 'x0'), (1000, 'high', 2, 'h');
+
+statement ok
+DELETE FROM grk_src WHERE hid = 300;
+
+statement ok
+UPDATE grk_src SET name = 'renamed' WHERE hid = 200;
+
+statement ok
+UPDATE grk_src SET hid = 205 WHERE hid = 210;
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+# Changes that cancel out leave nothing to do.
+
+statement ok
+INSERT INTO grk_src VALUES (777, 'gone', 1, 'g');
+
+statement ok
+DELETE FROM grk_src WHERE hid = 777;
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+# A source row with the constant arm's key outranks it, and the constant row returns afterwards.
+
+statement ok
+INSERT INTO grk_src VALUES (-2147483648, 'real', 1, 'r');
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+query IT
+SELECT hkey, name FROM grk_mv WHERE hid = -2147483648;
+----
+1	real
+
+statement ok
+DELETE FROM grk_src WHERE hid = -2147483648;
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+query IT
+SELECT hkey, name FROM grk_mv WHERE hid = -2147483648;
+----
+1	Unknown
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+# A downstream aggregate reads the changes an explicit upstream refresh published.
+
+statement ok
+CREATE MATERIALIZED VIEW grk_agg AS SELECT a1, COUNT(*) AS n, SUM(hkey) AS ranks FROM grk_mv GROUP BY a1;
+
+statement ok
+UPDATE grk_src SET a1 = 9 WHERE hid = 60;
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_agg');
+
+query I
+SELECT count(*) FROM ((FROM grk_agg EXCEPT ALL SELECT a1, COUNT(*) AS n, SUM(hkey) AS ranks FROM grk_mv GROUP BY a1)
+  UNION ALL ((SELECT a1, COUNT(*) AS n, SUM(hkey) AS ranks FROM grk_mv GROUP BY a1) EXCEPT ALL FROM grk_agg));
+----
+0
+
+statement ok
+INSERT INTO grk_src VALUES (65, 'between', 9, 'b');
+
+statement ok
+DELETE FROM grk_src WHERE hid = 70;
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_agg');
+
+query I
+SELECT count(*) FROM ((FROM grk_agg EXCEPT ALL SELECT a1, COUNT(*) AS n, SUM(hkey) AS ranks FROM grk_mv GROUP BY a1)
+  UNION ALL ((SELECT a1, COUNT(*) AS n, SUM(hkey) AS ranks FROM grk_mv GROUP BY a1) EXCEPT ALL FROM grk_agg));
+----
+0
+
+# Shapes the proof declines keep the unscoped refresh and stay correct.
+
+# A rank ordered by another column is not a function of the key set.
+
+statement ok
+CREATE MATERIALIZED VIEW grk_by_other AS
+WITH counted AS (
+    SELECT hid, name, a1, a2,
+           COUNT(*) OVER (PARTITION BY hid, name) AS cnt_name,
+           COUNT(*) OVER (PARTITION BY hid, name, a1, a2) AS cnt_combo
+    FROM grk_src
+), best AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY cnt_name DESC, cnt_combo DESC, name, a1, a2) AS rn
+    FROM counted
+), picked AS (
+    SELECT hid, name, a1, a2, 1 AS src_priority FROM best WHERE rn = 1
+    UNION ALL
+    SELECT TRY_CAST(-2147483648 AS INT), 'Unknown', NULL, NULL, 2
+), deduped AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY src_priority) AS rn FROM picked
+), final AS (
+    SELECT hid, name, a1, a2, 1000 - hid::BIGINT AS neg FROM deduped WHERE rn = 1
+)
+SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY neg NULLS FIRST) AS INT) AS hkey, hid, name, a1, a2
+FROM final;
+
+statement ok
+CREATE VIEW grk_by_other_expected AS
+WITH counted AS (
+    SELECT hid, name, a1, a2,
+           COUNT(*) OVER (PARTITION BY hid, name) AS cnt_name,
+           COUNT(*) OVER (PARTITION BY hid, name, a1, a2) AS cnt_combo
+    FROM grk_src
+), best AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY cnt_name DESC, cnt_combo DESC, name, a1, a2) AS rn
+    FROM counted
+), picked AS (
+    SELECT hid, name, a1, a2, 1 AS src_priority FROM best WHERE rn = 1
+    UNION ALL
+    SELECT TRY_CAST(-2147483648 AS INT), 'Unknown', NULL, NULL, 2
+), deduped AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY src_priority) AS rn FROM picked
+), final AS (
+    SELECT hid, name, a1, a2, 1000 - hid::BIGINT AS neg FROM deduped WHERE rn = 1
+)
+SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY neg NULLS FIRST) AS INT) AS hkey, hid, name, a1, a2
+FROM final;
+
+query II
+SELECT (SELECT count(*) FROM openivm_views WHERE view_sql_name = 'grk_by_other' AND lineage_json LIKE '%rank_col%'),
+       count(*) FILTER (WHERE sql LIKE '%openivm_window_stable_%')
+FROM openivm_compile_with_facts('grk_by_other', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	0
+
+# A second output computed from the rank changes with it.
+
+statement ok
+CREATE MATERIALIZED VIEW grk_reused AS
+WITH counted AS (
+    SELECT hid, name, a1, a2,
+           COUNT(*) OVER (PARTITION BY hid, name) AS cnt_name,
+           COUNT(*) OVER (PARTITION BY hid, name, a1, a2) AS cnt_combo
+    FROM grk_src
+), best AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY cnt_name DESC, cnt_combo DESC, name, a1, a2) AS rn
+    FROM counted
+), picked AS (
+    SELECT hid, name, a1, a2, 1 AS src_priority FROM best WHERE rn = 1
+    UNION ALL
+    SELECT TRY_CAST(-2147483648 AS INT), 'Unknown', NULL, NULL, 2
+), deduped AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY src_priority) AS rn FROM picked
+), final AS (
+    SELECT hid, name, a1, a2, 1000 - hid::BIGINT AS neg FROM deduped WHERE rn = 1
+)
+SELECT hkey, hkey * 10 AS hkey10, hid, name, a1, a2
+FROM (SELECT ROW_NUMBER() OVER (ORDER BY hid NULLS FIRST) AS hkey, * FROM final);
+
+statement ok
+CREATE VIEW grk_reused_expected AS
+WITH counted AS (
+    SELECT hid, name, a1, a2,
+           COUNT(*) OVER (PARTITION BY hid, name) AS cnt_name,
+           COUNT(*) OVER (PARTITION BY hid, name, a1, a2) AS cnt_combo
+    FROM grk_src
+), best AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY cnt_name DESC, cnt_combo DESC, name, a1, a2) AS rn
+    FROM counted
+), picked AS (
+    SELECT hid, name, a1, a2, 1 AS src_priority FROM best WHERE rn = 1
+    UNION ALL
+    SELECT TRY_CAST(-2147483648 AS INT), 'Unknown', NULL, NULL, 2
+), deduped AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY src_priority) AS rn FROM picked
+), final AS (
+    SELECT hid, name, a1, a2, 1000 - hid::BIGINT AS neg FROM deduped WHERE rn = 1
+)
+SELECT hkey, hkey * 10 AS hkey10, hid, name, a1, a2
+FROM (SELECT ROW_NUMBER() OVER (ORDER BY hid NULLS FIRST) AS hkey, * FROM final);
+
+query II
+SELECT (SELECT count(*) FROM openivm_views WHERE view_sql_name = 'grk_reused' AND lineage_json LIKE '%rank_col%'),
+       count(*) FILTER (WHERE sql LIKE '%openivm_window_stable_%')
+FROM openivm_compile_with_facts('grk_reused', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	0
+
+# A filter on the rank admits and evicts rows of unchanged keys.
+
+statement ok
+CREATE MATERIALIZED VIEW grk_filtered AS
+WITH counted AS (
+    SELECT hid, name, a1, a2,
+           COUNT(*) OVER (PARTITION BY hid, name) AS cnt_name,
+           COUNT(*) OVER (PARTITION BY hid, name, a1, a2) AS cnt_combo
+    FROM grk_src
+), best AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY cnt_name DESC, cnt_combo DESC, name, a1, a2) AS rn
+    FROM counted
+), picked AS (
+    SELECT hid, name, a1, a2, 1 AS src_priority FROM best WHERE rn = 1
+    UNION ALL
+    SELECT TRY_CAST(-2147483648 AS INT), 'Unknown', NULL, NULL, 2
+), deduped AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY src_priority) AS rn FROM picked
+), final AS (
+    SELECT hid, name, a1, a2, 1000 - hid::BIGINT AS neg FROM deduped WHERE rn = 1
+)
+SELECT hkey, hid, name, a1, a2
+FROM (SELECT ROW_NUMBER() OVER (ORDER BY hid NULLS FIRST) AS hkey, * FROM final) WHERE hkey % 2 = 1;
+
+statement ok
+CREATE VIEW grk_filtered_expected AS
+WITH counted AS (
+    SELECT hid, name, a1, a2,
+           COUNT(*) OVER (PARTITION BY hid, name) AS cnt_name,
+           COUNT(*) OVER (PARTITION BY hid, name, a1, a2) AS cnt_combo
+    FROM grk_src
+), best AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY cnt_name DESC, cnt_combo DESC, name, a1, a2) AS rn
+    FROM counted
+), picked AS (
+    SELECT hid, name, a1, a2, 1 AS src_priority FROM best WHERE rn = 1
+    UNION ALL
+    SELECT TRY_CAST(-2147483648 AS INT), 'Unknown', NULL, NULL, 2
+), deduped AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY src_priority) AS rn FROM picked
+), final AS (
+    SELECT hid, name, a1, a2, 1000 - hid::BIGINT AS neg FROM deduped WHERE rn = 1
+)
+SELECT hkey, hid, name, a1, a2
+FROM (SELECT ROW_NUMBER() OVER (ORDER BY hid NULLS FIRST) AS hkey, * FROM final) WHERE hkey % 2 = 1;
+
+query II
+SELECT (SELECT count(*) FROM openivm_views WHERE view_sql_name = 'grk_filtered' AND lineage_json LIKE '%rank_col%'),
+       count(*) FILTER (WHERE sql LIKE '%openivm_window_stable_%')
+FROM openivm_compile_with_facts('grk_filtered', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	0
+
+# A dedup that may keep two rows of a key does not make the key unique.
+
+statement ok
+CREATE MATERIALIZED VIEW grk_two_rows AS
+WITH counted AS (
+    SELECT hid, name, a1, a2,
+           COUNT(*) OVER (PARTITION BY hid, name) AS cnt_name,
+           COUNT(*) OVER (PARTITION BY hid, name, a1, a2) AS cnt_combo
+    FROM grk_src
+), best AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY cnt_name DESC, cnt_combo DESC, name, a1, a2) AS rn
+    FROM counted
+), picked AS (
+    SELECT hid, name, a1, a2, 1 AS src_priority FROM best WHERE rn = 1
+    UNION ALL
+    SELECT TRY_CAST(-2147483648 AS INT), 'Unknown', NULL, NULL, 2
+), deduped AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY src_priority) AS rn FROM picked
+), final AS (
+    SELECT hid, name, a1, a2, 1000 - hid::BIGINT AS neg FROM deduped WHERE rn <= 2
+)
+SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY hid NULLS FIRST) AS INT) AS hkey, hid, name, upper(name) AS uname, a1, a2
+FROM final;
+
+statement ok
+CREATE VIEW grk_two_rows_expected AS
+WITH counted AS (
+    SELECT hid, name, a1, a2,
+           COUNT(*) OVER (PARTITION BY hid, name) AS cnt_name,
+           COUNT(*) OVER (PARTITION BY hid, name, a1, a2) AS cnt_combo
+    FROM grk_src
+), best AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY cnt_name DESC, cnt_combo DESC, name, a1, a2) AS rn
+    FROM counted
+), picked AS (
+    SELECT hid, name, a1, a2, 1 AS src_priority FROM best WHERE rn = 1
+    UNION ALL
+    SELECT TRY_CAST(-2147483648 AS INT), 'Unknown', NULL, NULL, 2
+), deduped AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY src_priority) AS rn FROM picked
+), final AS (
+    SELECT hid, name, a1, a2, 1000 - hid::BIGINT AS neg FROM deduped WHERE rn <= 2
+)
+SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY hid NULLS FIRST) AS INT) AS hkey, hid, name, upper(name) AS uname, a1, a2
+FROM final;
+
+query II
+SELECT (SELECT count(*) FROM openivm_views WHERE view_sql_name = 'grk_two_rows' AND lineage_json LIKE '%rank_col%'),
+       count(*) FILTER (WHERE sql LIKE '%openivm_window_stable_%')
+FROM openivm_compile_with_facts('grk_two_rows', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0	0
+
+statement ok
+UPDATE grk_src SET a2 = 'neg' WHERE hid = 90;
+
+statement ok
+PRAGMA refresh('grk_by_other');
+
+query I
+SELECT count(*) FROM ((FROM grk_by_other EXCEPT ALL SELECT * FROM grk_by_other_expected)
+  UNION ALL ((SELECT * FROM grk_by_other_expected) EXCEPT ALL FROM grk_by_other));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_reused');
+
+query I
+SELECT count(*) FROM ((FROM grk_reused EXCEPT ALL SELECT * FROM grk_reused_expected)
+  UNION ALL ((SELECT * FROM grk_reused_expected) EXCEPT ALL FROM grk_reused));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_filtered');
+
+query I
+SELECT count(*) FROM ((FROM grk_filtered EXCEPT ALL SELECT * FROM grk_filtered_expected)
+  UNION ALL ((SELECT * FROM grk_filtered_expected) EXCEPT ALL FROM grk_filtered));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_two_rows');
+
+query I
+SELECT count(*) FROM ((FROM grk_two_rows EXCEPT ALL SELECT * FROM grk_two_rows_expected)
+  UNION ALL ((SELECT * FROM grk_two_rows_expected) EXCEPT ALL FROM grk_two_rows));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_agg');
+
+query I
+SELECT count(*) FROM ((FROM grk_agg EXCEPT ALL SELECT a1, COUNT(*) AS n, SUM(hkey) AS ranks FROM grk_mv GROUP BY a1)
+  UNION ALL ((SELECT a1, COUNT(*) AS n, SUM(hkey) AS ranks FROM grk_mv GROUP BY a1) EXCEPT ALL FROM grk_agg));
+----
+0
+
+statement ok
+INSERT INTO grk_src VALUES (95, 'neg', 1, 'n'), (NULL, 'neg', 2, 'n');
+
+statement ok
+DELETE FROM grk_src WHERE hid = 110;
+
+statement ok
+PRAGMA refresh('grk_by_other');
+
+query I
+SELECT count(*) FROM ((FROM grk_by_other EXCEPT ALL SELECT * FROM grk_by_other_expected)
+  UNION ALL ((SELECT * FROM grk_by_other_expected) EXCEPT ALL FROM grk_by_other));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_reused');
+
+query I
+SELECT count(*) FROM ((FROM grk_reused EXCEPT ALL SELECT * FROM grk_reused_expected)
+  UNION ALL ((SELECT * FROM grk_reused_expected) EXCEPT ALL FROM grk_reused));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_filtered');
+
+query I
+SELECT count(*) FROM ((FROM grk_filtered EXCEPT ALL SELECT * FROM grk_filtered_expected)
+  UNION ALL ((SELECT * FROM grk_filtered_expected) EXCEPT ALL FROM grk_filtered));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_two_rows');
+
+query I
+SELECT count(*) FROM ((FROM grk_two_rows EXCEPT ALL SELECT * FROM grk_two_rows_expected)
+  UNION ALL ((SELECT * FROM grk_two_rows_expected) EXCEPT ALL FROM grk_two_rows));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_agg');
+
+query I
+SELECT count(*) FROM ((FROM grk_agg EXCEPT ALL SELECT a1, COUNT(*) AS n, SUM(hkey) AS ranks FROM grk_mv GROUP BY a1)
+  UNION ALL ((SELECT a1, COUNT(*) AS n, SUM(hkey) AS ranks FROM grk_mv GROUP BY a1) EXCEPT ALL FROM grk_agg));
+----
+0
+
+statement ok
+DELETE FROM grk_src WHERE hid IS NULL;
+
+statement ok
+INSERT INTO grk_src SELECT 120, 'flip', 1, 'f' FROM range(20);
+
+statement ok
+PRAGMA refresh('grk_by_other');
+
+query I
+SELECT count(*) FROM ((FROM grk_by_other EXCEPT ALL SELECT * FROM grk_by_other_expected)
+  UNION ALL ((SELECT * FROM grk_by_other_expected) EXCEPT ALL FROM grk_by_other));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_reused');
+
+query I
+SELECT count(*) FROM ((FROM grk_reused EXCEPT ALL SELECT * FROM grk_reused_expected)
+  UNION ALL ((SELECT * FROM grk_reused_expected) EXCEPT ALL FROM grk_reused));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_filtered');
+
+query I
+SELECT count(*) FROM ((FROM grk_filtered EXCEPT ALL SELECT * FROM grk_filtered_expected)
+  UNION ALL ((SELECT * FROM grk_filtered_expected) EXCEPT ALL FROM grk_filtered));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_two_rows');
+
+query I
+SELECT count(*) FROM ((FROM grk_two_rows EXCEPT ALL SELECT * FROM grk_two_rows_expected)
+  UNION ALL ((SELECT * FROM grk_two_rows_expected) EXCEPT ALL FROM grk_two_rows));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_mv EXCEPT ALL SELECT * FROM grk_mv_expected)
+  UNION ALL ((SELECT * FROM grk_mv_expected) EXCEPT ALL FROM grk_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('grk_agg');
+
+query I
+SELECT count(*) FROM ((FROM grk_agg EXCEPT ALL SELECT a1, COUNT(*) AS n, SUM(hkey) AS ranks FROM grk_mv GROUP BY a1)
+  UNION ALL ((SELECT a1, COUNT(*) AS n, SUM(hkey) AS ranks FROM grk_mv GROUP BY a1) EXCEPT ALL FROM grk_agg));
+----
+0
+
+# Values SQL equality merges are still replaced when the key set stands: a NOCASE name that changes
+# case and a zero that changes sign.
+statement ok
+CREATE TABLE grk_id (hid INT, name VARCHAR COLLATE NOCASE, x DOUBLE);
+
+statement ok
+INSERT INTO grk_id VALUES (10, 'n1', 0.0), (20, 'n2', 1.0), (30, 'n3', 0.0), (30, 'n3', 0.0);
+
+statement ok
+CREATE MATERIALIZED VIEW grk_id_mv AS
+SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY hid NULLS FIRST) AS INT) AS hkey, hid, name, x
+FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY name, x) AS rn FROM grk_id) WHERE rn = 1;
+
+query I
+SELECT count(*) > 0 FROM openivm_compile_with_facts('grk_id_mv', '{"target_dialect":"duckdb","compile_only":true}')
+WHERE sql LIKE '%openivm_window_stable_%';
+----
+true
+
+statement ok
+UPDATE grk_id SET name = 'N1' WHERE hid = 10;
+
+statement ok
+DELETE FROM grk_id WHERE hid = 30;
+
+statement ok
+INSERT INTO grk_id VALUES (30, 'n3', '-0.0'::DOUBLE);
+
+statement ok
+PRAGMA refresh('grk_id_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_id_mv EXCEPT ALL
+    SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY hid NULLS FIRST) AS INT), hid, name, x
+    FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY name, x) AS rn FROM grk_id) WHERE rn = 1)
+  UNION ALL ((SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY hid NULLS FIRST) AS INT), hid, name, x
+    FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY name, x) AS rn FROM grk_id) WHERE rn = 1)
+    EXCEPT ALL FROM grk_id_mv));
+----
+0
+
+query IITT
+SELECT hkey, hid, name, signbit(x) FROM grk_id_mv ORDER BY hid;
+----
+1	10	N1	false
+2	20	n2	false
+3	30	n3	true

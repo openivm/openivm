@@ -217,9 +217,12 @@ bool BuildWindowGroupScopeLineage(const CreateMVPlanFacts &facts, const vector<s
 /// Scope a single ROW_NUMBER partition whose input is only projections, filters and UNION ALL over
 /// table scans, and whose visible key is the partition value itself. Emits one LINEAR op per source;
 /// refresh recomputes the view query over every source's delta rows to find the changed keys.
+/// With `global_rank`, the window on the output path must instead be an unpartitioned ROW_NUMBER ordered by
+/// the unique key of such a partition, exposed in one output column that nothing else reads. The key is then
+/// found by binding, `partition_columns` is unused, and the lineage records the rank.
 bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &partition_columns,
                                           const vector<string> &output_names,
-                                          RefreshMetadata::WindowPartitionLineage &lineage);
+                                          RefreshMetadata::WindowPartitionLineage &lineage, bool global_rank = false);
 /// Whether a stored TOP_N/LIMIT reads a window or supplies its input.
 bool WindowNeedsTopKScope(const LogicalOperator &root);
 /// The window at the bottom of the view's output spine (projections, filters, orders), or nullptr.
