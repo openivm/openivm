@@ -1455,6 +1455,11 @@ string SqlUtils::BuildNullSafeMatch(const vector<string> &columns, const string 
 	return BuildNullSafeKeyPredicate(columns, lhs_alias + ".", rhs_alias + ".");
 }
 
+string SqlUtils::BuildNullSafeKeyMembership(const string &outer_key, const string &keys_from, const string &inner_key) {
+	return "(" + outer_key + " IN (SELECT " + inner_key + " FROM " + keys_from + ") OR (" + outer_key +
+	       " IS NULL AND EXISTS (SELECT 1 FROM " + keys_from + " WHERE " + inner_key + " IS NULL)))";
+}
+
 string SqlUtils::BuildNullSafeKeyPredicate(const vector<string> &columns, const string &left_prefix,
                                            const string &right_prefix, SqlDialect dialect) {
 	return StringUtil::Join(columns, " AND ", [&](const string &c) {

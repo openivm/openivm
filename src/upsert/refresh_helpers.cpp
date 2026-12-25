@@ -7,6 +7,7 @@
 #include "core/published_view.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/sql_utils.hpp"
+#include "core/transaction_program.hpp"
 #include "sql_dialect.hpp"
 #include "rules/column_hider.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -524,6 +525,12 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
 		result += SqlUtils::BuildRecomputedKeySignFixupSQL(data_table, recompute_temp_table, upsert_keys,
 		                                                   upsert_columns, upsert_column_types);
 		result += "\nDROP TABLE IF EXISTS " + recompute_temp_table + ";\n";
+	} else if (dialect == SqlDialect::DUCKDB) {
+		// Joins, not EXISTS: refreshes run without the deliminator, which a correlated subquery needs.
+		auto affected = affected_source + " AS " + affected_alias;
+		result += "DELETE FROM " + data_table + " AS " + target_alias + "\nUSING " + affected + "\nWHERE " +
+		          target_match + ";\n\nINSERT INTO " + data_table + "\nSELECT * FROM (" + view_query_sql + ") " +
+		          recompute_alias + "\nSEMI JOIN " + affected + " ON " + recompute_match + ";\n";
 	} else {
 		result += "DELETE FROM " + data_table + " AS " + target_alias + "\nWHERE " + delete_where + ";\n\n" +
 		          "INSERT INTO " + data_table + "\nSELECT * FROM (" + view_query_sql + ") " + recompute_alias +
@@ -1195,7 +1202,8 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
                                               const vector<string> &delta_table_names, const string &view_query_sql,
                                               const string &affected_source, const string &affected_alias,
                                               const string &lk, const RefreshMetadata::LeftJoinKeySource &key_source,
-                                              bool require_complete_scope) {
+                                              bool require_complete_scope, const string &scoped_source = "",
+                                              string *scoped_source_query = nullptr) {
 	// Filtering a source below a global limit can promote rows the view never selected.
 	bool has_set_operation = false;
 	if (SqlUtils::HasRowLimit(view_query_sql, require_complete_scope ? &has_set_operation : nullptr)) {
@@ -1214,9 +1222,23 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
 
 	string key_col = SqlUtils::QuoteIdentifier(key_source.column);
 	string source_key = SqlUtils::ApplyCastSpec("openivm_lj_src." + key_col, key_source.cast_type);
-	string replacement = "(SELECT openivm_lj_src.* FROM " + source_ref + " openivm_lj_src INNER JOIN " +
+	if (!key_source.identity_columns.empty()) {
+		source_key = "hash(" +
+		             StringUtil::Join(
+		                 key_source.identity_columns, key_source.identity_columns.size(), ", ",
+		                 [](const string &column) { return "openivm_lj_src." + SqlUtils::QuoteIdentifier(column); }) +
+		             ")";
+	}
+	string replacement = "SELECT openivm_lj_src.* FROM " + source_ref + " openivm_lj_src INNER JOIN " +
 	                     affected_source + " " + affected_alias + " ON " + source_key + " IS NOT DISTINCT FROM " +
-	                     affected_alias + "." + lk + ")";
+	                     affected_alias + "." + lk;
+	if (scoped_source_query) {
+		// The caller stores the scoped rows first, so the view query is planned with their real count.
+		*scoped_source_query = replacement;
+		replacement = scoped_source;
+	} else {
+		replacement = "(" + replacement + ")";
+	}
 	bool replaced = false;
 	string pushed_query = SqlUtils::ReplaceTableReferenceOccurrence(view_query_sql, source_table, key_source.occurrence,
 	                                                                replacement, replaced);
@@ -1232,6 +1254,252 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
 	return pushed_query;
 }
 
+static string LookupKeyMatch(const RefreshMetadata::LeftJoinKeySource::LookupPatch &patch, const string &left,
+                             const vector<string> &left_columns, const string &right,
+                             const vector<string> &right_columns) {
+	vector<string> terms;
+	for (idx_t i = 0; i < patch.lookup_keys.size(); i++) {
+		terms.push_back(left + "." + SqlUtils::QuoteIdentifier(left_columns[i]) + " = " + right + "." +
+		                SqlUtils::QuoteIdentifier(right_columns[i]));
+	}
+	return StringUtil::Join(terms, " AND ");
+}
+
+// A lookup's changed keys: its pending delta rows whose key can match.
+static string ChangedLookupKeys(const LeftJoinLookupPatch &lookup, const string &select) {
+	string sql = "SELECT " + select + " FROM " + lookup.changes;
+	for (auto &key : lookup.patch.lookup_keys) {
+		sql += " AND " + SqlUtils::QuoteIdentifier(key) + " IS NOT NULL";
+	}
+	return sql;
+}
+
+// Whether `patch`'s lookup has pending changes this refresh can read, and where.
+static bool ChangedLookup(RefreshMetadata &metadata, const string &view_name,
+                          const RefreshMetadata::LeftJoinKeySource::LookupPatch &patch,
+                          const vector<string> &delta_table_names, const DeltaActivityResult &activity,
+                          LeftJoinLookupPatch &lookup) {
+	auto delta_key = ResolveDeltaMetadataKey(metadata, view_name, patch.table, delta_table_names);
+	for (auto &source : activity.sources) {
+		if (source.delta_table_name != delta_key || source.ducklake || !source.ok || source.pending_rows <= 0 ||
+		    source.delta_table_sql.empty() || source.last_update.IsNull() || source.catalog_name.empty() ||
+		    source.schema_name.empty()) {
+			continue;
+		}
+		lookup.patch = patch;
+		lookup.source = SqlUtils::FullName(source.catalog_name, source.schema_name, source.source_table_name);
+		lookup.changes =
+		    source.delta_table_sql + " WHERE " + SqlUtils::DeltaSinceWatermarkSQL(source.last_update.ToString());
+		return true;
+	}
+	return false;
+}
+
+vector<LeftJoinLookupPatch> ChangedLeftJoinLookupProbes(RefreshMetadata &metadata, Connection &con,
+                                                        const string &view_name,
+                                                        const vector<string> &delta_table_names,
+                                                        const DeltaActivityResult &activity,
+                                                        const vector<LeftJoinLookupPatch> &patched) {
+	vector<LeftJoinLookupPatch> probes;
+	RefreshMetadata::LeftJoinKeySource key_source;
+	if (!metadata.GetLeftJoinKeySource(view_name, key_source)) {
+		return probes;
+	}
+	// The recorded types do not carry a column's own collation: compare every string by its bytes.
+	const string collation = "nocase";
+	auto mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
+	for (auto &probe : key_source.probes) {
+		LeftJoinLookupPatch lookup;
+		if (!ChangedLookup(metadata, view_name, probe, delta_table_names, activity, lookup) ||
+		    std::any_of(patched.begin(), patched.end(),
+		                [&](const LeftJoinLookupPatch &patch) { return patch.source == lookup.source; })) {
+			continue;
+		}
+		// Net the changes on the read columns by value identity: values that only compare equal are a change.
+		vector<string> groups;
+		try {
+			con.context->RunFunctionInTransaction([&]() {
+				for (idx_t i = 0; i < probe.columns.size(); i++) {
+					auto column = SqlUtils::QuoteIdentifier(probe.columns[i]);
+					auto type = TransformStringToLogicalType(probe.expressions[i], *con.context);
+					auto exact = SqlUtils::ComparisonIdentitySQL(column, type, SqlDialect::DUCKDB, collation);
+					groups.push_back(exact.empty() ? column : column + ", " + exact);
+				}
+			});
+		} catch (const std::exception &) {
+			// A type that no longer resolves: the delta reads this lookup instead.
+			continue;
+		}
+		auto keys = SqlUtils::JoinQuotedColumns(probe.lookup_keys);
+		lookup.changed_keys = "SELECT DISTINCT " + keys + " FROM (SELECT " + keys + " FROM " + lookup.changes +
+		                      " GROUP BY " + StringUtil::Join(groups, ", ") + " HAVING SUM(" + mul +
+		                      ") <> 0) openivm_netted";
+		probes.push_back(std::move(lookup));
+	}
+	return probes;
+}
+
+// Stores the scope keys of the stored rows that hold a changed key of a probe lookup.
+static string BuildLookupProbeSQL(const vector<LeftJoinLookupPatch> &lookups, const string &probe_table,
+                                  const string &data_table, const string &lk) {
+	vector<string> arms;
+	for (auto &lookup : lookups) {
+		arms.push_back("SELECT openivm_probe_target." + lk + " FROM " + data_table +
+		               " openivm_probe_target WHERE EXISTS (SELECT 1 FROM (" + lookup.changed_keys +
+		               ") openivm_changed WHERE " +
+		               LookupKeyMatch(lookup.patch, "openivm_probe_target", lookup.patch.view_keys, "openivm_changed",
+		                              lookup.patch.lookup_keys) +
+		               ")");
+	}
+	return "CREATE OR REPLACE TEMP TABLE " + probe_table + " AS\n" + StringUtil::Join(arms, "\nUNION\n") + ";\n";
+}
+
+vector<LeftJoinLookupPatch> VerifiedLeftJoinLookupPatches(ClientContext &context, RefreshMetadata &metadata,
+                                                          Connection &con, const string &view_name,
+                                                          const vector<string> &delta_table_names,
+                                                          const DeltaActivityResult &activity) {
+	vector<LeftJoinLookupPatch> verified;
+	RefreshMetadata::LeftJoinKeySource key_source;
+	if (!metadata.GetLeftJoinKeySource(view_name, key_source)) {
+		return verified;
+	}
+	auto mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
+	for (auto &patch : key_source.patches) {
+		LeftJoinLookupPatch lookup;
+		if (!ChangedLookup(metadata, view_name, patch, delta_table_names, activity, lookup)) {
+			continue;
+		}
+		// One current row per changed key, and one before the changes: current rows less the delta's net.
+		auto keys = SqlUtils::JoinQuotedColumns(patch.lookup_keys);
+		auto first_key = "openivm_lj_lookup." + SqlUtils::QuoteIdentifier(patch.lookup_keys[0]);
+		auto violation =
+		    "SELECT 1 FROM (" + ChangedLookupKeys(lookup, keys + ", SUM(" + mul + ") AS openivm_net") + " GROUP BY " +
+		    keys + ") openivm_changed LEFT JOIN " + lookup.source + " openivm_lj_lookup ON " +
+		    LookupKeyMatch(patch, "openivm_lj_lookup", patch.lookup_keys, "openivm_changed", patch.lookup_keys) +
+		    " GROUP BY " +
+		    StringUtil::Join(patch.lookup_keys, patch.lookup_keys.size(), ", ",
+		                     [](const string &key) { return "openivm_changed." + SqlUtils::QuoteIdentifier(key); }) +
+		    ", openivm_changed.openivm_net HAVING COUNT(" + first_key + ") > 1 OR COUNT(" + first_key +
+		    ") - openivm_changed.openivm_net > 1 LIMIT 1";
+		if (QueryFindsNoRow(context, con, violation)) {
+			verified.push_back(std::move(lookup));
+		}
+	}
+	return verified;
+}
+
+static string LookupPatchKeysTable(const string &view_name, idx_t lookup) {
+	return SqlUtils::QuoteIdentifier("openivm_lj_patch_" + to_string(lookup) + "_" + view_name);
+}
+
+static vector<string> LookupPatchKeyNames(const RefreshMetadata::LeftJoinKeySource::LookupPatch &patch) {
+	vector<string> names;
+	for (idx_t key = 0; key < patch.lookup_keys.size(); key++) {
+		names.push_back("openivm_key_" + to_string(key));
+	}
+	return names;
+}
+
+string BuildLookupPatchUpdateSQL(const vector<LeftJoinLookupPatch> &lookups, const string &view_name,
+                                 const string &table, const std::function<string(const string &)> &column) {
+	string sql;
+	for (idx_t i = 0; i < lookups.size(); i++) {
+		auto &patch = lookups[i].patch;
+		vector<string> view_keys;
+		for (auto &key : patch.view_keys) {
+			view_keys.push_back(column(key));
+		}
+		vector<string> assignments;
+		for (idx_t value = 0; value < patch.columns.size(); value++) {
+			assignments.push_back(SqlUtils::QuoteIdentifier(column(patch.columns[value])) +
+			                      " = openivm_patch.openivm_value_" + to_string(value));
+		}
+		sql += "UPDATE " + table + " AS openivm_patch_target SET " + StringUtil::Join(assignments, ", ") + " FROM " +
+		       LookupPatchKeysTable(view_name, i) + " openivm_patch WHERE " +
+		       LookupKeyMatch(patch, "openivm_patch_target", view_keys, "openivm_patch", LookupPatchKeyNames(patch)) +
+		       ";\n";
+	}
+	return sql;
+}
+
+// Statements that store each patched lookup's changed keys with its current outputs, record the stored rows they
+// change as `signed_rows`, and give the data table those outputs.
+static string BuildLookupPatchSQL(const vector<LeftJoinLookupPatch> &lookups, const string &view_name,
+                                  const string &data_table, const vector<string> &visible_columns,
+                                  const RowIdentity &identity, string &signed_rows, string &cleanup_sql) {
+	auto patched = SqlUtils::QuoteIdentifier("openivm_lj_patch_" + view_name);
+	string sql;
+	string joins;
+	vector<string> reached;
+	vector<string> changed;
+	case_insensitive_map_t<string> current;
+	for (idx_t i = 0; i < lookups.size(); i++) {
+		auto &patch = lookups[i].patch;
+		auto keys = LookupPatchKeysTable(view_name, i);
+		auto alias = "openivm_patch_" + to_string(i);
+		auto key_names = LookupPatchKeyNames(patch);
+		string key_select;
+		for (idx_t key = 0; key < key_names.size(); key++) {
+			key_select +=
+			    (key ? ", " : "") + SqlUtils::QuoteIdentifier(patch.lookup_keys[key]) + " AS " + key_names[key];
+		}
+		string values;
+		auto types = identity.TypesOf(patch.columns);
+		for (idx_t column = 0; column < patch.columns.size(); column++) {
+			auto value = "openivm_value_" + to_string(column);
+			values += ", " + patch.expressions[column] + " AS " + value;
+			auto stored = "openivm_patch_target." + SqlUtils::QuoteIdentifier(patch.columns[column]);
+			auto next = "CASE WHEN " + alias + ".openivm_key_0 IS NOT NULL THEN " + alias + "." + value + " ELSE " +
+			            stored + " END";
+			current[patch.columns[column]] = next;
+			changed.push_back(stored + " IS DISTINCT FROM " + next);
+			// Values that compare equal but differ, such as the sign of a zero, are a change.
+			auto exact = SqlUtils::ComparisonIdentitySQL(stored, types[column], SqlDialect::DUCKDB, identity.collation);
+			if (!exact.empty()) {
+				changed.push_back(exact + " IS DISTINCT FROM " +
+				                  SqlUtils::ComparisonIdentitySQL("(" + next + ")", types[column], SqlDialect::DUCKDB,
+				                                                  identity.collation));
+			}
+		}
+		sql += "CREATE OR REPLACE TEMP TABLE " + keys + " AS\nSELECT openivm_changed.*" + values + " FROM (" +
+		       ChangedLookupKeys(lookups[i], "DISTINCT " + key_select) + ") openivm_changed LEFT JOIN " +
+		       lookups[i].source + " " + RefreshMetadata::LeftJoinKeySource::LOOKUP_ALIAS + " ON " +
+		       LookupKeyMatch(patch, RefreshMetadata::LeftJoinKeySource::LOOKUP_ALIAS, patch.lookup_keys,
+		                      "openivm_changed", key_names) +
+		       ";\n";
+		reached.push_back(alias + ".openivm_key_0 IS NOT NULL");
+		joins += " LEFT JOIN " + keys + " " + alias + " ON " +
+		         LookupKeyMatch(patch, "openivm_patch_target", patch.view_keys, alias, key_names);
+		cleanup_sql += "DROP TABLE IF EXISTS " + keys + ";\n";
+	}
+	vector<string> before;
+	vector<string> after;
+	for (idx_t i = 0; i < visible_columns.size(); i++) {
+		auto column = SqlUtils::QuoteIdentifier(visible_columns[i]);
+		auto entry = current.find(visible_columns[i]);
+		before.push_back("openivm_patch_target." + column);
+		after.push_back(entry == current.end() ? "" : entry->second + " AS openivm_patched_" + to_string(i));
+	}
+	string select;
+	string old_select;
+	string new_select;
+	for (idx_t i = 0; i < before.size(); i++) {
+		auto column = SqlUtils::QuoteIdentifier(visible_columns[i]);
+		select += (i ? ", " : "") + before[i] + (after[i].empty() ? "" : ", " + after[i]);
+		old_select += (i ? ", " : "") + column;
+		new_select += (i ? ", " : "") + (after[i].empty() ? column : "openivm_patched_" + to_string(i));
+	}
+	auto mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
+	sql += "CREATE OR REPLACE TEMP TABLE " + patched + " AS\nSELECT " + select + " FROM " + data_table +
+	       " AS openivm_patch_target" + joins + "\nWHERE (" + StringUtil::Join(reached, " OR ") + ") AND (" +
+	       StringUtil::Join(changed, " OR ") + ");\n";
+	sql += BuildLookupPatchUpdateSQL(lookups, view_name, data_table, [](const string &column) { return column; });
+	signed_rows = "(SELECT " + old_select + ", -1::INTEGER AS " + mul + " FROM " + patched + " UNION ALL SELECT " +
+	              new_select + ", 1::INTEGER FROM " + patched + ")";
+	cleanup_sql += "DROP TABLE IF EXISTS " + patched + ";\n";
+	return sql;
+}
+
 static bool AllDuckLakeSources(RefreshMetadata &metadata, const string &view_name,
                                const vector<string> &delta_table_names) {
 	return !delta_table_names.empty() &&
@@ -1243,7 +1511,8 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
                                               const vector<string> &delta_table_names, const string &data_table,
                                               const string &view_query_sql, const string &qdv,
                                               const string &delta_ts_filter, const string &lk,
-                                              const string &negative_delta_guard) {
+                                              const string &negative_delta_guard, const vector<string> &column_names,
+                                              RefreshPublicationScope *signed_scope, const RowIdentity &identity) {
 	bool all_ducklake = AllDuckLakeSources(metadata, view_name, delta_table_names);
 	string affected_where = BuildGuardedDeltaWhere(delta_ts_filter, negative_delta_guard);
 	string affected_cte =
@@ -1252,9 +1521,12 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 	if (!metadata.GetLeftJoinKeySource(view_name, key_source)) {
 		return "";
 	}
-	string pushed_query =
-	    BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query_sql, "openivm_affected",
-	                                    "openivm_lj_aff", lk, key_source, all_ducklake);
+	const bool retain_scope = signed_scope && negative_delta_guard.empty();
+	auto scoped_source = SqlUtils::QuoteIdentifier("openivm_lj_src_" + view_name);
+	string scoped_source_query;
+	string pushed_query = BuildLeftJoinLineagePushedQuery(
+	    metadata, view_name, delta_table_names, view_query_sql, "openivm_affected", "openivm_lj_aff", lk, key_source,
+	    all_ducklake, scoped_source, retain_scope ? &scoped_source_query : nullptr);
 	if (pushed_query.empty()) {
 		return "";
 	}
@@ -1265,6 +1537,48 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 	                    key_source.table.c_str(), static_cast<unsigned long long>(key_source.occurrence),
 	                    key_source.column.c_str());
 	string insert_where = all_ducklake ? "TRUE" : affected + "openivm_lj." + lk + ")";
+	if (retain_scope) {
+		// Keep the rows the scope keys lose and gain: publication applies their net difference instead of
+		// diffing the whole view.
+		auto old_rows = SqlUtils::QuoteIdentifier("openivm_lj_old_" + view_name);
+		auto new_rows = SqlUtils::QuoteIdentifier("openivm_lj_new_" + view_name);
+		vector<string> visible_columns;
+		for (auto &column : column_names) {
+			if (!IncrementalTableNames::IsInternalColumn(column)) {
+				visible_columns.push_back(column);
+			}
+		}
+		auto visible = SqlUtils::JoinQuotedColumns(visible_columns);
+		auto mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
+		signed_scope->signed_rows = "(SELECT " + visible + ", -1::INTEGER AS " + mul + " FROM " + old_rows +
+		                            " UNION ALL SELECT " + visible + ", 1::INTEGER FROM " + new_rows + ")";
+		signed_scope->cleanup_sql = "DROP TABLE IF EXISTS " + old_rows + ";\nDROP TABLE IF EXISTS " + new_rows +
+		                            ";\nDROP TABLE IF EXISTS " + scoped_source + ";\n";
+		OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN scope rows retained for publication of %s\n", view_name.c_str());
+		string patch_sql;
+		if (!signed_scope->lookup_probes.empty()) {
+			// The stored rows name the rows these lookups' changed keys reach, before any statement changes them.
+			auto probe_table = SqlUtils::QuoteIdentifier("openivm_lj_probe_" + view_name);
+			patch_sql = BuildLookupProbeSQL(signed_scope->lookup_probes, probe_table, data_table, lk);
+			affected_cte = "WITH openivm_affected AS (\n  SELECT DISTINCT " + lk + " FROM " + qdv + affected_where +
+			               "\n  UNION\n  SELECT " + lk + " FROM " + probe_table + "\n)\n";
+			signed_scope->cleanup_sql += "DROP TABLE IF EXISTS " + probe_table + ";\n";
+			signed_scope->probed = true;
+		}
+		if (!signed_scope->lookup_patches.empty()) {
+			// The patch runs first: the scope keys then lose and gain rows that already hold it.
+			patch_sql += BuildLookupPatchSQL(signed_scope->lookup_patches, view_name, data_table, visible_columns,
+			                                 identity, signed_scope->patched_signed_rows, signed_scope->cleanup_sql);
+		}
+		return patch_sql + "CREATE OR REPLACE TEMP TABLE " + old_rows + " AS\n" + affected_cte +
+		       "SELECT openivm_delete_target.* FROM " + data_table +
+		       " AS openivm_delete_target\nWHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE " + delete_match +
+		       ");\n" + "CREATE OR REPLACE TEMP TABLE " + scoped_source + " AS\n" + affected_cte + scoped_source_query +
+		       ";\n" + "CREATE OR REPLACE TEMP TABLE " + new_rows + " AS\n" + affected_cte + "SELECT * FROM (" +
+		       pushed_query + ") openivm_lj\nWHERE " + insert_where + ";\n" + affected_cte + "DELETE FROM " +
+		       data_table + " AS openivm_delete_target\nWHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE " +
+		       delete_match + ");\nINSERT INTO " + data_table + " SELECT * FROM " + new_rows + ";\n";
+	}
 	return affected_cte + "DELETE FROM " + data_table +
 	       " AS openivm_delete_target\nWHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE " + delete_match + ");\n" +
 	       affected_cte + "INSERT INTO " + data_table + "\nSELECT * FROM (" + pushed_query + ") openivm_lj\nWHERE " +
@@ -1439,7 +1753,7 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
                                              const string &view_query_sql, const string &delta_ts_filter,
                                              const string &catalog_prefix, bool can_use_runtime_delta_shape,
                                              bool nullable_side_quiet, ProjectionDeleteRetryPlan *delete_retry_plan,
-                                             const RowIdentity &identity) {
+                                             const RowIdentity &identity, RefreshPublicationScope *signed_scope) {
 	string qdv = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string lk = SqlUtils::QuoteIdentifier(string(openivm::LEFT_KEY_COL));
 	string mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
@@ -1462,9 +1776,9 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
 		delta_where += " AND " + negative_delta_guard;
 	}
 	string affected = "EXISTS (SELECT 1 FROM " + qdv + " _d WHERE _d." + lk + " IS NOT DISTINCT FROM ";
-	auto pushed_refresh =
-	    TryBuildLeftJoinLineagePushdown(metadata, view_name, delta_table_names, data_table, view_query_sql, qdv,
-	                                    delta_ts_filter, lk, negative_delta_guard);
+	auto pushed_refresh = TryBuildLeftJoinLineagePushdown(metadata, view_name, delta_table_names, data_table,
+	                                                      view_query_sql, qdv, delta_ts_filter, lk,
+	                                                      negative_delta_guard, column_names, signed_scope, identity);
 	if (pushed_refresh.empty()) {
 		pushed_refresh = BuildDeleteInsertRefreshSQL(data_table, view_query_sql, "openivm_lj",
 		                                             affected + data_table + "." + lk + delta_where + ")",
@@ -1518,7 +1832,8 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
                                 const string &catalog_prefix, bool has_full_outer, bool has_left_join,
                                 bool skip_proj_delete, bool insert_only, const vector<string> &active_delta_table_names,
                                 bool can_use_runtime_delta_shape, ProjectionDeleteRetryPlan *delete_retry_plan,
-                                string *appended_rows, const RowIdentity &identity) {
+                                string *appended_rows, const RowIdentity &identity,
+                                RefreshPublicationScope *left_join_signed_scope) {
 	if (has_full_outer) {
 		return BuildFullOuterProjectionRefresh(metadata, view_name, delta_table_names, data_table, view_query_sql,
 		                                       delta_ts_filter, catalog_prefix);
@@ -1526,9 +1841,10 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
 	if (has_left_join) {
 		bool nullable_side_quiet = LeftJoinDeltaNullableQuiet(metadata, view_name, active_delta_table_names);
 		if (!insert_only || !nullable_side_quiet) {
-			return BuildLeftJoinProjectionRefresh(
-			    metadata, view_name, identity.columns, delta_table_names, data_table, view_query_sql, delta_ts_filter,
-			    catalog_prefix, can_use_runtime_delta_shape, nullable_side_quiet, delete_retry_plan, identity);
+			return BuildLeftJoinProjectionRefresh(metadata, view_name, identity.columns, delta_table_names, data_table,
+			                                      view_query_sql, delta_ts_filter, catalog_prefix,
+			                                      can_use_runtime_delta_shape, nullable_side_quiet, delete_retry_plan,
+			                                      identity, left_join_signed_scope);
 		}
 		OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN insert-only append for %s (nullable side quiet)\n", view_name.c_str());
 		skip_proj_delete = true;

@@ -1,0 +1,83 @@
+# name: test/sql/left_join_lookup_transaction.test
+# description: Refreshing a LEFT JOIN from its stored rows counts the lookup changes of its own transaction
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+CREATE TABLE f AS SELECT i AS id, i % 10 AS k FROM range(1000) t(i);
+CREATE TABLE d AS SELECT i AS k, 'd' || i AS name, 0 AS unread FROM range(8) t(i);
+CREATE TABLE e AS SELECT i AS id, 'e' || i AS tag FROM range(0, 1000, 3) t(i);
+CREATE MATERIALIZED VIEW v AS SELECT f.id, f.k, d.name, e.tag FROM f LEFT JOIN d ON f.k = d.k LEFT JOIN e ON f.id = e.id;
+CREATE VIEW q AS SELECT f.id, f.k, d.name, e.tag FROM f LEFT JOIN d ON f.k = d.k LEFT JOIN e ON f.id = e.id;
+
+# A one-row lookup changed by the transaction that refreshes.
+statement ok
+BEGIN;
+UPDATE d SET name = 'D1' WHERE k = 1;
+PRAGMA refresh('v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
+       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v));
+----
+0	0
+
+# Now the same transaction gives a key a second row, so its outputs cannot be rewritten in place.
+statement ok
+INSERT INTO d VALUES (1, 'second', 0), (8, 'd8', 0);
+PRAGMA refresh('v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
+       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v));
+----
+0	0
+
+# Uncommitted changes that cancel out, or that touch no column the view reads.
+statement ok
+DELETE FROM e WHERE id = 3;
+INSERT INTO e VALUES (3, 'e3');
+UPDATE d SET unread = 1;
+PRAGMA refresh('v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
+       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v));
+----
+0	0
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
+       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v));
+----
+0	0
+
+# A committed change that an uncommitted one duplicates.
+statement ok
+UPDATE d SET name = 'D2' WHERE k = 2;
+BEGIN;
+INSERT INTO d VALUES (2, 'second', 0);
+PRAGMA refresh('v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
+       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v));
+----
+0	0
+
+# The view is still current after the commit.
+statement ok
+COMMIT;
+DELETE FROM d WHERE name = 'second';
+PRAGMA refresh('v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
+       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v));
+----
+0	0

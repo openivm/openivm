@@ -316,7 +316,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 string BuildSharedProjectionDeltaSQL(const string &view_name, const string &prefix, const string &appended_rows,
                                      const vector<string> &publication_columns, const string &metadata_table,
                                      const vector<string> &delta_metadata_tables, const string &net_table,
-                                     bool consumers_absent) {
+                                     bool consumers_absent, bool net_has_ordinal) {
 	auto name = SqlUtils::DeltaName(PublishedViewName(view_name));
 	auto target = prefix + SqlUtils::QuoteIdentifier(name);
 	if (consumers_absent) {
@@ -334,9 +334,9 @@ string BuildSharedProjectionDeltaSQL(const string &view_name, const string &pref
 		source = "SELECT n.*, CAST(sign(n._net) AS INTEGER) AS openivm_multiplicity FROM " + net_table + " n" + repeats;
 	}
 	auto sql = "INSERT INTO " + target + " (" + columns + ", openivm_multiplicity, openivm_timestamp) SELECT " +
-	           columns + ", openivm_multiplicity, " + openivm::UTC_NOW_SQL + " FROM (SELECT *, CAST(0 AS BIGINT) AS " +
-	           openivm::PUBLISHED_ORDINAL_COL + " FROM (" + source + ") signed_rows) openivm_pending WHERE EXISTS (" +
-	           consumers + ");\n";
+	           columns + ", openivm_multiplicity, " + openivm::UTC_NOW_SQL + " FROM (SELECT *" +
+	           (net_has_ordinal ? string() : ", CAST(0 AS BIGINT) AS " + string(openivm::PUBLISHED_ORDINAL_COL)) +
+	           " FROM (" + source + ") signed_rows) openivm_pending WHERE EXISTS (" + consumers + ");\n";
 	if (!net_table.empty()) {
 		sql += "DROP TABLE " + net_table + ";\n";
 	}

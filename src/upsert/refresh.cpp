@@ -980,7 +980,9 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			// A failure inside COMMIT leaves the outcome unknown; never compensate for it.
 			effects_may_be_committed = true;
 			data_may_be_committed = true;
+			auto commit_start = std::chrono::steady_clock::now();
 			exec_con.Commit();
+			profiler.AddStep("commit", commit_start);
 			tx_open = false;
 			archive_handled = !cross_system;
 		}

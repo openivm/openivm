@@ -31,6 +31,6 @@ bool PublishedDeltaHasConsumers(Connection &con, const string &view_name, const 
 string BuildSharedProjectionDeltaSQL(const string &view_name, const string &prefix, const string &appended_rows,
                                      const vector<string> &publication_columns, const string &metadata_table,
                                      const vector<string> &delta_metadata_tables, const string &net_table,
-                                     bool consumers_absent);
+                                     bool consumers_absent, bool net_has_ordinal = false);
 
 } // namespace duckdb

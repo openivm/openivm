@@ -193,6 +193,9 @@ public:
 	static string BuildAnyNullPredicate(const vector<string> &columns, const string &prefix = "",
 	                                    SqlDialect dialect = SqlDialect::DUCKDB);
 	static string BuildNullSafeMatch(const vector<string> &columns, const string &lhs_alias, const string &rhs_alias);
+	// `outer_key IS NOT DISTINCT FROM` some `inner_key` of `keys_from`, without correlation: refreshes
+	// run without the deliminator, which makes a correlated EXISTS several times slower.
+	static string BuildNullSafeKeyMembership(const string &outer_key, const string &keys_from, const string &inner_key);
 	// Repeat each input row count times, preserving an empty result for nonpositive counts.
 	static string BuildRowRepetitionSQL(const string &count, const string &alias, SqlDialect dialect);
 	// A Spark array with max(count, 0) elements, for explode(); Spark has no scalar range().

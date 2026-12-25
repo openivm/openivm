@@ -44,6 +44,8 @@ constexpr const char *VISIBLE_TABLE_PREFIX = "openivm_visible_";
 
 // Internal column names (added by IVM plan rewrites, hidden from users via VIEW)
 constexpr const char *LEFT_KEY_COL = "openivm_left_key";
+//! Hidden outputs holding the join keys of a LEFT JOIN chain's lookups.
+constexpr const char *LOOKUP_KEY_PREFIX = "openivm_lookup_key_";
 constexpr const char *RIGHT_KEY_COL = "openivm_right_key";
 constexpr const char *FULL_SCOPE_PREFIX = "openivm_full_scope_";
 constexpr const char *PUBLISHED_ORDINAL_COL = "openivm_ordinal";

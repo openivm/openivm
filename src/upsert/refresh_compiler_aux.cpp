@@ -46,6 +46,11 @@ static string DeltaSourceRef(const string &source, const string &catalog_prefix)
 
 static string BuildAffectedTableFilter(const vector<string> &columns, const string &outer_alias,
                                        const string &affected_table) {
+	if (columns.size() == 1) {
+		auto column = "." + SqlUtils::QuoteIdentifier(columns[0]);
+		return SqlUtils::BuildNullSafeKeyMembership(outer_alias + column, affected_table + " openivm_aff",
+		                                            "openivm_aff" + column);
+	}
 	string match = SqlUtils::BuildNullSafeMatch(columns, "openivm_aff", outer_alias);
 	return "EXISTS (SELECT 1 FROM " + affected_table + " openivm_aff WHERE " + match + ")";
 }
@@ -59,8 +64,8 @@ static string BuildDeltaAffectedFilter(const vector<WindowPartitionDeltaSpec> &p
 		    spec.delta_table_sql.empty() ? SqlUtils::QuoteIdentifier(spec.delta_table) : spec.delta_table_sql;
 		string affected_keys =
 		    "SELECT DISTINCT " + source_col + " AS " + output_col + " FROM " + delta_table + delta_where;
-		return "EXISTS (SELECT 1 FROM (" + affected_keys + ") openivm_aff WHERE " + outer_alias + "." + output_col +
-		       " IS NOT DISTINCT FROM openivm_aff." + output_col + ")";
+		return SqlUtils::BuildNullSafeKeyMembership(outer_alias + "." + output_col,
+		                                            "(" + affected_keys + ") openivm_aff", "openivm_aff." + output_col);
 	});
 }
 
@@ -537,9 +542,9 @@ static string BuildRunningWindowSuffixRefreshSQL(const string &view_name, const 
 	D_ASSERT(scan && !scan->where_clause);
 	auto &source = scan->from_table->Cast<BaseTableRef>();
 	auto source_alias = source.alias.empty() ? source.Table().GetIdentifierName() : source.alias.GetIdentifierName();
-	auto predicate = "EXISTS (SELECT 1 FROM " + fallback_table + " openivm_aff WHERE " +
-	                 QualifiedColumn("openivm_aff", plan.partition_column) + " IS NOT DISTINCT FROM " +
-	                 QualifiedColumn(source_alias, spec.source_column) + ")";
+	auto predicate = SqlUtils::BuildNullSafeKeyMembership(QualifiedColumn(source_alias, spec.source_column),
+	                                                      fallback_table + " openivm_aff",
+	                                                      QualifiedColumn("openivm_aff", plan.partition_column));
 	auto filters = Parser::GetBuiltinParser().ParseExpressionList(predicate);
 	scan->where_clause = std::move(filters[0]);
 	string fallback_query = statement->ToString();
@@ -2380,7 +2385,7 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
                               const vector<WindowPartitionDeltaSpec> &partition_delta_specs, bool emit_cascade_delta,
                               const string &affected_keys_sql, const vector<string> &column_names,
                               bool running_window_incremental, bool *uses_running_suffix, bool use_data_modifying_ctes,
-                              bool isolate_affected_table) {
+                              bool isolate_affected_table, const AffectedScopedQuery &scoped_query) {
 	if (uses_running_suffix) {
 		*uses_running_suffix = false;
 	}
@@ -2413,6 +2418,8 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
 		        : SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
 	}
 	auto output_columns = PartitionOutputColumns(partition_columns);
+	const auto recompute_query =
+	    have_affected_keys && scoped_query ? scoped_query(affected_temp_table) : view_query_sql;
 
 	OPENIVM_DEBUG_PRINT(
 	    "[CompileWindowRecompute] Partition columns: %zu, delta specs: %zu, lineage keys: %s, cascade delta: %s\n",
@@ -2428,7 +2435,7 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
 		}
 		string target_match = SqlUtils::BuildNullSafeMatch(output_columns, "openivm_aff", "openivm_target");
 		string recompute_match = SqlUtils::BuildNullSafeMatch(output_columns, "openivm_aff", "openivm_recompute");
-		return BuildAffectedKeyRefreshSQL(data_table, view_query_sql, affected_keys_sql, "openivm_target",
+		return BuildAffectedKeyRefreshSQL(data_table, recompute_query, affected_keys_sql, "openivm_target",
 		                                  "openivm_recompute", "openivm_aff", target_match, recompute_match,
 		                                  affected_temp_table, {}, "", nullptr, {}, SqlDialect::DUCKDB,
 		                                  !isolate_affected_table);
@@ -2444,8 +2451,8 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
 	}
 	string filter = have_affected_keys ? BuildAffectedTableFilter(output_columns, "openivm_target", affected_temp_table)
 	                                   : BuildDeltaAffectedFilter(partition_delta_specs, delta_where, "openivm_target");
-	sql += BuildSnapshotDeltaRefreshSQL(data_table, view_query_sql, delta_table, old_temp_table, new_temp_table, filter,
-	                                    use_data_modifying_ctes);
+	sql += BuildSnapshotDeltaRefreshSQL(data_table, recompute_query, delta_table, old_temp_table, new_temp_table,
+	                                    filter, use_data_modifying_ctes);
 	if (have_affected_keys) {
 		sql += "\nDROP TABLE IF EXISTS " + affected_temp_table + ";\n";
 	}
