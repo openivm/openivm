@@ -2,6 +2,9 @@
 # description: Views over a snapshot-published DuckLake view refuse to refresh or be created while that view has an interrupted refresh
 # group: [sql]
 
+# SQLite stores the lake's metadata, so OpenIVM keeps its own in the views' registry outside the lake and commits it
+# apart from the lake.
+
 require openivm
 
 require parquet
@@ -13,7 +16,13 @@ statement ok
 LOAD ducklake;
 
 statement ok
-ATTACH '{TEST_DIR}/interrupted_parent_lake.db' AS dl (TYPE ducklake);
+INSTALL sqlite_scanner;
+
+statement ok
+LOAD sqlite_scanner;
+
+statement ok
+ATTACH 'ducklake:sqlite:{TEST_DIR}/interrupted_parent_lake.db' AS dl (DATA_PATH '{TEST_DIR}/interrupted_parent_lake');
 ATTACH '{TEST_DIR}/interrupted_parent_side.db' AS side;
 SET openivm_cascade_refresh = 'off';
 SET openivm_snapshot_publication = true;

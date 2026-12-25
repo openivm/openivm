@@ -37,6 +37,12 @@ bool IsSnapshotPublication(ClientContext &context, const string &catalog, const 
 	return IsPublicationView(context, catalog, schema, PublishedViewName(view_name));
 }
 
+bool IsPinnedPublication(ClientContext &context, const string &catalog, const string &schema, const string &view_name) {
+	HelperConnection con(context);
+	return IsSnapshotPublication(context, catalog, schema, view_name) &&
+	       MetadataLocator::SpansDatabases(MetadataLocator::Resolve(context, con, catalog), catalog);
+}
+
 bool SharesNativePublicationStorage(ClientContext &context, const string &catalog, const string &schema,
                                     const string &view_name) {
 	return IsPublicationView(context, catalog, schema, IncrementalTableNames::DataTableName(view_name));

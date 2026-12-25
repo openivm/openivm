@@ -134,7 +134,7 @@ SELECT id, v * 2 AS doubled FROM dl.chain_skip_l1;
 statement ok
 CREATE TEMP TABLE chain_skip_snapshots AS
 SELECT view_name, table_name, last_snapshot_id AS snap
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name IN ('__openivm_mv_646c_6d61696e_636861696e5f736b69705f6c31_', '__openivm_mv_646c_6d61696e_636861696e5f736b69705f6c32_');
 
 statement ok
@@ -144,7 +144,7 @@ statement ok
 PRAGMA refresh('chain_skip_l2');
 
 query I
-SELECT count(*) FROM openivm_delta_tables d
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_delta_tables d
 JOIN chain_skip_snapshots s
   ON d.view_name = s.view_name AND d.table_name = s.table_name
 WHERE d.last_snapshot_id <= s.snap;
@@ -580,7 +580,7 @@ CREATE MATERIALIZED VIEW dl.silver.catalog_chain_l2 AS
 
 query II
 SELECT table_name, source_catalog
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_73696c766572_636174616c6f675f636861696e5f6c32_'
 ORDER BY table_name;
 ----
@@ -648,7 +648,7 @@ CREATE MATERIALIZED VIEW dl.silver.catalog_window_l2 AS
   FROM dl.bronze.catalog_window_l1;
 
 statement ok
-UPDATE openivm_delta_tables
+UPDATE __ducklake_metadata_dl.openivm.openivm_delta_tables
 SET table_name = 'openivm_delta_openivm_visible___openivm_mv_646c_62726f6e7a65_636174616c6f675f77696e646f775f6c31_',
     catalog_type = 'duckdb',
     source_catalog = 'dl',
@@ -658,7 +658,7 @@ WHERE view_name = '__openivm_mv_646c_73696c766572_636174616c6f675f77696e646f775f
 
 query II
 SELECT table_name, source_schema
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_73696c766572_636174616c6f675f77696e646f775f6c32_'
 ORDER BY table_name;
 ----
@@ -855,37 +855,37 @@ statement ok
 CREATE VIEW pipe_bridge AS SELECT * FROM pipe_a;
 
 statement ok
-INSERT INTO memory.main.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f61_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_a'')', 'after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f61_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_a'')', 'after');
 
 statement ok
 CREATE MATERIALIZED VIEW pipe_b AS SELECT id,SUM(w) AS w FROM pipe_src_b GROUP BY id;
 
 statement ok
-INSERT INTO memory.main.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f62_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_b'')', 'after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f62_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_b'')', 'after');
 
 statement ok
 CREATE MATERIALIZED VIEW pipe_c AS SELECT id,v*2 AS v FROM pipe_bridge;
 
 statement ok
-INSERT INTO memory.main.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f63_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_c'')', 'after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f63_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_c'')', 'after');
 
 statement ok
 CREATE MATERIALIZED VIEW pipe_z AS SELECT a.id,a.v,b.w FROM pipe_c a JOIN pipe_b b USING(id);
 
 statement ok
-INSERT INTO memory.main.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f7a_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_z'')', 'after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f7a_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_z'')', 'after');
 
 statement ok
 CREATE MATERIALIZED VIEW pipe_tail AS SELECT id,v+w AS total FROM pipe_z;
 
 statement ok
-INSERT INTO memory.main.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f7461696c_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_tail'')', 'after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f7461696c_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_tail'')', 'after');
 
 statement ok
 CREATE MATERIALIZED VIEW pipe_side AS SELECT id,v+1 AS v FROM pipe_a;
 
 statement ok
-INSERT INTO memory.main.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f73696465_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_side'')', 'after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f73696465_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_side'')', 'after');
 
 statement ok
 DELETE FROM memory.main.pipe_log;
@@ -1270,10 +1270,10 @@ statement ok
 SET openivm_cascade_refresh='upstream';
 
 statement ok
-CREATE TEMP TABLE pipe_saved_edges AS SELECT * FROM memory.main.openivm_delta_tables WHERE view_name='__openivm_mv_646c_6d61696e_706970655f61_';
+CREATE TEMP TABLE pipe_saved_edges AS SELECT * FROM __ducklake_metadata_dl.openivm.openivm_delta_tables WHERE view_name='__openivm_mv_646c_6d61696e_706970655f61_';
 
 statement ok
-UPDATE memory.main.openivm_delta_tables SET table_name='openivm_data___openivm_mv_646c_6d61696e_706970655f7461696c_' WHERE view_name='__openivm_mv_646c_6d61696e_706970655f61_';
+UPDATE __ducklake_metadata_dl.openivm.openivm_delta_tables SET table_name='openivm_data___openivm_mv_646c_6d61696e_706970655f7461696c_' WHERE view_name='__openivm_mv_646c_6d61696e_706970655f61_';
 
 statement error
 PRAGMA refresh_pipeline('pipe_tail');
@@ -1286,10 +1286,10 @@ SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM memory.main.pipe_lo
 (empty)
 
 statement ok
-DELETE FROM memory.main.openivm_delta_tables WHERE view_name='__openivm_mv_646c_6d61696e_706970655f61_';
+DELETE FROM __ducklake_metadata_dl.openivm.openivm_delta_tables WHERE view_name='__openivm_mv_646c_6d61696e_706970655f61_';
 
 statement ok
-INSERT INTO memory.main.openivm_delta_tables SELECT * FROM pipe_saved_edges;
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_delta_tables SELECT * FROM pipe_saved_edges;
 
 statement ok
 PRAGMA refresh_pipeline('pipe_tail');
@@ -1423,8 +1423,8 @@ statement ok
 DROP VIEW pipe_side;
 
 query II
-SELECT (SELECT COUNT(*) FROM memory.main.openivm_views WHERE view_name='__openivm_mv_646c_6d61696e_706970655f73696465_'),
-       (SELECT COUNT(*) FROM memory.main.openivm_delta_tables WHERE view_name='__openivm_mv_646c_6d61696e_706970655f73696465_');
+SELECT (SELECT COUNT(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name='__openivm_mv_646c_6d61696e_706970655f73696465_'),
+       (SELECT COUNT(*) FROM __ducklake_metadata_dl.openivm.openivm_delta_tables WHERE view_name='__openivm_mv_646c_6d61696e_706970655f73696465_');
 ----
 0	0
 
@@ -1489,7 +1489,7 @@ statement ok
 DELETE FROM memory.main.pipe_log;
 
 statement ok
-UPDATE memory.main.openivm_refresh_hooks SET mode='before',hook_sql='SELECT error(''pipeline test hook failure'')' WHERE view_name='__openivm_mv_646c_6d61696e_706970655f62_';
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET mode='before',hook_sql='SELECT error(''pipeline test hook failure'')' WHERE view_name='__openivm_mv_646c_6d61696e_706970655f62_';
 
 statement ok
 INSERT INTO pipe_src_a VALUES (1,31);
@@ -1514,7 +1514,7 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_a EXCEPT ALL SELECT id,SUM(v) A
 0	0
 
 statement ok
-UPDATE memory.main.openivm_refresh_hooks SET mode='after',hook_sql='INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_b'')' WHERE view_name='__openivm_mv_646c_6d61696e_706970655f62_';
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET mode='after',hook_sql='INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_b'')' WHERE view_name='__openivm_mv_646c_6d61696e_706970655f62_';
 
 statement ok
 DELETE FROM memory.main.pipe_log;
@@ -1563,7 +1563,7 @@ statement ok
 CREATE MATERIALIZED VIEW pipe_new AS SELECT id,v+99 AS v FROM pipe_a;
 
 statement ok
-INSERT INTO memory.main.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f6e6577_','INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_new'')','after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f6e6577_','INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_new'')','after');
 
 statement ok
 DELETE FROM memory.main.pipe_log;
@@ -1649,7 +1649,7 @@ statement ok
 CREATE TABLE pipeline_hook_controller.main.review_hook_log(message VARCHAR);
 
 statement ok
-INSERT INTO pipeline_hook_controller.main.openivm_refresh_hooks VALUES('__openivm_mv_646c_6d61696e_7265766965775f686f6f6b5f706172656e74_','SELECT error(''review staged after-hook failure'')','after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES('__openivm_mv_646c_6d61696e_7265766965775f686f6f6b5f706172656e74_','INSERT INTO pipeline_hook_controller.main.review_hook_log SELECT error(''review staged after-hook failure'')','after');
 
 statement ok
 INSERT INTO dl.review_hook_source VALUES(1,5),(2,3);
@@ -1672,7 +1672,7 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.review_hook_parent EXCEPT ALL SEL
 0	0
 
 query I
-SELECT pending_after_hook FROM pipeline_hook_controller.main.openivm_views WHERE view_name='__openivm_mv_646c_6d61696e_7265766965775f686f6f6b5f706172656e74_';
+SELECT pending_after_hook FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name='__openivm_mv_646c_6d61696e_7265766965775f686f6f6b5f706172656e74_';
 ----
 true
 
@@ -1691,7 +1691,7 @@ statement ok
 SET openivm_cascade_refresh='upstream';
 
 statement ok
-UPDATE pipeline_hook_controller.main.openivm_refresh_hooks SET hook_sql='INSERT INTO pipeline_hook_controller.main.review_hook_log VALUES (''done'')' WHERE view_name='__openivm_mv_646c_6d61696e_7265766965775f686f6f6b5f706172656e74_';
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql='INSERT INTO pipeline_hook_controller.main.review_hook_log VALUES (''done'')' WHERE view_name='__openivm_mv_646c_6d61696e_7265766965775f686f6f6b5f706172656e74_';
 
 statement ok
 PRAGMA refresh_pipeline('REVIEW_HOOK_CHILD');
@@ -1714,7 +1714,7 @@ SELECT COUNT(*) FROM pipeline_hook_controller.main.review_hook_log;
 1
 
 query I
-SELECT pending_after_hook FROM pipeline_hook_controller.main.openivm_views WHERE view_name='__openivm_mv_646c_6d61696e_7265766965775f686f6f6b5f706172656e74_';
+SELECT pending_after_hook FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name='__openivm_mv_646c_6d61696e_7265766965775f686f6f6b5f706172656e74_';
 ----
 false
 
@@ -1738,7 +1738,7 @@ SELECT COUNT(*) FROM pipeline_hook_controller.main.review_hook_log;
 ----
 1
 
-# Replacing a DuckLake view is refused, and its consumers keep reading it.
+# Consumers follow a replaced DuckLake view.
 
 statement ok
 CREATE TABLE dl.publish_source(k INTEGER,v INTEGER);
@@ -1776,10 +1776,8 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_parent EXCEPT ALL SELECT 
 ----
 0	0
 
-statement error
+statement ok
 CREATE OR REPLACE MATERIALIZED VIEW dl.publish_parent AS SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>20;
-----
-would not be atomic
 
 statement ok
 SET openivm_cascade_refresh='upstream';
@@ -1788,8 +1786,8 @@ statement ok
 PRAGMA refresh_pipeline('publish_child');
 
 query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_child EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>10)),
-       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>10 EXCEPT ALL SELECT * FROM dl.publish_child));
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_child EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>20)),
+       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>20 EXCEPT ALL SELECT * FROM dl.publish_child));
 ----
 0	0
 
@@ -1811,8 +1809,8 @@ statement ok
 PRAGMA refresh_pipeline('publish_lagging');
 
 query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_lagging EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>10)),
-       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>10 EXCEPT ALL SELECT * FROM dl.publish_lagging));
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_lagging EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>20)),
+       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>20 EXCEPT ALL SELECT * FROM dl.publish_lagging));
 ----
 0	0
 
@@ -2252,7 +2250,7 @@ CREATE MATERIALIZED VIEW dl.other_observation.schema_summary AS
 SELECT k,SUM(v)+100 total FROM dl.observation.schema_sales GROUP BY k;
 
 query ITT
-SELECT count(*),min(view_catalog),min(view_schema) FROM openivm_views WHERE view_name='__openivm_mv_646c_6f62736572766174696f6e_736368656d615f73756d6d617279_';
+SELECT count(*),min(view_catalog),min(view_schema) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name='__openivm_mv_646c_6f62736572766174696f6e_736368656d615f73756d6d617279_';
 ----
 1	dl	observation
 
@@ -2314,7 +2312,7 @@ USE macro_controller;
 SET openivm_cascade_refresh = 'upstream';
 
 query TI
-SELECT view_sql_name, type FROM openivm_views
+SELECT view_sql_name, type FROM (FROM __ducklake_metadata_macro_lake.openivm.openivm_views UNION ALL BY NAME FROM openivm_views)
 WHERE view_sql_name IN ('reached', 'mv_lake_macro', 'mv_native_macro', 'mv_tx_macro')
 ORDER BY view_sql_name;
 ----
@@ -2399,7 +2397,7 @@ USE macro_controller;
 SET openivm_cascade_refresh = 'upstream';
 
 query TI
-SELECT view_sql_name, type FROM openivm_views
+SELECT view_sql_name, type FROM __ducklake_metadata_macro_lake.openivm.openivm_views
 WHERE view_sql_name IN ('mv_native_latest', 'mv_lake_latest') ORDER BY view_sql_name;
 ----
 mv_lake_latest	6
@@ -2456,7 +2454,7 @@ SELECT (SELECT count(*) FROM (FROM registry_lake.mv_registry_latest EXCEPT ALL F
 0	0
 
 query I
-SELECT count(*) FROM registry.openivm_refresh_history JOIN registry.openivm_views USING (view_name)
+SELECT count(*) FROM __ducklake_metadata_registry_lake.registry.openivm_refresh_history JOIN __ducklake_metadata_registry_lake.registry.openivm_views USING (view_name)
 WHERE view_sql_name = 'mv_registry_latest';
 ----
 1

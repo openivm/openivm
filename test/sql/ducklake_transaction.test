@@ -1,0 +1,183 @@
+# name: test/sql/ducklake_transaction.test
+# description: The metadata of DuckLake views commits, rolls back and retries with DuckLake's own transaction
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+ATTACH '{TEST_DIR}/ducklake_transaction.db' AS dl (TYPE ducklake, DATA_PATH '{TEST_DIR}/ducklake_transaction_files');
+CREATE TABLE dl.t (a INT, b INT);
+INSERT INTO dl.t VALUES (1, 10), (2, 20);
+CREATE MATERIALIZED VIEW dl.v AS SELECT a, SUM(b) AS s FROM dl.t GROUP BY a;
+CREATE MATERIALIZED VIEW dl.w AS SELECT COUNT(*) AS n, SUM(s) AS s FROM dl.v;
+CREATE VIEW v_diff AS SELECT count(*) AS n FROM (
+    (FROM dl.v EXCEPT ALL SELECT a, SUM(b) FROM dl.t GROUP BY a) UNION ALL
+    (SELECT a, SUM(b) FROM dl.t GROUP BY a EXCEPT ALL FROM dl.v));
+SET openivm_cascade_refresh = 'off';
+
+# A refresh is one DuckLake snapshot, and its metadata is stored with it.
+statement ok
+CREATE TEMP TABLE before_refresh AS SELECT id FROM dl.current_snapshot();
+INSERT INTO dl.t VALUES (1, 1), (3, 30);
+PRAGMA refresh('dl.v');
+
+query II
+SELECT (SELECT id FROM dl.current_snapshot()) - (SELECT id FROM before_refresh), (FROM v_diff);
+----
+2	0
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'memory' AND starts_with(table_name, 'openivm_delta_') AND
+    table_name <> 'openivm_delta_tables';
+----
+0
+
+# A transaction sees its own writes in each refresh, also through a chain of views.
+statement ok
+BEGIN;
+INSERT INTO dl.t VALUES (4, 40);
+PRAGMA refresh('dl.v');
+INSERT INTO dl.t VALUES (4, 2);
+DELETE FROM dl.t WHERE a = 2;
+PRAGMA refresh('dl.v');
+PRAGMA refresh('dl.w');
+
+query III
+SELECT (FROM v_diff), n, s FROM dl.w;
+----
+0	3	83
+
+statement ok
+COMMIT;
+
+query III
+SELECT (FROM v_diff), n, s FROM dl.w;
+----
+0	3	83
+
+# Everything rolls back together.
+statement ok
+BEGIN;
+INSERT INTO dl.t VALUES (5, 50);
+PRAGMA refresh('dl.v');
+CREATE MATERIALIZED VIEW dl.x AS SELECT a FROM dl.t;
+DROP MATERIALIZED VIEW dl.w;
+ROLLBACK;
+
+query III
+SELECT (FROM v_diff), n, s FROM dl.w;
+----
+0	3	83
+
+query T
+SELECT string_agg(view_sql_name, ',' ORDER BY view_sql_name) FROM __ducklake_metadata_dl.openivm.openivm_views;
+----
+v,w
+
+# A snapshot number cannot tell which of a transaction's own changes a view has read. A view that was refreshed or
+# created in a transaction that also wrote its source is recomputed by its next refresh. That includes dl.w above.
+statement ok
+BEGIN;
+INSERT INTO dl.t VALUES (6, 60);
+CREATE MATERIALIZED VIEW dl.x AS SELECT a, b FROM dl.t;
+PRAGMA refresh('dl.v');
+INSERT INTO dl.t VALUES (6, 6);
+COMMIT;
+
+query I
+SELECT string_agg(view_sql_name, ',' ORDER BY view_sql_name) FROM __ducklake_metadata_dl.openivm.openivm_views
+WHERE refresh_in_progress;
+----
+v,w,x
+
+statement ok
+PRAGMA refresh('dl.v');
+PRAGMA refresh('dl.x');
+
+query II
+SELECT (FROM v_diff), (SELECT count(*) FROM (FROM dl.t EXCEPT ALL FROM dl.x));
+----
+0	0
+
+# Another connection commits to the source first. DuckLake retries this commit without a conflict, and the metadata of
+# the refresh is written again with it. The other connection's rows arrive with the next refresh.
+statement ok con1
+BEGIN;
+PRAGMA refresh('dl.v');
+INSERT INTO dl.t VALUES (7, 70);
+PRAGMA refresh('dl.v');
+
+statement ok con2
+INSERT INTO dl.t VALUES (7, 7), (8, 80);
+
+statement ok con1
+COMMIT;
+
+query I
+SELECT s FROM dl.v WHERE a = 7;
+----
+70
+
+statement ok
+PRAGMA refresh('dl.v');
+
+query II
+SELECT (FROM v_diff), (SELECT s FROM dl.v WHERE a = 7);
+----
+0	77
+
+# The same without a write to the source in the refreshing transaction: the refresh stays incremental.
+statement ok
+INSERT INTO dl.t VALUES (9, 90);
+
+statement ok con1
+BEGIN;
+PRAGMA refresh('dl.v');
+
+statement ok con2
+INSERT INTO dl.t VALUES (9, 9);
+
+statement ok con1
+COMMIT;
+
+query I
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE refresh_in_progress AND view_sql_name = 'v';
+----
+0
+
+statement ok
+PRAGMA refresh('dl.v');
+
+query I
+FROM v_diff;
+----
+0
+
+# The metadata moves with the lake.
+statement ok
+DETACH dl;
+ATTACH '{TEST_DIR}/ducklake_transaction.db' AS dl (TYPE ducklake);
+INSERT INTO dl.t VALUES (11, 110);
+PRAGMA refresh('dl.v');
+
+query I
+FROM v_diff;
+----
+0
+
+statement ok
+DROP TABLE dl.t CASCADE;
+
+query II
+SELECT (SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views),
+       (SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_delta_tables);
+----
+0	0

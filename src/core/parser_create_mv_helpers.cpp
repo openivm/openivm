@@ -3,6 +3,7 @@
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "core/lake_transaction.hpp"
 #include "core/transaction_program.hpp"
 #include "core/parser_create_mv_helpers.hpp"
 #include "core/refresh_metadata.hpp"
@@ -272,7 +273,7 @@ static void AppendMetadataSchemaDDL(ClientContext &context, const string &catalo
 		// Inspect this transaction's catalog, not a process-wide initialization flag: older
 		// databases and other attached catalogs must still receive missing columns. A missing
 		// table is created above with every column.
-		auto existing = SqlUtils::TryGetTable(context, catalog, schema, table);
+		auto existing = SqlUtils::TryGetTable(LakeTransaction::For(context, catalog), catalog, schema, table);
 		if (existing) {
 			AppendMetadataMigrationSQL(ddl, table, existing, remote);
 		}
@@ -437,7 +438,10 @@ void AppendCreateMVSystemTablesDDL(ClientContext &context, const string &catalog
 		// a DuckDB file lock after writing metadata but before creating the physical
 		// DuckLake/default-catalog objects, a retry should clean that stale row rather
 		// than report a misleading duplicate MV.
-		auto views = SqlUtils::TryGetTable(context, catalog, schema, openivm::VIEWS_TABLE);
+		// A lake commits its views with their metadata, which is never stale.
+		auto views = LakeTransaction::IsMetadataCatalog(*context.db, catalog)
+		                 ? nullptr
+		                 : SqlUtils::TryGetTable(context, catalog, schema, openivm::VIEWS_TABLE);
 		// Remote catalogs have no DuckDB storage to scan; the guarded DELETE is harmless.
 		if (views && (remote || HasViewMetadata(context, *views, view_name))) {
 			ddl.push_back("DELETE FROM " + string(openivm::VIEWS_TABLE) + " WHERE " + stale_mv_condition);

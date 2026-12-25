@@ -34,10 +34,9 @@ CREATE MATERIALIZED VIEW dl.big_regions AS SELECT region, total, cnt FROM dl.reg
 
 # ==========================================
 # Crash right after the upstream view writes its own delta rows, before its backing table
-# changes. A view with downstream views runs its DuckLake data statements in one lake
-# transaction, so the crash rolls back its delta rows together with the backing table. The
-# downstream view reads the upstream backing table's snapshot changes and sees nothing;
-# recovery and later incremental refreshes apply each change exactly once.
+# changes. The refresh and its metadata are one lake transaction, so the crash leaves no trace of it. The
+# downstream view reads the upstream backing table's snapshot changes and sees nothing; later incremental
+# refreshes apply each change exactly once.
 # ==========================================
 
 statement ok
@@ -64,9 +63,9 @@ statement ok
 SET openivm_test_fail_point = '';
 
 query I
-SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'region_totals';
+SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'region_totals';
 ----
-true
+false
 
 query I
 SELECT (SELECT count(*) FROM (SELECT * FROM dl.region_totals EXCEPT ALL SELECT * FROM before_refresh))
@@ -83,7 +82,7 @@ SELECT (SELECT count(*) FROM (SELECT * FROM dl.big_regions EXCEPT ALL SELECT * F
 ----
 0
 
-# Recovery recomputes the upstream view and emits its diff downstream exactly once.
+# The next refresh emits the difference downstream exactly once.
 statement ok
 PRAGMA refresh('dl.region_totals');
 
@@ -91,7 +90,7 @@ statement ok
 PRAGMA refresh('dl.big_regions');
 
 query I
-SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'region_totals';
+SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'region_totals';
 ----
 false
 
@@ -112,8 +111,8 @@ SELECT (SELECT count(*) FROM (SELECT * FROM dl.big_regions
 0
 
 # ==========================================
-# A second interrupted refresh, recovered with the downstream view refreshed only after
-# the upstream recovery, followed by a normal incremental round
+# A second interrupted refresh, repeated with the downstream view refreshed only after
+# the upstream refresh, followed by a normal incremental round
 # ==========================================
 
 statement ok

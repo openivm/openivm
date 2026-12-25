@@ -55,7 +55,7 @@ statement ok
 CREATE MATERIALIZED VIEW peer.main.lake_child AS SELECT k, v FROM peer.main.lake_parent;
 
 query II
-SELECT (SELECT count(*) FROM memory.main.openivm_views WHERE view_name IN ('__openivm_mv_646c_6d61696e_6c616b655f706172656e74_', '__openivm_mv_646c_6d61696e_6c616b655f6368696c64_')),
+SELECT (SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name IN ('__openivm_mv_646c_6d61696e_6c616b655f706172656e74_', '__openivm_mv_646c_6d61696e_6c616b655f6368696c64_')),
        (SELECT count(*) FROM peer.main.openivm_views WHERE view_name IN ('__openivm_mv_70656572_6d61696e_6c616b655f706172656e74_', '__openivm_mv_70656572_6d61696e_6c616b655f6368696c64_'));
 ----
 2	2
@@ -74,8 +74,8 @@ SELECT count(*) FROM duckdb_views() WHERE database_name='dl' AND view_name IN ('
 0
 
 query II
-SELECT (SELECT count(*) FROM memory.main.openivm_views WHERE view_name IN ('__openivm_mv_646c_6d61696e_6c616b655f706172656e74_', '__openivm_mv_646c_6d61696e_6c616b655f6368696c64_')),
-       (SELECT count(*) FROM memory.main.openivm_delta_tables WHERE view_name IN ('__openivm_mv_646c_6d61696e_6c616b655f706172656e74_', '__openivm_mv_646c_6d61696e_6c616b655f6368696c64_'));
+SELECT (SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name IN ('__openivm_mv_646c_6d61696e_6c616b655f706172656e74_', '__openivm_mv_646c_6d61696e_6c616b655f6368696c64_')),
+       (SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_delta_tables WHERE view_name IN ('__openivm_mv_646c_6d61696e_6c616b655f706172656e74_', '__openivm_mv_646c_6d61696e_6c616b655f6368696c64_'));
 ----
 0	0
 

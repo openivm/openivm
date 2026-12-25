@@ -98,7 +98,7 @@ JOIN dl.filtered_join_right r ON l.id = r.id
 WHERE r.filter_value > 50;
 
 query I
-SELECT type FROM openivm_views WHERE view_sql_name = 'filtered_join_distinct';
+SELECT type FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'filtered_join_distinct';
 ----
 0
 
@@ -218,7 +218,7 @@ endloop
 endloop
 
 # Explicit byte-wise DISTINCT keys can distinguish two tuples even when only their case differs.
-foreach db memory dl
+foreach db,registry memory,memory.main dl,__ducklake_metadata_dl.openivm
 
 statement ok
 SET SESSION default_collation = 'nocase';
@@ -231,7 +231,7 @@ CREATE MATERIALIZED VIEW {db}.scalar_distinct_aux_{db} AS
 SELECT SUM(n) AS total FROM (SELECT DISTINCT k COLLATE "binary" AS k,n FROM {db}.scalar_distinct_input) d;
 
 query I
-SELECT type FROM openivm_views WHERE view_sql_name = 'scalar_distinct_aux_{db}';
+SELECT type FROM {registry}.openivm_views WHERE view_sql_name = 'scalar_distinct_aux_{db}';
 ----
 8
 
@@ -247,15 +247,15 @@ foreach batch empty pending
 statement ok
 CREATE MATERIALIZED VIEW {db}.legacy_distinct_{db}_{batch} AS
 SELECT SUM(n) AS total FROM (SELECT DISTINCT k,n FROM {db}.scalar_distinct_input) d;
-UPDATE openivm_views SET
-    sql_string = (SELECT sql_string FROM openivm_views WHERE view_sql_name = 'scalar_distinct_aux_{db}'),
+UPDATE {registry}.openivm_views SET
+    sql_string = (SELECT sql_string FROM {registry}.openivm_views WHERE view_sql_name = 'scalar_distinct_aux_{db}'),
     distinct_aux_meta_json = replace(distinct_aux_meta_json, '"selected_group_collations":[],', '')
 WHERE view_sql_name = 'legacy_distinct_{db}_{batch}';
 
 query IIII
 SELECT type, (SELECT total FROM {db}.legacy_distinct_{db}_{batch}), (SELECT total FROM scalar_distinct_expected_{db}),
        contains(distinct_aux_meta_json, '"selected_group_collations":')::INT
-FROM openivm_views WHERE view_sql_name = 'legacy_distinct_{db}_{batch}';
+FROM {registry}.openivm_views WHERE view_sql_name = 'legacy_distinct_{db}_{batch}';
 ----
 8	7	8	0
 
@@ -271,7 +271,7 @@ query III
 SELECT (SELECT count(*) FROM (FROM {db}.legacy_distinct_{db}_empty EXCEPT ALL FROM scalar_distinct_expected_{db})),
        (SELECT count(*) FROM (FROM scalar_distinct_expected_{db} EXCEPT ALL FROM {db}.legacy_distinct_{db}_empty)),
        contains(distinct_aux_meta_json, '"selected_group_collations":')::INT
-FROM openivm_views WHERE view_sql_name = 'legacy_distinct_{db}_empty';
+FROM {registry}.openivm_views WHERE view_sql_name = 'legacy_distinct_{db}_empty';
 ----
 0	0	1
 
@@ -298,7 +298,7 @@ query III
 SELECT (SELECT count(*) FROM (FROM {db}.legacy_distinct_{db}_{batch} EXCEPT ALL FROM scalar_distinct_expected_{db})),
        (SELECT count(*) FROM (FROM scalar_distinct_expected_{db} EXCEPT ALL FROM {db}.legacy_distinct_{db}_{batch})),
        contains(distinct_aux_meta_json, '"selected_group_collations":')::INT
-FROM openivm_views WHERE view_sql_name = 'legacy_distinct_{db}_{batch}';
+FROM {registry}.openivm_views WHERE view_sql_name = 'legacy_distinct_{db}_{batch}';
 ----
 0	0	1
 

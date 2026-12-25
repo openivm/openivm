@@ -977,7 +977,7 @@ TableFunction CreateDeltaFromDataFunction() {
 		// cannot be replayed before DuckDB initializes its default database.
 		auto ddl = BuildDeltaSchemaDDL(columns, delta_table, data_table,
 		                               input.inputs[2].GetValue<bool>() ? OnCreateConflict::REPLACE_ON_CONFLICT
-		                                                                : OnCreateConflict::ERROR_ON_CONFLICT);
+		                                                                : OnCreateConflict::IGNORE_ON_CONFLICT);
 		auto parser = Parser::GetBuiltinParser();
 		parser.ParseQuery(ddl.sql);
 		auto binder = Binder::CreateBinder(context, input.binder);

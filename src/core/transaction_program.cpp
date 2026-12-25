@@ -1,6 +1,7 @@
 #include "core/transaction_program.hpp"
 
 #include "core/client_stack.hpp"
+#include "core/lake_transaction.hpp"
 #include "core/metadata_location.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/parser_ddl.hpp"
@@ -332,7 +333,7 @@ private:
 			}
 			auto sql = step.statement_finished ? statement->ToString() : string();
 			auto start = std::chrono::steady_clock::now();
-			auto flags = RunStatement(client, state, std::move(statement), step.flag_column);
+			auto flags = RunGenerated(client, state, std::move(statement), step.flag_column);
 			if (flags) {
 				*step.flag = false;
 				for (auto &row : flags->Rows()) {
@@ -347,6 +348,24 @@ private:
 	}
 
 public:
+	// Runs a statement of OpenIVM's own, on DuckLake's connection when it is about metadata in a lake.
+	static shared_ptr<ColumnDataCollection> RunGenerated(ClientContext &client, ProgramSourceState &state,
+	                                                     unique_ptr<SQLStatement> statement,
+	                                                     const string &result_column = string()) {
+		auto evaluate = [&](const string &query) {
+			Parser parser(SqlUtils::BuiltinParserOptions(client));
+			parser.ParseQuery(query);
+			auto rows = RunStatement(client, state, std::move(parser.statements[0]), "*");
+			return rows->Count() ? rows->GetRows().GetValue(0, 0) : Value();
+		};
+		unique_ptr<QueryResult> result;
+		if (!LakeTransaction::TryExecute(client, *statement, evaluate, result)) {
+			return RunStatement(client, state, std::move(statement), result_column);
+		}
+		state.wrote = GetStatementState(client).wrote = true;
+		return KeepsRows(result_column, result->GetNames()) ? result->TakeCollection() : nullptr;
+	}
+
 	// Returns the statement's rows when it returns a single column named result_column, or when that is "*".
 	static shared_ptr<ColumnDataCollection> RunStatement(ClientContext &client, ProgramSourceState &state,
 	                                                     unique_ptr<SQLStatement> statement,
@@ -382,8 +401,7 @@ public:
 			MetaTransaction::Get(client).ModifyDatabase(database, entry.second.modifications);
 		}
 		shared_ptr<ColumnDataCollection> rows;
-		if (result_column == "*" || (!result_column.empty() && planner.names.size() == 1 &&
-		                             planner.names[0].GetIdentifierName() == result_column)) {
+		if (KeepsRows(result_column, planner.names)) {
 			rows = make_shared_ptr<ColumnDataCollection>(client, planner.types);
 		}
 		auto logical = std::move(planner.plan);
@@ -440,6 +458,11 @@ public:
 	}
 
 private:
+	static bool KeepsRows(const string &result_column, const vector<Identifier> &names) {
+		return result_column == "*" ||
+		       (!result_column.empty() && names.size() == 1 && names[0].GetIdentifierName() == result_column);
+	}
+
 	const ProgramCompiler compile;
 	const ProgramParent parent;
 };
@@ -521,7 +544,7 @@ shared_ptr<ColumnDataCollection> QueryTransactionProgram(ClientContext &context,
 	Parser parser(options);
 	parser.ParseQuery(sql);
 	D_ASSERT(parser.statements.size() == 1);
-	return PhysicalTransactionProgram::RunStatement(context, *running, std::move(parser.statements[0]), "*");
+	return PhysicalTransactionProgram::RunGenerated(context, *running, std::move(parser.statements[0]), "*");
 }
 
 } // namespace duckdb

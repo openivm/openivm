@@ -26,6 +26,8 @@ constexpr const char *TEST_CONCURRENT_SQL_SETTING = "openivm_test_concurrent_sql
 // the OpenIVM objects of that catalog. Read on every resolution so a reopened
 // database finds its metadata without session configuration.
 constexpr const char *METADATA_MARKER_TABLE = "openivm_metadata_location";
+// Where a lake's own metadata database keeps OpenIVM's: apart from DuckLake's tables in `main`.
+constexpr const char *LAKE_METADATA_SCHEMA = "openivm";
 // An atomic remote schema move leaves a pointer alongside the old schema so
 // frontend markers can follow it without a cross-database metadata write.
 constexpr const char *METADATA_REDIRECT_TABLE = "openivm_metadata_redirect";

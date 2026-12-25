@@ -27,6 +27,7 @@ set(EXTENSION_SOURCES
     src/core/sql_utils.cpp
     src/core/time_travel_pins.cpp
     src/core/transaction_program.cpp
+    src/core/lake_transaction.cpp
     src/core/metadata_location.cpp
     src/core/metadata_rows.cpp
     src/core/metadata_writes.cpp

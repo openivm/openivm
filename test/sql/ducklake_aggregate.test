@@ -29,7 +29,7 @@ INSERT INTO dl.atomic_source VALUES (1, 10), (2, 20), (3, NULL);
 CREATE MATERIALIZED VIEW dl.atomic_total AS SELECT SUM(amount) AS total FROM dl.atomic_source;
 
 query I
-SELECT type FROM openivm_views WHERE view_sql_name = 'atomic_total';
+SELECT type FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'atomic_total';
 ----
 1
 
@@ -51,8 +51,7 @@ FROM dl.current_snapshot();
 ----
 1	0	0
 
-# A commit after publication still belongs to the source delta. The refresh must
-# retry before its watermark can advance past that commit.
+# A commit after the refresh read its snapshot still belongs to the source delta, so the next refresh applies it.
 statement ok
 INSERT INTO dl.atomic_source VALUES (5, 8), (6, 9), (NULL, 10);
 UPDATE dl.atomic_source SET amount = 11 WHERE id = 5;
@@ -63,10 +62,11 @@ SET openivm_test_fail_point = 'concurrent_commit_after_data';
 PRAGMA refresh('dl.atomic_total');
 RESET openivm_test_fail_point;
 RESET openivm_test_concurrent_sql;
+PRAGMA refresh('dl.atomic_total');
 
 query III
-SELECT (SELECT count(DISTINCT refresh_id) FROM openivm_refresh_profile
-        WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'atomic_total')),
+SELECT (SELECT count(DISTINCT refresh_id) FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile
+        WHERE view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'atomic_total')),
        (SELECT count(*) FROM (FROM dl.atomic_total EXCEPT ALL SELECT SUM(amount) FROM dl.atomic_source)),
        (SELECT count(*) FROM (SELECT SUM(amount) FROM dl.atomic_source EXCEPT ALL FROM dl.atomic_total));
 ----
@@ -907,7 +907,7 @@ CREATE MATERIALIZED VIEW dl.mv_hav_scalar AS
     JOIN dl.hav_customer c ON o.w = c.w AND o.d = c.d AND o.c = c.c;
 
 query I
-SELECT type FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f6861765f7363616c6172_';
+SELECT type FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f6861765f7363616c6172_';
 ----
 6
 
@@ -985,7 +985,7 @@ CREATE MATERIALIZED VIEW dl.mv_gr_distinct AS
     GROUP BY i.category;
 
 query I
-SELECT type FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f67725f64697374696e6374_';
+SELECT type FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f67725f64697374696e6374_';
 ----
 6
 
@@ -1359,12 +1359,12 @@ CREATE MATERIALIZED VIEW dl.mv_minmax_join_having AS
     FROM rollup;
 
 query I
-SELECT type FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f6d696e6d61785f6a6f696e5f686176696e67_';
+SELECT type FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f6d696e6d61785f6a6f696e5f686176696e67_';
 ----
 6
 
 query T
-SELECT group_recompute_affected_mode FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f6d696e6d61785f6a6f696e5f686176696e67_';
+SELECT group_recompute_affected_mode FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f6d696e6d61785f6a6f696e5f686176696e67_';
 ----
 current_diff
 
@@ -1720,7 +1720,7 @@ statement ok
 SET max_expression_depth = 1000;
 
 query I
-SELECT type FROM openivm_views WHERE view_sql_name = 'nested_foj_mv';
+SELECT type FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'nested_foj_mv';
 ----
 6
 
@@ -1831,7 +1831,7 @@ CREATE MATERIALIZED VIEW dl.nonfinite_mv AS SELECT g, SUM(x) AS s, AVG(x) AS a F
 CREATE VIEW dl.nonfinite_expected AS SELECT g, SUM(x) AS s, AVG(x) AS a FROM dl.nonfinite_input GROUP BY g;
 
 query I
-SELECT type FROM openivm_views WHERE view_sql_name = 'nonfinite_mv';
+SELECT type FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'nonfinite_mv';
 ----
 0
 
@@ -1852,15 +1852,15 @@ SELECT (SELECT count(*) FROM (FROM dl.nonfinite_mv EXCEPT ALL FROM dl.nonfinite_
 
 query I
 SELECT (count(*) FILTER (WHERE contains(s.sql, 'openivm_repaired')) > 0)::INTEGER
-FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements s JOIN __ducklake_metadata_dl.openivm.openivm_views v USING (view_name)
 WHERE v.view_sql_name = 'nonfinite_mv';
 ----
 1
 
 # The untouched group still contains infinity. It must not cause another repair.
 statement ok
-DELETE FROM openivm_compiled_statements
-WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'nonfinite_mv');
+DELETE FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
+WHERE view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'nonfinite_mv');
 UPDATE dl.nonfinite_input SET x = x + 1 WHERE id = 2;
 
 statement ok
@@ -1875,7 +1875,7 @@ SELECT (SELECT count(*) FROM (FROM dl.nonfinite_mv EXCEPT ALL FROM dl.nonfinite_
 query II
 SELECT (count(*) FILTER (WHERE contains(s.sql, 'AS openivm_nonfinite_aggregate')) > 0)::INTEGER,
        count(*) FILTER (WHERE contains(s.sql, 'openivm_repaired'))
-FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements s JOIN __ducklake_metadata_dl.openivm.openivm_views v USING (view_name)
 WHERE v.view_sql_name = 'nonfinite_mv';
 ----
 1	0

@@ -1,5 +1,6 @@
 #include "core/metadata_rows.hpp"
 
+#include "core/lake_transaction.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/sql_utils.hpp"
@@ -134,7 +135,8 @@ vector<MetadataRows> ReadMetadata(Connection &con, const vector<MetadataRead> &r
 	if (transaction && native) {
 		for (idx_t i = 0; i < reads.size(); i++) {
 			// An error stays an error: a query on `con` would see the committed table, not this transaction's.
-			TryScanMetadata(*transaction, names[i], reads[i], results[i]);
+			auto &context = LakeTransaction::For(*transaction, names[i].Catalog().GetIdentifierName());
+			TryScanMetadata(context, names[i], reads[i], results[i]);
 		}
 		return results;
 	}

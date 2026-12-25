@@ -1,3 +1,4 @@
+#include "core/lake_transaction.hpp"
 #include "core/metadata_writes.hpp"
 #include "core/metadata_json.hpp"
 #include "core/refresh_metadata.hpp"
@@ -153,9 +154,12 @@ void SelectMetadataLocation(Connection &con, const MetadataLocation &location) {
 		               ? location.schema
 		               : string(DEFAULT_SCHEMA);
 		try {
-			ClientData::Get(*con.context)
-			    .catalog_search_path->Set(CatalogSearchEntry(Identifier(location.catalog), Identifier(selected)),
-			                              CatalogSetPathType::SET_SCHEMA);
+			vector<CatalogSearchEntry> path {{Identifier(location.catalog), Identifier(selected)}};
+			if (LakeTransaction::IsMetadataCatalog(*con.context->db, location.catalog)) {
+				// DuckLake's own tables, which OpenIVM reads without their schema.
+				path.emplace_back(Identifier(location.catalog), Identifier(DEFAULT_SCHEMA));
+			}
+			ClientData::Get(*con.context).catalog_search_path->Set(std::move(path), CatalogSetPathType::SET_DIRECTLY);
 		} catch (std::exception &ex) {
 			ErrorData error(ex);
 			throw CatalogException("OpenIVM could not select metadata catalog: %s", error.RawMessage());
@@ -190,8 +194,8 @@ vector<string> TransactionMetadataSchemas(ClientContext &context, const string &
 	}
 	// A fresh helper cannot discover schemas and registry tables this transaction created. A setting changed since
 	// then must not send later reads or writes to a second registry.
-	auto &catalog = Catalog::GetCatalog(context, Identifier(catalog_name));
-	return FindMetadataSchemas(context, catalog, openivm::VIEWS_TABLE);
+	auto &owner = LakeTransaction::For(context, catalog_name);
+	return FindMetadataSchemas(owner, Catalog::GetCatalog(owner, Identifier(catalog_name)), openivm::VIEWS_TABLE);
 }
 
 // Owners and consumers can be registered outside the selected metadata location.
@@ -392,8 +396,9 @@ vector<MetadataLocation> RefreshMetadata::MetadataLocations(ClientContext &conte
 		if (catalog.GetCatalogType() != "duckdb" || catalog.IsSystemCatalog() || catalog.IsTemporaryCatalog()) {
 			continue;
 		}
-		for (auto &schema : duckdb::FindMetadataSchemas(context, catalog, table)) {
-			locations.push_back({catalog.GetName().GetIdentifierName(), schema});
+		auto name = catalog.GetName().GetIdentifierName();
+		for (auto &schema : duckdb::FindMetadataSchemas(LakeTransaction::For(context, name, false), catalog, table)) {
+			locations.push_back({name, schema});
 		}
 	}
 	HelperConnection con(context);
@@ -1011,9 +1016,10 @@ static optional_ptr<TableCatalogEntry> FindSourceDeltaImpl(ClientContext &contex
 	const auto registry =
 	    lookup == SourceDeltaLookup::LOCAL ? openivm::SOURCE_DELTA_MAP_TABLE : openivm::DELTA_TABLES_TABLE;
 	for (auto &location : locations) {
-		auto &metadata_catalog = Catalog::GetCatalog(context, Identifier(location.catalog));
+		auto &owner = LakeTransaction::For(context, location.catalog, false);
+		auto &metadata_catalog = Catalog::GetCatalog(owner, Identifier(location.catalog));
 		auto entry = metadata_catalog.GetEntry<TableCatalogEntry>(
-		    context, QualifiedName(metadata_catalog.GetName(), Identifier(location.schema), Identifier(registry)),
+		    owner, QualifiedName(metadata_catalog.GetName(), Identifier(location.schema), Identifier(registry)),
 		    OnEntryNotFound::RETURN_NULL);
 		if (!entry) {
 			continue;
@@ -1048,7 +1054,7 @@ static optional_ptr<TableCatalogEntry> FindSourceDeltaImpl(ClientContext &contex
 			}
 			continue;
 		}
-		auto &transaction = DuckTransaction::Get(context, entry->catalog);
+		auto &transaction = DuckTransaction::Get(owner, entry->catalog);
 		auto &storage = entry->GetStorage();
 		TableScanState scan;
 		TableFilterSet filters;
@@ -1066,7 +1072,7 @@ static optional_ptr<TableCatalogEntry> FindSourceDeltaImpl(ClientContext &contex
 		}
 		// DuckDB 2.0 requires a non-null TableFilterSet to contain at least one
 		// filter. Registered ownership scans intentionally read all rows.
-		storage.InitializeScan(context, transaction, scan, columns,
+		storage.InitializeScan(owner, transaction, scan, columns,
 		                       lookup == SourceDeltaLookup::LOCAL ? &filters : nullptr);
 		DataChunk rows;
 		rows.Initialize(Allocator::Get(context), types);

@@ -1,4 +1,5 @@
 #include "upsert/refresh.hpp"
+#include "core/lake_transaction.hpp"
 #include "core/metadata_writes.hpp"
 #include "core/mv_profiler.hpp"
 
@@ -73,7 +74,7 @@ static void RequireRecoveredSnapshotSources(ClientContext &context, Connection &
 		}
 		auto parent = table->second.ToString().substr(strlen(openivm::DATA_TABLE_PREFIX));
 		auto location = ResolveDuckLakeSourceLocation(con, target, table->second.ToString());
-		if (!IsSnapshotPublication(*con.context, location.catalog_name, location.schema_name, parent)) {
+		if (!IsPinnedPublication(*con.context, location.catalog_name, location.schema_name, parent)) {
 			continue;
 		}
 		auto parent_name = RefreshMetadata::KeyDisplayName(parent);
@@ -370,6 +371,11 @@ static optional<ViewUpgrade> PlanViewUpgrade(ClientContext &context, RefreshMeta
 	return upgrade;
 }
 
+static void CopySettings(ClientContext &context, Connection &con) {
+	con.context->config.user_settings = context.config.user_settings;
+	LakeTransaction::Identify(*con.context);
+}
+
 // Runs the upgrade in a transaction of its own and keeps or undoes it. An error that is not about the upgrade is
 // thrown; any other one is recorded in `failure`.
 static void RunViewUpgrade(ClientContext &context, ViewUpgrade &upgrade, bool keep) {
@@ -377,7 +383,7 @@ static void RunViewUpgrade(ClientContext &context, ViewUpgrade &upgrade, bool ke
 		return;
 	}
 	HelperConnection replacement(context);
-	replacement.context->config.user_settings = context.config.user_settings;
+	CopySettings(context, replacement);
 	Settings::Set<DefaultCollationSetting>(*replacement.context, SetScope::SESSION, upgrade.collation);
 	ScopedTimeZone creation_timezone(*replacement.context, upgrade.time_zone);
 	try {
@@ -1482,11 +1488,23 @@ static vector<string> RefreshOrder(ClientContext &context, Connection &con, Refr
 	return metadata.GetPipelineRefreshOrder(targets, mode);
 }
 
+// Hooks are user SQL: they run under the caller's search path, collation and TimeZone. Each gets a connection of its
+// own, so one hook's SET reaches no other.
+struct HookConnection : public HelperConnection {
+	explicit HookConnection(ClientContext &caller) : HelperConnection(caller) {
+		SqlUtils::CopyDefaultCollation(caller, *context);
+		SqlUtils::CopyTimeZone(caller, *context);
+		ClientData::Get(*context).catalog_search_path->Set(ClientData::Get(caller).catalog_search_path->GetSetPaths(),
+		                                                   CatalogSetPathType::SET_DIRECTLY);
+	}
+};
+
 // Whether a hook writes to another database than the view, so that it must commit apart from the refresh. Only a
 // statement that binds before the refresh proves that. Any other one, for example over a table an earlier statement
 // creates or a temporary table of the caller, binds when its turn comes; if it then writes to another database, DuckDB
 // refuses and the refresh rolls back.
-static bool HookNeedsStaging(Connection &con, const string &hook_sql, const string &view_catalog) {
+static bool HookNeedsStaging(ClientContext &context, const string &hook_sql, const string &view_catalog) {
+	HookConnection con(context);
 	auto catalog = view_catalog;
 	if (catalog.empty()) {
 		catalog = SqlUtils::RequireCurrentDatabase(con, "Cannot resolve after-hook catalog: %s");
@@ -1513,6 +1531,17 @@ static bool HookNeedsStaging(Connection &con, const string &hook_sql, const stri
 	return false;
 }
 
+// Refreshes one view, whose metadata is next to it, as a program in a transaction of its own.
+static void RefreshInOwnTransaction(ClientContext &context, const RefreshTarget &target, bool with_hook) {
+	HelperConnection con(context);
+	CopySettings(context, con);
+	con.Query("SELECT * FROM system.main." + string(EXECUTE_REFRESH_FUNCTION) + "(false, " +
+	          Value(target.view_catalog_name).ToSQLString() + ", " + Value(target.view_schema_name).ToSQLString() +
+	          ", " + Value(target.view_name).ToSQLString() +
+	          ", cascade := false, hook := " + (with_hook ? "true" : "false") + ")")
+	    ->ThrowIfError();
+}
+
 static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const RefreshTarget &target) {
 	const auto &view_name = target.view_name;
 	RefreshMetadata metadata(con);
@@ -1524,31 +1553,19 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	HelperConnection lease_con(context);
 	RefreshLease lease(context, MetadataLocator::Resolve(context, lease_con, target.view_catalog_name), view_name);
 	const auto hook = ReadRefreshHook(con, view_name);
-	// Hooks are user SQL under the caller's collation and TimeZone, re-pinned for each so one hook's SET reaches no
-	// other. A failing hook fails the refresh: before/replace hooks leave the view unchanged, and a
-	// staged after-hook stays pending so the next refresh retries it.
+	// A failing hook fails the refresh: before/replace hooks leave the view unchanged, and a staged after-hook stays
+	// pending so the next refresh retries it.
 	auto hook_statements = ParseHook(con, hook.sql);
 	auto run_hook = [&]() {
-		Value collation(Settings::Get<DefaultCollationSetting>(context));
-		auto time_zone = SessionTimeZone::Capture(context);
-		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
-		time_zone.Restore(*con.context);
-		ErrorData error;
+		HookConnection hook_con(context);
 		// One transaction for the whole hook, so a retry repeats nothing that a failed attempt already wrote.
-		con.BeginTransaction();
+		hook_con.BeginTransaction();
 		try {
-			RunHook(con, std::move(hook_statements));
-			con.Commit();
+			RunHook(hook_con, std::move(hook_statements));
+			hook_con.Commit();
 		} catch (const std::exception &ex) {
-			error = ErrorData(ex);
-			if (con.HasActiveTransaction()) {
-				con.Rollback();
-			}
-		}
-		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
-		time_zone.Restore(*con.context);
-		if (error.HasError()) {
-			throw InvalidInputException("%s-hook for '%s' failed: %s", hook.mode, display_name(), error.Message());
+			throw InvalidInputException("%s-hook for '%s' failed: %s", hook.mode, display_name(),
+			                            ErrorData(ex).Message());
 		}
 	};
 	const bool has_refresh_hook = hook.Exists();
@@ -1563,8 +1580,13 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	}
 	// A repaired hook can change its target catalog while a committed
 	// refresh still needs delivery. Preserve that already-staged boundary.
-	const bool staged_after_hook = hook.Is("after") && (pending_after_hook || target.cross_system ||
-	                                                    HookNeedsStaging(con, hook.sql, target.view_catalog_name));
+	const bool staged_hook = has_refresh_hook && (pending_after_hook || target.cross_system ||
+	                                              HookNeedsStaging(context, hook.sql, target.view_catalog_name));
+	if (!target.cross_system && !staged_hook) {
+		RefreshInOwnTransaction(context, target, true);
+		return;
+	}
+	const bool staged_after_hook = staged_hook && hook.Is("after");
 	auto mark_after_hook = [&](bool pending) {
 		SqlUtils::QueryOrThrow(con, MarkAfterHookSQL(openivm::VIEWS_TABLE, view_name, pending),
 		                       "Cannot record after-hook state for '%s': %s", display_name());
@@ -1588,7 +1610,9 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 		if (staged_after_hook) {
 			mark_after_hook(true);
 		}
-		if (!hook.Is("replace")) {
+		if (!hook.Is("replace") && !target.cross_system) {
+			RefreshInOwnTransaction(context, target, false);
+		} else if (!hook.Is("replace")) {
 			RefreshViewSerialized(context, target, !has_refresh_hook || pending_after_hook,
 			                      !staged_after_hook && hook.Is("after") ? hook.sql : "",
 			                      !has_refresh_hook && context.transaction.IsAutoCommit());
@@ -1801,9 +1825,7 @@ static void RefreshViewsLocked(ClientContext &context, const vector<Value> &argu
 	RefreshMetadata::PrepareMetadataSchema(context, target.view_catalog_name, false);
 	auto pipeline_metadata_location = RefreshMetadata::UseCatalog(context, con, target.view_catalog_name);
 	// Only external data catalogs need a separate native metadata transaction.
-	auto metadata_catalog = SqlUtils::RequireCurrentDatabase(con, "OpenIVM could not resolve metadata catalog: %s");
-	target.cross_system =
-	    !target.view_catalog_name.empty() && !StringUtil::CIEquals(metadata_catalog, target.view_catalog_name);
+	target.cross_system = MetadataLocator::SpansDatabases(pipeline_metadata_location, target.view_catalog_name);
 
 	RefreshMetadata metadata(con);
 	if (!pipeline && arguments.size() > 1) {
@@ -1948,6 +1970,28 @@ static DeltaStatsBySource CallerTransactionDeltaStats(ClientContext &context,
 	return stats;
 }
 
+// The pending changes of a view's sources as the caller's transaction sees them. A lake's change feed lacks what the
+// transaction itself wrote, so a source in a lake that it wrote to requires a full refresh.
+static DeltaActivityResult CallerTransactionActivity(ClientContext &context, RefreshMetadata &metadata, Connection &con,
+                                                     const RefreshTarget &target, const DeltaStatsBySource &stats) {
+	const auto &view_name = target.view_name;
+	auto activity = BuildDeltaActivityResult(metadata, con, target, metadata.GetDeltaTables(view_name), &stats);
+	auto written = MetaTransaction::Get(context).ModifiedDatabase();
+	for (auto &source : activity.sources) {
+		if (!source.ducklake) {
+			continue;
+		}
+		if (source.current_snapshot_id < source.last_snapshot_id) {
+			throw TransactionException("DuckLake snapshot for '%s' predates the refresh watermark of '%s'",
+			                           source.delta_table_name,
+			                           DisplayViewName(metadata, target.view_schema_name, view_name));
+		}
+		activity.requires_full_refresh |=
+		    written && StringUtil::CIEquals(written->GetName().GetIdentifierName(), source.catalog_name);
+	}
+	return activity;
+}
+
 static bool HasNoPendingChanges(const vector<RefreshMetadata::DeltaSource> &sources, const DeltaStatsBySource &stats) {
 	return !sources.empty() &&
 	       std::all_of(sources.begin(), sources.end(), [&](const RefreshMetadata::DeltaSource &source) {
@@ -1966,10 +2010,10 @@ static string ReadTransactionalPlanSignature(ClientContext &context, RefreshMeta
 }
 
 // Whether the caller's transaction sees no pending change for a view, so its refresh and its hooks do not run. The
-// counterpart of TrySkipEmptyRefresh. A DuckLake source is never skipped: it cannot be proven unchanged here.
+// counterpart of TrySkipEmptyRefresh. `activity` receives what the skip is based on.
 static bool CanSkipTransactionalRefresh(ClientContext &context, RefreshMetadata &metadata, Connection &metadata_con,
                                         const RefreshTarget &target, const RefreshMetadata::ViewRecord &record,
-                                        const RefreshHook &hook) {
+                                        const RefreshHook &hook, DeltaActivityResult &activity) {
 	const auto &view_name = target.view_name;
 	if (!SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) ||
 	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
@@ -1986,8 +2030,9 @@ static bool CanSkipTransactionalRefresh(ClientContext &context, RefreshMetadata 
 		return false;
 	}
 	auto sources = metadata.GetDeltaSources(view_name, target.attached_db_catalog_name, target.attached_db_schema_name);
-	auto stats = CallerTransactionDeltaStats(context, sources, record);
-	if (!HasNoPendingChanges(sources, stats)) {
+	activity = CallerTransactionActivity(context, metadata, metadata_con, target,
+	                                     CallerTransactionDeltaStats(context, sources, record));
+	if (sources.empty() || !activity.active_delta_table_names.empty() || activity.requires_full_refresh) {
 		return false;
 	}
 	if (full_refresh) {
@@ -2041,50 +2086,28 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	step.time_zone = metadata.GetCreationTimeZone(view_name);
 	auto sources = metadata.GetDeltaSources(view_name, target.attached_db_catalog_name, target.attached_db_schema_name);
 	auto &lock_state = TransactionalMVLockState::Get(context);
-	DeltaActivityResult conservative_activity;
-	const bool has_join = metadata.HasJoin(view_name);
-	conservative_activity.has_join = has_join || sources.size() > 1;
-	conservative_activity.tables_with_changes = sources.size();
-	conservative_activity.any_has_deletes = true;
-	conservative_activity.all_ducklake = false;
 	for (auto &source : sources) {
-		conservative_activity.active_delta_table_names.push_back(source.table_name);
 		if (!StringUtil::CIEquals(source.catalog_type, "ducklake")) {
 			const auto &catalog = source.catalog_name.empty() ? target.SourceCatalog() : source.catalog_name;
 			const auto &schema = source.schema_name.empty() ? target.SourceSchema() : source.schema_name;
-			auto table =
-			    BaseTableNameFromDeltaKey(RefreshMetadata::SourceTableName(source.table_name, catalog, schema));
-			lock_state.VerifyRefreshSourceSnapshot(catalog, schema, table);
-			continue;
+			lock_state.VerifyRefreshSourceSnapshot(
+			    catalog, schema,
+			    BaseTableNameFromDeltaKey(RefreshMetadata::SourceTableName(source.table_name, catalog, schema)));
 		}
-		auto loc = ResolveDuckLakeSourceLocation(metadata_con, target, source.table_name);
-		auto last_snapshot = metadata.GetLastSnapshotId(view_name, source.table_name);
-		auto snapshot = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
-		if (snapshot < last_snapshot) {
-			throw TransactionException("DuckLake snapshot for '%s' predates the refresh watermark of '%s'",
-			                           source.table_name, DisplayViewName(metadata, view_schema_name, view_name));
-		}
-		auto activity = ProbeDuckLakeSnapshotActivity(metadata, metadata_con, view_name, source.table_name,
-		                                              loc.catalog_name, loc.schema_name, last_snapshot, snapshot);
-		conservative_activity.requires_full_refresh |= activity.requires_full_refresh;
-		DeltaActivityResult::Source source_activity;
-		source_activity.delta_table_name = source.table_name;
-		source_activity.backfill_source_table_id = activity.source_table_id_to_backfill >= 0;
-		conservative_activity.sources.push_back(std::move(source_activity));
 	}
-	OPENIVM_DEBUG_PRINT("[REFRESH] Checked %zu DuckLake sources in the caller transaction for %s\n",
-	                    conservative_activity.sources.size(), view_name.c_str());
+	LakeTransaction::RecordRefresh(context, RefreshMetadata::CurrentLocation(metadata_con), view_name);
 
 	// Every earlier step has finished and this one runs right away, so the pending changes the caller's transaction
 	// sees now are exact, and the plan may depend on them. The planning connection does not see them: when a source
-	// cannot be counted here, the program is compiled like a template (compile_only) that assumes nothing about them. A
+	// cannot be read here, the program is compiled like a template (compile_only) that assumes nothing about it. A
 	// full refresh does not need them.
 	openivm::CompileFacts facts;
-	facts.compile_only = true;
-	auto delta_activity = std::move(conservative_activity);
-	if (view_record && metadata.GetViewType(view_name) != RefreshType::FULL_REFRESH &&
-	    !StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode", ""), "full")) {
-		auto stats = CallerTransactionDeltaStats(context, sources, *view_record);
+	DeltaStatsBySource stats;
+	const bool reads_deltas =
+	    view_record && metadata.GetViewType(view_name) != RefreshType::FULL_REFRESH &&
+	    !StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode", ""), "full");
+	if (reads_deltas) {
+		stats = CallerTransactionDeltaStats(context, sources, *view_record);
 		for (auto &source : sources) {
 			auto entry = stats.find(source.table_name);
 			if (entry == stats.end() || !entry->second.ok) {
@@ -2099,15 +2122,13 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 				facts.delta_shape[SqlUtils::FullName(source.catalog_name, source.schema_name, table)] = shape;
 			}
 		}
-		// A DuckLake source has no countable delta here, so such a view keeps the conservative activity.
-		if (stats.size() == sources.size()) {
-			delta_activity =
-			    BuildDeltaActivityResult(metadata, metadata_con, target, metadata.GetDeltaTables(view_name), &stats);
-			facts.compile_only = false;
-		}
 		OPENIVM_DEBUG_PRINT("[REFRESH] Read %zu caller-transaction delta shapes for %s\n", facts.delta_shape.size(),
 		                    view_name.c_str());
 	}
+	auto delta_activity = CallerTransactionActivity(context, metadata, metadata_con, target, stats);
+	facts.compile_only = !reads_deltas || delta_activity.requires_full_refresh ||
+	                     std::any_of(delta_activity.sources.begin(), delta_activity.sources.end(),
+	                                 [](const DeltaActivityResult::Source &source) { return !source.ok; });
 	ScopedDisabledOptimizers disabled_optimizers(context, openivm::TEMPLATE_DATA_DEPENDENT_OPTIMIZERS);
 	vector<string> deferred_cleanup;
 	bool disable_row_group_pruner = false;
@@ -2128,6 +2149,13 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 			run->profiler.AddStep("execute_refresh_sql_stmt", start,
 			                      "statement=" + to_string(++run->statement_count) + ", bytes=" +
 			                          to_string(sql.size()) + ", sql=" + SqlUtils::SQLStatementPreview(sql));
+		};
+	}
+	if (MetadataLocator::TestPoint(context, "after_view_delta")) {
+		step.statement_finished = [&context, view_name](const string &sql, std::chrono::steady_clock::time_point) {
+			if (WritesViewDelta(sql, view_name)) {
+				MetadataLocator::FailPoint(context, "after_view_delta");
+			}
 		};
 	}
 	lock_state.DeferDeltaCleanup(std::move(deferred_cleanup));
@@ -2251,10 +2279,12 @@ static ProgramStep RecordTransactionalRefresh(const shared_ptr<Connection> &sess
 	record.expand = [session, view_name, run, executed](ClientContext &client) {
 		auto location = RefreshMetadata::CurrentLocation(*session);
 		auto has_table = [&](const char *table) {
-			return bool(SqlUtils::TryGetTable(client, location.catalog, location.schema, table));
+			return bool(SqlUtils::TryGetTable(LakeTransaction::For(client, location.catalog), location.catalog,
+			                                  location.schema, table));
 		};
 		ProgramStep step;
 		if (executed) {
+			InjectConcurrentCommit(client, "concurrent_commit_after_data", 0);
 			auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
 			                                                                         run->execution_start)
 			                       .count();
@@ -2290,13 +2320,13 @@ static ProgramStep HookStep(const RefreshHook &hook, const string &display_name)
 // The steps of one view, built when its turn comes: earlier views and hooks of the program may have changed the
 // metadata and the deltas.
 static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context, const shared_ptr<Connection> &session,
-                                                   const RefreshTarget &target) {
+                                                   const RefreshTarget &target, bool run_hook) {
 	auto &metadata_con = *session;
-	RefreshMetadata metadata(metadata_con);
+	RefreshMetadata metadata(metadata_con, &context);
 	ScopedDisabledOptimizers optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
 	vector<ProgramStep> steps;
 	auto run = make_shared_ptr<TransactionalRefreshRun>(context, target);
-	const auto hook = ReadRefreshHook(metadata_con, target.view_name);
+	const auto hook = run_hook ? ReadRefreshHook(metadata_con, target.view_name) : RefreshHook();
 	run->has_hook = hook.Exists();
 	auto view_record = metadata.LoadView(target.view_name);
 	const auto display_name = DisplayViewName(metadata, target.view_schema_name, target.view_name);
@@ -2305,10 +2335,19 @@ static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context, const
 		RequireRecoveredSnapshotSources(context, metadata_con, target, *view_record, openivm::VIEWS_TABLE, display_name,
 		                                true);
 		auto check_start = std::chrono::steady_clock::now();
-		if (CanSkipTransactionalRefresh(context, metadata, metadata_con, target, *view_record, hook)) {
+		DeltaActivityResult activity;
+		if (CanSkipTransactionalRefresh(context, metadata, metadata_con, target, *view_record, hook, activity)) {
 			OPENIVM_DEBUG_PRINT("[REFRESH] No pending changes in the caller transaction for %s\n",
 			                    target.view_name.c_str());
 			run->profiler.AddStep("check_empty_delta", check_start, "no pending source changes");
+			ProgramStep advance;
+			for (auto &source : activity.ducklake_snapshot_advances) {
+				advance.sql += RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(
+				    target.view_name, source.table_name, to_string(source.snapshot_id),
+				    RefreshMetadata::CurrentLocation(metadata_con).Table(openivm::DELTA_TABLES_TABLE),
+				    source.source_table_id < 0 ? "" : to_string(source.source_table_id));
+			}
+			steps.push_back(std::move(advance));
 			steps.push_back(RecordTransactionalRefresh(session, target.view_name, run, false));
 			return steps;
 		}
@@ -2442,7 +2481,7 @@ static TransactionProgram RefreshStaged(ClientContext &context, Connection &meta
 }
 
 static TransactionProgram CompileTransactionalRefresh(ClientContext &context, const vector<Value> &arguments,
-                                                      bool pipeline) {
+                                                      bool pipeline, bool cascade, bool run_hook) {
 	// First, because a transaction takes a database's snapshot when it first touches it: in autocommit, waiting for
 	// another refresh here still leaves this one a snapshot that includes it. Retain only the database-wide mutation
 	// gate: a cross-system refresh delegates to a helper that acquires its own, non-recursive view lock.
@@ -2472,11 +2511,8 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 		                       DisplayViewName(names_for_error, target.view_schema_name, missing_name));
 	}
 
-	if (!target.view_catalog_name.empty()) {
-		auto current_database = SqlUtils::CurrentDatabase(metadata_con);
-		target.cross_system =
-		    !current_database.empty() && !StringUtil::CIEquals(current_database, target.view_catalog_name);
-	}
+	target.cross_system =
+	    MetadataLocator::SpansDatabases(RefreshMetadata::CurrentLocation(metadata_con), target.view_catalog_name);
 	{
 		// The staged cross-catalog path below commits outside the caller's transaction.
 		// With an explicitly placed metadata catalog that would silently break atomicity.
@@ -2490,7 +2526,8 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 	RefreshMetadata metadata(metadata_con);
 	unordered_set<string> seen;
 	vector<RefreshTarget> nodes;
-	for (auto &node : RefreshOrder(context, metadata_con, metadata, arguments, pipeline, target)) {
+	for (auto &node : cascade ? RefreshOrder(context, metadata_con, metadata, arguments, pipeline, target)
+	                          : vector<string> {target.view_name}) {
 		if (seen.insert(node).second) {
 			nodes.push_back(node == target.view_name ? target : target.ForView(metadata_con, node));
 		}
@@ -2503,6 +2540,13 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 			                         DisplayViewName(metadata, node.view_schema_name, node.view_name) +
 			                         "' is in another database than its OpenIVM metadata");
 		}
+	}
+	if (OwnsTransaction(context) && nodes.size() > 1 &&
+	    std::any_of(nodes.begin(), nodes.end(),
+	                [&](const RefreshTarget &node) { return metadata.IsDuckLakeCatalog(node.view_catalog_name); })) {
+		// A lake lists the changes of a parent view only once they committed. In one transaction, every view over
+		// another view of this refresh would have to be recomputed, so each view gets its own.
+		return RefreshStaged(context, metadata_con, nodes, arguments, pipeline, "it refreshes several views in a lake");
 	}
 	// The views that no hook precedes. A hook can replace or drop a later view or change its sources, after which the
 	// planned upgrade would put back an old definition. Such a view is upgraded when a refresh reaches it first.
@@ -2517,7 +2561,7 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 			if (!after_hook) {
 				upgradable.push_back(node);
 			}
-			if (hook.Exists() && HookNeedsStaging(metadata_con, hook.sql, node.view_catalog_name)) {
+			if (run_hook && hook.Exists() && HookNeedsStaging(context, hook.sql, node.view_catalog_name)) {
 				return RefreshStaged(context, metadata_con, nodes, arguments, pipeline,
 				                     "a refresh hook writes to another database");
 			}
@@ -2540,8 +2584,8 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 			program.steps.push_back(std::move(upgrade->second));
 		}
 		ProgramStep step;
-		step.expand = [session, node](ClientContext &client) {
-			return ExpandTransactionalNode(client, session, node);
+		step.expand = [session, node, run_hook](ClientContext &client) {
+			return ExpandTransactionalNode(client, session, node, run_hook);
 		};
 		step.describe_error = DescribeRefreshError(session, node);
 		program.steps.push_back(std::move(step));
@@ -2595,14 +2639,22 @@ static unique_ptr<LogicalOperator> BindExecuteRefresh(ClientContext &context, Ta
 	vector<Value> arguments(input.inputs.begin() + 1, input.inputs.end());
 	ValidateRefreshArguments(arguments, pipeline);
 	return_names.emplace_back("Success");
-	return BindTransactionProgram(*input.binder, bind_index, [arguments, pipeline](ClientContext &client) {
-		return CompileTransactionalRefresh(client, arguments, pipeline);
+	auto enabled = [&](const char *option) {
+		auto entry = input.named_parameters.find(option);
+		return entry == input.named_parameters.end() || BooleanValue::Get(entry->second);
+	};
+	const bool cascade = enabled("cascade"), hook = enabled("hook");
+	return BindTransactionProgram(*input.binder, bind_index, [=](ClientContext &client) {
+		return CompileTransactionalRefresh(client, arguments, pipeline, cascade, hook);
 	});
 }
 
 TableFunction ExecuteRefreshFunction() {
 	TableFunction function(EXECUTE_REFRESH_FUNCTION, {LogicalType::BOOLEAN}, nullptr);
-	function.GetSignature().AddArgs("arguments", LogicalType::VARCHAR);
+	function.GetSignature()
+	    .AddArgs("arguments", LogicalType::VARCHAR)
+	    .AddKeywordOnly("cascade", LogicalType::BOOLEAN, Value::BOOLEAN(true))
+	    .AddKeywordOnly("hook", LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	function.bind_operator = BindExecuteRefresh;
 	return function;
 }

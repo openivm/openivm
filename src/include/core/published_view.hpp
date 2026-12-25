@@ -14,6 +14,8 @@ string PublishedSourceViewName(string source_name);
 void WarnSnapshotHistoryDeletion(ClientContext &context, LogicalOperator &plan);
 bool IsSnapshotPublication(ClientContext &context, const string &catalog, const string &schema,
                            const string &view_name);
+// Whether that view is pinned to a snapshot because its metadata commits separately from the lake.
+bool IsPinnedPublication(ClientContext &context, const string &catalog, const string &schema, const string &view_name);
 bool SharesNativePublicationStorage(ClientContext &context, const string &catalog, const string &schema,
                                     const string &view_name);
 string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const string &published,

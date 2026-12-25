@@ -5,6 +5,7 @@
 #include "core/openivm_extension.hpp"
 #include "compile_facts.hpp"
 #include "spark_scalar_functions.hpp"
+#include "core/lake_transaction.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/refresh_daemon.hpp"
@@ -335,6 +336,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                             LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	db_config.AddExtensionOption("openivm_match_log_retention", "max rows per query_hash retained in openivm_match_log",
 	                             LogicalType::BIGINT, Value::BIGINT(50));
+	LakeTransaction::Register(instance);
 	UpgradeExistingMetadata(instance);
 
 	RegisterMaterializedViewGrammar(instance);

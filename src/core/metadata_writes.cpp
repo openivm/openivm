@@ -1,5 +1,6 @@
 #include "core/metadata_writes.hpp"
 
+#include "core/lake_transaction.hpp"
 #include "core/metadata_location.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
@@ -71,7 +72,8 @@ string MetadataUpdate::ToSQL(const MetadataLocation &location) const {
 	return ToSQL(location.Table(table));
 }
 
-void MetadataUpdate::Apply(ClientContext &context, const MetadataLocation &location) const {
+void MetadataUpdate::Apply(ClientContext &caller, const MetadataLocation &location) const {
+	auto &context = LakeTransaction::For(caller, location.catalog);
 	D_ASSERT(location.IsNative());
 	auto &entry = SqlUtils::GetTable(context, location.catalog, location.schema, table);
 	auto &storage = entry.GetStorage();

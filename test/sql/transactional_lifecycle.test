@@ -1256,8 +1256,7 @@ SELECT count(*) FROM openivm_views WHERE view_name = '__openivm_mv_6f70656e69766
 ----
 0
 
-# A DuckLake view and its native metadata cannot commit together with the caller's transaction, so CREATE is refused
-# there instead of committing on its own.
+# One transaction can write to one database: after a write to a native table, creating a lake view is refused.
 statement ok
 CREATE TABLE lifecycle_staged_lock_src (id INTEGER);
 
@@ -1284,7 +1283,7 @@ statement error
 CREATE MATERIALIZED VIEW lifecycle_dl.lifecycle_staged_lock_dl_mv AS
 SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_src;
 ----
-cannot run inside an explicit transaction
+Attempting to write to database
 
 statement ok
 ROLLBACK;
@@ -1298,17 +1297,20 @@ statement ok
 CREATE MATERIALIZED VIEW lifecycle_dl.lifecycle_staged_lock_dl_mv AS
 SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_src;
 
-# Its refresh is refused there too.
+# Its refresh rolls back with the caller's transaction.
 statement ok
 INSERT INTO lifecycle_dl.lifecycle_staged_lock_dl_src VALUES (11);
 
 statement ok
 BEGIN TRANSACTION;
 
-statement error
+statement ok
 PRAGMA refresh('lifecycle_dl.lifecycle_staged_lock_dl_mv');
+
+query I
+SELECT count(*) FROM lifecycle_dl.lifecycle_staged_lock_dl_mv;
 ----
-cannot run inside an explicit transaction
+2
 
 statement ok
 ROLLBACK;
@@ -1346,7 +1348,7 @@ statement error
 CREATE OR REPLACE MATERIALIZED VIEW lifecycle_dl.replace_mv AS
 SELECT id, CAST(txt AS INTEGER) AS v FROM lifecycle_dl.replace_src;
 ----
-would not be atomic
+Could not convert
 
 query II
 SELECT id, v FROM lifecycle_dl.replace_mv;
@@ -1361,10 +1363,7 @@ WHERE database_name = 'lifecycle_dl'
 0
 
 statement ok
-DROP MATERIALIZED VIEW lifecycle_dl.replace_mv;
-
-statement ok
-CREATE MATERIALIZED VIEW lifecycle_dl.replace_mv AS
+CREATE OR REPLACE MATERIALIZED VIEW lifecycle_dl.replace_mv AS
 SELECT id, length(txt) AS v FROM lifecycle_dl.replace_src;
 
 statement ok
@@ -1391,17 +1390,20 @@ SELECT count(*) FROM (
 ----
 0
 
-# A cross-system refresh cannot join an explicit transaction. It is refused before anything commits.
+# A lake refresh joins an explicit transaction and rolls back with it.
 statement ok
 INSERT INTO lifecycle_dl.replace_src VALUES (3, 30, 'three');
 
 statement ok
 BEGIN TRANSACTION;
 
-statement error
+statement ok
 PRAGMA refresh('replace_mv');
+
+query I
+SELECT count(*) FROM lifecycle_dl.replace_mv;
 ----
-cannot run inside an explicit transaction
+3
 
 statement ok
 ROLLBACK;

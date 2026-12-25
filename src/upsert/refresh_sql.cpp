@@ -2024,7 +2024,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				return CompileProjectionRefresh(metadata, view_name, delta_table_names, data_table, view_query_sql,
 				                                delta_ts_filter, internal_catalog_prefix, has_full_outer, has_left_join,
 				                                skip_proj_delete, insert_only, fast_paths.active_delta_table_names,
-				                                cross_system && !active_facts.compile_only, retry, appended_rows,
+				                                target_is_ducklake && !active_facts.compile_only, retry, appended_rows,
 				                                row_identity);
 			};
 			upsert_query = compile_projection(delete_retry_plan, &appended_projection_rows);

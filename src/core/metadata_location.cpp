@@ -1,8 +1,10 @@
 #include "core/metadata_location.hpp"
+#include "core/metadata_rows.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/transaction_program.hpp"
 
 #include "core/openivm_constants.hpp"
+#include "core/lake_transaction.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/refresh_locks.hpp"
 #include "core/sql_utils.hpp"
@@ -75,10 +77,17 @@ AttachedCatalog DescribeCatalog(Connection &con, const string &catalog) {
 	}
 	// Attached-database names compare case-insensitively (ASCII), like catalog lookup.
 	auto database = DatabaseManager::Get(*con.context->db).GetDatabase(Identifier(catalog));
-	if (!database || !IsUserVisible(*database)) {
+	if (!database || !(IsUserVisible(*database) || LakeTransaction::IsMetadataCatalog(*con.context->db, catalog))) {
 		return AttachedCatalog();
 	}
 	return Describe(*database);
+}
+
+// Whether metadata outside the lake, where older versions kept it, has views of `lake`.
+bool RegistersViewsOf(Connection &con, const MetadataLocation &location, const string &lake) {
+	auto views = ReadMetadata(con, {openivm::VIEWS_TABLE, {"view_catalog"}, {}, "", location});
+	return std::any_of(views.rows.begin(), views.rows.end(),
+	                   [&](const vector<Value> &row) { return StringUtil::CIEquals(row[0].ToString(), lake); });
 }
 
 void RequireSupportedType(const AttachedCatalog &info) {
@@ -205,9 +214,16 @@ MetadataLocation MetadataLocator::Resolve(ClientContext &context, Connection &co
 		return FromCatalog(info, schema, true, !configured_catalog.empty());
 	}
 	auto preferred = configured_schema.empty() && has_marker ? marked.schema : configured_schema;
-	return FromCatalog(info, RefreshMetadata::ResolveMetadataSchema(con, info.name, preferred),
-	                   has_marker || !configured_catalog.empty() || !configured_schema.empty(),
-	                   !configured_catalog.empty());
+	auto location = FromCatalog(info, RefreshMetadata::ResolveMetadataSchema(con, info.name, preferred),
+	                            has_marker || !configured_catalog.empty() || !configured_schema.empty(),
+	                            !configured_catalog.empty());
+	auto lake = LakeTransaction::MetadataCatalog(DatabaseInstance::GetDatabase(context), catalog);
+	if (lake.empty() || has_marker || !configured_catalog.empty() || RegistersViewsOf(con, location, catalog)) {
+		return location;
+	}
+	auto schema = configured_schema.empty() ? openivm::LAKE_METADATA_SCHEMA : configured_schema;
+	return FromCatalog(DescribeCatalog(con, lake), RefreshMetadata::ResolveMetadataSchema(con, lake, schema), false,
+	                   false);
 }
 
 vector<MetadataLocation> MetadataLocator::All(Connection &con, const string &table, bool only_attached) {
@@ -233,7 +249,14 @@ vector<MetadataLocation> MetadataLocator::All(Connection &con, const string &tab
 	find([&]() { add(Resolve(*con.context, con, "")); });
 	// Source metadata lives in native catalogs. Enumerating external tables also
 	// opens their metadata transactions and can block on unrelated DuckLake writes.
-	for (auto &info : MetadataLocator::AttachedCatalogs(*con.context->db, NATIVE_CATALOG_TYPE)) {
+	auto catalogs = MetadataLocator::AttachedCatalogs(*con.context->db, NATIVE_CATALOG_TYPE);
+	for (auto &lake : MetadataLocator::AttachedCatalogs(*con.context->db, "ducklake")) {
+		auto metadata = LakeTransaction::MetadataCatalog(*con.context->db, lake.name);
+		if (!metadata.empty()) {
+			catalogs.push_back(DescribeCatalog(con, metadata));
+		}
+	}
+	for (auto &info : catalogs) {
 		find([&]() {
 			MetadataLocation marked;
 			if (ReadMarker(con, info.name, marked)) {
@@ -279,7 +302,8 @@ void MetadataLocator::RequireWritable(const MetadataLocation &location, const st
 }
 
 bool MetadataLocator::SpansDatabases(const MetadataLocation &location, const string &data_catalog) {
-	return !data_catalog.empty() && !StringUtil::CIEquals(location.catalog, data_catalog);
+	return !data_catalog.empty() && !StringUtil::CIEquals(location.catalog, data_catalog) &&
+	       !LakeTransaction::KeepsMetadataOf(location.catalog, data_catalog);
 }
 
 void MetadataLocator::RejectExplicitTransaction(ClientContext &context, const MetadataLocation &location,
