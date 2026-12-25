@@ -40,7 +40,8 @@ CREATE VIEW patch_statements AS
       AND sql LIKE 'UPDATE %openivm_lj_patch%';
 
 query I
-SELECT list_sort(regexp_extract_all(lineage_json, '"table":"(d[0-9])","view_keys":\[([^\]]*)\]', 0))::VARCHAR
+SELECT list_sort(regexp_extract_all(regexp_extract(lineage_json, '"patches":.*', 0),
+                                    '"table":"(d[0-9])","view_keys":\[([^\]]*)\]', 0))::VARCHAR
 FROM openivm_views WHERE view_sql_name = 'v';
 ----
 ['"table":"d4","view_keys":["grp"]', '"table":"d5","view_keys":["id","grp"]']

@@ -7,8 +7,10 @@
 
 require openivm
 
+# The stored rows would take the changed lookups out of the delta and leave these rules one term to build.
 statement ok
 SET openivm_files_path='__TEST_DIR__';
+SET openivm_left_join_stored_lookups=false;
 
 # ==========================================
 # LEFT JOIN star: a fact and five lookups. star_nterm telescopes, star_incex refreshes with the rule disabled,
