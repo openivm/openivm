@@ -2902,6 +2902,15 @@ bool RefreshMetadata::GetWindowPartitionLineage(const string &view_name, WindowP
 	idx_t proof_version = 0;
 	MetadataJson::Reader(json).Index("input_delta_proof_version", proof_version, MetadataJson::Presence::OPTIONAL);
 	out.input_delta_proven = proof_version == 2;
+	WindowGlobalRank rank;
+	if (MetadataJson::ExtractJsonString(json, "rank_col", rank.rank_col) &&
+	    MetadataJson::ExtractJsonString(json, "rank_key", rank.key_col)) {
+		MetadataJson::Reader reader(json);
+		reader.Bool("rank_try_cast", rank.try_cast, MetadataJson::Presence::OPTIONAL);
+		reader.Bool("rank_descending", rank.descending, MetadataJson::Presence::OPTIONAL);
+		reader.Bool("rank_nulls_first", rank.nulls_first, MetadataJson::Presence::OPTIONAL);
+		out.global_rank = std::move(rank);
+	}
 	return ReadLineagePath(json, "ops", out.ops);
 }
 
@@ -2920,6 +2929,13 @@ string RefreshMetadata::WindowPartitionLineageToJson(const WindowPartitionLineag
 	if (!lineage.coalesce_columns.empty()) {
 		writer.Arr("coalesce_columns", lineage.coalesce_columns);
 		writer.Str("coalesce_preserved_source", lineage.coalesce_preserved_source);
+	}
+	if (lineage.global_rank) {
+		writer.Str("rank_col", lineage.global_rank->rank_col);
+		writer.Str("rank_key", lineage.global_rank->key_col);
+		writer.Bool("rank_try_cast", lineage.global_rank->try_cast);
+		writer.Bool("rank_descending", lineage.global_rank->descending);
+		writer.Bool("rank_nulls_first", lineage.global_rank->nulls_first);
 	}
 	return writer.Finish();
 }
