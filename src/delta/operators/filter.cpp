@@ -99,6 +99,22 @@ void CollectOuterJoinKeyBindings(LogicalOperator &op, column_binding_set_t &bind
 
 } // namespace
 
+void RelaxNullPaddedFilters(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		RelaxNullPaddedFilters(*child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_FILTER) {
+		return;
+	}
+	column_binding_set_t null_padded;
+	CollectNullPaddedBindings(*op.children[0], null_padded);
+	for (auto &expr : op.expressions) {
+		if (ReferencesAny(*expr, null_padded)) {
+			expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+		}
+	}
+}
+
 DeltaPlanFragment CompileFilterDelta(DeltaOperatorInput input) {
 	OPENIVM_DEBUG_PRINT("[DeltaFilter] Rewriting FILTER node, %zu filter expressions\n",
 	                    input.plan->expressions.size());
@@ -126,6 +142,11 @@ DeltaPlanFragment CompileFilterDelta(DeltaOperatorInput input) {
 	// NULL-supplying input: a match it rejects can still retract the key's NULL-padded row (#334). Rows the
 	// predicate rejects therefore stay in the delta with weight 0, which names their key without adding rows.
 	bool keep_rejected_keys = false;
+	if (!input.context.scope_key_positions.empty()) {
+		// A scope-key refresh reads no join key from a rejected row, so such a predicate only goes. This also holds
+		// in a join term, where the filter is a leaf of the join group.
+		RelaxNullPaddedFilters(*input.plan);
+	}
 	// Output positions of the outer-join keys, read before the child becomes a delta plan without outer joins.
 	vector<bool> key_positions;
 	if (!input.copied_subtree && input.context.model.type == RefreshType::SIMPLE_PROJECTION) {

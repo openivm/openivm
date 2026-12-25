@@ -1152,11 +1152,12 @@ static string BuildGlobalRankRefresh(const string &id, const string &data_table,
 	       " FROM (SELECT " + key + " AS openivm_rank_key, 1 AS openivm_new, 0 AS openivm_old FROM " + scoped +
 	       " UNION ALL SELECT " + key + ", 0, 1 FROM " + stored_affected +
 	       ") GROUP BY openivm_rank_key HAVING SUM(openivm_new) <> 1 OR SUM(openivm_old) <> 1);\n";
+	// Every affected row is replaced: SQL equality cannot tell a changed row from a stored one ('n1' and 'N1'
+	// under NOCASE, 0.0 and -0.0).
 	sql += "CREATE TEMP TABLE " + replaced + " AS SELECT openivm_new.* REPLACE (openivm_old.openivm_rank_value AS " +
 	       rank_col + ") FROM " + scoped + " openivm_new JOIN (SELECT " + key + " AS openivm_rank_key, " + rank_col +
 	       " AS openivm_rank_value FROM " + stored_affected + ") openivm_old ON openivm_new." + key +
-	       " IS NOT DISTINCT FROM openivm_old.openivm_rank_key WHERE " + is_stable + " EXCEPT ALL SELECT " + columns +
-	       " FROM " + stored_affected + ";\n";
+	       " IS NOT DISTINCT FROM openivm_old.openivm_rank_key WHERE " + is_stable + ";\n";
 	auto numbered = string(rank.try_cast ? "TRY_CAST" : "CAST") + "(ROW_NUMBER() OVER (ORDER BY " + key +
 	                (rank.descending ? " DESC" : " ASC") + (rank.nulls_first ? " NULLS FIRST" : " NULLS LAST") +
 	                ") AS " + rank_type + ")";

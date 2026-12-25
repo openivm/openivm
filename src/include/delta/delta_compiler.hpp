@@ -2,6 +2,7 @@
 #define OPENIVM_DELTA_COMPILER_HPP
 
 #include "core/ivm_view_classifier.hpp"
+#include "delta/delta_helpers.hpp"
 #include "delta/delta_plan_fragment.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
@@ -21,12 +22,20 @@ struct DeltaCompileContext {
 	//! (its ancestors among them) evaluates expressions only on weighted rows: the original query never sees a marker.
 	//! Delta rows otherwise always weigh +-1 or a product of those, so the guard changes nothing for them.
 	bool zero_weight_markers = false;
+	//! Scope-key delta (CompileFacts::left_join_scope_keys_only): the consumer reads only these output positions of
+	//! scope_key_root, the plan root or the join term a nested join group is compiled in.
+	vector<idx_t> scope_key_positions;
+	const LogicalOperator *scope_key_root = nullptr;
+	//! Source watermarks and delta tables, read once per compile: a nested join group is compiled once per term.
+	DeltaSourceCache sources;
+	//! Whether a pending-changes query found nothing, by query.
+	unordered_map<string, bool> empty_changes;
 };
 
 class DeltaCompiler {
 public:
 	DeltaCompiler(OptimizerExtensionInput &input, Connection &metadata_con, const string &view,
-	              const DeltaViewModel &model, RefreshType storage_type);
+	              const DeltaViewModel &model, RefreshType storage_type, vector<idx_t> scope_key_positions = {});
 
 	// A copied subtree has no model nodes: it is compiled by operator kind.
 	DeltaPlanFragment Compile(unique_ptr<LogicalOperator> &plan, LogicalOperator *&root, bool copied_subtree = false);
