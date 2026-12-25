@@ -1237,6 +1237,88 @@ static string BuildGlobalRankRefresh(const string &id, const string &data_table,
 	return sql;
 }
 
+// Refreshes a view that keeps the ROW_NUMBER = 1 row of each `key` after a batch that only inserted source rows.
+// `new_rows_query` is the view over the inserted rows: the best new row of each key. It replaces the stored row
+// when it sorts strictly before it on `order`, and is inserted when the key has no stored row. A key whose rows
+// compare equal there, or that stores several rows, is recomputed from the source by `tie_query`. A key whose
+// stored row sorts first keeps it and is not published. "" when the stored columns cannot express this.
+static string BuildLatestRowRefresh(const string &view_name, const string &data_table, const string &new_rows_query,
+                                    const string &key, const vector<RefreshMetadata::WindowLatestOrderKey> &order,
+                                    const AffectedScopedQuery &tie_query, const WindowOutput &output,
+                                    bool isolate_affected_table, RefreshPublicationScope *publication_scope) {
+	// The stored columns the comparison reads; a column named rowid would shadow the new rows' identifier.
+	vector<string> compared {key};
+	for (auto &order_key : order) {
+		AddUniqueCI(compared, order_key.output_col);
+	}
+	auto stored = [&](const string &column) {
+		return std::any_of(output.column_names.begin(), output.column_names.end(),
+		                   [&](const string &name) { return StringUtil::CIEquals(name, column); });
+	};
+	if (!std::all_of(compared.begin(), compared.end(), stored) || stored("rowid")) {
+		return "";
+	}
+	auto id = NewCompilationId(view_name);
+	auto temp_table = [&](const char *prefix) {
+		return SqlUtils::FullName(TEMP_CATALOG, DEFAULT_SCHEMA, prefix + id);
+	};
+	auto latest = temp_table("openivm_latest_");
+	auto outcomes = temp_table("openivm_latest_keys_");
+	auto ties = temp_table("openivm_latest_ties_");
+	// An explicit transaction shares the caller's temporary catalog.
+	auto affected = isolate_affected_table ? temp_table("openivm_affected_")
+	                                       : SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
+	const vector<string> keys {key};
+	auto match = [&](const string &other) {
+		return output.MatchPartitionKeys(keys, "openivm_aff.", other + ".");
+	};
+	// The new row sorts first when it does so on the first order key that differs.
+	string wins;
+	string equal;
+	for (auto &order_key : order) {
+		auto column = SqlUtils::QuoteIdentifier(order_key.output_col);
+		auto fresh = "openivm_new." + column;
+		auto current = "openivm_aff." + column;
+		auto null_first = order_key.nulls_first ? fresh + " IS NULL AND " + current + " IS NOT NULL"
+		                                        : fresh + " IS NOT NULL AND " + current + " IS NULL";
+		auto first = "COALESCE(" + fresh + (order_key.descending ? " > " : " < ") + current + ", " + null_first + ")";
+		wins += (wins.empty() ? "(" : " OR (" + equal + " AND ") + first + ")";
+		equal += (equal.empty() ? "" : " AND ") + fresh + " IS NOT DISTINCT FROM " + current;
+	}
+	auto key_sql = SqlUtils::QuoteIdentifier(key);
+	auto keys_with = [&](const string &outcome) {
+		return "SELECT " + key_sql + " FROM " + outcomes + " WHERE openivm_outcome " + outcome;
+	};
+	// Outcome of a key: 2 new, 1 the new row wins, 0 undecided, -1 the stored row stays.
+	string sql = "CREATE TEMP TABLE " + latest + " AS\n" + new_rows_query + ";\n";
+	sql += "CREATE TEMP TABLE " + outcomes + " AS SELECT openivm_new." + key_sql +
+	       ", CASE WHEN COUNT(*) > 1 THEN 0 ELSE MIN(CASE WHEN openivm_aff.openivm_stored IS NULL THEN 2 WHEN " + wins +
+	       " THEN 1 WHEN " + equal + " THEN 0 ELSE -1 END) END AS openivm_outcome FROM " + latest +
+	       " AS openivm_new LEFT JOIN (SELECT " + SqlUtils::JoinQuotedColumns(compared) +
+	       ", TRUE AS openivm_stored FROM " + data_table + ") AS openivm_aff ON " + match("openivm_new") +
+	       " GROUP BY openivm_new.rowid, openivm_new." + key_sql + ";\n";
+	sql += "CREATE TEMP TABLE " + ties + " AS " + keys_with("= 0") + ";\n";
+	sql += string(isolate_affected_table ? "CREATE" : "CREATE OR REPLACE") + " TEMP TABLE " + affected + " AS " +
+	       keys_with(">= 0") + ";\n";
+	sql += "DELETE FROM " + data_table + " AS openivm_target USING " + affected + " AS openivm_aff WHERE " +
+	       match("openivm_target") + ";\n";
+	// The winning rows are written as inserted, never compared by value.
+	sql += "INSERT INTO " + data_table + " SELECT openivm_new.* FROM " + latest + " AS openivm_new SEMI JOIN (" +
+	       keys_with("> 0") + ") AS openivm_aff ON " + match("openivm_new") + ";\n";
+	sql += "INSERT INTO " + data_table + "\nSELECT * FROM (" + tie_query(ties) + ") openivm_recompute\nSEMI JOIN " +
+	       ties + " AS openivm_aff ON " + match("openivm_recompute") + ";\n";
+	sql += "DROP TABLE IF EXISTS " + latest + ";\nDROP TABLE IF EXISTS " + outcomes + ";\nDROP TABLE IF EXISTS " +
+	       ties + ";\n";
+	auto cleanup = "DROP TABLE IF EXISTS " + affected + ";\n";
+	if (!publication_scope) {
+		return sql + cleanup;
+	}
+	publication_scope->columns = keys;
+	publication_scope->rows = affected;
+	publication_scope->cleanup_sql = cleanup;
+	return sql;
+}
+
 string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
                                    const string &view_query_sql, const vector<string> &delta_table_names,
                                    const vector<string> &column_names, const vector<LogicalType> &column_types,
@@ -1245,8 +1327,8 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
                                    optional_ptr<const DeltaActivityResult> activity, bool caller_transaction,
                                    bool emit_cascade_delta, bool running_window_incremental, bool *uses_running_suffix,
                                    RefreshPublicationScope *publication_scope, const string &views_metadata_table,
-                                   const RowIdentity &identity,
-                                   const std::function<string()> &window_input_delta_keys) {
+                                   const RowIdentity &identity, const std::function<string()> &window_input_delta_keys,
+                                   bool insert_only) {
 	const auto &view_name = target.view_name;
 	// Metadata recovered for a legacy view commits with this refresh.
 	string recovered_metadata_sql;
@@ -1393,6 +1475,47 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		}
 		string affected_keys_sql;
 		AffectedScopedQuery scoped_query;
+		if (insert_only && !stored_lineage.latest_order.empty() && stored_lineage.ops.size() == 1 &&
+		    partition_cols.size() == 1 && delta_table_names.size() == 1 && !has_join && dialect == SqlDialect::DUCKDB &&
+		    !target.cross_system && !running_window_incremental && top_k_scope == WindowLineageKind::DIRECT &&
+		    saved_result_diff && !*saved_result_diff && (key_scope || !emit_cascade_delta)) {
+			// Every pending source row is an insertion, so only the best new row of a key can displace its row.
+			auto &op = stored_lineage.ops.front();
+			auto key = RefreshMetadata::ParseWindowColumn(partition_cols.front()).first;
+			TrackedSources sources {metadata, view_name, delta_table_names, target.SourceCatalog(),
+			                        target.SourceSchema()};
+			auto base_table = sources.Resolve(op.source, /*delta_table=*/false);
+			auto delta_table = sources.Resolve(op.source, /*delta_table=*/true);
+			auto base_ref = base_table.empty() ? string() : SqlUtils::FindTableReference(view_query_sql, base_table);
+			if (!base_ref.empty() && !delta_table.empty() && StringUtil::CIEquals(key, op.output_col)) {
+				// A key reads only source rows of that key. Without undecided keys the semi join reads nothing.
+				auto collation = output.KeyCollation(key);
+				auto tie_query = [&](const string &ties) {
+					return SqlUtils::ReplaceTableReferences(
+					    view_query_sql, base_ref,
+					    "(SELECT openivm_source.* FROM " + base_ref + " AS openivm_source SEMI JOIN " + ties +
+					        " AS openivm_tie ON " +
+					        ApplyWindowKeyCollation("openivm_source." + SqlUtils::QuoteIdentifier(op.source_col),
+					                                collation) +
+					        " IS NOT DISTINCT FROM " +
+					        ApplyWindowKeyCollation("openivm_tie." + SqlUtils::QuoteIdentifier(key), collation) + ")");
+				};
+				auto inserted = BuildStandardDeltaRowsSQL(delta_table, "",
+				                                          (delta_ts_filter.empty() ? "" : delta_ts_filter + " AND ") +
+				                                              string(openivm::MULTIPLICITY_COL) + " > 0");
+				auto new_rows = SqlUtils::ReplaceTableReferences(view_query_sql, base_ref, inserted);
+				auto sql = SqlUtils::FindTableReference(new_rows, base_table).empty()
+				               ? BuildLatestRowRefresh(view_name, data_table, new_rows, key,
+				                                       stored_lineage.latest_order, tie_query, output,
+				                                       caller_transaction, emit_cascade_delta ? key_scope : nullptr)
+				               : "";
+				if (!sql.empty()) {
+					OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION compares the inserted rows of '%s'\n",
+					                    view_name.c_str());
+					return sql;
+				}
+			}
+		}
 		vector<string> derived_cols;
 		if (!stored_lineage.derived_keys.empty() && delta_table_names.size() == 1 && !has_join &&
 		    dialect == SqlDialect::DUCKDB && !target.cross_system && !running_window_incremental &&

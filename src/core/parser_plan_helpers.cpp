@@ -5555,6 +5555,139 @@ bool BuildDerivedWindowKeys(ClientContext &context, const CreateMVPlanFacts &fac
 	return derived || decline("no output is a function of a partition column");
 }
 
+bool BuildWindowLatestOrder(const CreateMVPlanFacts &facts, const vector<string> &output_names,
+                            const RefreshMetadata::WindowPartitionLineage &lineage,
+                            vector<RefreshMetadata::WindowLatestOrderKey> &order) {
+	auto decline = [&order](const char *reason) {
+		OPENIVM_DEBUG_PRINT("[WINDOW LATEST ROW] declined: %s\n", reason);
+		order.clear();
+		return false;
+	};
+	order.clear();
+	if (!facts.root || !facts.first_projection || facts.source_occurrences.size() != 1 ||
+	    !facts.ducklake_table_info.empty() || lineage.ops.size() != 1 ||
+	    lineage.ops.front().kind != WindowLineageKind::DIRECT || !lineage.ops.front().source_cast.empty() ||
+	    !lineage.IsProven(lineage.ops.front().output_col)) {
+		return decline("not one native source with a proven direct partition key");
+	}
+	LogicalOperator *node = facts.root;
+	if (node->type == LogicalOperatorType::LOGICAL_CREATE_TABLE && node->children.size() == 1) {
+		node = node->children[0].get();
+	}
+	if (node != facts.first_projection) {
+		return decline("root does not expose the top projection");
+	}
+	// Top first: the projections and filters above the one window.
+	vector<LogicalOperator *> above;
+	LogicalWindow *window = nullptr;
+	unordered_set<TableIndex> table_indexes;
+	for (; node->type != LogicalOperatorType::LOGICAL_GET; node = node->children[0].get()) {
+		if (node->children.size() != 1) {
+			return decline("operator is not unary");
+		}
+		if (node->type == LogicalOperatorType::LOGICAL_WINDOW && !window) {
+			window = &node->Cast<LogicalWindow>();
+			continue;
+		}
+		if (node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			if (!RegisterLinearProjection(node->Cast<LogicalProjection>(), facts, table_indexes)) {
+				return decline("projection is not row-local and deterministic");
+			}
+		} else if (node->type != LogicalOperatorType::LOGICAL_FILTER ||
+		           (window && !AllRowLocalDeterministic(node->expressions))) {
+			return decline("operator other than a projection, a deterministic filter and one window");
+		}
+		if (!window) {
+			above.push_back(node);
+		}
+	}
+	auto &get = node->Cast<LogicalGet>();
+	auto *row_number = window ? GetLinearRowNumber(*window) : nullptr;
+	if (!row_number || !IsOrderedPartitionRowNumber(*row_number)) {
+		return decline("no single ordered ROW_NUMBER over one partition column");
+	}
+	// The scanned column a bare reference reads.
+	auto scanned = [&](const Expression &expr, string &column, LogicalType &type) {
+		LogicalGet *source = nullptr;
+		ProjectionIndex index;
+		if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return false;
+		}
+		auto &ref = expr.Cast<BoundColumnRefExpression>();
+		return ref.Depth() == 0 && ResolveBareBindingToGet(ref.Binding(), facts, source, index) && source == &get &&
+		       GetLogicalGetColumnName(get, index, column) && GetLogicalGetColumnType(get, index, type);
+	};
+	// The one output that carries a scanned column unchanged, by position; output_names.size() when there is none.
+	auto &outputs = facts.first_projection->expressions;
+	auto carried_by = [&](const string &source_col) -> idx_t {
+		for (idx_t i = 0; i < outputs.size() && i < output_names.size(); i++) {
+			string column;
+			LogicalType type;
+			if (!IncrementalTableNames::IsInternalColumn(output_names[i]) && scanned(*outputs[i], column, type) &&
+			    StringUtil::CIEquals(column, source_col) &&
+			    std::count_if(output_names.begin(), output_names.end(),
+			                  [&](const string &name) { return StringUtil::CIEquals(name, output_names[i]); }) == 1) {
+				return i;
+			}
+		}
+		return output_names.size();
+	};
+	auto &key = lineage.ops.front();
+	string column;
+	LogicalType type;
+	auto key_output = carried_by(key.source_col);
+	if (!scanned(*row_number->Partitions().front(), column, type) || !StringUtil::CIEquals(column, key.source_col) ||
+	    key_output == output_names.size() || !StringUtil::CIEquals(output_names[key_output], key.output_col)) {
+		return decline("the partition column is not the recorded key output");
+	}
+	// The rank may only be compared with 1: follow the columns that read it up to the output.
+	column_binding_set_t rank_columns {ColumnBinding(window->window_index, ProjectionIndex(0))};
+	bool selects_first = false;
+	for (auto entry = above.rbegin(); entry != above.rend(); ++entry) {
+		auto &expressions = (*entry)->expressions;
+		if ((*entry)->type == LogicalOperatorType::LOGICAL_FILTER) {
+			for (auto &expr : expressions) {
+				if (expr->GetExpressionType() != ExpressionType::COMPARE_EQUAL ||
+				    !IsRankEqualsOne(*expr, facts, *window)) {
+					return decline("a filter above the window is not rank = 1");
+				}
+				selects_first = true;
+			}
+			continue;
+		}
+		column_binding_set_t next;
+		for (idx_t i = 0; i < expressions.size(); i++) {
+			bool reads_rank = false;
+			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+			    *expressions[i],
+			    [&](const BoundColumnRefExpression &ref) { reads_rank |= rank_columns.count(ref.Binding()) > 0; });
+			if (reads_rank) {
+				next.insert(ColumnBinding((*entry)->Cast<LogicalProjection>().table_index, ProjectionIndex(i)));
+			}
+		}
+		rank_columns = std::move(next);
+	}
+	if (!selects_first || !rank_columns.empty()) {
+		return decline("rank 1 is not selected or the rank is output");
+	}
+	for (auto &order_key : row_number->OrderBy()) {
+		// Equal values of these types are identical, so a strict comparison decides exactly as the window.
+		if ((order_key.type != OrderType::ASCENDING && order_key.type != OrderType::DESCENDING) ||
+		    (order_key.null_order != OrderByNullType::NULLS_FIRST &&
+		     order_key.null_order != OrderByNullType::NULLS_LAST) ||
+		    !scanned(*order_key.expression, column, type) || !IsWindowOrderTrimType(type)) {
+			break;
+		}
+		auto output = carried_by(column);
+		if (output == output_names.size()) {
+			break;
+		}
+		order.push_back({output_names[output], order_key.type == OrderType::DESCENDING,
+		                 order_key.null_order == OrderByNullType::NULLS_FIRST});
+	}
+	return !order.empty() || decline("the leading ORDER BY key is not a comparable column of the output");
+}
+
 static bool ContainsTopK(const LogicalOperator &node) {
 	return node.type == LogicalOperatorType::LOGICAL_TOP_N || node.type == LogicalOperatorType::LOGICAL_LIMIT ||
 	       std::any_of(node.children.begin(), node.children.end(),

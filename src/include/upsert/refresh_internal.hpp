@@ -342,17 +342,15 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, C
 DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeSourceLocation &loc, int64_t table_id,
                                                 int64_t after_snapshot_id, int64_t through_snapshot_id);
 
-string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
-                                   const string &view_query_sql, const vector<string> &delta_table_names,
-                                   const vector<string> &column_names, const vector<LogicalType> &column_types,
-                                   const string &data_table, const string &delta_ts_filter,
-                                   const string &internal_catalog_prefix, bool has_join,
-                                   optional_ptr<const DeltaActivityResult> activity, bool caller_transaction,
-                                   bool emit_cascade_delta = false, bool running_window_incremental = false,
-                                   bool *uses_running_suffix = nullptr,
-                                   RefreshPublicationScope *publication_scope = nullptr,
-                                   const string &views_metadata_table = "", const RowIdentity &identity = {},
-                                   const std::function<string()> &window_input_delta_keys = nullptr);
+string BuildWindowPartitionRefresh(
+    RefreshMetadata &metadata, Connection &con, const RefreshTarget &target, const string &view_query_sql,
+    const vector<string> &delta_table_names, const vector<string> &column_names,
+    const vector<LogicalType> &column_types, const string &data_table, const string &delta_ts_filter,
+    const string &internal_catalog_prefix, bool has_join, optional_ptr<const DeltaActivityResult> activity,
+    bool caller_transaction, bool emit_cascade_delta = false, bool running_window_incremental = false,
+    bool *uses_running_suffix = nullptr, RefreshPublicationScope *publication_scope = nullptr,
+    const string &views_metadata_table = "", const RowIdentity &identity = {},
+    const std::function<string()> &window_input_delta_keys = nullptr, bool insert_only = false);
 string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, string *out_pre_meta = nullptr,
                           string *out_post_meta = nullptr, RefreshCompileProfile *compile_profile = nullptr,
                           const DeltaActivityResult *precomputed_delta_activity = nullptr,

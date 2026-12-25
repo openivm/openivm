@@ -2469,6 +2469,13 @@ static void Fields(IO &io, typename IO::template Field<RefreshMetadata::WindowPa
 }
 
 template <class IO>
+static void Fields(IO &io, typename IO::template Field<RefreshMetadata::WindowLatestOrderKey> &m) {
+	io.Str("out", m.output_col);
+	io.Bool("desc", m.descending);
+	io.Bool("nulls_first", m.nulls_first);
+}
+
+template <class IO>
 static void Fields(IO &io, typename IO::template Field<RefreshMetadata::ProjectionKeyLineage> &m) {
 	io.Tag("k", "projection_key");
 	io.Str("out", m.output_col);
@@ -2740,6 +2747,7 @@ bool RefreshMetadata::GetWindowPartitionLineage(const string &view_name, WindowP
 		out.global_rank = std::move(rank);
 	}
 	bool derived = ReadLineagePath(json, "derived_keys", out.derived_keys);
+	ReadLineagePath(json, "latest_order", out.latest_order);
 	return ReadLineagePath(json, "ops", out.ops) || derived;
 }
 
@@ -2762,6 +2770,9 @@ string RefreshMetadata::WindowPartitionLineageToJson(const WindowPartitionLineag
 	}
 	if (!lineage.derived_keys.empty()) {
 		writer.Objects("derived_keys", WriteEach(lineage.derived_keys));
+	}
+	if (!lineage.latest_order.empty()) {
+		writer.Objects("latest_order", WriteEach(lineage.latest_order));
 	}
 	if (lineage.global_rank) {
 		writer.Str("rank_col", lineage.global_rank->rank_col);

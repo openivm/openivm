@@ -555,6 +555,13 @@ public:
 		bool nulls_first = false;
 	};
 
+	// An ORDER BY key of a ROW_NUMBER that an output column carries unchanged.
+	struct WindowLatestOrderKey {
+		string output_col;
+		bool descending = false;
+		bool nulls_first = false;
+	};
+
 	struct WindowPartitionLineage {
 		vector<WindowPartitionLineageOp> ops;
 		// Absent in older databases and for every other shape.
@@ -569,6 +576,10 @@ public:
 		// partitions by, over a single linear source: `source_cast` is that function, empty for the column
 		// itself. Rows with one tuple of these outputs read only the source rows that map to that tuple.
 		vector<WindowPartitionLineageOp> derived_keys;
+		// Absent in older databases. Set when the view only projects the ROW_NUMBER = 1 row of each partition
+		// of one filtered source, and its output carries the partition key: the leading ORDER BY keys the output
+		// also carries. The best inserted row of a key then decides against the stored row on these columns.
+		vector<WindowLatestOrderKey> latest_order;
 		vector<string> coalesce_columns;
 		string coalesce_preserved_source;
 

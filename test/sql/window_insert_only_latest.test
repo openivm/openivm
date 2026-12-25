@@ -1,0 +1,1155 @@
+# name: test/sql/window_insert_only_latest.test
+# description: An insert-only batch refreshes a latest-row-per-key view from the inserted rows and the stored rows
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_files_path='__TEST_DIR__';
+
+statement ok
+CREATE TABLE wl_src (account_id INT, effective_start DATE, rid BIGINT, name VARCHAR COLLATE NOCASE, x DOUBLE,
+  is_current BOOLEAN);
+
+statement ok
+INSERT INTO wl_src VALUES (1, '2020-01-01', 1, 'a', 1.0, TRUE), (2, '2020-01-01', 2, 'b', 2.0, TRUE), (3, '2020-01-01', 3, 'c', 3.0, TRUE), (NULL, '2020-01-01', 4, 'n', 4.0, TRUE), (5, NULL, 5, 'e', 5.0, TRUE), (6, '2020-01-01', 6, 'f', 6.0, FALSE);
+
+statement ok
+CREATE MATERIALIZED VIEW wl_mv AS
+SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1;
+
+statement ok
+CREATE MATERIALIZED VIEW wl_proj AS
+SELECT account_id, name FROM wl_mv;
+
+statement ok
+CREATE MATERIALIZED VIEW wl_agg AS
+SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start;
+
+statement ok
+CREATE MATERIALIZED VIEW wl_asc AS
+SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1;
+
+# The first order key is not stored.
+statement ok
+CREATE MATERIALIZED VIEW wl_hidden AS
+SELECT account_id, name, x FROM (SELECT account_id, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1;
+
+# More than the first row of a key is kept.
+statement ok
+CREATE MATERIALIZED VIEW wl_top2 AS
+SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn <= 2;
+
+# The row number is output.
+statement ok
+CREATE MATERIALIZED VIEW wl_rn AS
+SELECT account_id, effective_start, name, rn FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1;
+
+# An inserted row wins on the first order key (and loses in the ascending view).
+statement ok
+INSERT INTO wl_src VALUES (1, '2021-01-01', 10, 'A1', 1.5, TRUE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+query TR
+SELECT name, x FROM wl_mv WHERE account_id = 1;
+----
+A1	1.5
+
+# The source is read only through a semi join with the undecided keys, the inserted rows from its delta.
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%AS openivm_source SEMI JOIN %openivm_latest_ties_%' AND content LIKE '%openivm_delta_wl_src%'
+  AND content NOT LIKE '%openivm_window_source_key%';
+----
+true
+
+# Views that are not a stored-order top-1 keep recomputing the affected keys.
+statement ok
+PRAGMA refresh('wl_hidden');
+
+query I
+SELECT count(*) FROM ((FROM wl_hidden EXCEPT ALL SELECT account_id, name, x FROM (SELECT account_id, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, name, x FROM (SELECT account_id, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_hidden));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f68696464656e_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+false
+
+statement ok
+PRAGMA refresh('wl_top2');
+
+query I
+SELECT count(*) FROM ((FROM wl_top2 EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn <= 2) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn <= 2) EXCEPT ALL FROM wl_top2));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f746f7032_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+false
+
+statement ok
+PRAGMA refresh('wl_rn');
+
+query I
+SELECT count(*) FROM ((FROM wl_rn EXCEPT ALL SELECT account_id, effective_start, name, rn FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, rn FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_rn));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f726e_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+false
+
+# An inserted row loses: the stored row stays (and is replaced in the ascending view).
+statement ok
+INSERT INTO wl_src VALUES (2, '2019-01-01', 11, 'old', 9.0, TRUE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+query T
+SELECT name FROM wl_mv WHERE account_id = 2;
+----
+b
+
+query T
+SELECT name FROM wl_asc WHERE account_id = 2;
+----
+old
+
+# New keys: one never seen, one whose only earlier row failed the filter.
+statement ok
+INSERT INTO wl_src VALUES (7, '2020-05-05', 12, 'g', 7.0, TRUE), (6, '2018-01-01', 13, 'f2', 6.5, TRUE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+query I
+SELECT count(*) FROM wl_mv WHERE account_id IN (6, 7);
+----
+2
+
+# Several inserted rows for one key.
+statement ok
+INSERT INTO wl_src VALUES (3, '2022-01-01', 14, 'c1', 1.0, TRUE), (3, '2023-01-01', 15, 'c2', 2.0, TRUE), (3, '2021-06-01', 16, 'c3', 3.0, TRUE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+query T
+SELECT name FROM wl_mv WHERE account_id = 3;
+----
+c2
+
+# A tie on the stored order key that the unstored key decides for the new row.
+statement ok
+INSERT INTO wl_src VALUES (1, '2021-01-01', 20, 'tiewin', 1.25, TRUE), (2, '2019-01-01', 3, 'asctiewin', 2.25, TRUE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+query T
+SELECT name FROM wl_mv WHERE account_id = 1;
+----
+tiewin
+
+query T
+SELECT name FROM wl_asc WHERE account_id = 2;
+----
+asctiewin
+
+# A tie that the unstored key decides for the stored row.
+statement ok
+INSERT INTO wl_src VALUES (1, '2021-01-01', 9, 'tielose', 8.0, TRUE), (2, '2019-01-01', 30, 'asctielose', 8.5, TRUE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+query T
+SELECT name FROM wl_mv WHERE account_id = 1;
+----
+tiewin
+
+query T
+SELECT name FROM wl_asc WHERE account_id = 2;
+----
+asctiewin
+
+# The NULL key.
+statement ok
+INSERT INTO wl_src VALUES (NULL, '2024-01-01', 40, 'n2', 4.5, TRUE), (NULL, '2010-01-01', 44, 'n3', 4.75, TRUE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+query T
+SELECT name FROM wl_mv WHERE account_id IS NULL;
+----
+n2
+
+query T
+SELECT name FROM wl_asc WHERE account_id IS NULL;
+----
+n3
+
+# NULL order keys sort last in one view and first in the other.
+statement ok
+INSERT INTO wl_src VALUES (5, '2000-01-01', 41, 'e1', 5.5, TRUE), (1, NULL, 42, 'nullnew', 1.75, TRUE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+query IT
+SELECT account_id, name FROM wl_mv WHERE account_id IN (1, 5) ORDER BY 1;
+----
+1	tiewin
+5	e1
+
+query IT
+SELECT account_id, name FROM wl_asc WHERE account_id IN (1, 5) ORDER BY 1;
+----
+1	nullnew
+5	e
+
+# Two NULL order keys tie.
+statement ok
+INSERT INTO wl_src VALUES (5, NULL, 43, 'nulltie', 5.25, TRUE), (1, NULL, 45, 'nulltie1', 1.8, TRUE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+query IT
+SELECT account_id, name FROM wl_asc WHERE account_id IN (1, 5) ORDER BY 1;
+----
+1	nullnew
+5	e
+
+statement ok
+INSERT INTO wl_src VALUES (5, NULL, 2, 'nulltiewin', 5.125, TRUE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+query T
+SELECT name FROM wl_asc WHERE account_id = 5;
+----
+nulltiewin
+
+# Inserted rows that fail the filter change nothing.
+statement ok
+INSERT INTO wl_src VALUES (2, '2030-01-01', 50, 'notcurrent', 0.5, FALSE), (8, '2030-01-01', 51, 'h', 0.5, FALSE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+query I
+SELECT count(*) FROM wl_mv WHERE account_id = 8 OR name = 'notcurrent';
+----
+0
+
+# A winning row is stored with its own bytes and zero sign.
+statement ok
+INSERT INTO wl_src VALUES (3, '2030-01-01', 60, 'n1', 0.0, TRUE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+INSERT INTO wl_src VALUES (3, '2031-01-01', 61, 'N1', '-0.0'::DOUBLE, TRUE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+query TT
+SELECT name::VARCHAR COLLATE "binary" = 'N1', x::VARCHAR FROM wl_mv WHERE account_id = 3;
+----
+true	-0.0
+
+query TT
+SELECT name::VARCHAR COLLATE "binary" = 'N1', x::VARCHAR FROM wl_asc WHERE account_id = 3;
+----
+false	3.0
+
+# A batch with a delete or an update recomputes the affected keys.
+statement ok
+DELETE FROM wl_src WHERE rid = 61;
+
+statement ok
+INSERT INTO wl_src VALUES (7, '2031-01-01', 62, 'g2', 7.5, TRUE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+false
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+false
+
+query T
+SELECT name FROM wl_mv WHERE account_id = 3;
+----
+n1
+
+statement ok
+UPDATE wl_src SET effective_start = '2040-01-01' WHERE rid = 2;
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+false
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+false
+
+query T
+SELECT name FROM wl_mv WHERE account_id = 2;
+----
+b
+
+# Insert-only batches after it compare the inserted rows again.
+statement ok
+INSERT INTO wl_src VALUES (3, '2030-06-01', 70, 'c70', 3.5, TRUE), (2, '2039-01-01', 72, 'b72', 2.5, TRUE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+query IT
+SELECT account_id, name FROM wl_mv WHERE account_id IN (2, 3) ORDER BY 1;
+----
+2	b
+3	c70
+
+statement ok
+INSERT INTO wl_src VALUES (3, '2030-07-01', 71, 'c71', 3.75, TRUE), (9, '2030-07-01', 73, 'i', 9.0, TRUE), (9, '2030-07-01', 74, 'i2', 9.5, TRUE);
+
+statement ok
+PRAGMA refresh('wl_mv');
+
+query I
+SELECT count(*) FROM ((FROM wl_mv EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_mv));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f6d76_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+statement ok
+PRAGMA refresh('wl_proj');
+
+query I
+SELECT count(*) FROM ((FROM wl_proj EXCEPT ALL SELECT account_id, name FROM wl_mv) UNION ALL ((SELECT account_id, name FROM wl_mv) EXCEPT ALL FROM wl_proj));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_agg');
+
+query I
+SELECT count(*) FROM ((FROM wl_agg EXCEPT ALL SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) UNION ALL ((SELECT effective_start, count(*) AS n, sum(x) AS s FROM wl_mv GROUP BY effective_start) EXCEPT ALL FROM wl_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('wl_asc');
+
+query I
+SELECT count(*) FROM ((FROM wl_asc EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start ASC NULLS FIRST, rid ASC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_asc));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f617363_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+true
+
+query IT
+SELECT account_id, name FROM wl_mv WHERE account_id IN (3, 9) ORDER BY 1;
+----
+3	c71
+9	i2
+
+# The other views saw every batch at once, deletes included.
+statement ok
+PRAGMA refresh('wl_hidden');
+
+query I
+SELECT count(*) FROM ((FROM wl_hidden EXCEPT ALL SELECT account_id, name, x FROM (SELECT account_id, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, name, x FROM (SELECT account_id, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_hidden));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f68696464656e_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+false
+
+statement ok
+PRAGMA refresh('wl_top2');
+
+query I
+SELECT count(*) FROM ((FROM wl_top2 EXCEPT ALL SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn <= 2) UNION ALL ((SELECT account_id, effective_start, name, x FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn <= 2) EXCEPT ALL FROM wl_top2));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f746f7032_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+false
+
+statement ok
+PRAGMA refresh('wl_rn');
+
+query I
+SELECT count(*) FROM ((FROM wl_rn EXCEPT ALL SELECT account_id, effective_start, name, rn FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) UNION ALL ((SELECT account_id, effective_start, name, rn FROM (SELECT account_id, effective_start, name, x, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC, rid DESC) AS rn
+  FROM wl_src WHERE is_current = TRUE) WHERE rn = 1) EXCEPT ALL FROM wl_rn));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_776c5f726e_.sql'))
+WHERE content LIKE '%openivm_latest_keys_%';
+----
+false

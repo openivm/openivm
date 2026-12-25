@@ -273,6 +273,9 @@ void PopulateDeltaViewModelLineage(ClientContext &context, DeltaViewModel &model
 			model.window_lineage = RefreshMetadata::WindowPartitionLineage();
 		} else {
 			BuildDerivedWindowKeys(context, facts, output_names, model.window_lineage.derived_keys);
+			if (!has_ducklake_source && !model.window_requires_result_diff) {
+				BuildWindowLatestOrder(facts, output_names, model.window_lineage, model.window_lineage.latest_order);
+			}
 		}
 		return;
 	}

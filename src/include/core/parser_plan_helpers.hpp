@@ -233,6 +233,12 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 /// read only source rows whose column maps to that value. False unless some output is a computed function.
 bool BuildDerivedWindowKeys(ClientContext &context, const CreateMVPlanFacts &facts, const vector<string> &output_names,
                             vector<RefreshMetadata::WindowPartitionLineageOp> &keys);
+/// A view that only projects the ROW_NUMBER = 1 row of each partition of one filtered native scan and carries the
+/// partition key of `lineage`. `order` receives the leading ORDER BY keys that are plain scanned columns of an
+/// exactly comparable type, each carried unchanged by one output. False when there is none.
+bool BuildWindowLatestOrder(const CreateMVPlanFacts &facts, const vector<string> &output_names,
+                            const RefreshMetadata::WindowPartitionLineage &lineage,
+                            vector<RefreshMetadata::WindowLatestOrderKey> &order);
 /// Whether a stored TOP_N/LIMIT reads a window or supplies its input.
 bool WindowNeedsTopKScope(const LogicalOperator &root);
 /// The window at the bottom of the view's output spine (projections, filters, orders), or nullptr.

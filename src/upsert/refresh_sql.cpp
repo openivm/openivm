@@ -2092,7 +2092,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		        ? publication_scope
 		        : &retained_publication_scope,
 		    !cross_system && !active_facts.compile_only && duckdb_target ? views_metadata_table : string(),
-		    row_identity, render_window_partition_keys);
+		    row_identity, render_window_partition_keys, insert_only && !active_facts.compile_only);
 		break;
 	}
 	case RefreshType::COUNT_DISTINCT_INCREMENTAL: {
