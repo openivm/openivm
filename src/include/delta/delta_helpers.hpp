@@ -34,6 +34,11 @@ int64_t LoadDuckLakeLastSnapshot(Connection &con, const string &view_name, Table
                                  DeltaSourceState &state);
 
 // An empty relation of `types`, whose last column is the multiplicity.
+//! Replaces with TRUE each predicate under `op` that reads the NULL-padded side of an outer join below it. A delta
+//! row such a predicate rejects can still change which rows of its scope key the view holds, so a scope-key delta
+//! must keep it.
+void RelaxNullPaddedFilters(LogicalOperator &op);
+
 DeltaPlanFragment EmptyDeltaResult(Binder &binder, const vector<LogicalType> &types);
 
 // A projection of input's columns (types already resolved) plus a constant INTEGER multiplicity, under a fresh index.
