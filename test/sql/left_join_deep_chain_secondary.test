@@ -159,10 +159,9 @@ statement ok
 INSERT INTO transition_share_c VALUES (300, 30);
 
 # All three inputs changed, so a native refresh would telescope. Keep inclusion-exclusion: its
-# transition guards are what this checks. The stored rows would take b and c out of the delta.
+# transition guards are what this checks.
 statement ok
 SET openivm_regular_nterm=false;
-SET openivm_left_join_stored_lookups=false;
 
 statement ok
 PRAGMA refresh('transition_share_mv');
@@ -175,13 +174,13 @@ SELECT (SELECT count(*) FROM (SELECT * FROM transition_share_mv EXCEPT ALL SELEC
 
 statement ok
 SET openivm_regular_nterm=true;
-SET openivm_left_join_stored_lookups=true;
 
+# c's change is applied to the stored rows, so only a and b reach the delta.
 query I
 SELECT len(regexp_extract_all(content, 'current_count'))
 FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_7472616e736974696f6e5f73686172655f6d76_.sql');
 ----
-10
+5
 
 query I
 SELECT count(*) FROM (

@@ -2022,13 +2022,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 			    has_left_join && !has_full_outer && !cross_system && !active_facts.compile_only && duckdb_target &&
 			    !target_is_ducklake &&
 			    !(insert_only && LeftJoinDeltaNullableQuiet(metadata, view_name, fast_paths.active_delta_table_names));
-			if (inner_facts_slot_facts->left_join_scope_keys_only && refresh_delta_activity &&
-			    SqlUtils::GetBoolSetting(context, "openivm_left_join_stored_lookups", true)) {
+			if (inner_facts_slot_facts->left_join_scope_keys_only && refresh_delta_activity) {
 				retained_publication_scope.lookup_patches = VerifiedLeftJoinLookupPatches(
 				    context, metadata, con, view_name, delta_table_names, *refresh_delta_activity);
-				retained_publication_scope.lookup_probes =
-				    ChangedLeftJoinLookupProbes(metadata, con, view_name, delta_table_names, *refresh_delta_activity,
-				                                retained_publication_scope.lookup_patches);
 			}
 			upsert_query = CompileProjectionRefresh(
 			    metadata, view_name, delta_table_names, data_table, view_query_sql, delta_ts_filter,
@@ -2041,12 +2037,6 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 			}
 			for (auto &lookup : retained_publication_scope.lookup_patches) {
 				inner_facts_slot_facts->left_join_patched_sources.push_back(lookup.source);
-			}
-			// The stored rows named these lookups' affected rows: the delta reads them as unchanged too.
-			for (auto &lookup : retained_publication_scope.lookup_probes) {
-				if (retained_publication_scope.probed) {
-					inner_facts_slot_facts->left_join_patched_sources.push_back(lookup.source);
-				}
 			}
 		}
 		break;

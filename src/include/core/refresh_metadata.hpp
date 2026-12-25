@@ -654,10 +654,6 @@ public:
 		};
 		static constexpr const char *LOOKUP_ALIAS = "openivm_lj_lookup";
 		vector<LookupPatch> patches;
-		// LEFT JOIN lookups joined on stored columns with no filter above them: the rows a changed key reaches are
-		// the stored rows holding that key. Their `columns` are the lookup columns the view reads and their
-		// `expressions` those columns' types.
-		vector<LookupPatch> probes;
 	};
 
 	bool GetLeftJoinKeySource(const string &view_name, LeftJoinKeySource &out);
