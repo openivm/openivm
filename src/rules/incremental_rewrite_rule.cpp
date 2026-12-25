@@ -10,6 +10,7 @@
 #include "core/refresh_metadata.hpp"
 #include "core/parser_plan_helpers.hpp"
 #include "core/plan_rewrite.hpp"
+#include "core/plan_rewrite_internal.hpp"
 #include "core/scoped_optimizer_settings.hpp"
 #include "core/sql_utils.hpp"
 #include "core/time_travel_pins.hpp"
@@ -261,7 +262,14 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	while (input.optimizer.binder.GenerateTableIndex().index <= delta_model.max_table_index) {
 	}
 
-	DeltaCompiler compiler(input, con, view, delta_model, storage_type);
+	vector<idx_t> scope_key_positions;
+	if (openivm::CompileFactsContextSlot::Get(input.context).left_join_scope_keys_only) {
+		auto key = std::find(output_names.begin(), output_names.end(), string(openivm::LEFT_KEY_COL));
+		if (key != output_names.end()) {
+			scope_key_positions.push_back(key - output_names.begin());
+		}
+	}
+	DeltaCompiler compiler(input, con, view, delta_model, storage_type, scope_key_positions);
 
 	OPENIVM_DEBUG_PRINT("[IVM Rewrite] === Starting IR delta compilation ===\n");
 	auto root = optimized_plan.get();
@@ -279,6 +287,30 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 		plan->ResolveOperatorTypes();
 		OPENIVM_DEBUG_PRINT("[IVM Rewrite] === WINDOW PARTITION KEY PLAN ===\n%s\n", plan->ToString().c_str());
 		return;
+	}
+	if (!scope_key_positions.empty()) {
+		// The refresh reads the distinct scope keys only: store nothing else, so no other column is computed.
+		auto &binder = input.optimizer.binder;
+		fragment.op->ResolveOperatorTypes();
+		auto bindings = fragment.op->GetColumnBindings();
+		auto types = fragment.op->types;
+		auto key = scope_key_positions[0];
+		vector<unique_ptr<Expression>> groups;
+		groups.push_back(make_uniq<BoundColumnRefExpression>(types[key], bindings[key]));
+		auto keys = MakeGroupedAggregate(binder, std::move(groups), {}, std::move(fragment.op));
+		keys->ResolveOperatorTypes();
+		vector<unique_ptr<Expression>> columns;
+		for (idx_t i = 0; i < bindings.size(); i++) {
+			if (i == key) {
+				columns.push_back(make_uniq<BoundColumnRefExpression>(types[i], keys->GetColumnBindings()[0]));
+			} else {
+				columns.push_back(make_uniq<BoundConstantExpression>(
+				    bindings[i] == fragment.mul_binding ? Value::INTEGER(1) : Value(types[i])));
+			}
+		}
+		fragment.op = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(columns));
+		fragment.op->children.push_back(std::move(keys));
+		fragment.op->ResolveOperatorTypes();
 	}
 	OPENIVM_DEBUG_PRINT("[IVM Rewrite] === Delta compilation done, running AddInsertNode ===\n");
 	AddInsertNode(input.context, input.optimizer.binder, fragment.op, view, view_catalog, view_schema);

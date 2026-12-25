@@ -9,8 +9,8 @@
 namespace duckdb {
 
 DeltaCompiler::DeltaCompiler(OptimizerExtensionInput &input, Connection &metadata_con, const string &view,
-                             const DeltaViewModel &model, RefreshType storage_type)
-    : context {input, metadata_con, view, model, storage_type} {
+                             const DeltaViewModel &model, RefreshType storage_type, vector<idx_t> scope_key_positions)
+    : context {input, metadata_con, view, model, storage_type, false, std::move(scope_key_positions)} {
 	for (idx_t node_id = 0; node_id < model.nodes.size(); node_id++) {
 		node_by_plan[model.nodes[node_id].plan_node] = node_id;
 	}

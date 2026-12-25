@@ -7,8 +7,10 @@
 
 require openivm
 
+# The stored rows would take the changed lookups out of the delta and leave these rules one term to build.
 statement ok
 SET openivm_files_path='__TEST_DIR__';
+SET openivm_left_join_stored_lookups=false;
 
 # ==========================================
 # LEFT JOIN star: a fact and five lookups. star_nterm telescopes, star_incex refreshes with the rule disabled,
@@ -150,7 +152,8 @@ SELECT (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST
 ----
 true
 
-# Batch 3 changes two inputs. Below three changed inputs the refresh keeps inclusion-exclusion.
+# Batch 3 changes two inputs. A LEFT JOIN refresh reads only scope keys from its delta, which telescopes from the
+# first changed input; with the rule disabled it keeps inclusion-exclusion.
 statement ok
 INSERT INTO fact VALUES (9, 900, 11, 12, 13, 14, 15);
 UPDATE d5 SET v = 'd5a_upd' WHERE k = 15;
@@ -184,10 +187,10 @@ SELECT (SELECT count(*) FROM (FROM star_totals EXCEPT ALL FROM star_totals_expec
 ----
 0	0
 
-# Both views build the same three inclusion-exclusion terms (against two telescoping ones). Only star_nterm
-# has a consumer, whose publication delta adds a CROSS JOIN.
+# The scope-key delta drops the lookups it does not read. Only star_nterm has a consumer, whose publication delta
+# adds a CROSS JOIN.
 query I
-SELECT (SELECT len(regexp_extract_all(content, ' JOIN ')) - len(regexp_extract_all(content, ' CROSS JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_737461725f6e7465726d_.sql')) =
+SELECT (SELECT len(regexp_extract_all(content, ' JOIN ')) - len(regexp_extract_all(content, ' CROSS JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_737461725f6e7465726d_.sql')) <
        (SELECT len(regexp_extract_all(content, ' JOIN ')) - len(regexp_extract_all(content, ' CROSS JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_737461725f696e636578_.sql'));
 ----
 true

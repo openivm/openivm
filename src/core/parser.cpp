@@ -1303,6 +1303,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 	PopulateDeltaViewModelLineage(view_model, facts, output_names, model_input.has_ducklake_source, window_reads_top_k,
 	                              topk_window_partitions);
+	if (view_model.has_left_join_key_source) {
+		BuildLeftJoinLookupPatches(context,
+		                           plan->type == LogicalOperatorType::LOGICAL_CREATE_TABLE ? *plan->children[0] : *plan,
+		                           facts, output_names, view_model.left_join_key_source);
+	}
 	RefreshType refresh_type = view_model.type;
 	// These strategies rewrite each join tree into per-input delta terms, which supports at most MAX_JOIN_TABLES
 	// inputs. Reject a larger join here rather than accept a view whose every refresh would fail. Group and

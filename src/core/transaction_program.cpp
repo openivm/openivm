@@ -547,4 +547,12 @@ shared_ptr<ColumnDataCollection> QueryTransactionProgram(ClientContext &context,
 	return PhysicalTransactionProgram::RunGenerated(context, *running, std::move(parser.statements[0]), "*");
 }
 
+bool QueryFindsNoRow(ClientContext &context, Connection &con, const string &sql) {
+	if (RunsTransactionProgram(context)) {
+		return QueryTransactionProgram(context, sql)->Count() == 0;
+	}
+	auto result = con.Query(sql);
+	return !result->HasError() && result->RowCount() == 0;
+}
+
 } // namespace duckdb

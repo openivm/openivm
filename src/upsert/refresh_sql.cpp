@@ -2016,11 +2016,38 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 		                                                view_query_sql, upsert_query, publication_scope)) {
 			delta_skip_reason = "SIMPLE_PROJECTION_KEY";
 		} else {
+			// Natively every LEFT JOIN projection refresh but the insert-only append deletes and recomputes the
+			// delta's scope keys, and reads nothing else from it.
+			inner_facts_slot_facts->left_join_scope_keys_only =
+			    has_left_join && !has_full_outer && !cross_system && !active_facts.compile_only && duckdb_target &&
+			    !target_is_ducklake &&
+			    !(insert_only && LeftJoinDeltaNullableQuiet(metadata, view_name, fast_paths.active_delta_table_names));
+			if (inner_facts_slot_facts->left_join_scope_keys_only && refresh_delta_activity &&
+			    SqlUtils::GetBoolSetting(context, "openivm_left_join_stored_lookups", true)) {
+				retained_publication_scope.lookup_patches = VerifiedLeftJoinLookupPatches(
+				    context, metadata, con, view_name, delta_table_names, *refresh_delta_activity);
+				retained_publication_scope.lookup_probes =
+				    ChangedLeftJoinLookupProbes(metadata, con, view_name, delta_table_names, *refresh_delta_activity,
+				                                retained_publication_scope.lookup_patches);
+			}
 			upsert_query = CompileProjectionRefresh(
 			    metadata, view_name, delta_table_names, data_table, view_query_sql, delta_ts_filter,
 			    internal_catalog_prefix, has_full_outer, has_left_join, skip_proj_delete, insert_only,
 			    fast_paths.active_delta_table_names, target_is_ducklake && !active_facts.compile_only,
-			    &appended_projection_rows, row_identity);
+			    &appended_projection_rows, row_identity,
+			    inner_facts_slot_facts->left_join_scope_keys_only ? &retained_publication_scope : nullptr);
+			if (retained_publication_scope.patched_signed_rows.empty()) {
+				retained_publication_scope.lookup_patches.clear();
+			}
+			for (auto &lookup : retained_publication_scope.lookup_patches) {
+				inner_facts_slot_facts->left_join_patched_sources.push_back(lookup.source);
+			}
+			// The stored rows named these lookups' affected rows: the delta reads them as unchanged too.
+			for (auto &lookup : retained_publication_scope.lookup_probes) {
+				if (retained_publication_scope.probed) {
+					inner_facts_slot_facts->left_join_patched_sources.push_back(lookup.source);
+				}
+			}
 		}
 		break;
 	}
@@ -2056,8 +2083,12 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 		    metadata, con, target, view_query_sql, delta_table_names, column_names, column_types, data_table,
 		    internal_catalog_prefix, has_join, !active_facts.compile_only ? refresh_delta_activity : nullptr,
 		    caller_transaction, emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix,
-		    publication_scope, !cross_system && !portable_program && duckdb_target ? views_metadata_table : string(),
-		    row_identity, render_window_partition_keys);
+		    // A native whole-view recompute tells publication which keys it changed.
+		    publication_scope || publication_query.empty() || global_publication || !duckdb_target
+		        ? publication_scope
+		        : &retained_publication_scope,
+		    !cross_system && !portable_program && duckdb_target ? views_metadata_table : string(), row_identity,
+		    render_window_partition_keys);
 		break;
 	}
 	case RefreshType::COUNT_DISTINCT_INCREMENTAL: {
@@ -2342,6 +2373,11 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 			} else {
 				output.render_query = render_spark_group_query;
 			}
+		}
+		if (!emit_cascade_delta_for_recompute && duckdb_target && !publication_query.empty() && !global_publication &&
+		    !group_cols.empty() && can_publish(group_cols)) {
+			// Only the recomputed groups can change what is published.
+			output.publication_scope = &retained_publication_scope;
 		}
 		upsert_query = compile_group_recompute(group_cols, affected_mode,
 		                                       target_view_query(metadata.GetGroupRecomputeAffectedQuery(view_name)),
@@ -2796,8 +2832,11 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 		// The existing compiler preserves NULLs and duplicate multiplicities.
 		string signed_publication_rows;
 		string signed_publication_filter;
+		// A lookup patch already rewrote the data table: the visible rows take the same rewrite, and consumers
+		// its signed rows.
+		string patched_publication_rows;
+		vector<string> window_columns;
 		if (!retained_publication_scope.signed_rows.empty() && !global_publication && !publication_has_filter) {
-			vector<string> window_columns;
 			for (auto &column : column_names) {
 				if (!IncrementalTableNames::IsInternalColumn(column)) {
 					window_columns.push_back(column);
@@ -2806,12 +2845,16 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 			if (publication_columns.size() == window_columns.size() + 1 &&
 			    publication_columns.back() == openivm::PUBLISHED_ORDINAL_COL) {
 				signed_publication_rows = std::move(retained_publication_scope.signed_rows);
+				patched_publication_rows = std::move(retained_publication_scope.patched_signed_rows);
 				if (!std::equal(window_columns.begin(), window_columns.end(), publication_columns.begin())) {
 					// Replacement preserves publication columns positionally for existing consumers.
 					vector<string> aliases(publication_columns.begin(), publication_columns.end() - 1);
 					aliases.push_back(openivm::MULTIPLICITY_COL);
-					signed_publication_rows = "(SELECT * FROM " + signed_publication_rows + " openivm_window_signed(" +
-					                          SqlUtils::JoinQuotedColumns(aliases) + "))";
+					auto renamed = " openivm_window_signed(" + SqlUtils::JoinQuotedColumns(aliases) + "))";
+					signed_publication_rows = "(SELECT * FROM " + signed_publication_rows + renamed;
+					if (!patched_publication_rows.empty()) {
+						patched_publication_rows = "(SELECT * FROM " + patched_publication_rows + renamed;
+					}
 					OPENIVM_DEBUG_PRINT("[PUBLISH] Mapping signed window rows to retained publication columns\n");
 				}
 			}
@@ -2826,8 +2869,33 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 			auto visible = publication_prefix + SqlUtils::QuoteIdentifier(PublishedViewName(view_name));
 			auto visible_delta = "(SELECT *, CAST(0 AS BIGINT) AS " + string(openivm::PUBLISHED_ORDINAL_COL) +
 			                     " FROM " + signed_publication_rows + ")";
-			publication_sql = CompileProjectionDelta(visible, visible_delta, publication_columns, publication_types,
-			                                         signed_publication_filter, false, nullptr, row_identity);
+			// A native publication also records the net rows for its consumers.
+			auto net = target_is_ducklake ? string() : SqlUtils::QuoteIdentifier("openivm_publish_net_" + view_name);
+			publication_sql =
+			    CompileProjectionDelta(visible, visible_delta, publication_columns, publication_types,
+			                           signed_publication_filter, false, nullptr, row_identity, false, net);
+			if (!patched_publication_rows.empty()) {
+				publication_sql =
+				    BuildLookupPatchUpdateSQL(retained_publication_scope.lookup_patches, view_name, visible,
+				                              [&](const string &column) {
+					                              auto position =
+					                                  std::find(window_columns.begin(), window_columns.end(), column);
+					                              return publication_columns[position - window_columns.begin()];
+				                              }) +
+				    publication_sql;
+				if (!net.empty()) {
+					auto mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
+					publication_sql += "INSERT INTO " + net + " BY NAME SELECT * EXCLUDE (" + mul +
+					                   "), CAST(0 AS BIGINT) AS " + string(openivm::PUBLISHED_ORDINAL_COL) + ", " +
+					                   mul + " AS _net FROM " + patched_publication_rows + ";\n";
+				}
+			}
+			if (!net.empty()) {
+				publication_sql += BuildSharedProjectionDeltaSQL(view_name, publication_prefix, "", publication_columns,
+				                                                 delta_metadata_table, delta_metadata_tables, net,
+				                                                 publication_consumers_absent, true);
+				retained_publication_scope.cleanup_sql += "DROP TABLE IF EXISTS " + net + ";\n";
+			}
 			OPENIVM_DEBUG_PRINT("[PUBLISH] Applying exact signed row changes for %s\n", view_name.c_str());
 		} else {
 			publication_sql = BuildPublishViewSQL(

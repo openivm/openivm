@@ -628,6 +628,24 @@ public:
 		string column;
 		string cast_type;
 		bool cardinality_transition_check_safe = false;
+		// When set, the scope key is hash(identity_columns) of the source row and `column` is unused.
+		vector<string> identity_columns;
+		// A LEFT JOIN lookup whose columns only feed outputs computed from that lookup alone, joined on stored
+		// outputs. While it holds one row per key, its changes rewrite those outputs in the stored rows.
+		struct LookupPatch {
+			string table;
+			vector<string> view_keys;
+			vector<string> lookup_keys;
+			vector<string> columns;
+			//! One SQL expression per column, reading the lookup's columns through the alias LOOKUP_ALIAS.
+			vector<string> expressions;
+		};
+		static constexpr const char *LOOKUP_ALIAS = "openivm_lj_lookup";
+		vector<LookupPatch> patches;
+		// LEFT JOIN lookups joined on stored columns with no filter above them: the rows a changed key reaches are
+		// the stored rows holding that key. Their `columns` are the lookup columns the view reads and their
+		// `expressions` those columns' types.
+		vector<LookupPatch> probes;
 	};
 
 	bool GetLeftJoinKeySource(const string &view_name, LeftJoinKeySource &out);
@@ -701,6 +719,9 @@ public:
 	bool AuxStateNeedsRepair(const string &view_name, const string &catalog_name, const string &schema_name);
 	vector<string> GetAuxiliaryTables(const string &view_name);
 };
+
+template <>
+string RefreshMetadata::ToJson(const RefreshMetadata::LeftJoinKeySource &meta);
 
 } // namespace duckdb
 
