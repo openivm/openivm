@@ -280,8 +280,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	RefreshMetadata::PrepareMetadataSchema(context, target.catalog_name, true);
 	HelperConnection con(context);
 	auto metadata_location = MetadataLocator::Resolve(context, con, target.catalog_name);
-	// Metadata outside the view's database is committed separately from its data. The
-	// staged executor cannot join a caller transaction, so refuse rather than split it.
+	// Metadata outside the view's database is committed separately from its data,
+	// which cannot be part of a caller's transaction.
 	// Refuse before selecting the location, which may create the metadata schema.
 	MetadataLocator::RejectExplicitTransaction(context, metadata_location, target.catalog_name,
 	                                           "CREATE MATERIALIZED VIEW");
@@ -326,7 +326,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Whether the caller's catalog/schema differs from the metadata location the helper uses.
 	const bool caller_location_differs = current_catalog != default_db || current_schema != default_schema;
 
-	// Shared metadata migrations execute before the staged lifecycle program.
+	// Shared metadata migrations execute before the lifecycle program.
 	// Retain their actual measurements in that CREATE's profile as well.
 	// The program itself creates them for a lake, in the lake's transaction.
 	const bool lake_metadata = LakeTransaction::IsMetadataCatalog(*context.db, default_db);
@@ -1553,8 +1553,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 	auto system_ddl_end = ddl.size();
 	if (!internal_schema.empty()) {
-		// Created in the data catalog's own transaction: the caller's for native MVs,
-		// the staged lake connection for DuckLake MVs.
+		// Created in the same transaction as the view's data.
 		ddl.push_back("CREATE SCHEMA IF NOT EXISTS " + SqlUtils::QuoteIdentifier(internal_target_catalog) + "." +
 		              SqlUtils::QuoteIdentifier(internal_schema));
 	}
@@ -1581,8 +1580,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		auto internal_columns = [&](const string &lake_table, const string &native_table, const string &missing) {
 			vector<string> names;
 			if (target_is_ducklake) {
-				// Do not open a lake read transaction on the caller before staged DDL
-				// commits through its helper (SQLite metadata would retain a read lock).
+				// Do not open a lake read transaction on the caller before a program
+				// commits on a connection of its own (SQLite metadata would retain a read lock).
 				auto info = con.TableInfo(Identifier(internal_target_catalog), Identifier(internal_target_schema),
 				                          Identifier(lake_table));
 				if (!info) {
@@ -2056,7 +2055,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// OpenIVM metadata in the physical default catalog. CREATE/REFRESH split metadata
 	// writes from DuckLake data writes because DuckDB cannot commit one transaction
 	// across both catalogs.
-	// Staged initialization uses a helper connection. Reproduce the caller's full search
+	// A program in a transaction of its own runs on a helper connection. Reproduce the caller's full search
 	// path when the stored definition can resolve names inside a table function.
 	add_profile_marker("create_mv_initial_load", "sources=" + to_string(table_names.size()) +
 	                                                 "; generated_query_bytes=" + to_string(view_query.size()));
@@ -3132,7 +3131,7 @@ static void RejectPlainViewDDLOnMaterializedView(ClientContext &context, Logical
 	}
 	auto &create = plan.Cast<LogicalCreate>();
 	// Only native catalogs: a DuckLake CREATE OR REPLACE MATERIALIZED VIEW replaces its user-facing view with
-	// CREATE OR REPLACE VIEW in a staged helper program.
+	// CREATE OR REPLACE VIEW in its own program.
 	if (create.info->on_conflict != OnCreateConflict::REPLACE_ON_CONFLICT || !create.schema ||
 	    !create.schema->ParentCatalog().IsDuckCatalog()) {
 		return;

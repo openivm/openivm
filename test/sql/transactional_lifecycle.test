@@ -1308,6 +1308,12 @@ statement ok
 PRAGMA refresh('lifecycle_dl.lifecycle_staged_lock_dl_mv');
 
 query I
+(SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_mv EXCEPT ALL SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_src)
+UNION ALL
+(SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_src EXCEPT ALL SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_mv);
+----
+
+query I
 SELECT count(*) FROM lifecycle_dl.lifecycle_staged_lock_dl_mv;
 ----
 2

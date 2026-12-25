@@ -1294,7 +1294,7 @@ PlanRewriteNeeds InlineCtesIfPresent(ClientContext &context, Binder &binder, uni
 string QualifyCreateSourceTable(ClientContext &context, const string &table_name, const CreateMVPlanFacts &facts,
                                 const string &current_catalog, const string &current_schema, const string &default_db,
                                 const string &default_schema) {
-	// The staged executor builds auxiliary state with the metadata schema selected. Name the
+	// The CREATE program builds auxiliary state with the metadata schema selected. Name the
 	// relation the view actually bound, which can come from any schema on the search path.
 	vector<string> parts;
 	try {

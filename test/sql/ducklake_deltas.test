@@ -248,6 +248,12 @@ true
 statement ok
 PRAGMA refresh('mv_replay_sales');
 
+query III
+(SELECT * FROM dl.mv_replay_sales EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.replay_sales GROUP BY region)
+UNION ALL
+(SELECT region, SUM(amount), COUNT(*) FROM dl.replay_sales GROUP BY region EXCEPT ALL SELECT * FROM dl.mv_replay_sales);
+----
+
 statement ok
 CREATE TEMP TABLE replay_after_delete AS
 SELECT last_snapshot_id AS snap

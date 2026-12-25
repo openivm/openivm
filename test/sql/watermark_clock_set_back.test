@@ -77,6 +77,12 @@ INSERT INTO t VALUES (2, 100);
 statement ok
 PRAGMA refresh('joined');
 
+query III
+(SELECT * FROM joined EXCEPT ALL SELECT t.k, d.name, t.v FROM t JOIN d USING (k))
+UNION ALL
+(SELECT t.k, d.name, t.v FROM t JOIN d USING (k) EXCEPT ALL SELECT * FROM joined);
+----
+
 statement ok
 SET openivm_test_clock_offset = -({round} * 3600 + 1800);
 
@@ -85,6 +91,12 @@ DELETE FROM t WHERE v = 100;
 
 statement ok
 PRAGMA refresh('joined');
+
+query III
+(SELECT * FROM joined EXCEPT ALL SELECT t.k, d.name, t.v FROM t JOIN d USING (k))
+UNION ALL
+(SELECT t.k, d.name, t.v FROM t JOIN d USING (k) EXCEPT ALL SELECT * FROM joined);
+----
 
 statement ok
 PRAGMA refresh('totals');
@@ -144,6 +156,12 @@ SET openivm_test_clock_offset = -172800;
 statement ok
 PRAGMA refresh('joined');
 
+query III
+(SELECT * FROM joined EXCEPT ALL SELECT t.k, d.name, t.v FROM t JOIN d USING (k) WHERE t.k > 1)
+UNION ALL
+(SELECT t.k, d.name, t.v FROM t JOIN d USING (k) WHERE t.k > 1 EXCEPT ALL SELECT * FROM joined);
+----
+
 statement ok
 SET openivm_refresh_mode = 'incremental';
 
@@ -152,6 +170,12 @@ INSERT INTO t VALUES (2, 8);
 
 statement ok
 PRAGMA refresh('joined');
+
+query III
+(SELECT * FROM joined EXCEPT ALL SELECT t.k, d.name, t.v FROM t JOIN d USING (k) WHERE t.k > 1)
+UNION ALL
+(SELECT t.k, d.name, t.v FROM t JOIN d USING (k) WHERE t.k > 1 EXCEPT ALL SELECT * FROM joined);
+----
 
 statement ok
 PRAGMA refresh('totals');

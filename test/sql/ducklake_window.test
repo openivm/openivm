@@ -560,6 +560,12 @@ WHERE view_sql_name = 'window_alias_mv' AND operation = 'refresh'
 statement ok
 PRAGMA refresh('dl.window_alias_mv');
 
+query IIII
+(SELECT * FROM dl.window_alias_mv EXCEPT ALL FROM window_alias_expected)
+UNION ALL
+(FROM window_alias_expected EXCEPT ALL SELECT * FROM dl.window_alias_mv);
+----
+
 query I
 SELECT (last_snapshot_id = (SELECT id FROM dl.current_snapshot()))::INTEGER
 FROM __ducklake_metadata_dl.openivm.openivm_delta_tables JOIN __ducklake_metadata_dl.openivm.openivm_views USING (view_name)

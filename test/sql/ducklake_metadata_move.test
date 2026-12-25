@@ -77,6 +77,12 @@ SELECT (SELECT count(*) FROM openivm_views), (SELECT count(*) FROM __ducklake_me
 statement ok
 PRAGMA refresh('dl.sums');
 
+query II
+(SELECT * FROM dl.sums EXCEPT ALL SELECT g, SUM(v) FROM dl.t GROUP BY g)
+UNION ALL
+(SELECT g, SUM(v) FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.sums);
+----
+
 query I
 SELECT view_sql_name FROM openivm_views;
 ----
@@ -92,7 +98,23 @@ statement ok
 BEGIN;
 INSERT INTO dl.t VALUES (9, 9);
 PRAGMA refresh('dl.sums');
+
+query II
+(SELECT * FROM dl.sums EXCEPT ALL SELECT g, SUM(v) FROM dl.t GROUP BY g)
+UNION ALL
+(SELECT g, SUM(v) FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.sums);
+----
+
+statement ok
 PRAGMA refresh('dl.pinned');
+
+query II
+(SELECT * FROM dl.pinned EXCEPT ALL SELECT g, v FROM dl.t)
+UNION ALL
+(SELECT g, v FROM dl.t EXCEPT ALL SELECT * FROM dl.pinned);
+----
+
+statement ok
 ROLLBACK;
 
 statement ok

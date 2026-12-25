@@ -21,6 +21,12 @@ INSERT INTO t VALUES (1, 10), (2, 20);
 statement ok
 PRAGMA refresh('totals');
 
+query II
+(SELECT * FROM totals EXCEPT ALL SELECT k, SUM(v) FROM t GROUP BY k)
+UNION ALL
+(SELECT k, SUM(v) FROM t GROUP BY k EXCEPT ALL SELECT * FROM totals);
+----
+
 restart
 
 statement ok
@@ -34,6 +40,12 @@ INSERT INTO t VALUES (1, 5), (3, 30);
 
 statement ok
 PRAGMA refresh('totals');
+
+query II
+(SELECT * FROM totals EXCEPT ALL SELECT k, SUM(v) FROM t GROUP BY k)
+UNION ALL
+(SELECT k, SUM(v) FROM t GROUP BY k EXCEPT ALL SELECT * FROM totals);
+----
 
 query II
 SELECT * FROM totals ORDER BY k;

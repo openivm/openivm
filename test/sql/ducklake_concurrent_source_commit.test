@@ -80,7 +80,16 @@ statement ok
 SET openivm_test_concurrent_sql = '';
 
 statement ok
+CREATE TEMP TABLE expected_3 AS SELECT k, SUM(v), COUNT(*) FROM dl.main.facts GROUP BY k;
+
+statement ok
 PRAGMA refresh('dl.main.totals');
+
+query III
+(SELECT * FROM dl.main.totals EXCEPT ALL SELECT * FROM expected_3)
+UNION ALL
+(SELECT * FROM expected_3 EXCEPT ALL SELECT * FROM dl.main.totals);
+----
 
 query I
 SELECT bool_or(refresh_in_progress) FROM __ducklake_metadata_dl.openivm.openivm_views;
@@ -156,7 +165,16 @@ statement ok
 SET openivm_test_concurrent_sql = '';
 
 statement ok
+CREATE TEMP TABLE expected_2 AS SELECT k, SUM(v), COUNT(*) FROM dl.main.facts GROUP BY k;
+
+statement ok
 PRAGMA refresh('dl.main.totals');
+
+query III
+(SELECT * FROM dl.main.totals EXCEPT ALL SELECT * FROM expected_2)
+UNION ALL
+(SELECT * FROM expected_2 EXCEPT ALL SELECT * FROM dl.main.totals);
+----
 
 query I
 SELECT bool_or(refresh_in_progress) FROM __ducklake_metadata_dl.openivm.openivm_views;
@@ -227,7 +245,16 @@ statement ok
 SET openivm_test_concurrent_sql = '';
 
 statement ok
+CREATE TEMP TABLE expected_1 AS SELECT f.k, SUM(f.v * d.w), COUNT(*) FROM dl.main.facts f JOIN dl.main.dims d ON f.k = d.k GROUP BY f.k;
+
+statement ok
 PRAGMA refresh('dl.main.weighted');
+
+query III
+(SELECT * FROM dl.main.weighted EXCEPT ALL SELECT * FROM expected_1)
+UNION ALL
+(SELECT * FROM expected_1 EXCEPT ALL SELECT * FROM dl.main.weighted);
+----
 
 query I
 SELECT (SELECT count(*) FROM (SELECT * FROM dl.main.weighted
