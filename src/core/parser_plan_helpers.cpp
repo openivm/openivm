@@ -5571,7 +5571,7 @@ bool BuildDerivedWindowKeys(ClientContext &context, const CreateMVPlanFacts &fac
 			keyed = keyed && window_keys->count(binding) && (!key || *key == binding);
 			key = binding;
 			reads++;
-			return placeholder;
+			return string(placeholder);
 		}
 		auto *projection = LookupOperator(facts.projections_by_index, binding.table_index);
 		// The chain is acyclic, so the rendering ends at the scan or at a window result.
