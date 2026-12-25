@@ -222,6 +222,8 @@ string BuildCountDistinctAuxStateCreateSQL(const string &target_table,
                                            const RefreshMetadata::CountDistinctAuxMeta &meta,
                                            const string &source_relation, bool replace);
 
+// The names and types of the columns of a query, as the transaction of `context` sees them.
+pair<vector<string>, vector<LogicalType>> BindQueryColumns(ClientContext &context, const string &query);
 RowIdentity BindRefreshRowIdentity(ClientContext &context, SqlDialect dialect, const string &relation,
                                    const string &alias, const vector<string> &columns,
                                    const vector<string> &expressions = {});

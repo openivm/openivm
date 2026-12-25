@@ -1309,18 +1309,23 @@ string CompileCountDistinctIncremental(const string &view_name, const RefreshMet
 	return sql;
 }
 
+pair<vector<string>, vector<LogicalType>> BindQueryColumns(ClientContext &context, const string &query) {
+	Parser parser(SqlUtils::BuiltinParserOptions(context));
+	parser.ParseQuery(query);
+	Planner planner(context);
+	planner.CreatePlan(std::move(parser.statements[0]));
+	return {IdentifiersToStrings(planner.names), std::move(planner.types)};
+}
+
 RowIdentity BindRefreshRowIdentity(ClientContext &context, SqlDialect dialect, const string &relation,
                                    const string &alias, const vector<string> &columns,
                                    const vector<string> &expressions) {
 	RowIdentity identity {Settings::Get<DefaultCollationSetting>(context), dialect};
 	if (dialect == SqlDialect::DUCKDB) {
 		auto select = columns.empty() ? "*" : BuildAliasedSourceLists(columns, expressions, alias).select;
-		Parser parser(SqlUtils::BuiltinParserOptions(context));
-		parser.ParseQuery("SELECT " + select + " FROM " + relation + " " + alias);
-		Planner planner(context);
-		planner.CreatePlan(std::move(parser.statements[0]));
-		identity.columns = columns.empty() ? IdentifiersToStrings(planner.names) : columns;
-		identity.types = std::move(planner.types);
+		auto bound = BindQueryColumns(context, "SELECT " + select + " FROM " + relation + " " + alias);
+		identity.columns = columns.empty() ? std::move(bound.first) : columns;
+		identity.types = std::move(bound.second);
 	}
 	return identity;
 }

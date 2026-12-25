@@ -926,12 +926,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 
 	auto &semi_anti = semi_anti_extract.meta;
 	auto describe_columns = [&](const string &relation) {
-		vector<string> names;
-		auto described = con.Query("DESCRIBE SELECT * FROM " + relation);
-		for (idx_t i = 0; !described->HasError() && i < described->RowCount(); i++) {
-			names.push_back(described->Collection().GetValue(0, i).ToString());
+		try {
+			return BindQueryColumns(context, "SELECT * FROM " + relation).first;
+		} catch (const std::exception &) {
+			return vector<string>();
 		}
-		return names;
 	};
 	// A plain view has no delta of its own, so it is inlined as its query; a materialized view has one.
 	auto plain_view_sql = [&](const string &relation, string &view_name) -> string {
@@ -1121,12 +1120,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				if (columns[i].empty()) {
 					continue;
 				}
-				auto typed = con.Query("SELECT " + SqlUtils::QuoteIdentifier(columns[i]) + " FROM " +
-				                       qualify_source(leaves[i]) + " LIMIT 0");
-				if (typed->HasError()) {
-					return false;
-				}
-				auto &type = typed->GetTypes()[0];
+				auto type = BindQueryColumns(context, "SELECT " + SqlUtils::QuoteIdentifier(columns[i]) + " FROM " +
+				                                          qualify_source(leaves[i]))
+				                .second[0];
 				if (type.id() == LogicalTypeId::VARCHAR) {
 					strings = true;
 					auto column_collation = StringType::GetCollation(type);
@@ -1638,10 +1634,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		vector<string> old_public_names;
 		vector<LogicalType> old_public_types;
 		if (target_is_ducklake) {
-			auto old_public = SqlUtils::QueryOrThrow(con, "SELECT * FROM " + qvn + " LIMIT 0",
-			                                         "Could not read the public schema of '%s': %s", view_name);
-			old_public_names = IdentifiersToStrings(old_public->GetNames());
-			old_public_types = old_public->GetTypes();
+			std::tie(old_public_names, old_public_types) = BindQueryColumns(context, "SELECT * FROM " + qvn);
 		} else {
 			auto &old_public = Catalog::GetEntry<ViewCatalogEntry>(
 			    context, QualifiedName(Identifier(view_target_catalog), Identifier(view_target_schema),

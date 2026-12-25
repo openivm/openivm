@@ -15,6 +15,7 @@
 #include "core/sql_utils.hpp"
 #include "core/spark_expression_marker.hpp"
 #include "core/time_travel_pins.hpp"
+#include "core/transaction_program.hpp"
 #include "rules/column_hider.hpp"
 #include "upsert/refresh_compiler.hpp"
 #include "upsert/refresh_cost_model.hpp"
@@ -2248,13 +2249,15 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 					                    SqlUtils::DeltaSinceWatermarkSQL(leaves[i].last_update));
 				}
 				static constexpr idx_t MAX_SCOPED_KEYS = 1000;
-				auto keys = scoped ? con.Query("SELECT DISTINCT k FROM (" + StringUtil::Join(key_reads, " UNION ALL ") +
-				                               ") LIMIT " + std::to_string(MAX_SCOPED_KEYS + 1))
+				auto keys = scoped ? QueryRefreshTransaction(context, con,
+				                                             "SELECT DISTINCT k FROM (" +
+				                                                 StringUtil::Join(key_reads, " UNION ALL ") +
+				                                                 ") LIMIT " + std::to_string(MAX_SCOPED_KEYS + 1))
 				                   : nullptr;
-				if (keys && !keys->HasError() && keys->RowCount() <= MAX_SCOPED_KEYS) {
+				if (keys && keys->Count() <= MAX_SCOPED_KEYS) {
 					vector<string> values;
-					for (idx_t row = 0; row < keys->RowCount(); row++) {
-						auto value = keys->Collection().GetValue(0, row);
+					for (auto &row : keys->GetRows()) {
+						auto value = row.GetValue(0);
 						if (value.IsNull()) {
 							scope.with_null = true;
 						} else {

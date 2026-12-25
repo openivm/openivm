@@ -73,8 +73,12 @@ bool RunsTransactionProgram(ClientContext &context);
 // sees, uncommitted rows included. An error ends the program: the executor they share cannot continue after one.
 shared_ptr<ColumnDataCollection> QueryTransactionProgram(ClientContext &context, const string &sql);
 
-// Whether a query returns no row, for the compiler of a refresh: in the transaction of the running program when there
-// is one, else on `con`, where an error is no proof.
+// Runs a query of the compiler of a refresh over data: in the transaction of the running program when there is one,
+// else on `con`, where an error returns null. Another connection does not see what the transaction, or an earlier view
+// of the same cascade, changed.
+shared_ptr<ColumnDataCollection> QueryRefreshTransaction(ClientContext &context, Connection &con, const string &sql);
+
+// Whether such a query returns no row. An error is no proof.
 bool QueryFindsNoRow(ClientContext &context, Connection &con, const string &sql);
 
 } // namespace duckdb
