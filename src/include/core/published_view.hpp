@@ -11,8 +11,9 @@ namespace duckdb {
 // columns, independent of the maintenance plan's helper columns and filters.
 string PublishedViewName(const string &view_name);
 string PublishedSourceViewName(string source_name);
-bool IsSnapshotPublication(ClientContext &context, const string &catalog, const string &schema,
-                           const string &view_name);
+// Older versions `pinned` the view to a lake snapshot, because its data and metadata committed separately.
+bool IsSnapshotPublication(ClientContext &context, const string &catalog, const string &schema, const string &view_name,
+                           bool *pinned = nullptr);
 bool SharesNativePublicationStorage(ClientContext &context, const string &catalog, const string &schema,
                                     const string &view_name);
 string BuildPublishViewSQL(const string &view_name, const string &prefix, const string &query,

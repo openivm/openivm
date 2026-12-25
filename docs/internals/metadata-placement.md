@@ -313,6 +313,14 @@ the data first: a crash in between leaves only metadata, never an unmaintained v
 `DROP VIEW IF EXISTS <name>` removes it. A cascade over several databases drops each view in a transaction of
 its own, dependent views first.
 
+## Metadata of lakes from older versions
+
+Older versions kept the metadata of a lake's views in the default database. The first refresh, CREATE, ALTER or DROP in
+autocommit mode moves the rows of that lake into it (`MoveMetadataIntoLake`), unless `openivm_metadata_catalog` is set.
+One transaction copies them into the lake, and from then on the copy counts. A second one deletes the old rows; after a
+crash between the two, the next statement repeats the move. Until the move, a refresh works as for any metadata outside
+the lake. An older OpenIVM version finds no views in a lake that has moved.
+
 ## Tests
 
 The feature suite shares scenarios across backends instead of keeping a separate
@@ -326,6 +334,7 @@ continue to cover incremental query semantics.
 | Schema migration, initialization, rollback, shared ownership, fresh-configuration reopen and CREATE/DML/DROP races | `test/integration/source_delta_publication_test.cpp` |
 | Errors and crashes of CREATE and DROP with metadata in another database | `test/sql/separate_metadata_lifecycle.test` |
 | Crash before/after data commit, partial data writes, clean failure, chained recovery and native-source cleanup | `test/sql/metadata_location.test`, `test/sql/ducklake_chained_recovery.test` |
+| Move of a lake's metadata from the place of older versions | `test/sql/ducklake_metadata_move.test` |
 | Source changes committed during refresh, snapshot watermarks and retry | `test/sql/ducklake_concurrent_source_commit.test` |
 | Ordered SQL archive, controls, retention, failure, commit/rollback and migration | `test/sql/metadata.test`, `test/sql/metadata_schema.test` |
 | Scheduler discovery and schema synchronization with an unrelated locked catalog | `test/integration/scheduler_catalog_test.cpp` |

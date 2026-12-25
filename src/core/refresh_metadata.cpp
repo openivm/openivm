@@ -269,14 +269,69 @@ string RefreshMetadata::MetadataTable(Connection &con, const string &table) {
 	return SqlUtils::FullName(location.catalog, location.schema, table);
 }
 
+// Moves the metadata of a lake's views into the lake. One transaction cannot write both places, so the copy commits
+// first. From then on it counts, and what a crash left in the old place is deleted by the next call.
+static void MoveMetadataIntoLake(ClientContext &context, Connection &con, const string &lake) {
+	MetadataLocation from;
+	auto to = MetadataLocator::Resolve(context, con, lake, &from);
+	if (from.catalog.empty() || from.read_only) {
+		return;
+	}
+	// Repeating a move that another connection finished meanwhile copies and deletes nothing.
+	MutationLockGuard guard(context);
+	auto old_views = " IN (SELECT view_name FROM " + from.Table(openivm::VIEWS_TABLE) + " WHERE " +
+	                 SqlUtils::IdentifierEqualsSQL("view_catalog", Value(lake).ToSQLString()) + ")";
+	auto key_column = [](const string &table) {
+		return table == openivm::MV_DEPS_TABLE ? "child_view" : "view_name";
+	};
+	auto run = [&](const string &sql) {
+		SqlUtils::QueryOrThrow(con, sql, "OpenIVM could not move the metadata of '%s' into the lake: %s", lake);
+	};
+	SelectMetadataLocation(con, from);
+	InitializeMVMetadata(context, con, from.catalog, from.schema, false);
+	con.BeginTransaction();
+	run("CREATE SCHEMA IF NOT EXISTS " + SqlUtils::QuoteIdentifier(to.catalog) + "." +
+	    SqlUtils::QuoteIdentifier(to.schema));
+	SelectMetadataLocation(con, to);
+	vector<string> copy, remove;
+	AppendMetadataSchemaDDL(*con.context, to.catalog, to.schema, copy, false);
+	for (auto &table : MetadataTableNames()) {
+		if (table == openivm::MATCH_LOG_TABLE || table == openivm::REFRESH_LEASE_TABLE) {
+			continue;
+		}
+		auto rows = " FROM " + from.Table(table) + " WHERE " + key_column(table) + old_views;
+		copy.push_back("INSERT OR IGNORE INTO " + to.Table(table) + " BY NAME SELECT *" + rows);
+		if (table != openivm::VIEWS_TABLE) {
+			remove.push_back("DELETE" + rows);
+		}
+	}
+	remove.push_back("DELETE FROM " + from.Table(openivm::VIEWS_TABLE) + " WHERE view_name" + old_views);
+	for (auto &sql : copy) {
+		run(sql);
+	}
+	con.Commit();
+	MetadataLocator::FailPoint(context, "metadata_copied");
+	con.BeginTransaction();
+	for (auto &sql : remove) {
+		run(sql);
+	}
+	con.Commit();
+	OPENIVM_DEBUG_PRINT("[METADATA] Moved the metadata of %s from %s to %s\n", lake.c_str(), from.DisplayName().c_str(),
+	                    to.DisplayName().c_str());
+}
+
 void RefreshMetadata::PrepareMetadataSchema(ClientContext &context, const string &view_catalog, bool create_schema) {
-	auto configured = ConfiguredMetadataSchema(context);
 	// Explicit transactions keep using the existing location; their CREATE program
 	// creates a missing schema transactionally.
-	if (configured.empty() || !OwnsTransaction(context)) {
+	if (!OwnsTransaction(context)) {
 		return;
 	}
 	HelperConnection con(context);
+	MoveMetadataIntoLake(context, con, view_catalog);
+	auto configured = ConfiguredMetadataSchema(context);
+	if (configured.empty()) {
+		return;
+	}
 	MutationLockGuard guard(context);
 	auto location = MetadataLocator::Resolve(context, con, view_catalog);
 	MetadataLocator::RequireWritable(location, "move metadata schema");
@@ -474,6 +529,15 @@ unordered_map<string, QualifiedName> RefreshMetadata::GetPublicViewNames(const v
 	return names;
 }
 
+// The SQL stored for the views of a lake names the lake as it was attached at their CREATE.
+static void RequireStoredAlias(const string &stored, const string &lake) {
+	if (!StringUtil::CIEquals(stored, lake)) {
+		throw CatalogException("The materialized views in DuckLake '%s' were created while it was attached as '%s'. "
+		                       "ATTACH it as '%s' to create, refresh or drop materialized views in it.",
+		                       lake, stored, stored);
+	}
+}
+
 string RefreshMetadata::FindViewKey(const string &catalog, const string &schema, const string &name, bool strict) {
 	auto views = ReadMetadata(
 	    con, MetadataRead {openivm::VIEWS_TABLE, {"view_name", "view_sql_name", "view_catalog", "view_schema"}, {}});
@@ -489,12 +553,18 @@ string RefreshMetadata::FindViewKey(const string &catalog, const string &schema,
 		}
 		views.error.Throw();
 	}
+	const bool in_lake = LakeTransaction::KeepsMetadataOf(CurrentLocation(con).catalog, catalog);
 	string key;
 	for (auto &view : views.rows) {
 		auto stored_key = view[0].ToString();
 		if (!StringUtil::CIEquals(StringOr(view[1], stored_key), name) ||
-		    !StringUtil::CIEquals(StringOr(view[2], catalog), catalog) ||
 		    !StringUtil::CIEquals(StringOr(view[3], DEFAULT_SCHEMA), schema)) {
+			continue;
+		}
+		if (in_lake) {
+			RequireStoredAlias(view[2].ToString(), catalog);
+		}
+		if (!StringUtil::CIEquals(StringOr(view[2], catalog), catalog)) {
 			continue;
 		}
 		if (!key.empty()) {
@@ -548,6 +618,11 @@ string RefreshMetadata::AllocateViewKey(const string &catalog, const string &sch
 	auto existing = FindViewKey(catalog, schema, name);
 	if (!existing.empty()) {
 		return existing;
+	}
+	if (LakeTransaction::KeepsMetadataOf(CurrentLocation(con).catalog, catalog)) {
+		for (auto &view : ReadMetadata(con, MetadataRead {openivm::VIEWS_TABLE, {"view_catalog"}, {}}).rows) {
+			RequireStoredAlias(view[0].ToString(), catalog);
+		}
 	}
 	// Allocation must not depend on other CREATEs having committed their metadata.
 	// Encode all identifier bytes, including separators, to avoid schema/name collisions.

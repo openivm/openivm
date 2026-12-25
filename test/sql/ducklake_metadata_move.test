@@ -1,0 +1,137 @@
+# name: test/sql/ducklake_metadata_move.test
+# description: The first refresh moves the metadata that older versions kept outside a lake into it, also after a crash halfway
+# group: [sql]
+
+require openivm
+
+load {TEST_DIR}/move_old.db
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+# Older versions kept the metadata in the default database, where this setting puts it.
+statement ok
+SET openivm_disable_daemon=true;
+ATTACH 'ducklake:{TEST_DIR}/move_lake.db' AS dl (DATA_PATH '{TEST_DIR}/move_lake');
+SET openivm_metadata_catalog='move_old';
+CREATE TABLE dl.t(g INTEGER, v INTEGER);
+INSERT INTO dl.t VALUES (1, 1), (1, 1), (2, 5), (NULL, NULL);
+CREATE TABLE native(g INTEGER);
+CREATE MATERIALIZED VIEW dl.sums AS SELECT g, SUM(v) AS s FROM dl.t GROUP BY g;
+CREATE MATERIALIZED VIEW dl.child AS SELECT s FROM dl.sums;
+CREATE MATERIALIZED VIEW native_view AS SELECT g FROM native;
+SET openivm_snapshot_publication=true;
+CREATE MATERIALIZED VIEW dl.pinned AS SELECT g, v FROM dl.t;
+RESET openivm_snapshot_publication;
+CREATE TABLE dl.hook_log(n INTEGER);
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO dl.main.hook_log VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'sums';
+RESET openivm_metadata_catalog;
+
+# They also pinned views that are published through snapshots.
+statement ok
+CREATE OR REPLACE VIEW dl.main.openivm_visible___openivm_mv_646c_6d61696e_70696e6e6564_ AS SELECT *, CAST(0 AS BIGINT) AS openivm_ordinal FROM dl.main.openivm_data___openivm_mv_646c_6d61696e_70696e6e6564_ AT (VERSION => 6);
+
+statement ok
+INSERT INTO dl.t VALUES (2, 7), (3, 1);
+DELETE FROM dl.t WHERE g = 1;
+
+# Nothing moves inside an explicit transaction.
+statement ok
+BEGIN;
+
+statement error
+PRAGMA refresh('dl.sums');
+----
+Run it in autocommit mode
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM openivm_views;
+----
+4
+
+# A crash after the copy leaves both; the next refresh continues.
+statement ok
+SET openivm_test_fail_point='metadata_copied';
+
+statement error
+PRAGMA refresh('dl.sums');
+----
+metadata_copied
+
+statement ok
+RESET openivm_test_fail_point;
+
+query II
+SELECT (SELECT count(*) FROM openivm_views), (SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views);
+----
+4	3
+
+statement ok
+PRAGMA refresh('dl.sums');
+
+query I
+SELECT view_sql_name FROM openivm_views;
+----
+native_view
+
+query IIII
+SELECT count(*), (SELECT count(*) FROM openivm_refresh_hooks), (SELECT count(*) FROM openivm_delta_tables), (SELECT count(*) FROM dl.hook_log) FROM __ducklake_metadata_dl.openivm.openivm_refresh_hooks;
+----
+1	0	1	1
+
+# From now on the lake's transaction includes the metadata.
+statement ok
+BEGIN;
+INSERT INTO dl.t VALUES (9, 9);
+PRAGMA refresh('dl.sums');
+PRAGMA refresh('dl.pinned');
+ROLLBACK;
+
+statement ok
+PRAGMA refresh('dl.pinned');
+
+query I
+SELECT count(*) FROM duckdb_views() WHERE database_name = 'dl' AND contains(sql, 'VERSION');
+----
+0
+
+query II nosort move_sums
+(FROM dl.sums EXCEPT ALL SELECT g, SUM(v) FROM dl.t GROUP BY g);
+----
+
+query II nosort move_sums
+(SELECT g, SUM(v) FROM dl.t GROUP BY g EXCEPT ALL FROM dl.sums);
+----
+
+query I nosort move_child
+(FROM dl.child EXCEPT ALL SELECT SUM(v) FROM dl.t GROUP BY g);
+----
+
+query I nosort move_child
+(SELECT SUM(v) FROM dl.t GROUP BY g EXCEPT ALL FROM dl.child);
+----
+
+query II nosort move_pinned
+(FROM dl.pinned EXCEPT ALL FROM dl.t);
+----
+
+query II nosort move_pinned
+(FROM dl.t EXCEPT ALL FROM dl.pinned);
+----
+
+statement ok
+DROP MATERIALIZED VIEW dl.sums CASCADE;
+DROP MATERIALIZED VIEW dl.pinned;
+
+query I
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views;
+----
+0

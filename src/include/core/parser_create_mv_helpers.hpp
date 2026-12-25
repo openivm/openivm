@@ -18,6 +18,9 @@ void AppendMetadataMigrationSQL(vector<string> &ddl, const string &table,
                                 optional_ptr<TableCatalogEntry> existing = nullptr, bool remote = false);
 // Classify has_join for views migrated before the column existed (it references openivm_delta_tables).
 vector<string> HasJoinBackfillSQL();
+// The statements that create or upgrade the metadata tables, for a connection that selected their location.
+void AppendMetadataSchemaDDL(ClientContext &context, const string &catalog, const string &schema, vector<string> &ddl,
+                             bool remote);
 void InitializeMVMetadata(ClientContext &context, Connection &con, const string &catalog, const string &schema,
                           bool remote = false, vector<MVProfileStep> *profile_steps = nullptr);
 // Bring the metadata that a database already holds up to date in one transaction. A database without materialized views

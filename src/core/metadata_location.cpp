@@ -178,7 +178,8 @@ MetadataLocation MetadataLocator::At(Connection &con, const string &catalog, con
 	return FromCatalog(info, schema, true, false);
 }
 
-MetadataLocation MetadataLocator::Resolve(ClientContext &context, Connection &con, const string &view_catalog) {
+MetadataLocation MetadataLocator::Resolve(ClientContext &context, Connection &con, const string &view_catalog,
+                                          optional_ptr<MetadataLocation> old_location) {
 	auto catalog = view_catalog.empty()
 	                   ? ClientData::Get(context).catalog_search_path->GetDefault().GetCatalog().GetIdentifierName()
 	                   : view_catalog;
@@ -219,12 +220,20 @@ MetadataLocation MetadataLocator::Resolve(ClientContext &context, Connection &co
 	                            has_marker || !configured_catalog.empty() || !configured_schema.empty(),
 	                            !configured_catalog.empty());
 	auto lake = LakeTransaction::MetadataCatalog(DatabaseInstance::GetDatabase(context), catalog);
-	if (lake.empty() || has_marker || !configured_catalog.empty() || RegistersViewsOf(con, location, catalog)) {
+	if (lake.empty() || has_marker || !configured_catalog.empty()) {
 		return location;
 	}
 	auto schema = configured_schema.empty() ? openivm::LAKE_METADATA_SCHEMA : configured_schema;
-	return FromCatalog(DescribeCatalog(con, lake), RefreshMetadata::ResolveMetadataSchema(con, lake, schema), false,
-	                   false);
+	auto inside = FromCatalog(DescribeCatalog(con, lake), RefreshMetadata::ResolveMetadataSchema(con, lake, schema),
+	                          false, false);
+	if (RegistersViewsOf(con, location, catalog)) {
+		if (old_location) {
+			*old_location = location;
+		} else if (!con.TableInfo(Identifier(lake), Identifier(inside.schema), Identifier(openivm::VIEWS_TABLE))) {
+			return location;
+		}
+	}
+	return inside;
 }
 
 vector<MetadataLocation> MetadataLocator::All(Connection &con, const string &table, bool only_attached) {

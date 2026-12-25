@@ -313,6 +313,9 @@ defaults to false and does not enable snapshot publication in Spark.
   `openivm_metadata_catalog` selects another place, OpenIVM commits its metadata in a transaction of its own right before or
   after the data, explicit transactions are refused, and `CREATE OR REPLACE` of an existing view is refused.
   See [concurrency and operations](concurrency.md) and [metadata placement](internals/metadata-placement.md).
+- **The views of a lake need the name it was attached as.** The SQL that OpenIVM stores for a view contains that name.
+  Under another name the views can be read, but creating, refreshing or dropping one fails with an error that names the
+  right one.
 - **MotherDuck is unverified.** There is no integration coverage for managed DuckLake on MotherDuck; local success
   does not establish it.
 

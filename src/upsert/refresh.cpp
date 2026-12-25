@@ -1586,10 +1586,9 @@ static void ValidateRefreshArguments(const vector<Value> &arguments, bool pipeli
 
 static string RefreshQuery(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
 	ValidateRefreshArguments(parameters.values, pipeline);
-	if (OwnsTransaction(context) && !RefreshMetadata::ConfiguredMetadataSchema(context).empty()) {
-		// A newly configured openivm_metadata_schema takes effect for this refresh. Moving the metadata commits, so it
-		// comes before the refresh takes its snapshot.
-		MutationLockGuard mutation_guard(context);
+	if (OwnsTransaction(context)) {
+		// Moving metadata into a lake, or to a newly configured openivm_metadata_schema, commits. So it comes before
+		// the refresh takes its snapshot. It waits for other changes only when there is something to move.
 		HelperConnection con(context);
 		auto target = ParseRefreshTarget(context, con, parameters.values, pipeline);
 		RefreshMetadata::PrepareMetadataSchema(context, target.view_catalog_name, false);

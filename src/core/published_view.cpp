@@ -6,6 +6,7 @@
 #include "core/sql_utils.hpp"
 #include "rules/column_hider.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -18,28 +19,35 @@ string PublishedViewName(const string &view_name) {
 	return string(openivm::VISIBLE_TABLE_PREFIX) + view_name;
 }
 
-static bool IsPublicationView(ClientContext &context, const string &catalog, const string &schema, const string &name) {
-	bool is_view = false;
+// The query of a view, empty when there is no such view.
+static string ViewQuery(ClientContext &context, const string &catalog, const string &schema, const string &name) {
+	string query;
 	auto lookup = [&]() {
 		auto entry = SqlUtils::TryGetEntry(context, CatalogType::VIEW_ENTRY, catalog, schema, name);
-		is_view = entry && entry->type == CatalogType::VIEW_ENTRY;
+		if (entry && entry->type == CatalogType::VIEW_ENTRY) {
+			query = entry->Cast<ViewCatalogEntry>().GetQuery().ToString();
+		}
 	};
 	if (context.transaction.HasActiveTransaction()) {
 		lookup();
 	} else {
 		context.RunFunctionInTransaction(lookup);
 	}
-	return is_view;
+	return query;
 }
 
-bool IsSnapshotPublication(ClientContext &context, const string &catalog, const string &schema,
-                           const string &view_name) {
-	return IsPublicationView(context, catalog, schema, PublishedViewName(view_name));
+bool IsSnapshotPublication(ClientContext &context, const string &catalog, const string &schema, const string &view_name,
+                           bool *pinned) {
+	auto query = ViewQuery(context, catalog, schema, PublishedViewName(view_name));
+	if (pinned) {
+		*pinned = StringUtil::Contains(query, " AT (VERSION =>");
+	}
+	return !query.empty();
 }
 
 bool SharesNativePublicationStorage(ClientContext &context, const string &catalog, const string &schema,
                                     const string &view_name) {
-	return IsPublicationView(context, catalog, schema, IncrementalTableNames::DataTableName(view_name));
+	return !ViewQuery(context, catalog, schema, IncrementalTableNames::DataTableName(view_name)).empty();
 }
 
 string PublishedSourceViewName(string source_name) {

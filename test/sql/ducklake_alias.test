@@ -1,0 +1,63 @@
+# name: test/sql/ducklake_alias.test
+# description: The views of a lake work under the name it was attached as at their CREATE, and any other name is refused clearly
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/alias.db' AS dl (DATA_PATH '{TEST_DIR}/alias');
+CREATE TABLE dl.t(g INTEGER, v INTEGER);
+INSERT INTO dl.t VALUES (1, 1), (NULL, NULL);
+CREATE MATERIALIZED VIEW dl.mv AS SELECT g, SUM(v) AS s FROM dl.t GROUP BY g;
+DETACH dl;
+ATTACH 'ducklake:{TEST_DIR}/alias.db' AS other (DATA_PATH '{TEST_DIR}/alias');
+
+# Reading a view and writing its sources need no OpenIVM metadata.
+query I
+SELECT count(*) FROM other.mv;
+----
+2
+
+statement ok
+INSERT INTO other.t VALUES (1, 5), (2, 2);
+
+statement error
+PRAGMA refresh('other.mv');
+----
+ATTACH it as 'dl'
+
+statement error
+DROP MATERIALIZED VIEW other.mv;
+----
+ATTACH it as 'dl'
+
+statement error
+CREATE MATERIALIZED VIEW other.mv2 AS SELECT g FROM other.t;
+----
+ATTACH it as 'dl'
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW other.mv AS SELECT g FROM other.t;
+----
+ATTACH it as 'dl'
+
+statement ok
+DETACH other;
+ATTACH 'ducklake:{TEST_DIR}/alias.db' AS dl (DATA_PATH '{TEST_DIR}/alias');
+PRAGMA refresh('dl.mv');
+
+query II nosort alias_bag
+(FROM dl.mv EXCEPT ALL SELECT g, SUM(v) FROM dl.t GROUP BY g);
+----
+
+query II nosort alias_bag
+(SELECT g, SUM(v) FROM dl.t GROUP BY g EXCEPT ALL FROM dl.mv);
+----

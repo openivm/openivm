@@ -253,8 +253,8 @@ vector<string> HasJoinBackfillSQL() {
 	        "UPDATE " + string(openivm::VIEWS_TABLE) + " SET has_join = false WHERE has_join IS NULL"};
 }
 
-static void AppendMetadataSchemaDDL(ClientContext &context, const string &catalog, const string &schema,
-                                    vector<string> &ddl, bool remote) {
+void AppendMetadataSchemaDDL(ClientContext &context, const string &catalog, const string &schema, vector<string> &ddl,
+                             bool remote) {
 	OPENIVM_DEBUG_PRINT("[CREATE] Checking metadata schema in %s.%s\n", catalog.c_str(), schema.c_str());
 	vector<string> tables = {openivm::MV_DEPS_TABLE,      openivm::VIEWS_TABLE,   openivm::REFRESH_HOOKS_TABLE,
 	                         openivm::DELTA_TABLES_TABLE, openivm::HISTORY_TABLE, openivm::PROFILE_TABLE};

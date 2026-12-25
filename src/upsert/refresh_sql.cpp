@@ -923,11 +923,18 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 	string publication_source_query;
 	string publication_prefix = internal_catalog_prefix;
 	auto published_query = metadata.GetPublishedQuery(view_name);
-	bool snapshot_publication = target_is_ducklake && IsSnapshotPublication(*con.context, internal_catalog_name,
-	                                                                        internal_schema_name, view_name);
+	bool pinned_publication = false;
+	bool snapshot_publication =
+	    target_is_ducklake && IsSnapshotPublication(*con.context, internal_catalog_name, internal_schema_name,
+	                                                view_name, &pinned_publication);
 	if (snapshot_publication && !duckdb_target) {
 		throw NotImplementedException("Snapshot publication is only supported by "
 		                              "the native DuckLake executor");
+	}
+	if (pinned_publication) {
+		publication_sql = "CREATE OR REPLACE VIEW " + publication_prefix +
+		                  SqlUtils::QuoteIdentifier(PublishedViewName(view_name)) + " AS " +
+		                  published_query.ToString() + ";\n";
 	}
 	bool publication_consumers_absent = false;
 	if (!snapshot_publication && !published_query.IsNull()) {
