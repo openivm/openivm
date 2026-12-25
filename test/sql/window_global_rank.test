@@ -752,3 +752,51 @@ SELECT count(*) FROM ((FROM grk_agg EXCEPT ALL SELECT a1, COUNT(*) AS n, SUM(hke
   UNION ALL ((SELECT a1, COUNT(*) AS n, SUM(hkey) AS ranks FROM grk_mv GROUP BY a1) EXCEPT ALL FROM grk_agg));
 ----
 0
+
+# Values SQL equality merges are still replaced when the key set stands: a NOCASE name that changes
+# case and a zero that changes sign.
+statement ok
+CREATE TABLE grk_id (hid INT, name VARCHAR COLLATE NOCASE, x DOUBLE);
+
+statement ok
+INSERT INTO grk_id VALUES (10, 'n1', 0.0), (20, 'n2', 1.0), (30, 'n3', 0.0), (30, 'n3', 0.0);
+
+statement ok
+CREATE MATERIALIZED VIEW grk_id_mv AS
+SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY hid NULLS FIRST) AS INT) AS hkey, hid, name, x
+FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY name, x) AS rn FROM grk_id) WHERE rn = 1;
+
+query I
+SELECT count(*) FROM openivm_compile_with_facts('grk_id_mv', '{"target_dialect":"duckdb","compile_only":true}')
+WHERE sql LIKE '%openivm_window_stable_%';
+----
+1
+
+statement ok
+UPDATE grk_id SET name = 'N1' WHERE hid = 10;
+
+statement ok
+DELETE FROM grk_id WHERE hid = 30;
+
+statement ok
+INSERT INTO grk_id VALUES (30, 'n3', '-0.0'::DOUBLE);
+
+statement ok
+PRAGMA refresh('grk_id_mv');
+
+query I
+SELECT count(*) FROM ((FROM grk_id_mv EXCEPT ALL
+    SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY hid NULLS FIRST) AS INT), hid, name, x
+    FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY name, x) AS rn FROM grk_id) WHERE rn = 1)
+  UNION ALL ((SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY hid NULLS FIRST) AS INT), hid, name, x
+    FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY hid ORDER BY name, x) AS rn FROM grk_id) WHERE rn = 1)
+    EXCEPT ALL FROM grk_id_mv));
+----
+0
+
+query IITT
+SELECT hkey, hid, name, signbit(x) FROM grk_id_mv ORDER BY hid;
+----
+1	10	N1	false
+2	20	n2	false
+3	30	n3	true
