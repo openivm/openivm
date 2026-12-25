@@ -363,7 +363,7 @@ CREATE MATERIALIZED VIEW scope_probe AS
 query I
 SELECT DISTINCT list_sort(string_split(d, ',')) FROM scope_probe;
 ----
-[deliminator, filter_pushdown, join_filter_pushdown]
+[deliminator, filter_pushdown, join_filter_pushdown, top_n_window_elimination]
 
 statement ok
 CREATE MATERIALIZED VIEW scope_other.main.scope_probe_staged AS
@@ -372,7 +372,7 @@ CREATE MATERIALIZED VIEW scope_other.main.scope_probe_staged AS
 query I
 SELECT DISTINCT list_sort(string_split(d, ',')) FROM scope_other.main.scope_probe_staged;
 ----
-[deliminator, filter_pushdown, join_filter_pushdown]
+[deliminator, filter_pushdown, join_filter_pushdown, top_n_window_elimination]
 
 query I
 SELECT current_setting('disabled_optimizers');
