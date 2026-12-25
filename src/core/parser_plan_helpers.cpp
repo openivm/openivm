@@ -3026,34 +3026,11 @@ static bool ReadsScan(Expression &expr, const CreateMVPlanFacts &facts, TableInd
 	return from_scan > 0;
 }
 
-// Adds the bindings read below `op` to produce the bindings in `live`, which holds those read above it.
-static void CollectLiveBindings(LogicalOperator &op, column_binding_set_t &live) {
-	auto add = [&](Expression &expression) {
-		ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
-		    expression, [&](const BoundColumnRefExpression &ref) { live.insert(ref.Binding()); });
-	};
-	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		auto &projection = op.Cast<LogicalProjection>();
-		for (idx_t i = 0; i < projection.expressions.size(); i++) {
-			if (live.count(ColumnBinding(projection.table_index, ProjectionIndex(i)))) {
-				add(*projection.expressions[i]);
-			}
-		}
-	} else {
-		LogicalOperatorVisitor::EnumerateExpressions(op,
-		                                             [&](unique_ptr<Expression> *expression) { add(**expression); });
-	}
-	for (auto &child : op.children) {
-		CollectLiveBindings(*child, live);
-	}
-}
-
-// Records `join`'s lookup as a probe when its key compares stored columns with its columns, and as a patch when
-// also nothing in `above` reads it but outputs computed from it alone.
+// Records `join`'s lookup when nothing in `above` reads it but outputs computed from it alone, and its key
+// compares stored outputs with its columns.
 static void TryBuildLookupPatch(ClientContext &context, LogicalOperator &root, const CreateMVPlanFacts &facts,
                                 const vector<string> &output_names, LogicalComparisonJoin &join,
-                                const vector<LogicalOperator *> &above, const column_binding_set_t &live,
-                                RefreshMetadata::LeftJoinKeySource &out) {
+                                const vector<LogicalOperator *> &above, RefreshMetadata::LeftJoinKeySource &out) {
 	// A projection that only renames columns is NULL where the join pads the scan. One that computes a value is not.
 	auto *lookup_node = join.children[1].get();
 	while (lookup_node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
@@ -3085,9 +3062,30 @@ static void TryBuildLookupPatch(ClientContext &context, LogicalOperator &root, c
 		name = scan.names[ids[binding.column_index].GetPrimaryIndex()].GetIdentifierName();
 		return true;
 	};
+	for (auto *node : above) {
+		vector<reference<Expression>> read;
+		if (node->type == LogicalOperatorType::LOGICAL_FILTER) {
+			for (auto &expression : node->expressions) {
+				read.push_back(*expression);
+			}
+		} else if (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+			for (auto &condition : node->Cast<LogicalComparisonJoin>().conditions) {
+				if (!condition.IsComparison()) {
+					return;
+				}
+				read.push_back(*condition.LeftReference());
+				read.push_back(*condition.RightReference());
+			}
+		}
+		for (auto &expression : read) {
+			if (ReadsScan(expression.get(), facts, scan.table_index)) {
+				return;
+			}
+		}
+	}
+
 	RefreshMetadata::LeftJoinKeySource::LookupPatch patch;
 	patch.table = occurrence->second.table;
-	bool hidden_key = false;
 	for (auto &condition : join.conditions) {
 		if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
 			return;
@@ -3119,72 +3117,13 @@ static void TryBuildLookupPatch(ClientContext &context, LogicalOperator &root, c
 		if (lookup_binding.table_index != scan.table_index || !column_name(lookup_binding, lookup_key)) {
 			return;
 		}
-		auto stored_binding = stored->Cast<BoundColumnRefExpression>().Binding();
-		auto view_key = ResolvePlanOutputColumn(stored_binding, root, facts, output_names);
-		bool hidden = view_key.empty() || IncrementalTableNames::IsInternalColumn(view_key);
-		if (hidden) {
-			// The rewritten plan stores the key under its number among the plan's lookup keys.
-			auto keys = LookupKeyBindings(root);
-			auto key = std::find_if(keys.begin(), keys.end(), [&](const std::pair<ColumnBinding, LogicalType> &entry) {
-				return entry.first == stored_binding;
-			});
-			view_key = openivm::LOOKUP_KEY_PREFIX + to_string(key - keys.begin());
-			if (key == keys.end() || !VectorContains(output_names, view_key)) {
-				return;
-			}
+		auto view_key =
+		    ResolvePlanOutputColumn(stored->Cast<BoundColumnRefExpression>().Binding(), root, facts, output_names);
+		if (view_key.empty() || IncrementalTableNames::IsInternalColumn(view_key)) {
+			return;
 		}
-		hidden_key = hidden_key || hidden;
 		patch.view_keys.push_back(std::move(view_key));
 		patch.lookup_keys.push_back(std::move(lookup_key));
-	}
-	if (patch.view_keys.empty()) {
-		return;
-	}
-	// A filter above can keep a row out of the stored view until this lookup's change admits it.
-	if (std::none_of(above.begin(), above.end(),
-	                 [](LogicalOperator *node) { return node->type == LogicalOperatorType::LOGICAL_FILTER; })) {
-		// The columns the view reads, with their types: changes that cancel on them reach no row.
-		auto probe = patch;
-		bool named = true;
-		auto &ids = scan.GetColumnIds();
-		for (idx_t i = 0; i < ids.size(); i++) {
-			if (!live.count(ColumnBinding(scan.table_index, ProjectionIndex(i)))) {
-				continue;
-			}
-			named = named && !ids[i].IsVirtualColumn() && ids[i].GetPrimaryIndex() < scan.names.size();
-			if (named) {
-				probe.columns.push_back(scan.names[ids[i].GetPrimaryIndex()].GetIdentifierName());
-				probe.expressions.push_back(scan.returned_types[ids[i].GetPrimaryIndex()].ToString());
-			}
-		}
-		if (named) {
-			out.probes.push_back(std::move(probe));
-		}
-	}
-	// The published rows are patched by key too, and hold no hidden key.
-	if (hidden_key) {
-		return;
-	}
-	for (auto *node : above) {
-		vector<reference<Expression>> read;
-		if (node->type == LogicalOperatorType::LOGICAL_FILTER) {
-			for (auto &expression : node->expressions) {
-				read.push_back(*expression);
-			}
-		} else if (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
-			for (auto &condition : node->Cast<LogicalComparisonJoin>().conditions) {
-				if (!condition.IsComparison()) {
-					return;
-				}
-				read.push_back(*condition.LeftReference());
-				read.push_back(*condition.RightReference());
-			}
-		}
-		for (auto &expression : read) {
-			if (ReadsScan(expression.get(), facts, scan.table_index)) {
-				return;
-			}
-		}
 	}
 
 	bool resolved = true;
@@ -3239,11 +3178,6 @@ void BuildLeftJoinLookupPatches(ClientContext &context, LogicalOperator &plan, c
 		return;
 	}
 	plan.ResolveOperatorTypes();
-	column_binding_set_t live;
-	for (auto &binding : plan.GetColumnBindings()) {
-		live.insert(binding);
-	}
-	CollectLiveBindings(plan, live);
 	vector<LogicalOperator *> above;
 	for (auto *node = &plan; node; node = node->children[0].get()) {
 		if (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
@@ -3251,7 +3185,7 @@ void BuildLeftJoinLookupPatches(ClientContext &context, LogicalOperator &plan, c
 			if (join.join_type != JoinType::LEFT) {
 				return;
 			}
-			TryBuildLookupPatch(context, plan, facts, output_names, join, above, live, out);
+			TryBuildLookupPatch(context, plan, facts, output_names, join, above, out);
 		} else if (node->type != LogicalOperatorType::LOGICAL_PROJECTION &&
 		           node->type != LogicalOperatorType::LOGICAL_FILTER) {
 			return;
