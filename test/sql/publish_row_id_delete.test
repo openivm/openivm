@@ -1,0 +1,268 @@
+# name: test/sql/publish_row_id_delete.test
+# description: A publication scoped to affected keys deletes the replaced visible rows by row id
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_files_path='__TEST_DIR__';
+
+statement ok
+CREATE TABLE prd_src (g INT, v INT, name VARCHAR COLLATE NOCASE, x DOUBLE);
+
+statement ok
+INSERT INTO prd_src VALUES (1, 10, 'a', 0.0), (1, 10, 'a', 0.0), (1, 20, 'b', 1.5), (2, 5, 'c', 2.5),
+  (NULL, 7, 'n', 3.5), (NULL, 7, 'n', 3.5), (3, 1, 'd', 4.5);
+
+statement ok
+CREATE MATERIALIZED VIEW prd_mv AS
+SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src;
+
+# A view over the published rows reads the visible delta.
+statement ok
+CREATE MATERIALIZED VIEW prd_down AS
+SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g;
+
+# One of two equal rows leaves a partition.
+statement ok
+DELETE FROM prd_src WHERE rowid = (SELECT min(rowid) FROM prd_src WHERE g = 1 AND v = 10);
+
+statement ok
+PRAGMA refresh('prd_mv');
+
+query I
+SELECT count(*) FROM ((FROM prd_mv EXCEPT ALL SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src)
+  UNION ALL ((SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src) EXCEPT ALL FROM prd_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('prd_down');
+
+query I
+SELECT count(*) FROM ((FROM prd_down EXCEPT ALL SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g)
+  UNION ALL ((SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g) EXCEPT ALL FROM prd_down));
+----
+0
+
+# The publication keeps the old rows of the affected keys with their row ids.
+query I
+SELECT count(*) > 0 FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_7072645f6d76_.sql'))
+WHERE content LIKE '%openivm_publish_old_%' AND content LIKE '%WHERE rowid IN (SELECT v.openivm_publish_rowid%';
+----
+true
+
+# A row joins a partition and moves the ranks after it.
+statement ok
+INSERT INTO prd_src VALUES (1, 15, 'e', 5.5), (2, 5, 'c', 2.5);
+
+statement ok
+PRAGMA refresh('prd_mv');
+
+query I
+SELECT count(*) FROM ((FROM prd_mv EXCEPT ALL SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src)
+  UNION ALL ((SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src) EXCEPT ALL FROM prd_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('prd_down');
+
+query I
+SELECT count(*) FROM ((FROM prd_down EXCEPT ALL SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g)
+  UNION ALL ((SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g) EXCEPT ALL FROM prd_down));
+----
+0
+
+# The NULL partition changes.
+statement ok
+DELETE FROM prd_src WHERE rowid = (SELECT min(rowid) FROM prd_src WHERE g IS NULL);
+
+statement ok
+PRAGMA refresh('prd_mv');
+
+query I
+SELECT count(*) FROM ((FROM prd_mv EXCEPT ALL SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src)
+  UNION ALL ((SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src) EXCEPT ALL FROM prd_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('prd_down');
+
+query I
+SELECT count(*) FROM ((FROM prd_down EXCEPT ALL SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g)
+  UNION ALL ((SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g) EXCEPT ALL FROM prd_down));
+----
+0
+
+# A whole partition leaves and another arrives.
+statement ok
+DELETE FROM prd_src WHERE g = 3;
+
+statement ok
+PRAGMA refresh('prd_mv');
+
+query I
+SELECT count(*) FROM ((FROM prd_mv EXCEPT ALL SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src)
+  UNION ALL ((SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src) EXCEPT ALL FROM prd_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('prd_down');
+
+query I
+SELECT count(*) FROM ((FROM prd_down EXCEPT ALL SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g)
+  UNION ALL ((SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g) EXCEPT ALL FROM prd_down));
+----
+0
+
+statement ok
+INSERT INTO prd_src VALUES (4, 1, 'f', 6.5), (4, 1, 'f', 6.5), (4, 1, 'f', 6.5);
+
+statement ok
+PRAGMA refresh('prd_mv');
+
+query I
+SELECT count(*) FROM ((FROM prd_mv EXCEPT ALL SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src)
+  UNION ALL ((SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src) EXCEPT ALL FROM prd_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('prd_down');
+
+query I
+SELECT count(*) FROM ((FROM prd_down EXCEPT ALL SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g)
+  UNION ALL ((SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g) EXCEPT ALL FROM prd_down));
+----
+0
+
+# Only the spelling and the sign of a zero change.
+statement ok
+DELETE FROM prd_src WHERE g = 1 AND v = 10;
+
+statement ok
+INSERT INTO prd_src VALUES (1, 10, 'A', '-0.0'::DOUBLE);
+
+statement ok
+PRAGMA refresh('prd_mv');
+
+query I
+SELECT count(*) FROM ((FROM prd_mv EXCEPT ALL SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src)
+  UNION ALL ((SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src) EXCEPT ALL FROM prd_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('prd_down');
+
+query I
+SELECT count(*) FROM ((FROM prd_down EXCEPT ALL SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g)
+  UNION ALL ((SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g) EXCEPT ALL FROM prd_down));
+----
+0
+
+query ITTT
+SELECT g, v, name, x::VARCHAR FROM prd_mv WHERE g = 1 ORDER BY v;
+----
+1	10	A	-0.0
+1	15	e	5.5
+1	20	b	1.5
+
+# Insert and delete in several partitions at once.
+statement ok
+INSERT INTO prd_src SELECT i % 50, i, 'k' || i, i FROM range(2000) t(i);
+
+statement ok
+PRAGMA refresh('prd_mv');
+
+query I
+SELECT count(*) FROM ((FROM prd_mv EXCEPT ALL SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src)
+  UNION ALL ((SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src) EXCEPT ALL FROM prd_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('prd_down');
+
+query I
+SELECT count(*) FROM ((FROM prd_down EXCEPT ALL SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g)
+  UNION ALL ((SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g) EXCEPT ALL FROM prd_down));
+----
+0
+
+statement ok
+DELETE FROM prd_src WHERE v % 3 = 0;
+
+statement ok
+PRAGMA refresh('prd_mv');
+
+query I
+SELECT count(*) FROM ((FROM prd_mv EXCEPT ALL SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src)
+  UNION ALL ((SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src) EXCEPT ALL FROM prd_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('prd_down');
+
+query I
+SELECT count(*) FROM ((FROM prd_down EXCEPT ALL SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g)
+  UNION ALL ((SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g) EXCEPT ALL FROM prd_down));
+----
+0
+
+statement ok
+UPDATE prd_src SET v = v + 1000 WHERE g IN (7, 8, 9);
+
+statement ok
+PRAGMA refresh('prd_mv');
+
+query I
+SELECT count(*) FROM ((FROM prd_mv EXCEPT ALL SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src)
+  UNION ALL ((SELECT g, v, name, x, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM prd_src) EXCEPT ALL FROM prd_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('prd_down');
+
+query I
+SELECT count(*) FROM ((FROM prd_down EXCEPT ALL SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g)
+  UNION ALL ((SELECT g, count(*) AS n, sum(v) AS s FROM prd_mv GROUP BY g) EXCEPT ALL FROM prd_down));
+----
+0
+
+# An output column named rowid hides the table's row ids; the publication joins on the columns.
+statement ok
+CREATE TABLE prd_named (g INT, rowid INT, v INT);
+
+statement ok
+INSERT INTO prd_named VALUES (1, 100, 1), (1, 100, 1), (2, 200, 2);
+
+statement ok
+CREATE MATERIALIZED VIEW prd_named_mv AS
+SELECT g, rowid, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, rowid) AS r FROM prd_named;
+
+statement ok
+INSERT INTO prd_named VALUES (1, 50, 0), (3, 300, 3);
+
+statement ok
+DELETE FROM prd_named WHERE g = 2;
+
+statement ok
+PRAGMA refresh('prd_named_mv');
+
+query I
+SELECT count(*) FROM ((FROM prd_named_mv EXCEPT ALL SELECT g, rowid, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, rowid) AS r FROM prd_named)
+  UNION ALL ((SELECT g, rowid, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, rowid) AS r FROM prd_named) EXCEPT ALL FROM prd_named_mv));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT content FROM read_text('__TEST_DIR__/openivm_upsert_queries_*_7072645f6e616d65645f6d76_.sql'))
+WHERE content LIKE '%openivm_publish_changes_%' AND content NOT LIKE '%openivm_publish_old_%';
+----
+1

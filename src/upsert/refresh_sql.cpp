@@ -2923,7 +2923,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			    view_name, publication_prefix, publication_source_query, publication_columns, publication_types,
 			    target_is_ducklake, delta_metadata_table, scope_columns, "", target_dialect, appended_projection_rows,
 			    retained_publication_scope.rows, delta_metadata_tables, publication_consumers_absent,
-			    private_native_refresh, row_identity);
+			    private_native_refresh, row_identity, "", duckdb_target && target_is_native);
 		}
 		publication_sql += retained_publication_scope.cleanup_sql;
 	}

@@ -25,7 +25,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
                            const string &appended_rows = "", const string &scope_rows = "",
                            const vector<string> &delta_metadata_tables = {}, bool consumers_absent = false,
                            bool direct_native_refresh = false, const RowIdentity &identity = {},
-                           const string &previous_rows = "");
+                           const string &previous_rows = "", bool visible_has_row_ids = false);
 // Whether any view consumes the visible delta, read with the predicate the publication SQL embeds.
 bool PublishedDeltaHasConsumers(Connection &con, const string &view_name, const string &prefix,
                                 const string &metadata_table, const vector<string> &delta_metadata_tables);

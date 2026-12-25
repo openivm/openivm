@@ -13,6 +13,8 @@
 
 namespace duckdb {
 
+static constexpr const char *PUBLISH_ROW_ID = "openivm_publish_rowid";
+
 string PublishedViewName(const string &view_name) {
 	return string(openivm::VISIBLE_TABLE_PREFIX) + view_name;
 }
@@ -135,7 +137,8 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
                            const string &metadata_table, const vector<string> &scope_columns,
                            const string &timestamp_sql, SqlDialect dialect, const string &appended_rows,
                            const string &scope_rows, const vector<string> &delta_metadata_tables, bool consumers_absent,
-                           bool direct_native_refresh, const RowIdentity &identity, const string &previous_rows) {
+                           bool direct_native_refresh, const RowIdentity &identity, const string &previous_rows,
+                           bool visible_has_row_ids) {
 	auto quote = [&](const string &name) {
 		return DialectQuoteIdent(name, dialect);
 	};
@@ -216,6 +219,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	string scoped_query = query;
 	const auto &old_relation = previous_rows.empty() ? visible : previous_rows;
 	string old_query = "SELECT * FROM " + old_relation;
+	string old_with_row_ids;
 	if (!scope.empty()) {
 		OPENIVM_DEBUG_PRINT("[PUBLISH] Scoping %s by %zu affected columns\n", view_name.c_str(), scope_columns.size());
 		auto raw_delta = scope_rows.empty() ? prefix + quote(SqlUtils::DeltaName(view_name)) : scope_rows;
@@ -227,13 +231,28 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 		                     : " WHERE EXISTS (SELECT 1 FROM " + raw_delta + " d WHERE " + scope + ")";
 		scoped_query = "SELECT v.* FROM (" + query + ") v" + predicate;
 		old_query = "SELECT v.* FROM " + old_relation + " v" + predicate;
+		old_with_row_ids =
+		    "SELECT v.rowid AS " + string(PUBLISH_ROW_ID) + ", v.* FROM " + old_relation + " v" + predicate;
 	}
+	// A scoped native publication reads the old rows once, with their row ids, and deletes by row id.
+	// Joining the visible table to the changes on every column reads all of it a second time.
+	const bool delete_by_row_id =
+	    visible_has_row_ids && !shared_storage && !scope.empty() && dialect == SqlDialect::DUCKDB && !ducklake &&
+	    std::none_of(columns.begin(), columns.end(), [](const string &column) {
+		    return StringUtil::CIEquals(column, "rowid") || StringUtil::CIEquals(column, PUBLISH_ROW_ID);
+	    });
+	auto old_rows = quote("openivm_publish_old_" + view_name);
 	// Diff the visible output, not the base query. In particular LIMIT refill and
 	// HAVING threshold crossings must retract the previously published rows.
 	string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE TEMP TABLE ";
 	string sql;
 	if (!shared_storage) {
 		sql = create + next + " AS " + scoped_query + ";\n";
+	}
+	if (delete_by_row_id) {
+		OPENIVM_DEBUG_PRINT("[PUBLISH] Deleting replaced rows of %s by row id\n", view_name.c_str());
+		sql += create + old_rows + " AS " + old_with_row_ids + ";\n";
+		old_query = "SELECT * EXCLUDE (" + string(PUBLISH_ROW_ID) + ") FROM " + old_rows;
 	}
 	auto weight = quote("openivm_publish_weight");
 	// Keep sign-only and spelling-only changes when computing the published delta.
@@ -295,7 +314,12 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	// Shared storage already contains the new rows. A separate publication
 	// replaces only affected bags, preserving its physical relation identity.
 	if (!shared_storage) {
-		if (dialect == SqlDialect::DUCKDB) {
+		if (delete_by_row_id) {
+			sql += "DELETE FROM " + visible + " WHERE rowid IN (SELECT v." + PUBLISH_ROW_ID + " FROM " + old_rows +
+			       " v SEMI JOIN " + changes + " d ON " + equality + ");\n";
+			sql += "INSERT INTO " + visible + " SELECT v.* FROM " + next + " v SEMI JOIN " + changes + " d ON " +
+			       equality + ";\n";
+		} else if (dialect == SqlDialect::DUCKDB) {
 			sql += "DELETE FROM " + visible + " AS v USING " + changes + " d WHERE " + equality + ";\n";
 			sql += "INSERT INTO " + visible + " SELECT v.* FROM " + next + " v SEMI JOIN " + changes + " d ON " +
 			       equality + ";\n";
@@ -309,6 +333,9 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	if (!shared_storage && !direct_native_refresh) {
 		// A private refresh connection discards its temporary stages when it closes.
 		sql += "DROP TABLE " + changes + ";\nDROP TABLE " + next + ";\n";
+		if (delete_by_row_id) {
+			sql += "DROP TABLE " + old_rows + ";\n";
+		}
 	}
 	if (write_delta) {
 		sql += RefreshMetadata::BuildDeltaCleanupSQL(delta, delta_name, metadata_table, nullptr, delta_metadata_tables,
