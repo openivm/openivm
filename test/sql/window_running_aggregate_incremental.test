@@ -4,6 +4,10 @@
 
 require openivm
 
+# The statement assertions here read how a window view's separate published table is maintained.
+statement ok
+SET openivm_shared_native_publication = false;
+
 statement ok
 SET openivm_files_path='__TEST_DIR__';
 
@@ -197,6 +201,9 @@ SELECT COUNT(*) FROM (
 load __TEST_DIR__/wrai_rows.db
 
 statement ok
+SET openivm_shared_native_publication = false;
+
+statement ok
 SET openivm_files_path='__TEST_DIR__';
 
 statement ok
@@ -245,6 +252,9 @@ SELECT COUNT(*) FROM ((SELECT * FROM wrai_rows_child EXCEPT ALL SELECT k,d,x,s,n
 0
 
 restart
+
+statement ok
+SET openivm_shared_native_publication = false;
 
 statement ok
 SET openivm_files_path='__TEST_DIR__';
@@ -631,6 +641,9 @@ SELECT COUNT(*) FROM ((SELECT * FROM wf_child EXCEPT ALL SELECT * FROM wf_child_
 0
 
 restart
+
+statement ok
+SET openivm_shared_native_publication = false;
 
 statement ok
 SET openivm_files_path='__TEST_DIR__';

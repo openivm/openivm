@@ -2177,6 +2177,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    (lpts_fallback || std::none_of(physical_output_names.begin(), physical_output_names.end(),
 	                                   IncrementalTableNames::IsInternalColumn)) &&
 	    (refresh_type == RefreshType::FULL_REFRESH ||
+	     (refresh_type == RefreshType::WINDOW_PARTITION &&
+	      SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", true)) ||
 	     (refresh_type == RefreshType::SIMPLE_PROJECTION &&
 	      SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", true) && !analysis.found_left_join &&
 	      !analysis.found_full_outer && (!analysis.found_join || !HasDerivedProjectionJoinInput(view_query, false))));

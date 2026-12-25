@@ -67,6 +67,9 @@ struct RefreshPublicationScope {
 	string rows;
 	string cleanup_sql;
 	string signed_rows;
+	//! In: the table that holds the view's rows where its data relation is a view of that table. A refresh that
+	//! names its changed rows only by `rows` then also names them, signed, in `signed_rows`.
+	string stored_table;
 	//! In: the lookups a LEFT JOIN projection refresh may patch. Out: the signed rows its patch changed, in the
 	//! shape of `signed_rows` and already applied to the data table.
 	vector<LeftJoinLookupPatch> lookup_patches;
