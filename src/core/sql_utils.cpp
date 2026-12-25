@@ -1024,8 +1024,15 @@ string SqlUtils::ApplyCastSpec(const string &column_expression, const string &ca
 	if (placeholder == string::npos) {
 		throw InternalException("OpenIVM cast expression is missing its column placeholder");
 	}
-	expression.replace(placeholder, strlen(CAST_COLUMN_PLACEHOLDER), column_expression);
-	return expression;
+	return StringUtil::Replace(expression, CAST_COLUMN_PLACEHOLDER, column_expression);
+}
+
+string SqlUtils::ColumnPlaceholder() {
+	return CAST_COLUMN_PLACEHOLDER;
+}
+
+string SqlUtils::BuildColumnExpressionSpec(const string &expression) {
+	return CAST_EXPRESSION_PREFIX + expression;
 }
 
 string SqlUtils::ComposeCastSpecs(const string &outer_cast_spec, const string &inner_cast_spec) {

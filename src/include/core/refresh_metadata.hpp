@@ -565,6 +565,10 @@ public:
 		bool input_delta_proven = false;
 		// Every op scans the key itself, and rows of one output key read only source rows of that key.
 		bool keyed_sources = false;
+		// Absent in older databases. Outputs that are each a function of one scanned column every window
+		// partitions by, over a single linear source: `source_cast` is that function, empty for the column
+		// itself. Rows with one tuple of these outputs read only the source rows that map to that tuple.
+		vector<WindowPartitionLineageOp> derived_keys;
 		vector<string> coalesce_columns;
 		string coalesce_preserved_source;
 

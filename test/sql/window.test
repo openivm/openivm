@@ -2480,8 +2480,9 @@ DELETE FROM try_scope_src WHERE id=5;
 
 foreach prefix try_scope try_single
 
+# The single source is scoped by the values of the cast, which recomputes merged partitions together.
 query I
-SELECT bool_or(contains(sql, 'openivm_window_current'))
+SELECT bool_or(contains(sql, 'openivm_window_current')) = ('{prefix}' = 'try_scope')
 FROM openivm_compile_with_facts('{prefix}_mv', '{"target_dialect":"duckdb","compile_only":true}')
 WHERE stmt_kind = 'data';
 ----

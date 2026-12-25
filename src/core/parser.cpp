@@ -1348,8 +1348,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// The original SQL lacks the totalized top-k order and hidden keys used by the partition proof.
 		topk_window_partitions.clear();
 	}
-	PopulateDeltaViewModelLineage(view_model, facts, output_names, model_input.has_ducklake_source, window_reads_top_k,
-	                              topk_window_partitions);
+	PopulateDeltaViewModelLineage(context, view_model, facts, output_names, model_input.has_ducklake_source,
+	                              window_reads_top_k, topk_window_partitions);
 	if (view_model.has_left_join_key_source) {
 		BuildLeftJoinLookupPatches(context,
 		                           plan->type == LogicalOperatorType::LOGICAL_CREATE_TABLE ? *plan->children[0] : *plan,

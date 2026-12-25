@@ -216,6 +216,9 @@ public:
 	                                        const string &right_prefix, SqlDialect dialect = SqlDialect::DUCKDB);
 	/// Cast specs retain the legacy single-target-type representation while encoding nested/TRY_CAST expressions.
 	static string BuildCastSpec(const string &target_type, bool try_cast);
+	/// A cast spec for any expression over one column, written with ColumnPlaceholder() wherever it reads the column.
+	static string ColumnPlaceholder();
+	static string BuildColumnExpressionSpec(const string &expression);
 	static string ComposeCastSpecs(const string &outer_cast_spec, const string &inner_cast_spec);
 	static string ApplyCastSpec(const string &column_expression, const string &cast_spec);
 	// Pass unique_keys + temp_table + the data table's columns and types when it carries a UNIQUE
