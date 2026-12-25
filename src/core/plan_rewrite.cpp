@@ -1466,6 +1466,151 @@ static void PropagateBindingThroughOperatorPath(ClientContext &context, Binder &
 	binding = current;
 }
 
+// The first base-table scan every preserved row reads, in the order the query names its tables.
+static LogicalGet *FirstPreservedScan(LogicalOperator &plan) {
+	switch (plan.type) {
+	case LogicalOperatorType::LOGICAL_GET: {
+		auto &get = plan.Cast<LogicalGet>();
+		return get.GetTable().get() ? &get : nullptr;
+	}
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+		auto join_type = plan.Cast<LogicalComparisonJoin>().join_type;
+		if (join_type != JoinType::LEFT && join_type != JoinType::INNER) {
+			return nullptr;
+		}
+		auto *scan = FirstPreservedScan(*plan.children[0]);
+		return scan || join_type == JoinType::LEFT ? scan : FirstPreservedScan(*plan.children[1]);
+	}
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_FILTER:
+		return FirstPreservedScan(*plan.children[0]);
+	default:
+		return nullptr;
+	}
+}
+
+// The plan's outer joins, or 0 when one preserved row is not one output row's source: a window view is refreshed
+// by partition, and each branch of a set operation has its own preserved rows.
+static idx_t CountKeyScopedOuterJoins(const LogicalOperator &plan, bool &has_window) {
+	has_window |= plan.type == LogicalOperatorType::LOGICAL_WINDOW || plan.type == LogicalOperatorType::LOGICAL_UNION ||
+	              plan.type == LogicalOperatorType::LOGICAL_EXCEPT ||
+	              plan.type == LogicalOperatorType::LOGICAL_INTERSECT;
+	idx_t count = plan.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	              IsOuterJoin(plan.Cast<LogicalComparisonJoin>().join_type);
+	for (auto &child : plan.children) {
+		count += CountKeyScopedOuterJoins(*child, has_window);
+	}
+	return has_window ? 0 : count;
+}
+
+LogicalGet *FindScopeIdentityScan(LogicalOperator &plan) {
+	auto *key_join = FindProjectionKeyJoin(plan);
+	// A single outer join keeps its join key: its exact single-join refresh predicts cardinalities per join key.
+	bool has_window = false;
+	if (!key_join || key_join->join_type != JoinType::LEFT || CountKeyScopedOuterJoins(plan, has_window) < 2) {
+		return nullptr;
+	}
+	auto *scan = FirstPreservedScan(*key_join->children[0]);
+	return scan && !scan->GetColumnBindings().empty() ? scan : nullptr;
+}
+
+static unique_ptr<LogicalOperator> *FindOperatorSlot(unique_ptr<LogicalOperator> &node, const LogicalOperator &target) {
+	if (node.get() == &target) {
+		return &node;
+	}
+	for (auto &child : node->children) {
+		if (auto *slot = FindOperatorSlot(child, target)) {
+			return slot;
+		}
+	}
+	return nullptr;
+}
+
+// A LEFT JOIN projection refreshes every row sharing its scope key with a changed row. The top join's key can have
+// few values, so that one change rewrites most of the view. A hash of the scan's row scopes a refresh to the output
+// rows of the preserved rows that changed, whatever the data: rows with equal hashes are only refreshed together.
+static OuterJoinKey AddScopeIdentity(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan,
+                                     LogicalGet &scan, OuterJoinKey key) {
+	auto &slot = *FindOperatorSlot(plan, scan);
+	slot->ResolveOperatorTypes();
+	auto bindings = slot->GetColumnBindings();
+	auto expressions = OutputColumnRefs(*slot, bindings);
+	ErrorData error;
+	FunctionBinder function_binder(binder);
+	auto identity = function_binder.BindScalarFunction(DEFAULT_SCHEMA, Identifier("hash"),
+	                                                   OutputColumnRefs(*slot, bindings), error, false);
+	if (!identity) {
+		return key;
+	}
+	identity->SetAlias(Identifier("openivm_scope_identity"));
+	key.type = identity->GetReturnType();
+	expressions.push_back(std::move(identity));
+	auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(expressions));
+	projection->children.push_back(std::move(slot));
+	key.binding = ColumnBinding(projection->table_index, ProjectionIndex(bindings.size()));
+	ColumnBindingReplacer replacer;
+	for (idx_t i = 0; i < bindings.size(); i++) {
+		replacer.replacement_bindings.emplace_back(bindings[i],
+		                                           ColumnBinding(projection->table_index, ProjectionIndex(i)));
+	}
+	replacer.stop_operator = projection.get();
+	projection->ResolveOperatorTypes();
+	slot = std::move(projection);
+	replacer.VisitOperator(*plan);
+	OPENIVM_DEBUG_PRINT("[PlanRewrite] LEFT JOIN scope key is the row identity of its first preserved scan\n");
+	return key;
+}
+
+// Stores the lookup keys the view does not output. A refresh then finds the rows a changed lookup key reaches in
+// the stored rows.
+// A filter below hides rows from the stored view that a lookup's change can admit, so the walk stops at one.
+vector<std::pair<ColumnBinding, LogicalType>> LookupKeyBindings(LogicalOperator &plan) {
+	vector<std::pair<ColumnBinding, LogicalType>> keys;
+	for (auto *node = &plan; !node->children.empty(); node = node->children[0].get()) {
+		if (node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			continue;
+		}
+		if (node->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+		    node->Cast<LogicalComparisonJoin>().join_type != JoinType::LEFT) {
+			break;
+		}
+		auto &join = node->Cast<LogicalComparisonJoin>();
+		auto preserved = join.children[0]->GetColumnBindings();
+		vector<std::pair<ColumnBinding, LogicalType>> join_keys;
+		for (auto &condition : join.conditions) {
+			if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
+				join_keys.clear();
+				break;
+			}
+			auto size = join_keys.size();
+			for (auto *side : {condition.LeftReference().get(), condition.RightReference().get()}) {
+				if (side->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+				    VectorContains(preserved, side->Cast<BoundColumnRefExpression>().Binding())) {
+					join_keys.emplace_back(side->Cast<BoundColumnRefExpression>().Binding(), side->GetReturnType());
+				}
+			}
+			if (join_keys.size() != size + 1) {
+				join_keys.clear();
+				break;
+			}
+		}
+		for (auto &key : join_keys) {
+			if (std::find(keys.begin(), keys.end(), key) == keys.end()) {
+				keys.push_back(key);
+			}
+		}
+	}
+	return keys;
+}
+
+static void AddLookupKeyColumns(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan) {
+	auto keys = LookupKeyBindings(*plan);
+	for (idx_t i = 0; i < keys.size(); i++) {
+		PropagateBindingThroughOperatorPath(context, binder, plan, keys[i].first, keys[i].second,
+		                                    openivm::LOOKUP_KEY_PREFIX + to_string(i));
+	}
+}
+
 /// Add openivm_left_key (and openivm_right_key for FULL OUTER) projection at
 /// the top of the plan.
 static void RewriteLeftJoinKey(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan,
@@ -1594,7 +1739,14 @@ static void RewriteOuterJoinSupport(ClientContext &context, Binder &binder, uniq
 		return;
 	}
 
+	auto *identity_scan = FindScopeIdentityScan(*plan);
+	if (identity_scan) {
+		preserved = AddScopeIdentity(context, binder, plan, *identity_scan, preserved);
+	}
 	RewriteLeftJoinKey(context, binder, plan, preserved, nullable, key_join->join_type == JoinType::OUTER);
+	if (identity_scan) {
+		AddLookupKeyColumns(context, binder, plan);
+	}
 
 	// Nested outer joins can change an ancestor's computed key when they start
 	// NULL-padding. Presence columns let key discovery retain only rows from

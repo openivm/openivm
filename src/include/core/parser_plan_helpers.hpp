@@ -88,6 +88,7 @@ struct CreateMVPlanFacts {
 	idx_t max_table_index = 0;
 	// The view refreshes under its recorded TimeZone, so casts that only read TimeZone are stable.
 	bool pinned_timezone = false;
+	// The refresh scope of a LEFT JOIN projection when FindSelectiveProjectionScopeKey replaced the join's key.
 	PlanAnalysis analysis;
 	unordered_map<string, SourceTableInfo> source_table_info;
 	case_insensitive_map_t<idx_t> source_name_counts;
@@ -245,6 +246,10 @@ bool BuildProjectionKeyLineage(const CreateMVPlanFacts &facts, const vector<stri
 pair<string, string> DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names);
 pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts, const vector<string> &output_names);
 bool BuildLeftJoinKeySource(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinKeySource &out);
+/// Records in `out` the lookups of an identity-scoped LEFT JOIN projection `plan` whose changes can rewrite the
+/// stored rows.
+void BuildLeftJoinLookupPatches(ClientContext &context, LogicalOperator &plan, const CreateMVPlanFacts &facts,
+                                const vector<string> &output_names, RefreshMetadata::LeftJoinKeySource &out);
 bool BuildLeftJoinNullableSources(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinNullableSources &out);
 bool PlanNeedsOriginalSqlForLpts(const CreateMVPlanFacts &facts);
 void ResolveAggregateGroupColumnsThroughJoinKeys(const CreateMVPlanFacts &facts, vector<string> &aggregate_columns,
