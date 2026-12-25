@@ -142,7 +142,8 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
                               bool emit_cascade_delta = false, const string &affected_keys_sql = "",
                               const vector<string> &column_names = {}, bool running_window_incremental = false,
                               bool *uses_running_suffix = nullptr, bool use_data_modifying_ctes = true,
-                              bool isolate_affected_table = false, const AffectedScopedQuery &scoped_query = nullptr);
+                              bool isolate_affected_table = false, const AffectedScopedQuery &scoped_query = nullptr,
+                              RefreshPublicationScope *key_scope = nullptr);
 /// Full recompute, optionally emitting new_bag - old_bag into the view's delta table.
 /// Unscopable group/window refreshes must preserve the requested cascade delta for downstream MVs.
 /// Supply the data table's unique keys to avoid deleting and reinserting surviving indexed keys.

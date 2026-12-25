@@ -402,8 +402,33 @@ static LineageAffectedKeysResult BuildLineageStandardAffectedKeysSQL(
 	}
 
 	affected_keys_sql = ChangedPartitionKeysSQL(key_cols, arms);
-	if (proven && delta_table_names.size() == 1 && key_ops.size() == 1 &&
-	    key_ops[0].kind == WindowLineageKind::DIRECT && key_ops[0].source_cast.empty()) {
+	if (proven && lineage.keyed_sources &&
+	    std::all_of(key_ops.begin(), key_ops.end(), [](const RefreshMetadata::WindowPartitionLineageOp &op) {
+		    return op.kind == WindowLineageKind::DIRECT && op.source_cast.empty() && !op.source_col.empty();
+	    })) {
+		// Rows of an affected key read only source rows of that key, so every source is filtered.
+		vector<std::pair<SqlUtils::SourceFilter, string>> keyed_sources;
+		for (auto &op : key_ops) {
+			auto source = QualifiedName::Parse(sources.Resolve(op.source, /*delta_table=*/false));
+			auto public_source =
+			    ResolvePublicRefreshSource(metadata, source.Name().GetIdentifierName(),
+			                               source.Catalog().GetIdentifierName(), source.Schema().GetIdentifierName());
+			keyed_sources.emplace_back(SqlUtils::SourceFilter {std::move(source), std::move(public_source), nullptr},
+			                           op.source_col);
+		}
+		scoped_query = [=](const string &affected_table) {
+			vector<SqlUtils::SourceFilter> filters;
+			for (auto &source : keyed_sources) {
+				filters.push_back(source.first);
+				auto source_col = source.second;
+				filters.back().predicate = [=](const string &alias) {
+					return AffectedSourceKeyFilter(alias, affected_table, source_col, key_collation);
+				};
+			}
+			return SqlUtils::AddSourceFilters(view_query_sql, filters);
+		};
+	} else if (proven && delta_table_names.size() == 1 && key_ops.size() == 1 &&
+	           key_ops[0].kind == WindowLineageKind::DIRECT && key_ops[0].source_cast.empty()) {
 		// The key proof covers every window, so untouched keys contribute no rows to any affected
 		// partition. Filter the one source before running the windows.
 		auto source = QualifiedName::Parse(sources.Resolve(key_ops[0].source, /*delta_table=*/false));
@@ -1140,6 +1165,10 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			*uses_running_suffix = false;
 		}
 		auto dialect = identity.dialect;
+		auto *key_scope = publication_scope && publication_scope->keys_replace_delta && dialect == SqlDialect::DUCKDB &&
+		                          !target.cross_system
+		                      ? publication_scope
+		                      : nullptr;
 		const WindowOutput output {column_names, column_types, dialect, identity.collation,
 		                           emit_cascade_delta ? internal_catalog_prefix +
 		                                                    SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name))
@@ -1221,7 +1250,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			return CompileWindowRecompute(view_name, view_query_sql, delta_ts_filter, internal_catalog_prefix,
 			                              partition_cols, {}, emit_cascade_delta, affected_keys, column_names, false,
 			                              uses_running_suffix, use_data_modifying_ctes(),
-			                              caller_transaction && dialect == SqlDialect::DUCKDB);
+			                              caller_transaction && dialect == SqlDialect::DUCKDB, nullptr, key_scope);
 		}
 		if (top_k_scope == WindowLineageKind::DIRECT && saved_result_diff && !*saved_result_diff &&
 		    HasLegacyWindowTopK(con, view_query_sql)) {
@@ -1377,7 +1406,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		                              emit_cascade_delta, affected_keys_sql, running_window_column_names,
 		                              running_window_incremental, uses_running_suffix, use_data_modifying_ctes(),
 		                              caller_transaction && dialect == SqlDialect::DUCKDB,
-		                              dialect == SqlDialect::DUCKDB ? scoped_query : nullptr) +
+		                              dialect == SqlDialect::DUCKDB ? scoped_query : nullptr, key_scope) +
 		       result_diff.cleanup;
 	};
 	return program() + recovered_metadata_sql;
