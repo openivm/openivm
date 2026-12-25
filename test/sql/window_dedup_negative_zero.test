@@ -1,0 +1,68 @@
+# name: test/sql/window_dedup_negative_zero.test
+# description: A dedup refreshed by its affected keys keeps the sign of a stored zero
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_files_path='__TEST_DIR__';
+
+statement ok
+CREATE TABLE dnz_src (id INT, g VARCHAR, x DOUBLE, f FLOAT);
+
+statement ok
+INSERT INTO dnz_src VALUES (1, 'a', '-0.0'::DOUBLE, '-0.0'::FLOAT), (2, 'b', 1.5, 1.5), (3, 'c', 2.5, 2.5);
+
+# A dedup partitioned by its key.
+statement ok
+CREATE MATERIALIZED VIEW dnz_dedup AS
+SELECT id, g, x, f FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY g) AS rn FROM dnz_src) WHERE rn = 1;
+
+# The same dedup under a global rank.
+statement ok
+CREATE MATERIALIZED VIEW dnz_ranked AS
+SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY id NULLS FIRST) AS INT) AS w, id, g, x, f
+FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY g) AS rn FROM dnz_src) WHERE rn = 1;
+
+# Another column of the row changes; the zero's sign is not part of the change.
+statement ok
+UPDATE dnz_src SET g = 'z' WHERE id = 1;
+
+statement ok
+PRAGMA refresh('dnz_dedup');
+
+query I
+SELECT count(*) FROM ((FROM dnz_dedup EXCEPT ALL
+    SELECT id, g, x, f FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY g) AS rn FROM dnz_src) WHERE rn = 1)
+  UNION ALL ((SELECT id, g, x, f FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY g) AS rn FROM dnz_src)
+    WHERE rn = 1) EXCEPT ALL FROM dnz_dedup));
+----
+0
+
+# EXCEPT ALL treats 0.0 and -0.0 as equal, so compare the text.
+query ITTT
+SELECT id, g, x::VARCHAR, f::VARCHAR FROM dnz_dedup ORDER BY id;
+----
+1	z	-0.0	-0.0
+2	b	1.5	1.5
+3	c	2.5	2.5
+
+statement ok
+PRAGMA refresh('dnz_ranked');
+
+query I
+SELECT count(*) FROM ((FROM dnz_ranked EXCEPT ALL
+    SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY id NULLS FIRST) AS INT), id, g, x, f
+    FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY g) AS rn FROM dnz_src) WHERE rn = 1)
+  UNION ALL ((SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY id NULLS FIRST) AS INT), id, g, x, f
+    FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY g) AS rn FROM dnz_src) WHERE rn = 1)
+    EXCEPT ALL FROM dnz_ranked));
+----
+0
+
+query IITTT
+SELECT w, id, g, x::VARCHAR, f::VARCHAR FROM dnz_ranked ORDER BY id;
+----
+1	1	z	-0.0	-0.0
+2	2	b	1.5	1.5
+3	3	c	2.5	2.5

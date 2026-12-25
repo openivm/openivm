@@ -1872,3 +1872,159 @@ SELECT (SELECT count(*) FROM (FROM unn334_a EXCEPT ALL FROM unn334_a_expected)),
        (SELECT count(*) FROM (FROM unn334_a_expected EXCEPT ALL FROM unn334_a));
 ----
 0	0
+
+# ============================================================
+# Issue #318: outer join with an extra ON condition must not keep a
+# deleted row when both sides change under the same join key and the
+# extra condition rejects the pair.
+# ============================================================
+
+# LEFT JOIN: deleting both sides under the same join key when <> rejects the pair.
+statement ok
+CREATE TABLE res318_l_a (id INTEGER, v INTEGER);
+CREATE TABLE res318_l_c (id INTEGER, v INTEGER);
+INSERT INTO res318_l_a VALUES (1, 10), (2, 20);
+INSERT INTO res318_l_c VALUES (1, 10);
+
+statement ok
+CREATE VIEW res318_l_expected AS
+SELECT a.id, c.id AS cid
+FROM res318_l_a a LEFT JOIN res318_l_c c ON c.v = a.v AND c.id <> a.id;
+
+statement ok
+CREATE MATERIALIZED VIEW res318_l_v AS
+SELECT a.id, c.id AS cid
+FROM res318_l_a a LEFT JOIN res318_l_c c ON c.v = a.v AND c.id <> a.id;
+
+statement ok
+DELETE FROM res318_l_a WHERE id = 1;
+DELETE FROM res318_l_c WHERE id = 1;
+
+statement ok
+PRAGMA refresh('res318_l_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM res318_l_v EXCEPT ALL FROM res318_l_expected)),
+       (SELECT count(*) FROM (FROM res318_l_expected EXCEPT ALL FROM res318_l_v));
+----
+0	0
+
+# RIGHT JOIN: deleting both sides under the same join key when <> rejects the pair.
+statement ok
+CREATE TABLE res318_r_a (id INTEGER, v INTEGER);
+CREATE TABLE res318_r_c (id INTEGER, v INTEGER);
+INSERT INTO res318_r_a VALUES (1, 10), (2, 20);
+INSERT INTO res318_r_c VALUES (1, 10);
+
+statement ok
+CREATE VIEW res318_r_expected AS
+SELECT a.id, c.id AS cid
+FROM res318_r_c c RIGHT JOIN res318_r_a a ON c.v = a.v AND c.id <> a.id;
+
+statement ok
+CREATE MATERIALIZED VIEW res318_r_v AS
+SELECT a.id, c.id AS cid
+FROM res318_r_c c RIGHT JOIN res318_r_a a ON c.v = a.v AND c.id <> a.id;
+
+statement ok
+DELETE FROM res318_r_a WHERE id = 1;
+DELETE FROM res318_r_c WHERE id = 1;
+
+statement ok
+PRAGMA refresh('res318_r_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM res318_r_v EXCEPT ALL FROM res318_r_expected)),
+       (SELECT count(*) FROM (FROM res318_r_expected EXCEPT ALL FROM res318_r_v));
+----
+0	0
+
+# Update of the join key on both sides in one refresh.
+statement ok
+CREATE TABLE res318_u_a (id INTEGER, v INTEGER);
+CREATE TABLE res318_u_c (id INTEGER, v INTEGER);
+INSERT INTO res318_u_a VALUES (1, 10), (2, 20);
+INSERT INTO res318_u_c VALUES (1, 10);
+
+statement ok
+CREATE VIEW res318_u_expected AS
+SELECT a.id, c.id AS cid
+FROM res318_u_a a LEFT JOIN res318_u_c c ON c.v = a.v AND c.id <> a.id;
+
+statement ok
+CREATE MATERIALIZED VIEW res318_u_v AS
+SELECT a.id, c.id AS cid
+FROM res318_u_a a LEFT JOIN res318_u_c c ON c.v = a.v AND c.id <> a.id;
+
+statement ok
+UPDATE res318_u_a SET v = 30 WHERE id = 1;
+UPDATE res318_u_c SET v = 30 WHERE id = 1;
+
+statement ok
+PRAGMA refresh('res318_u_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM res318_u_v EXCEPT ALL FROM res318_u_expected)),
+       (SELECT count(*) FROM (FROM res318_u_expected EXCEPT ALL FROM res318_u_v));
+----
+0	0
+
+# Extra ON condition referencing the preserved side only.
+statement ok
+CREATE TABLE res318_p_a (id INTEGER, v INTEGER, x INTEGER);
+CREATE TABLE res318_p_c (id INTEGER, v INTEGER);
+INSERT INTO res318_p_a VALUES (1, 10, 50), (2, 20, 200);
+INSERT INTO res318_p_c VALUES (1, 10);
+
+statement ok
+CREATE VIEW res318_p_expected AS
+SELECT a.id, c.id AS cid
+FROM res318_p_a a LEFT JOIN res318_p_c c ON c.v = a.v AND a.x > 100;
+
+statement ok
+CREATE MATERIALIZED VIEW res318_p_v AS
+SELECT a.id, c.id AS cid
+FROM res318_p_a a LEFT JOIN res318_p_c c ON c.v = a.v AND a.x > 100;
+
+statement ok
+DELETE FROM res318_p_a WHERE id = 1;
+DELETE FROM res318_p_c WHERE id = 1;
+
+statement ok
+PRAGMA refresh('res318_p_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM res318_p_v EXCEPT ALL FROM res318_p_expected)),
+       (SELECT count(*) FROM (FROM res318_p_expected EXCEPT ALL FROM res318_p_v));
+----
+0	0
+
+# Control: equality-only ON condition with the same simultaneous delete.
+statement ok
+CREATE TABLE res318_eq_a (id INTEGER, v INTEGER);
+CREATE TABLE res318_eq_c (id INTEGER, v INTEGER);
+INSERT INTO res318_eq_a VALUES (1, 10), (2, 20);
+INSERT INTO res318_eq_c VALUES (1, 10);
+
+statement ok
+CREATE VIEW res318_eq_expected AS
+SELECT a.id, c.id AS cid
+FROM res318_eq_a a LEFT JOIN res318_eq_c c ON c.v = a.v;
+
+statement ok
+CREATE MATERIALIZED VIEW res318_eq_v AS
+SELECT a.id, c.id AS cid
+FROM res318_eq_a a LEFT JOIN res318_eq_c c ON c.v = a.v;
+
+statement ok
+DELETE FROM res318_eq_a WHERE id = 1;
+DELETE FROM res318_eq_c WHERE id = 1;
+
+statement ok
+PRAGMA refresh('res318_eq_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM res318_eq_v EXCEPT ALL FROM res318_eq_expected)),
+       (SELECT count(*) FROM (FROM res318_eq_expected EXCEPT ALL FROM res318_eq_v));
+----
+0	0
