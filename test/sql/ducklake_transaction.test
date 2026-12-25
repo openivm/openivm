@@ -181,3 +181,23 @@ SELECT (SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views),
        (SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_delta_tables);
 ----
 0	0
+
+# A view over a table of its own transaction.
+statement ok
+BEGIN;
+CREATE TABLE dl.own_source(g INTEGER, v INTEGER);
+INSERT INTO dl.own_source VALUES (1, 2), (1, 3), (NULL, NULL);
+CREATE MATERIALIZED VIEW dl.own_view AS SELECT g, SUM(v) AS s, COUNT(*) AS n FROM dl.own_source GROUP BY g;
+COMMIT;
+INSERT INTO dl.own_source VALUES (1, 5), (2, 1);
+
+statement ok
+PRAGMA refresh('dl.own_view');
+
+query III nosort own_view_bag
+(FROM dl.own_view EXCEPT ALL SELECT g, SUM(v), COUNT(*) FROM dl.own_source GROUP BY g);
+----
+
+query III nosort own_view_bag
+(SELECT g, SUM(v), COUNT(*) FROM dl.own_source GROUP BY g EXCEPT ALL FROM dl.own_view);
+----

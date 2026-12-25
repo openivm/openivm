@@ -121,6 +121,8 @@ public:
 	static vector<MetadataLocation> MetadataLocations(ClientContext &context, const string &table,
 	                                                  bool only_attached = false);
 	static vector<string> MetadataTables(Connection &con, const string &table);
+	// The statements that delete everything stored about a view.
+	static string ForgetViewSQL(const MetadataLocation &location, const string &view_name);
 
 	// From here on, `con` reads native metadata in the transaction of `context`, including its own changes.
 	static void ReadThroughTransaction(ClientContext &context, Connection &con);

@@ -20,10 +20,6 @@ public:
 	const string &RefreshId() const {
 		return refresh_id;
 	}
-	void SetProfileTable(const string &table) {
-		profile_table = table;
-	}
-	void SetViewName(const string &name, Connection &con);
 	void AddStep(const string &name, std::chrono::steady_clock::time_point start, const string &detail = "");
 	void AddMeasuredStep(const string &name, int64_t duration_ms, const string &detail = "");
 	void AddTotal();

@@ -1,0 +1,136 @@
+# name: test/sql/separate_metadata_lifecycle.test
+# description: CREATE and DROP of a view whose metadata is in another database either succeed or leave nothing that a retry cannot repair
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+INSTALL sqlite_scanner;
+
+statement ok
+LOAD sqlite_scanner;
+
+statement ok
+SET openivm_disable_daemon=true;
+ATTACH '{TEST_DIR}/lifecycle_data.db' AS native_data;
+ATTACH 'ducklake:sqlite:{TEST_DIR}/lifecycle_lake.sqlite' AS lake_data (DATA_PATH '{TEST_DIR}/lifecycle_lake');
+ATTACH '{TEST_DIR}/lifecycle_control.db' AS control;
+SET openivm_metadata_catalog='control';
+
+foreach data native_data lake_data
+
+statement ok
+CREATE TABLE {data}.main.t(g INTEGER, v INTEGER);
+INSERT INTO {data}.main.t VALUES (1, 1), (1, 1), (2, 5), (NULL, NULL);
+
+# An error in the data undoes the metadata, and the other way around.
+foreach point program_statement_2 program_statement_4 before_data_commit
+
+statement ok
+SET openivm_test_fail_point='{point}';
+
+statement error
+CREATE MATERIALIZED VIEW {data}.main.mv AS SELECT g, SUM(v) AS s, COUNT(*) AS n FROM {data}.main.t GROUP BY g;
+----
+<REGEX>:.*(program_statement|before_data_commit).*
+
+statement ok
+RESET openivm_test_fail_point;
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = '{data}' AND contains(table_name, '__openivm_mv_');
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_views() WHERE database_name = '{data}' AND view_name = 'mv';
+----
+0
+
+endloop
+
+# The simulated crash above left the registration of a view that does not exist. The next CREATE replaces it.
+query I
+SELECT count(*) FROM control.main.openivm_views WHERE view_sql_name = 'mv';
+----
+1
+
+statement ok
+CREATE MATERIALIZED VIEW {data}.main.mv AS SELECT g, SUM(v) AS s, COUNT(*) AS n FROM {data}.main.t GROUP BY g;
+
+query I
+SELECT count(*) FROM control.main.openivm_views WHERE view_sql_name = 'mv' AND view_catalog = '{data}';
+----
+1
+
+statement ok
+INSERT INTO {data}.main.t VALUES (2, 7), (3, 1);
+DELETE FROM {data}.main.t WHERE g = 1;
+
+statement ok
+PRAGMA refresh('{data}.main.mv');
+
+query III nosort bag_{data}
+(FROM {data}.main.mv EXCEPT ALL SELECT g, SUM(v), COUNT(*) FROM {data}.main.t GROUP BY g);
+----
+
+query III nosort bag_{data}
+(SELECT g, SUM(v), COUNT(*) FROM {data}.main.t GROUP BY g EXCEPT ALL FROM {data}.main.mv);
+----
+
+# Both parts of a DROP fail together.
+statement ok
+SET openivm_test_fail_point='program_statement_2';
+
+statement error
+DROP MATERIALIZED VIEW {data}.main.mv;
+----
+program_statement_2
+
+statement ok
+RESET openivm_test_fail_point;
+
+query I
+SELECT count(*) FROM {data}.main.mv;
+----
+3
+
+query I
+SELECT count(*) FROM control.main.openivm_views WHERE view_sql_name = 'mv';
+----
+1
+
+# After a crash between the two commits only the registration is left, and IF EXISTS removes it.
+statement ok
+SET openivm_test_fail_point='after_data_commit';
+
+statement error
+DROP MATERIALIZED VIEW {data}.main.mv;
+----
+after_data_commit
+
+statement ok
+RESET openivm_test_fail_point;
+
+query I
+SELECT count(*) FROM duckdb_views() WHERE database_name = '{data}' AND view_name = 'mv';
+----
+0
+
+statement ok
+DROP MATERIALIZED VIEW IF EXISTS {data}.main.mv;
+
+query I
+SELECT (SELECT count(*) FROM control.main.openivm_views) + (SELECT count(*) FROM control.main.openivm_delta_tables);
+----
+0
+
+endloop

@@ -65,9 +65,10 @@ same transaction plans on that transaction's own metadata, which it scans direct
 Lookups of the views that read a source (`RefreshMetadata::FindConsumers`) add the
 views that other transactions committed since its snapshot, so cleanup never drops a
 delta they share. A statement that would have to maintain or change such a view fails
-with a transaction conflict instead. DuckLake and other
-cross-catalog lifecycles use staged execution because DuckDB cannot commit writes to
-two attached catalogs in one transaction.
+with a transaction conflict instead. A view whose
+metadata is in another database runs the same program in a transaction of its own, because
+DuckDB cannot commit writes to two attached catalogs in one transaction (see
+[metadata placement](metadata-placement.md#replacement-and-drop)).
 
 ## System tables
 

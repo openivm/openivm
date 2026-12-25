@@ -100,14 +100,14 @@ If the process crashes mid-refresh (after the MERGE updates the MV but before `l
 Warning: recovering 'mv_sales' from interrupted refresh via full recompute.
 ```
 
-This adds two small UPDATE statements per refresh cycle (one before, one after the critical section). The flag is never visible to users during normal operation. Native refreshes write the flag, MV changes, and `last_update` in one transaction, so the recovery path matters mainly for DuckLake MVs, whose data and metadata commit separately.
+This adds two small UPDATE statements per refresh cycle (one before, one after the critical section). The flag is never visible to users during normal operation. Native refreshes write the flag, MV changes, and `last_update` in one transaction, so the recovery path matters mainly for MVs whose metadata is in another database, where data and metadata commit separately.
 
 ## Concurrency
 
 Automatic refresh uses the same database-wide mutation gate as manual `PRAGMA refresh()`:
 
 - **Reads during refresh** see the previous or the new committed result of each native or DuckLake view.
-  DuckLake control metadata can commit separately. See [concurrency and operations](../concurrency.md).
+  Metadata in another database commits separately. See [concurrency and operations](../concurrency.md).
 - **Concurrent refreshes**: serialized by the mutation gate. The daemon and manual refreshes wait for the active mutation to finish.
 - **Tracked DML during refresh**: serialized by the same gate, preventing delta writes from racing with refresh bookkeeping.
 

@@ -688,35 +688,9 @@ string RefreshLease::Fence(Connection &con) const {
 		return "OpenIVM could not confirm the refresh lease for '" + view_name + "': " + error;
 	}
 	if (!owned) {
-		return "OpenIVM lost the refresh lease for '" + view_name +
-		       "' to another client; its watermark was not advanced and the next refresh recomputes it";
+		return "OpenIVM lost the refresh lease for '" + view_name + "' to another client, so it undid this change";
 	}
 	return "";
-}
-
-bool RefreshLease::ConfirmOwnership() const {
-	if (!Active()) {
-		return true;
-	}
-	if (Expired()) {
-		return false;
-	}
-	try {
-		auto pause = PauseRenewal();
-		Connection con(db);
-		con.BeginTransaction();
-		auto error = Fence(con);
-		if (!error.empty()) {
-			con.Rollback();
-			OPENIVM_DEBUG_PRINT("[LEASE] Cleanup ownership check failed: %s\n", error.c_str());
-			return false;
-		}
-		con.Commit();
-		return !Expired();
-	} catch (std::exception &ex) {
-		OPENIVM_DEBUG_PRINT("[LEASE] Cannot confirm cleanup ownership: %s\n", ex.what());
-		return false;
-	}
 }
 
 std::unique_lock<std::timed_mutex> RefreshLease::PauseRenewal() const {
@@ -804,17 +778,6 @@ void LifecycleLeaseState::Require() const {
 	for (auto &lease : leases) {
 		lease.second->Require(lease.first);
 	}
-}
-
-bool LifecycleLeaseState::CanCleanup() const {
-	return std::all_of(leases.begin(), leases.end(), [](const pair<string, unique_ptr<RefreshLease>> &lease) {
-		return lease.second->ConfirmOwnership();
-	});
-}
-
-void LifecycleLeaseState::SimulateTakeover() {
-	D_ASSERT(!leases.empty());
-	leases.front().second->SimulateTakeover(false);
 }
 
 void LifecycleLeaseState::QueryEnd() {

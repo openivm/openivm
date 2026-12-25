@@ -72,7 +72,7 @@ The explicit form for the example above is
   cannot be created inside the remote metadata catalog, and that catalog does not
   store view-matching signature columns. PostgreSQL integration tests use PostgreSQL
   16. See [limitations](../limitations.md).
-- With control metadata in a separate database, which includes every DuckLake view, CREATE,
+- With control metadata in a separate database, CREATE,
   refresh and DROP run in autocommit mode only. They are refused inside an explicit transaction and
   inside a refresh hook, before anything is written. Refresh records intent, commits the view changes, then advances
   source watermarks. A refresh interrupted before the watermark commit can require a

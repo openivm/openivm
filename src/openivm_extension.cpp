@@ -356,6 +356,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(CandidateValueKeyFunction());
 	loader.RegisterFunction(NegativeSignFunction());
 	loader.RegisterFunction(CreateDeltaFromDataFunction());
+	loader.RegisterFunction(ExecuteLifecycleFunction());
 	loader.RegisterFunction(DropEntryFunction(CatalogType::VIEW_ENTRY));
 	loader.RegisterFunction(DropEntryFunction(CatalogType::TABLE_ENTRY));
 	loader.RegisterFunction(DropEntryFunction(CatalogType::SCHEMA_ENTRY));

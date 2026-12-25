@@ -56,12 +56,11 @@ the upgrade in a transaction that it rolls back, so the first refresh after a ve
 twice. A refresh inside an explicit transaction does not upgrade views, and neither does one that runs a hook
 before it reaches the view, because the hook can change the view or its sources.
 
-If an upgrade fails and the original view is intact, OpenIVM emits a warning, records the
-attempt for the current version, and runs a full refresh. An error after DuckLake replacement
-publication starts reaches the caller because the old backing state may have changed.
+If an upgrade fails, OpenIVM keeps the original view, emits a warning, records the
+attempt for the current version, and runs a full refresh.
 
 Automatic reclassification covers native MVs with metadata in the same database and
-DuckLake MVs with native metadata. It applies to views without refresh hooks.
+DuckLake MVs. It applies to views without refresh hooks.
 DuckLake snapshot-published views keep their existing refresh strategy. Views created before
 OpenIVM saved reclassification definitions need an explicit `CREATE OR REPLACE`.
 

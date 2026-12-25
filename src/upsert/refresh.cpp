@@ -230,12 +230,7 @@ static void RunViewUpgrade(ClientContext &context, ViewUpgrade &upgrade, bool ke
 	if (!upgrade.failure.HasError()) {
 		return;
 	}
-	// Native replacement rolls back. A staged replacement can commit writes during publication.
 	const auto type = upgrade.failure.Type();
-	if (ReclassificationState::Get(*replacement.context).publication_started) {
-		upgrade.failure.Throw("Could not reclassify " + upgrade.target +
-		                      " after DuckLake replacement publication started: ");
-	}
 	if (Exception::InvalidatesDatabase(type) || type == ExceptionType::INTERRUPT ||
 	    type == ExceptionType::OUT_OF_MEMORY || type == ExceptionType::PERMISSION ||
 	    type == ExceptionType::DATA_CORRUPTION) {
@@ -521,22 +516,15 @@ static bool HookNeedsStaging(ClientContext &context, const string &hook_sql, con
 // Refreshes one view as a program in a transaction of its own.
 static void RefreshInOwnTransaction(ClientContext &context, const RefreshTarget &target, bool with_hook) {
 	HelperConnection con(context);
-	CopySettings(context, con);
 	auto separate = target.cross_system
 	                    ? SeparateMetadata::Attach(*con.context, target.view_catalog_name, target.view_name)
 	                    : nullptr;
-	auto result = con.Query(
-	    "SELECT * FROM system.main." + string(EXECUTE_REFRESH_FUNCTION) + "(false, " +
-	    Value(target.view_catalog_name).ToSQLString() + ", " + Value(target.view_schema_name).ToSQLString() + ", " +
-	    Value(target.view_name).ToSQLString() + ", cascade := false, hook := " + (with_hook ? "true" : "false") + ")");
-	if (separate && result->HasError()) {
-		separate->Abort();
-	}
-	result->ThrowIfError();
-	if (separate) {
-		MetadataLocator::FailPoint(*con.context, "after_data_commit");
-		separate->Commit();
-	}
+	SeparateMetadata::Run(context, con, separate,
+	                      "SELECT * FROM system.main." + string(EXECUTE_REFRESH_FUNCTION) + "(false, " +
+	                          Value(target.view_catalog_name).ToSQLString() + ", " +
+	                          Value(target.view_schema_name).ToSQLString() + ", " +
+	                          Value(target.view_name).ToSQLString() +
+	                          ", cascade := false, hook := " + (with_hook ? "true" : "false") + ")");
 }
 
 static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const RefreshTarget &target) {

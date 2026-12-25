@@ -310,8 +310,8 @@ defaults to false and does not enable snapshot publication in Spark.
 
 - **Metadata outside the lake commits separately.** A DuckLake whose own metadata is in a DuckDB database keeps the
   OpenIVM metadata there too, and both commit in one transaction. When the lake's metadata is in another system, or
-  `openivm_metadata_catalog` selects another place, OpenIVM commits its metadata right after the data, `CREATE` and
-  `DROP VIEW` are staged, explicit transactions are refused, and `CREATE OR REPLACE` of an existing view is refused.
+  `openivm_metadata_catalog` selects another place, OpenIVM commits its metadata in a transaction of its own right before or
+  after the data, explicit transactions are refused, and `CREATE OR REPLACE` of an existing view is refused.
   See [concurrency and operations](concurrency.md) and [metadata placement](internals/metadata-placement.md).
 - **MotherDuck is unverified.** There is no integration coverage for managed DuckLake on MotherDuck; local success
   does not establish it.

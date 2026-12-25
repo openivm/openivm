@@ -6,6 +6,10 @@
 #include "core/parser_create_mv_helpers.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/sql_utils.hpp"
+#include "core/transaction_program.hpp"
+#include "core/lake_transaction.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/main/client_data.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 
 namespace duckdb {
@@ -13,8 +17,8 @@ namespace duckdb {
 static constexpr const char *STATE = "openivm_separate_metadata";
 
 shared_ptr<SeparateMetadata> SeparateMetadata::Attach(ClientContext &refresh, const string &view_catalog,
-                                                      const string &view_name) {
-	auto state = make_shared_ptr<SeparateMetadata>(refresh, view_catalog, view_name);
+                                                      const string &view_name, Commit order) {
+	auto state = make_shared_ptr<SeparateMetadata>(refresh, view_catalog, view_name, order);
 	refresh.registered_state->Insert(STATE, state);
 	return state;
 }
@@ -23,9 +27,39 @@ shared_ptr<SeparateMetadata> SeparateMetadata::TryGet(ClientContext &refresh) {
 	return refresh.registered_state->Get<SeparateMetadata>(STATE);
 }
 
-SeparateMetadata::SeparateMetadata(ClientContext &refresh, const string &view_catalog, const string &view_name_p)
+SeparateMetadata::SeparateMetadata(ClientContext &refresh, const string &view_catalog, const string &view_name_p,
+                                   Commit order)
     : con(refresh), location(RefreshMetadata::UseCatalog(refresh, con, view_catalog)), view_name(view_name_p),
-      lease(refresh, location, view_name) {
+      order(order), lease(refresh, location, view_name) {
+}
+
+void SeparateMetadata::Run(ClientContext &caller, Connection &con, const shared_ptr<SeparateMetadata> &separate,
+                           const string &program) {
+	con.context->config.user_settings = caller.config.user_settings;
+	LakeTransaction::Identify(*con.context);
+	ClientData::Get(*con.context).catalog_search_path =
+	    make_uniq<CatalogSearchPath>(*con.context, ClientData::Get(caller).catalog_search_path->GetSetPaths());
+	auto result = con.Query(program);
+	if (separate && result->HasError()) {
+		separate->Abort();
+	}
+	result->ThrowIfError();
+	if (separate) {
+		MetadataLocator::FailPoint(*con.context, "after_data_commit");
+		separate->CommitMetadata();
+	}
+}
+
+void SeparateMetadata::Wrap(ClientContext &refresh, TransactionProgram &program) {
+	if (order == Commit::MARKED) {
+		Announce(refresh);
+	}
+	ProgramStep prepare;
+	prepare.expand = [this](ClientContext &client) {
+		Prepare(client);
+		return vector<ProgramStep>();
+	};
+	program.steps.push_back(std::move(prepare));
 }
 
 bool SeparateMetadata::Contains(const QualifiedName &table) const {
@@ -100,7 +134,7 @@ void SeparateMetadata::Prepare(ClientContext &refresh) {
 	for (auto &statement : statements) {
 		con.Query(std::move(statement))->ThrowIfError();
 	}
-	if (lease.Active()) {
+	if (lease.Active() && order == Commit::MARKED) {
 		auto current =
 		    SqlUtils::QueryOrThrow(con,
 		                           "SELECT COALESCE(refresh_epoch, 0) FROM " + location.Table(openivm::VIEWS_TABLE) +
@@ -113,10 +147,14 @@ void SeparateMetadata::Prepare(ClientContext &refresh) {
 	}
 	// From here on the data may have committed even when its transaction reports an error.
 	retractable = false;
+	if (order == Commit::METADATA_FIRST) {
+		CommitMetadata();
+		retractable = true;
+	}
 	MetadataLocator::FailPoint(refresh, "before_data_commit");
 }
 
-void SeparateMetadata::Commit() {
+void SeparateMetadata::CommitMetadata() {
 	if (!con.HasActiveTransaction()) {
 		return;
 	}
@@ -124,6 +162,10 @@ void SeparateMetadata::Commit() {
 	renewal_pause = {};
 	if (!committed->HasError()) {
 		return;
+	}
+	if (order != Commit::MARKED) {
+		committed->ThrowError("Could not commit the OpenIVM metadata of '" +
+		                      RefreshMetadata::KeyDisplayName(view_name) + "': ");
 	}
 	string recovery;
 	if (lease.Active()) {
@@ -152,6 +194,11 @@ void SeparateMetadata::Abort() {
 			return;
 		}
 		Begin();
+		if (order == Commit::METADATA_FIRST) {
+			con.Query(RefreshMetadata::ForgetViewSQL(location, view_name))->ThrowIfError();
+			con.Commit();
+			return;
+		}
 		auto retraction =
 		    MetadataUpdate::View(view_name).Set("refresh_in_progress", Value::BOOLEAN(false)).ToSQL(location);
 		if (lease.Active()) {

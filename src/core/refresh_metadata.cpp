@@ -414,6 +414,19 @@ vector<MetadataLocation> RefreshMetadata::MetadataLocations(ClientContext &conte
 	return locations;
 }
 
+string RefreshMetadata::ForgetViewSQL(const MetadataLocation &location, const string &view_name) {
+	string result;
+	// A same-name re-create must not inherit this view's learned cost history or profiles.
+	for (auto table : {openivm::REFRESH_HOOKS_TABLE, openivm::HISTORY_TABLE, openivm::PROFILE_TABLE,
+	                   openivm::DELTA_TABLES_TABLE, openivm::VIEWS_TABLE}) {
+		result += MetadataDelete::View(table, view_name).ToSQL(location) + ";\n";
+	}
+	for (auto edge : {"parent_view", "child_view"}) {
+		result += MetadataDelete {openivm::MV_DEPS_TABLE, {{edge, view_name}}}.ToSQL(location) + ";\n";
+	}
+	return result;
+}
+
 vector<string> RefreshMetadata::MetadataTables(Connection &con, const string &table) {
 	vector<string> tables;
 	for (auto &location : MetadataLocator::All(con, table)) {

@@ -225,9 +225,8 @@ REPLACE and cascading DROP acquire the affected view leases in sorted order and 
 dependencies before changing objects. CREATE also leases its sources while registering
 dependencies, so a concurrent source drop cannot miss the new consumer. Conflicts fail
 promptly; retry the operation after the competing operation finishes. These leases are
-held through staged execution and failure cleanup, then released when the statement ends.
-Cleanup confirms ownership with PostgreSQL before deleting objects. If ownership is lost
-or cannot be confirmed, it retains staged objects for recovery with CREATE OR REPLACE.
+held until the statement ends. The transaction that commits the metadata writes the lease row first, so an
+operation whose lease another client took over cannot commit.
 
 The lease protocol is:
 
@@ -303,13 +302,16 @@ refresh are read by the next one, as described above.
 ## Replacement and drop
 
 `CREATE OR REPLACE` keeps exactly one metadata row in the selected location. When that
-location is in another database than the view, CREATE runs as a staged program in
-autocommit mode, and `CREATE OR REPLACE` of an existing view is refused because its data and
-metadata would commit separately: drop the view and create it again. DROP removes
-data objects before metadata rows. A DROP interrupted between the two leaves only metadata,
-never an unmaintained view; `DROP VIEW IF EXISTS <name>` removes the leftover metadata.
-CREATE writes metadata last; a CREATE interrupted earlier leaves objects that
-`CREATE OR REPLACE` cleans up.
+location is in another database than the view, `CREATE OR REPLACE` of an existing view is refused because
+its data and metadata would commit separately: drop the view and create it again.
+
+CREATE and DROP are then the same programs as for any other view, in autocommit mode only. The metadata
+statements are held back and commit in their own transaction (`SeparateMetadata`), in the order that a retry
+can repair. CREATE commits the metadata right before the data, and undoes it if the data does not commit. After
+a crash between the two, the next CREATE discards the registration of a view that does not exist. DROP commits
+the data first: a crash in between leaves only metadata, never an unmaintained view, and
+`DROP VIEW IF EXISTS <name>` removes it. A cascade over several databases drops each view in a transaction of
+its own, dependent views first.
 
 ## Tests
 
@@ -322,6 +324,7 @@ continue to cover incremental query semantics.
 | Native/DuckLake metadata and maintenance placement, qualified names, profiles, same-named join sources and DAG refresh | `test/sql/metadata_location.test`, `test/sql/internal_schema.test`, `test/sql/internal_schema_ducklake.test` |
 | Explicit cross-database transaction rejection, same-database commit/rollback, missing/read-only controllers, offline writes and reopen markers | `test/sql/metadata_location.test` |
 | Schema migration, initialization, rollback, shared ownership, fresh-configuration reopen and CREATE/DML/DROP races | `test/integration/source_delta_publication_test.cpp` |
+| Errors and crashes of CREATE and DROP with metadata in another database | `test/sql/separate_metadata_lifecycle.test` |
 | Crash before/after data commit, partial data writes, clean failure, chained recovery and native-source cleanup | `test/sql/metadata_location.test`, `test/sql/ducklake_chained_recovery.test` |
 | Source changes committed during refresh, snapshot watermarks and retry | `test/sql/ducklake_concurrent_source_commit.test` |
 | Ordered SQL archive, controls, retention, failure, commit/rollback and migration | `test/sql/metadata.test`, `test/sql/metadata_schema.test` |
@@ -409,8 +412,8 @@ compiles and executes creation. No lifecycle writes run in the discovery phase.
 This prevents initial loading from an older snapshot after waiting for an
 uncaptured writer. Lake-only discovery also ends its read snapshot before shared
 native metadata initialization, even though it requires no native source guards.
-The staged executor retains the same source guards while
-suspending the planning transaction, through publication or allocation cleanup.
+A CREATE in a transaction of its own ends the planning transaction and retains the
+same source guards until it published the view or cleaned up its allocations.
 An explicit transaction keeps its snapshot: first-source capture requires a retry
 if an admitted writer committed changes to that qualified source after
 the snapshot and there is no existing delta to cover them. Admission records a

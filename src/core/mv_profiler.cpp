@@ -23,20 +23,6 @@ MVProfiler::MVProfiler(ClientContext &context, string total_step, string view_na
 	}
 }
 
-void MVProfiler::SetViewName(const string &view_name_p, Connection &con) {
-	if (!enabled || !view_name.empty()) {
-		return;
-	}
-	view_name = view_name_p;
-	refresh_id = view_name + "_" + refresh_id;
-	// The executor has selected CREATE's metadata location before its first marker.
-	// Keep that owner: a fresh connection cannot discover a data catalog's marker.
-	if (profile_table.empty()) {
-		auto session = SqlUtils::SessionDefaultLocation(*con.context);
-		profile_table = SqlUtils::FullName(session.catalog, session.schema, openivm::PROFILE_TABLE);
-	}
-}
-
 void MVProfiler::AddStep(const string &name, std::chrono::steady_clock::time_point start, const string &detail) {
 	if (enabled) {
 		AddMeasuredStep(

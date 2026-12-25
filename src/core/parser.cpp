@@ -199,9 +199,9 @@ static void DebugPrintDeltaViewModel(const DeltaViewModel &view_model, const Pla
 #endif
 }
 
-static void AppendUnusedSourceDropProgram(ClientContext &context, Connection &con,
-                                          const vector<RefreshMetadata::DeltaSource> &sources, string &program,
-                                          const vector<RefreshMetadata::RegisteredView> &dropped_views);
+static vector<pair<string, string>> UnusedSourceDrops(ClientContext &context, Connection &con,
+                                                      const vector<RefreshMetadata::DeltaSource> &sources,
+                                                      const vector<RefreshMetadata::RegisteredView> &dropped_views);
 
 // Lifecycle planning sees what its transaction already changed, in an explicit transaction and in a refresh hook. A
 // statement that owns its transaction reads the committed metadata: its snapshot can predate metadata it initialized on
@@ -212,10 +212,15 @@ static void ReadCallerMetadata(ClientContext &context, Connection &con) {
 	}
 }
 
+static void ConfigureLifecycleResult(ParserExtensionPlanResult &result, shared_ptr<TransactionalDDLInfo> info) {
+	result.function = TransactionalDDLFunction(std::move(info));
+	result.requires_valid_transaction = true;
+	result.return_type = StatementReturnType::QUERY_RESULT;
+}
+
 static ParserExtensionPlanResult PlanAlterMaterializedView(ClientContext &context,
                                                            unique_ptr<ParserExtensionParseData> parse_data,
-                                                           string &view_key, string *metadata_catalog,
-                                                           string *metadata_schema) {
+                                                           shared_ptr<TransactionalDDLInfo> info) {
 	TransactionalMVLockState::Get(context).AcquireMutationLock();
 	const auto creation_collation = Settings::Get<DefaultCollationSetting>(context);
 	ScopedDefaultCollation planning_collation(context, Value(creation_collation));
@@ -227,15 +232,15 @@ static ParserExtensionPlanResult PlanAlterMaterializedView(ClientContext &contex
 	metadata_location = RefreshMetadata::UseCatalog(context, con, target.catalog_name);
 	const auto &default_db = metadata_location.catalog;
 	const auto &default_schema = metadata_location.schema;
-	*metadata_catalog = default_db;
-	*metadata_schema = default_schema;
+	info->metadata_catalog = default_db;
+	info->metadata_schema = default_schema;
 	ReadCallerMetadata(context, con);
 	ParserExtensionPlanResult result;
 
 	// Only the metadata catalog is written, so explicit transactions stay atomic.
 	MetadataLocator::RequireWritable(metadata_location, "alter materialized view");
 	auto target_key = RefreshMetadata(con).FindViewKey(target.catalog_name, target.schema_name, target.view_name);
-	view_key = target_key;
+	info->view_key = target_key;
 	if (target_key.empty()) {
 		throw CatalogException("Materialized view '%s' does not exist in OpenIVM metadata", parse_data_ref.target_name);
 	}
@@ -244,19 +249,17 @@ static ParserExtensionPlanResult PlanAlterMaterializedView(ClientContext &contex
 	                                   .ToSQL(metadata_location));
 	OPENIVM_DEBUG_PRINT("[ALTER MV] Compiled refresh interval update for %s in %s\n", target_key.c_str(),
 	                    metadata_location.DisplayName().c_str());
-	ConfigureDDLExecutorResult(result, DDLExecutionMode::CALLER_TRANSACTION);
+	ConfigureLifecycleResult(result, std::move(info));
 	return result;
 }
 
 static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &context,
                                                             unique_ptr<ParserExtensionParseData> parse_data,
-                                                            string &view_key, string *metadata_catalog = nullptr,
-                                                            string *metadata_schema = nullptr) {
+                                                            shared_ptr<TransactionalDDLInfo> info) {
 	// Allocation commits shared source deltas before the lifecycle program publishes
 	// ownership. Keep other lifecycle operations out of that interval. Source-scoped
 	// publication locks below also exclude untracked writers of each native source.
-	// Native programs retain this gate until commit/rollback; the staged executor acquires
-	// its re-entrant guard before suspending the caller transaction.
+	// The caller's transaction retains this gate until it ends.
 	TransactionalMVLockState::Get(context).AcquireMutationLock();
 	// Captured once for planning, the metadata row and the program's executors (OPENIVM_DDL_COLLATION_PREFIX).
 	const auto creation_collation = Settings::Get<DefaultCollationSetting>(context);
@@ -313,12 +316,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	auto default_context_start = create_profile_now();
 	string default_db = metadata_location.catalog;
 	string default_schema = metadata_location.schema;
-	if (metadata_catalog) {
-		*metadata_catalog = default_db;
-	}
-	if (metadata_schema) {
-		*metadata_schema = default_schema;
-	}
+	info->metadata_catalog = default_db;
+	info->metadata_schema = default_schema;
 	add_create_profile_step("create_compile_default_context", default_context_start);
 	string default_catalog_schema =
 	    SqlUtils::QuoteIdentifier(default_db) + "." + SqlUtils::QuoteIdentifier(default_schema);
@@ -358,7 +357,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	string view_catalog_prefix;
 	string sql_view_name = target.view_name;
 	string view_name = RefreshMetadata(con).AllocateViewKey(target.catalog_name, target.schema_name, sql_view_name);
-	view_key = view_name;
+	info->view_key = view_name;
 	if (remote_metadata) {
 		auto descendants =
 		    parse_data_ref.is_replace ? RefreshMetadata(con).GetDownstreamViewsStrict(view_name) : vector<string>();
@@ -388,12 +387,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 	RefreshMetadata metadata(con);
 	bool target_is_ducklake = metadata.IsDuckLakeCatalog(view_target_catalog);
-	// Metadata in another database than the view cannot commit in the view's transaction;
-	// such CREATEs take the staged program (explicit transactions were rejected above).
-	bool metadata_spans_databases =
-	    metadata_location.explicit_placement && MetadataLocator::SpansDatabases(metadata_location, view_target_catalog);
-	// A lake whose metadata database is not DuckDB keeps OpenIVM's metadata elsewhere.
-	const bool staged_lake = target_is_ducklake && !lake_metadata;
+	// Metadata in another database than the view commits apart from it (SeparateMetadata). A lake whose metadata
+	// database is not DuckDB keeps OpenIVM's metadata elsewhere.
+	const bool metadata_spans_databases = MetadataLocator::SpansDatabases(metadata_location, view_target_catalog);
+	info->view_catalog = view_target_catalog;
 	// Internal maintenance tables stay beside the MV unless openivm_internal_schema selects a
 	// schema of the MV's own catalog (the lake for DuckLake MVs). A replaced view keeps the
 	// placement of its existing tables, so dependants keep reading the same relations.
@@ -437,7 +434,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    parse_data_ref.is_replace && !target_is_ducklake &&
 	    SharesNativePublicationStorage(context, internal_target_catalog, internal_target_schema, view_name);
 	string qvn = view_catalog_prefix + SqlUtils::QuoteIdentifier(sql_view_name);
-	bool staged_cross_catalog_replace = staged_lake && parse_data_ref.is_replace;
 	auto replaced_auxiliary_tables =
 	    parse_data_ref.is_replace ? metadata.GetAuxiliaryTables(view_name) : vector<string>();
 	auto replaced_sources = parse_data_ref.is_replace
@@ -459,7 +455,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 		update.Set("classification_version", stays_full ? Value(OpenivmExtension().Version()) : Value());
 		result.parameters.emplace_back(update.ToSQL(metadata_location));
-		ConfigureDDLExecutorResult(result, DDLExecutionMode::CALLER_TRANSACTION);
+		ConfigureLifecycleResult(result, info);
 		return std::move(result);
 	};
 	if (parse_data_ref.is_replace && target_is_ducklake &&
@@ -470,7 +466,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		throw NotImplementedException("CREATE OR REPLACE is not supported for "
 		                              "snapshot-published materialized views");
 	}
-	if (parse_data_ref.is_replace && (staged_lake || metadata_spans_databases) && !parse_data_ref.reclassify &&
+	if (parse_data_ref.is_replace && metadata_spans_databases && !parse_data_ref.reclassify &&
 	    !metadata.GetViewQuery(view_name).empty()) {
 		// The data and the metadata commit separately here, so a replacement stopped in between would leave the old
 		// metadata over the new data.
@@ -483,9 +479,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Read before the USE below, after which unqualified metadata reads can miss the view's registry.
 	const bool replaced_pinned_timezone =
 	    parse_data_ref.reclassify && !metadata.GetCreationTimeZone(view_name).IsNull();
-	string staged_data_table = "openivm_stage_" + view_name;
-	string staged_qdt = internal_catalog_prefix + SqlUtils::QuoteIdentifier(staged_data_table);
-	string initial_load_target = staged_cross_catalog_replace ? staged_qdt : qdt;
 	string view_query = original_view_query; // will be overwritten by LPTS for DDL
 	string top_k_suffix;                     // ORDER BY … LIMIT k, appended to the CREATE VIEW
 	string top_k_order_suffix;               // ORDER BY only, used when fallback stored SQL already applied LIMIT
@@ -1393,12 +1386,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		auto unpinned = refresh_type != RefreshType::FULL_REFRESH && pinned_timezone && !replaced_pinned_timezone
 		                    ? BuildCreateMVPlanFacts(plan.get(), current_catalog, false).analysis
 		                    : PlanAnalysis();
-		// A DuckLake rebuild records its watermarks after its load commits, so a row committed in between would count
-		// as consumed. A view that is incremental only under a recorded TimeZone stays on full refresh there.
-		if (staged_lake && !unpinned.incremental_compatible) {
-			return finish_reclassification(
-			    MetadataUpdate::View(view_name).Set("full_refresh_reason", Value(unpinned.incompatible_reason)), true);
-		}
 		// Rows stored before the view recorded a TimeZone may come from any zone. A projection that is stable
 		// only under the recorded TimeZone is rebuilt, which computes its rows under the zone it then records.
 		if (!unpinned.incremental_compatible) {
@@ -1507,17 +1494,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 
 	vector<string> ddl;
-	vector<string> cleanup_ddl;
 	vector<string> metadata_ddl;
 	vector<string> aux_metadata_ddl;
-	vector<pair<string, string>> staged_aux_tables;
 	unordered_map<string, string> aux_state_targets;
-	auto add_cleanup = [&](const string &query) {
-		if (staged_cross_catalog_replace) {
-			return;
-		}
-		cleanup_ddl.push_back(string(OPENIVM_DDL_CLEANUP_PREFIX) + query);
-	};
 	auto add_profile_marker = [&](const string &step_name, const string &detail = string()) {
 		ddl.push_back(EncodeDDLOperation(OPENIVM_DDL_PROFILE_PREFIX, {view_name, step_name, detail}));
 	};
@@ -1531,16 +1510,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			return existing->second;
 		}
 		auto published_target = internal_catalog_prefix + SqlUtils::QuoteIdentifier(aux_table);
-		if (!staged_cross_catalog_replace) {
-			aux_state_targets.emplace(aux_table, published_target);
-			return published_target;
-		}
-		auto staged_target = internal_catalog_prefix + SqlUtils::QuoteIdentifier("openivm_stage_" + aux_table);
-		ddl.push_back("drop table if exists " + staged_target);
-		cleanup_ddl.push_back(string(OPENIVM_DDL_CLEANUP_PREFIX) + "DROP TABLE IF EXISTS " + staged_target);
-		staged_aux_tables.emplace_back(staged_target, published_target);
-		aux_state_targets.emplace(aux_table, staged_target);
-		return staged_target;
+		aux_state_targets.emplace(aux_table, published_target);
+		return published_target;
 	};
 	for (const auto &step : create_profile_steps) {
 		add_profile_record(step.step_name, step.duration_ms, step.detail);
@@ -1715,24 +1686,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Retaining consumer deltas across replacement of %s\n", view_name.c_str());
 	}
 
-	if (parse_data_ref.is_replace && !staged_cross_catalog_replace) {
+	if (parse_data_ref.is_replace) {
 		add_profile_marker("create_mv_replace_cleanup");
 		string qvn_drop = view_catalog_prefix + SqlUtils::QuoteIdentifier(sql_view_name);
 		string qdv_drop = internal_catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
-		if (metadata_spans_databases) {
-			// The staged helper would route DROP VIEW through OpenIVM's lifecycle DROP, which
-			// also removes the view's metadata and source delta tables no other view reads,
-			// although this CREATE already set them up. Drop only the catalog entry.
-			DropInfo view_drop;
-			view_drop.type = CatalogType::VIEW_ENTRY;
-			view_drop.SetCatalog(Identifier(view_target_catalog));
-			view_drop.SetSchema(Identifier(view_target_schema));
-			view_drop.SetName(Identifier(sql_view_name));
-			view_drop.if_not_found = OnEntryNotFound::RETURN_NULL;
-			ddl.push_back(BuildDropStatement(view_drop));
-		} else {
-			ddl.push_back("DROP VIEW IF EXISTS " + qvn_drop);
-		}
+		ddl.push_back("DROP VIEW IF EXISTS " + qvn_drop);
 		ddl.push_back(string(replaced_shared_storage ? "DROP VIEW IF EXISTS " : "DROP TABLE IF EXISTS ") + qdt);
 		ddl.push_back("DROP TABLE IF EXISTS " + qdv_drop);
 		for (auto &aux_table : replaced_auxiliary_tables) {
@@ -1874,26 +1832,22 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 		ddl.push_back(std::move(sql));
 	};
-	const bool replace_aux = parse_data_ref.is_replace && !staged_cross_catalog_replace;
 	auto emit_aux = [&](const string &step, const string &aux_table, const string &json_column, const string &json,
 	                    const std::function<string(const string &aux_target)> &build_create) {
 		add_profile_marker(step);
 		emit_initial_ctas(build_create(get_aux_state_target(aux_table)));
-		add_cleanup("DROP TABLE IF EXISTS " + internal_catalog_prefix + SqlUtils::QuoteIdentifier(aux_table));
 		aux_metadata_ddl.push_back(set_view_column(json_column, json));
 	};
 	if (view_model.HasDistinctAux()) {
 		const auto &meta = view_model.distinct_aux;
 		emit_aux("create_mv_distinct_aux", meta.aux_table, "distinct_aux_meta_json",
 		         RefreshMetadata::DistinctAuxMetaToJson(meta), [&](const string &aux_target) {
-			         return BuildDistinctAuxStateCreateSQL(aux_target, meta, meta.source, replace_aux);
+			         return BuildDistinctAuxStateCreateSQL(aux_target, meta, meta.source, parse_data_ref.is_replace);
 		         });
 		if (!meta.SelectionTable().empty()) {
 			add_profile_marker("create_mv_distinct_selection");
 			emit_initial_ctas(BuildDistinctSelectionCreateSQL(get_aux_state_target(meta.SelectionTable()), meta,
 			                                                  get_aux_state_target(meta.aux_table)));
-			add_cleanup("DROP TABLE IF EXISTS " + internal_catalog_prefix +
-			            SqlUtils::QuoteIdentifier(meta.SelectionTable()));
 		}
 	}
 	if (view_model.HasCountDistinctAux()) {
@@ -1901,7 +1855,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		emit_aux("create_mv_count_distinct_aux", meta.aux_table, "count_distinct_aux_meta_json",
 		         RefreshMetadata::ToJson(meta), [&](const string &aux_target) {
 			         return BuildCountDistinctAuxStateCreateSQL(aux_target, meta, qualify_source(meta.source),
-			                                                    replace_aux);
+			                                                    parse_data_ref.is_replace);
 		         });
 	}
 	if (view_model.HasFilteredGroupCountAux()) {
@@ -1909,8 +1863,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		const auto &meta = req.meta;
 		emit_aux("create_mv_filtered_group_count_aux", meta.aux_table, "aggregate_decomposition_json",
 		         RefreshMetadata::ToJson(meta), [&](const string &aux_target) {
-			         return BuildFilteredGroupCountAuxStateCreateSQL(aux_target, meta,
-			                                                         qualify_source(req.create_source), replace_aux);
+			         return BuildFilteredGroupCountAuxStateCreateSQL(
+			             aux_target, meta, qualify_source(req.create_source), parse_data_ref.is_replace);
 		         });
 	}
 	if (view_model.HasSemiAntiAux()) {
@@ -1921,14 +1875,13 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		         [&](const string &aux_target) {
 			         auto identity = BindRefreshRowIdentity(context, SqlDialect::DUCKDB, left_source, meta.left_alias,
 			                                                meta.left_cols, meta.left_exprs);
-			         return BuildSemiAntiAuxStateCreateSQL(aux_target, meta, left_source, right_source, replace_aux,
-			                                               identity);
+			         return BuildSemiAntiAuxStateCreateSQL(aux_target, meta, left_source, right_source,
+			                                               parse_data_ref.is_replace, identity);
 		         });
 		auto stats = RefreshMetadata::SemiAntiRightStatsTable(meta);
 		if (!stats.empty()) {
-			emit_initial_ctas(
-			    BuildSemiAntiRightStatsCreateSQL(get_aux_state_target(stats), meta, right_source, replace_aux));
-			add_cleanup("DROP TABLE IF EXISTS " + internal_catalog_prefix + SqlUtils::QuoteIdentifier(stats));
+			emit_initial_ctas(BuildSemiAntiRightStatsCreateSQL(get_aux_state_target(stats), meta, right_source,
+			                                                   parse_data_ref.is_replace));
 		}
 	}
 
@@ -2120,24 +2073,14 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	     (refresh_type == RefreshType::SIMPLE_PROJECTION &&
 	      SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", true) && !analysis.found_left_join &&
 	      !analysis.found_full_outer && (!analysis.found_join || !HasDerivedProjectionJoinInput(view_query, false))));
-	const bool batch_ducklake_creation = staged_lake && !parse_data_ref.is_replace;
-	if (batch_ducklake_creation) {
-		// Keep the initial data and publication in one DuckLake commit. Native
-		// metadata remains outside this transaction, as required across catalogs.
-		ddl.push_back("BEGIN TRANSACTION");
-	}
 	if (!creation_search_path.IsNull()) {
 		ddl.push_back("SET search_path = " + creation_search_path.ToSQLString());
 	} else if (caller_location_differs) {
 		ddl.push_back("use " + current_catalog_schema);
 	}
-	if (staged_cross_catalog_replace) {
-		ddl.push_back("drop table if exists " + staged_qdt);
-		cleanup_ddl.push_back(string(OPENIVM_DDL_CLEANUP_PREFIX) + "DROP TABLE IF EXISTS " + staged_qdt);
-	}
 	if (view_model.HasSemiAntiAux()) {
 		const auto &meta = view_model.semi_anti_aux;
-		emit_initial_ctas("create table " + initial_load_target + " as " +
+		emit_initial_ctas("create table " + qdt + " as " +
 		                  BuildSemiAntiDataRowsSQL(get_aux_state_target(meta.aux_table), meta));
 	} else {
 		auto initial_query = time_travel_pins.StripFrom(context, view_query);
@@ -2177,26 +2120,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				initial_query =
 				    DuckLakeInitialLoadQuery(std::move(initial_query), physical_output_names, physical_output_types);
 			}
-			emit_initial_ctas("create table " + initial_load_target + " as " + initial_query);
-		}
-	}
-	if (staged_cross_catalog_replace) {
-		// DuckDB cannot make the DuckLake objects and native metadata atomic
-		// together. Materialize the expensive replacement under an unpublished
-		// name first; CREATE OR REPLACE publishes it only after the query succeeds.
-		if (parse_data_ref.reclassify) {
-			ddl.emplace_back(OPENIVM_DDL_RECLASSIFICATION_PUBLISH);
-		}
-		for (auto &entry : staged_aux_tables) {
-			ddl.push_back("create or replace table " + entry.second + " as select * from " + entry.first);
-			ddl.push_back("drop table " + entry.first);
-		}
-		ddl.push_back("create or replace table " + qdt + " as select * from " + staged_qdt);
-		ddl.push_back("drop table " + staged_qdt);
-		for (auto &aux_table : replaced_auxiliary_tables) {
-			if (!aux_state_targets.count(aux_table)) {
-				ddl.push_back("DROP TABLE IF EXISTS " + internal_catalog_prefix + SqlUtils::QuoteIdentifier(aux_table));
-			}
+			emit_initial_ctas("create table " + qdt + " as " + initial_query);
 		}
 	}
 	if (!view_catalog_prefix.empty() || !creation_search_path.IsNull()) {
@@ -2206,8 +2130,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// locked" on complex chained MV creates.
 		ddl.push_back("use " + default_catalog_schema);
 	}
-	add_cleanup("DROP VIEW IF EXISTS " + qvn);
-	add_cleanup(string(share_native_storage ? "DROP VIEW IF EXISTS " : "DROP TABLE IF EXISTS ") + qdt);
 	if (pac_loaded) {
 		add_profile_marker("create_mv_session_settings", "pac");
 		ddl.push_back("SET pac_check = false");
@@ -2306,7 +2228,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			}
 			visible_columns = std::move(retained_publication_columns);
 		}
-		if (parse_data_ref.is_replace && !has_downstream_views && !staged_lake) {
+		if (parse_data_ref.is_replace && !has_downstream_views) {
 			ddl.push_back("DROP TABLE IF EXISTS " + published);
 			ddl.push_back("DROP TABLE IF EXISTS " + published_delta);
 		}
@@ -2317,16 +2239,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			// One transaction maintains the table and commits it, so the view over it needs no pin.
 			ddl.push_back("CREATE VIEW " + published + " AS " + published_query);
 		} else if (!share_native_storage) {
-			ddl.push_back(string(staged_cross_catalog_replace && !has_downstream_views
-			                         ? "CREATE OR REPLACE TABLE "
-			                         : "CREATE TABLE IF NOT EXISTS ") +
-			              published + " AS " + published_query);
+			ddl.push_back("CREATE TABLE IF NOT EXISTS " + published + " AS " + published_query);
 		}
 		if (target_is_ducklake && !snapshot_publication) {
 			// Derive the empty companion schema directly, as for the maintenance
 			// delta table, without running another DuckLake CTAS pipeline.
-			ddl.push_back(BuildCreateDeltaFromDataOperation(published_delta, published,
-			                                                staged_cross_catalog_replace && !has_downstream_views));
+			ddl.push_back(BuildCreateDeltaFromDataOperation(published_delta, published));
 		} else {
 			ddl.push_back("CREATE TABLE IF NOT EXISTS " + published_delta +
 			              " AS SELECT *, 1::INTEGER AS openivm_multiplicity, " + string(openivm::UTC_NOW_SQL) +
@@ -2353,17 +2271,14 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			// Publication can retain normalized names when the replacement uses the original ones.
 			public_aliases = " (" + SqlUtils::JoinQuotedColumns(public_names) + ")";
 		}
-		ddl.push_back(string(staged_cross_catalog_replace ? "CREATE OR REPLACE VIEW " : "CREATE VIEW ") + qvn +
-		              public_aliases + " AS SELECT * EXCLUDE (" + string(openivm::PUBLISHED_ORDINAL_COL) + ")" +
-		              restored_collations + " FROM " + published + (top_k_order_suffix.empty() ? "" : ordinal_order));
-		add_cleanup(string(snapshot_publication ? "DROP VIEW IF EXISTS " : "DROP TABLE IF EXISTS ") + published);
-		add_cleanup("DROP TABLE IF EXISTS " + published_delta);
+		ddl.push_back("CREATE VIEW " + qvn + public_aliases + " AS SELECT * EXCLUDE (" +
+		              string(openivm::PUBLISHED_ORDINAL_COL) + ")" + restored_collations + " FROM " + published +
+		              (top_k_order_suffix.empty() ? "" : ordinal_order));
 	}
 	// Delta table for the MV — based on the DATA table (has all columns)
 	add_profile_marker("create_mv_mv_delta_table");
 	string qdv = internal_catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
-	ddl.push_back(
-	    BuildCreateDeltaFromDataOperation(qdv, share_native_storage ? published : qdt, staged_cross_catalog_replace));
+	ddl.push_back(BuildCreateDeltaFromDataOperation(qdv, share_native_storage ? published : qdt));
 	if (share_native_storage) {
 		ddl.push_back("ALTER TABLE " + qdv + " DROP COLUMN " + openivm::PUBLISHED_ORDINAL_COL);
 	}
@@ -2373,13 +2288,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		ddl.push_back("DROP TABLE " + preserved_delta);
 		ddl.push_back("INSERT INTO " + qdv + " BY NAME SELECT *, 1::INTEGER AS openivm_multiplicity, " +
 		              creation_timestamp + " AS openivm_timestamp FROM " + qdt);
-	}
-
-	add_cleanup("DROP TABLE IF EXISTS " + qdv);
-
-	if (batch_ducklake_creation) {
-		add_profile_marker("create_mv_physical_commit");
-		ddl.push_back("COMMIT");
 	}
 
 	vector<string> native_watermark_ddl;
@@ -2499,23 +2407,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		ddl.push_back("use " + default_catalog_schema);
 	}
 
-	// Record source-table metadata only after physical MV objects exist. If a later
-	// DuckLake publish fails, the DDL executor removes these rows before the retry.
 	add_profile_marker("create_mv_source_metadata", "rows=" + to_string(source_metadata_ddl.size()));
-	if (batch_ducklake_creation) {
-		// Physical objects are committed; register their native metadata atomically
-		// without paying a separate durable commit for every row and watermark.
-		ddl.push_back("BEGIN TRANSACTION");
-	}
-	if (staged_cross_catalog_replace) {
-		ddl.push_back(MetadataDelete::View(openivm::DELTA_TABLES_TABLE, view_name).ToSQL());
-		ddl.push_back(MetadataDelete::View(openivm::HISTORY_TABLE, view_name).ToSQL());
-		ddl.push_back(MetadataDelete::View(openivm::PROFILE_TABLE, view_name).ToSQL());
-	}
 	ddl.insert(ddl.end(), source_metadata_ddl.begin(), source_metadata_ddl.end());
 	ddl.insert(ddl.end(), native_watermark_ddl.begin(), native_watermark_ddl.end());
-
-	add_cleanup(MetadataDelete::View(openivm::DELTA_TABLES_TABLE, view_name).ToSQL());
 
 	// After all tables are created and populated, update DuckLake snapshot IDs
 	// to the current snapshot. This ensures the first refresh only sees changes
@@ -2538,10 +2432,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 	}
 
-	// Publish the MV metadata last. CREATE MV touches both the physical DuckDB catalog
-	// and DuckLake's external metadata catalog, so OpenIVM cannot rely on a single
-	// cross-catalog transaction. Cleanup is armed after the duplicate-name guard;
-	// late publication keeps incomplete attempts out of openivm_views.
 	add_profile_marker("create_mv_publish_metadata",
 	                   "rows=" + to_string(metadata_ddl.size() + aux_metadata_ddl.size()));
 	ddl.insert(ddl.end(), metadata_ddl.begin(), metadata_ddl.end());
@@ -2563,48 +2453,31 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (retained) {
 			continue;
 		}
-		string cleanup;
-		AppendUnusedSourceDropProgram(context, con, {old_source}, cleanup, {{metadata_location, view_name}});
+		auto cleanup = UnusedSourceDrops(context, con, {old_source}, {{metadata_location, view_name}});
 		if (cleanup.empty()) {
 			continue;
 		}
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Cleaning removed source delta %s after replacement of %s\n",
 		                    old_source.delta_table_name.c_str(), view_name.c_str());
-		if (!staged_lake && !MetadataLocator::SpansDatabases(metadata_location, view_target_catalog) &&
-		    !StringUtil::CIEquals(old_source.catalog_name, view_target_catalog)) {
+		if (!StringUtil::CIEquals(old_source.catalog_name, view_target_catalog)) {
 			// DuckDB cannot write two native catalogs in one transaction. Delete an
 			// external orphan only after publication commits; rollback discards it.
 			TransactionalMVLockState::Get(context).DeferUnusedSourceDeltaCleanup(old_source);
 		} else {
-			ddl.push_back(cleanup);
+			ddl.push_back(cleanup.front().second);
 		}
 	}
-	if (batch_ducklake_creation) {
-		add_profile_marker("create_mv_metadata_commit");
-		ddl.push_back("COMMIT");
-	}
-	add_cleanup(MetadataDelete {openivm::MV_DEPS_TABLE, {{"child_view", view_name}}}.ToSQL());
-	add_cleanup(MetadataDelete::View(openivm::VIEWS_TABLE, view_name).ToSQL());
-
 	OPENIVM_DEBUG_PRINT("[CREATE MV] Compiled %lu DDL queries for bind phase\n", (unsigned long)ddl.size());
 
-	bool caller_transactional_ddl =
-	    !staged_lake && !metadata_spans_databases &&
-	    (view_catalog_prefix.empty() || !MetadataLocator::SpansDatabases(metadata_location, view_target_catalog));
-	// The view-specific program (everything after the system tables) in execution order.
-	// Caller-transaction programs are archived exactly as rendered for execution. Staged
-	// programs keep the operations the DDL executor resolves from catalog state at
-	// execution time; it archives the SQL those operations ran. The reference file is
-	// written before execution, so it describes them with comments instead.
+	// The view-specific program (everything after the system tables) in execution order, archived as rendered for
+	// execution. The reference file describes operations that depend on catalog state with comments instead.
 	string system_tables_sql;
 	string compiled_sql;
 	const bool archive_enabled = CompiledSQLArchiveEnabled(context);
 	vector<string> compiled_program;
 	for (size_t i = 0; i < ddl.size(); i++) {
 		if (StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_PREFIX) ||
-		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_RECORD_PREFIX) ||
-		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_TABLE_PREFIX) ||
-		    ddl[i] == OPENIVM_DDL_RECLASSIFICATION_PUBLISH) {
+		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_RECORD_PREFIX)) {
 			continue;
 		}
 		string executor_note;
@@ -2620,12 +2493,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (!archive_enabled) {
 			continue;
 		}
-		if (caller_transactional_ddl) {
-			auto rendered = RenderTransactionalStatement(ddl[i], default_db, default_schema);
-			compiled_program.insert(compiled_program.end(), rendered.begin(), rendered.end());
-		} else {
-			compiled_program.push_back(ddl[i]);
-		}
+		auto rendered = RenderTransactionalStatement(ddl[i], default_db, default_schema);
+		compiled_program.insert(compiled_program.end(), rendered.begin(), rendered.end());
 	}
 
 	// Write reference SQL files if openivm_files_path is set
@@ -2635,13 +2504,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 
 	if (archive_enabled) {
-		// Archive the program atomically with CREATE's metadata: inside the caller's
-		// transaction, inside the batched native metadata transaction, or in one
-		// dedicated metadata transaction for staged programs (whose cleanup removes
-		// the MV if this write fails). A failed or rolled-back CREATE stores nothing.
-		// A staged DuckLake replacement has no cleanup once it committed, so its
-		// archive failure is reported as committed but not archived. The DDL executor
-		// writes staged archives itself, after resolving the operations it executed.
+		// The archive commits with CREATE's metadata. A failed or rolled-back CREATE stores nothing.
 		CompiledProgram archived;
 		archived.view_name = view_name;
 		archived.view_catalog = view_target_catalog;
@@ -2650,39 +2513,33 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		archived.operation = "create";
 		archived.compilation_id = NewCompilationId(view_name, "create");
 		archived.statements = std::move(compiled_program);
-		vector<string> archive_ddl;
-		if (caller_transactional_ddl) {
-			archive_ddl = BuildCompiledSQLArchiveStatements(context, archived, CompiledProgramOutcome::COMMITTED,
-			                                                default_db, default_schema);
-		} else {
-			auto mode = batch_ducklake_creation        ? DDLArchiveMode::CURRENT_TRANSACTION
-			            : staged_cross_catalog_replace ? DDLArchiveMode::AFTER_COMMIT
-			                                           : DDLArchiveMode::OWN_TRANSACTION;
-			archive_ddl = BuildArchiveProgramOperation(archived, mode, default_db, default_schema);
-		}
+		auto archive_ddl = BuildCompiledSQLArchiveStatements(context, archived, CompiledProgramOutcome::COMMITTED,
+		                                                     default_db, default_schema);
 		archive_ddl.insert(
 		    archive_ddl.begin(),
 		    EncodeDDLOperation(OPENIVM_DDL_PROFILE_PREFIX, {view_name, "create_mv_archive_compiled_sql",
 		                                                    "statements=" + to_string(archived.statements.size())}));
-		if (batch_ducklake_creation) {
-			D_ASSERT(ddl.back() == "COMMIT");
-			ddl.insert(ddl.end() - 1, archive_ddl.begin(), archive_ddl.end());
-		} else {
-			ddl.insert(ddl.end(), archive_ddl.begin(), archive_ddl.end());
-		}
+		ddl.insert(ddl.end(), archive_ddl.begin(), archive_ddl.end());
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Archiving %zu compiled statements as %s\n", archived.statements.size(),
 		                    archived.compilation_id.c_str());
 	}
 
-	// Only arm cleanup after system setup and the duplicate-name guard have succeeded.
-	ddl.insert(ddl.begin() + static_cast<vector<string>::difference_type>(system_ddl_end), cleanup_ddl.begin(),
-	           cleanup_ddl.end());
-
-	// The staged executor starts in the default database's main schema, regardless
-	// of the caller's search path or whether placement was discovered on reopen.
-	// Caller-transaction rendering removes USE and qualifies metadata statements.
-	ddl.insert(ddl.begin(), "USE " + default_catalog_schema);
-	if (!StringUtil::CIEquals(default_schema, DEFAULT_SCHEMA) &&
+	if (metadata_spans_databases) {
+		// The system tables, markers in other databases and the removal of a stale registration stand on their own.
+		for (idx_t i = 0; i < system_ddl_end; i++) {
+			if (!StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_PREFIX) &&
+			    !StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_RECORD_PREFIX)) {
+				for (auto &statement : RenderTransactionalStatement(ddl[i], default_db, default_schema)) {
+					SqlUtils::QueryOrThrow(con, statement, "Failed to prepare the OpenIVM metadata: %s");
+				}
+				ddl[i].clear();
+			}
+		}
+		// Only an upgrade replaces a registered view here.
+		info->separate =
+		    parse_data_ref.reclassify ? SeparateMetadata::Commit::MARKED : SeparateMetadata::Commit::METADATA_FIRST;
+	}
+	if (!metadata_spans_databases && !StringUtil::CIEquals(default_schema, DEFAULT_SCHEMA) &&
 	    !Catalog::GetCatalog(context, Identifier(default_db))
 	         .GetSchema(LakeTransaction::For(context, default_db), Identifier(default_schema),
 	                    OnEntryNotFound::RETURN_NULL)) {
@@ -2690,9 +2547,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 
 	// Pass DDL via result.parameters — the bind function receives them as input.inputs.
-	// This replaces the fragile thread-local pending-DDL mechanism.
-	result.parameters.push_back(Value(string(OPENIVM_DDL_PROFILE_TABLE_PREFIX) +
-	                                  SqlUtils::FullName(default_db, default_schema, openivm::PROFILE_TABLE)));
 	result.parameters.push_back(Value(string(OPENIVM_DDL_COLLATION_PREFIX) + creation_collation));
 	if (pinned_timezone) {
 		result.parameters.push_back(Value(string(OPENIVM_DDL_TIMEZONE_PREFIX) + creation_timezone));
@@ -2703,8 +2557,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 
 	LakeTransaction::RecordRefresh(context, metadata_location, view_name);
 	// Return DDL executor table function
-	ConfigureDDLExecutorResult(result, caller_transactional_ddl ? DDLExecutionMode::CALLER_TRANSACTION
-	                                                            : DDLExecutionMode::STAGED_CROSS_CATALOG);
+	ConfigureLifecycleResult(result, std::move(info));
 	return result;
 }
 
@@ -2757,26 +2610,14 @@ MaterializedViewParserExtension::PlanCreateFunction(ParserExtensionInfo *info, C
                                                     unique_ptr<ParserExtensionParseData> parse_data) {
 	MutationLockGuard admission_guard(context);
 	AdmitAutocommitCreateSources(context, dynamic_cast<MaterializedViewParseData &>(*parse_data));
-	auto lifecycle_info = make_shared_ptr<TransactionalDDLInfo>();
-	auto result = PlanCreateMaterializedView(context, std::move(parse_data), lifecycle_info->view_key,
-	                                         &lifecycle_info->metadata_catalog, &lifecycle_info->metadata_schema);
-	if (result.function.name == OPENIVM_TRANSACTIONAL_DDL_FUNCTION) {
-		result.function.function_info = std::move(lifecycle_info);
-	}
-	return result;
+	return PlanCreateMaterializedView(context, std::move(parse_data), make_shared_ptr<TransactionalDDLInfo>());
 }
 
 ParserExtensionPlanResult
 MaterializedViewParserExtension::PlanAlterFunction(ParserExtensionInfo *info, ClientContext &context,
                                                    unique_ptr<ParserExtensionParseData> parse_data) {
 	MutationLockGuard admission_guard(context);
-	auto lifecycle_info = make_shared_ptr<TransactionalDDLInfo>();
-	auto result = PlanAlterMaterializedView(context, std::move(parse_data), lifecycle_info->view_key,
-	                                        &lifecycle_info->metadata_catalog, &lifecycle_info->metadata_schema);
-	if (result.function.name == OPENIVM_TRANSACTIONAL_DDL_FUNCTION) {
-		result.function.function_info = std::move(lifecycle_info);
-	}
-	return result;
+	return PlanAlterMaterializedView(context, std::move(parse_data), make_shared_ptr<TransactionalDDLInfo>());
 }
 
 static void AppendTrackedViewDropProgram(ClientContext &context, RefreshMetadata &metadata,
@@ -2826,21 +2667,16 @@ static void AppendTrackedViewDropProgram(ClientContext &context, RefreshMetadata
 	for (auto &aux_table : metadata.GetAuxiliaryTables(view_name)) {
 		program += "DROP TABLE IF EXISTS " + internal_prefix + SqlUtils::QuoteIdentifier(aux_table) + ";\n";
 	}
-	// A same-name re-create must not inherit this view's learned cost history or profiles.
-	for (auto table : {openivm::REFRESH_HOOKS_TABLE, openivm::HISTORY_TABLE, openivm::PROFILE_TABLE,
-	                   openivm::DELTA_TABLES_TABLE, openivm::VIEWS_TABLE}) {
-		program += MetadataDelete::View(table, view_name).ToSQL(metadata_location) + ";\n";
-	}
-	for (auto edge : {"parent_view", "child_view"}) {
-		program += MetadataDelete {openivm::MV_DEPS_TABLE, {{edge, view_name}}}.ToSQL(metadata_location) + ";\n";
-	}
+	program += RefreshMetadata::ForgetViewSQL(metadata_location, view_name);
 	auto view_sources = metadata.GetDeltaSources(view_name, location.catalog_name, location.schema_name);
 	sources.insert(sources.end(), view_sources.begin(), view_sources.end());
 }
 
-static void AppendUnusedSourceDropProgram(ClientContext &context, Connection &con,
-                                          const vector<RefreshMetadata::DeltaSource> &sources, string &program,
-                                          const vector<RefreshMetadata::RegisteredView> &dropped_views) {
+// Statements that drop the delta tables no view reads any more, each with the catalog it writes.
+static vector<pair<string, string>> UnusedSourceDrops(ClientContext &context, Connection &con,
+                                                      const vector<RefreshMetadata::DeltaSource> &sources,
+                                                      const vector<RefreshMetadata::RegisteredView> &dropped_views) {
+	vector<pair<string, string>> drops;
 	unordered_set<string> checked_sources;
 	RefreshMetadata metadata(con);
 	for (auto &source : sources) {
@@ -2853,11 +2689,13 @@ static void AppendUnusedSourceDropProgram(ClientContext &context, Connection &co
 		}
 		if (!metadata.HasSourceDeltaConsumers(source, dropped_views)) {
 			// The physical delta may sit in an internal schema under a schema-qualified name.
-			program += "DROP TABLE IF EXISTS " +
-			           SqlUtils::FullName(source.catalog_name, source.delta_schema_name, source.delta_table_name) +
-			           ";\n";
+			drops.emplace_back(source.catalog_name,
+			                   "DROP TABLE IF EXISTS " + SqlUtils::FullName(source.catalog_name,
+			                                                                source.delta_schema_name,
+			                                                                source.delta_table_name));
 		}
 	}
+	return drops;
 }
 
 using TrackedDropView = RefreshMetadata::RegisteredView;
@@ -2954,9 +2792,10 @@ static void RejectCrossCatalogDropInTransaction(ClientContext &context, Connecti
 }
 
 struct TrackedDropProgram {
-	string sql;
+	vector<LifecycleProgram> programs;
 	vector<RefreshMetadata::DeltaSource> sources;
 	vector<TrackedDropView> views;
+	// Whether the programs write more than one database.
 	bool staged = false;
 
 	void Append(ClientContext &context, Connection &con, const TrackedDropView &view, const string &owner_catalog,
@@ -2969,25 +2808,46 @@ struct TrackedDropProgram {
 		MetadataLocator::RequireWritable(metadata_location, "drop materialized view");
 		MetadataLocator::RejectExplicitTransaction(context, metadata_location, location.catalog_name, "DROP");
 		LifecycleLeaseState::Get(context).Acquire(context, metadata_location, {view.second});
-		AppendTrackedViewDropProgram(context, metadata, metadata_location, view.second, location, sql, sources, cascade,
-		                             if_not_found);
+		LifecycleProgram program;
+		AppendTrackedViewDropProgram(context, metadata, metadata_location, view.second, location, program.sql, sources,
+		                             cascade, if_not_found);
+		if (MetadataLocator::SpansDatabases(metadata_location, location.catalog_name)) {
+			program.separate = SeparateMetadata::Commit::METADATA_LAST;
+			program.view_catalog = location.catalog_name;
+			program.view_key = view.second;
+			staged = true;
+		}
+		programs.push_back(std::move(program));
 		views.push_back(view);
 		LifecycleChanges::Get(context).Add(view.second);
-		staged |= MetadataLocator::SpansDatabases(metadata_location, location.catalog_name) ||
-		          MetadataLocator::SpansDatabases(metadata_location, owner_catalog);
+		staged |= MetadataLocator::SpansDatabases(metadata_location, owner_catalog);
 		OPENIVM_DEBUG_PRINT("[DROP] Appended tracked view '%s' (staged=%d)\n", view.second.c_str(), staged);
 	}
+
+	// Once every view is appended: drops the change tables that only those views read.
+	void AppendUnusedSources(ClientContext &context, Connection &con, const string &owner_catalog) {
+		for (auto &drop : UnusedSourceDrops(context, con, sources, views)) {
+			staged |= !StringUtil::CIEquals(drop.first, owner_catalog);
+			programs.emplace_back(drop.second);
+		}
+	}
 };
+
+static TrackedDropProgram UntrackedDrop(const DropInfo &drop_info) {
+	TrackedDropProgram result;
+	result.programs.emplace_back(BuildDropStatement(drop_info));
+	return result;
+}
 
 // TABLE CASCADE and SCHEMA CASCADE remove the same ownership closure. Build one
 // cleanup program before any physical drop, so shared source deltas are tested
 // against the complete set of removed consumers across metadata catalogs.
-static string BuildSourceDropProgram(ClientContext &context, DropInfo &drop_info) {
+static TrackedDropProgram BuildSourceDropProgram(ClientContext &context, DropInfo &drop_info) {
 	TransactionalMVLockState::Get(context).AcquireMutationLock();
 
 	const bool schema_drop = drop_info.type == CatalogType::SCHEMA_ENTRY;
 	auto drop_statement = [&]() {
-		return BuildDropStatement(drop_info) + ";\n";
+		return UntrackedDrop(drop_info);
 	};
 	if (schema_drop) {
 		// Schema paths are [catalog, schema] in DuckDB 2.0. Resolve the catalog
@@ -3104,7 +2964,9 @@ static string BuildSourceDropProgram(ClientContext &context, DropInfo &drop_info
 		if (!drop_info.cascade) {
 			// Retained MVs must observe removal before a same-named replacement.
 			auto source = SqlUtils::FullName(target_catalog, target_schema, target_name);
-			return "DELETE FROM " + source + ";\n" + BuildDropStatement(drop_info) + ";\n";
+			auto result = drop_statement();
+			result.programs.insert(result.programs.begin(), LifecycleProgram("DELETE FROM " + source));
+			return result;
 		}
 		if (MetadataLocator::SpansDatabases(registry, target_catalog) && ducklake && !OwnsTransaction(context)) {
 			throw CatalogException("Cannot run DROP TABLE %s CASCADE inside an explicit transaction: its materialized "
@@ -3123,24 +2985,17 @@ static string BuildSourceDropProgram(ClientContext &context, DropInfo &drop_info
 	if (drop_views.empty()) {
 		return drop_statement();
 	}
-	AppendUnusedSourceDropProgram(context, con, program.sources, program.sql, program.views);
-	for (auto &source : program.sources) {
-		program.staged |= !StringUtil::CIEquals(source.catalog_name, target_catalog);
-	}
+	program.AppendUnusedSources(context, con, target_catalog);
 	if (ducklake) {
 		drop_info.cascade = false;
 	}
-	program.sql += drop_statement();
+	program.programs.emplace_back(BuildDropStatement(drop_info));
 	OPENIVM_DEBUG_PRINT("[DROP] Compiled %s cleanup for '%s', views=%zu, staged=%d\n",
 	                    schema_drop ? "schema" : "source", target_name.c_str(), drop_views.size(), program.staged);
-	if (OwnsTransaction(context) && program.staged) {
-		ExecuteStagedDDL(context, {Value(program.sql)});
-		return "SELECT true AS Success";
-	}
-	return program.sql;
+	return program;
 }
 
-static string BuildMaterializedViewDropProgram(ClientContext &context, DropInfo &drop_info) {
+static TrackedDropProgram BuildMaterializedViewDropProgram(ClientContext &context, DropInfo &drop_info) {
 	if (drop_info.type == CatalogType::SCHEMA_ENTRY) {
 		return BuildSourceDropProgram(context, drop_info);
 	}
@@ -3152,7 +3007,7 @@ static string BuildMaterializedViewDropProgram(ClientContext &context, DropInfo 
 		throw InternalException("OpenIVM DROP rewrite expected DROP VIEW");
 	}
 	// Resolve ownership and shared-delta consumers under the same gate as CREATE.
-	// Retain it through native commit or the staged executor's re-entrant guard.
+	// Retain it until the transaction ends.
 	TransactionalMVLockState::Get(context).AcquireMutationLock();
 
 	string catalog_name = drop_info.GetQualifiedName().Catalog().GetIdentifierName();
@@ -3193,20 +3048,19 @@ static string BuildMaterializedViewDropProgram(ClientContext &context, DropInfo 
 		                                            drop_info.GetQualifiedName().Name().GetIdentifierName());
 	}
 	if (view_key.empty()) {
-		return BuildDropStatement(drop_info) + ";\n";
+		return UntrackedDrop(drop_info);
 	}
-	string program = BuildDropStatement(drop_info) + ";\n";
 
 	auto tracked = ReadMetadata(
 	    con, MetadataRead {openivm::VIEWS_TABLE, {"view_catalog", "view_schema"}, {{"view_name", view_key}}});
 	if (tracked.rows.empty()) {
-		return program;
+		return UntrackedDrop(drop_info);
 	}
 	auto &stored = tracked.rows[0];
 	if (!stored[0].IsNull() && !stored[1].IsNull()) {
 		if (!StringUtil::CIEquals(stored[0].ToString(), catalog_name) ||
 		    !StringUtil::CIEquals(stored[1].ToString(), schema_name)) {
-			return program;
+			return UntrackedDrop(drop_info);
 		}
 	} else {
 		// Rows created before target identity was persisted can only be cleaned
@@ -3215,7 +3069,7 @@ static string BuildMaterializedViewDropProgram(ClientContext &context, DropInfo 
 		auto &default_entry = ClientData::Get(context).catalog_search_path->GetDefault();
 		if (!StringUtil::CIEquals(default_entry.GetCatalog().GetIdentifierName(), catalog_name) ||
 		    !StringUtil::CIEquals(default_entry.GetSchema().GetIdentifierName(), schema_name)) {
-			return program;
+			return UntrackedDrop(drop_info);
 		}
 	}
 
@@ -3235,20 +3089,11 @@ static string BuildMaterializedViewDropProgram(ClientContext &context, DropInfo 
 		                        : OnEntryNotFound::RETURN_NULL,
 		                    catalog_name, schema_name);
 	}
-	AppendUnusedSourceDropProgram(context, con, drop_program.sources, drop_program.sql, drop_program.views);
-	for (auto &source : drop_program.sources) {
-		drop_program.staged |= !StringUtil::CIEquals(source.catalog_name, catalog_name);
-	}
+	drop_program.AppendUnusedSources(context, con, catalog_name);
 	OPENIVM_DEBUG_PRINT("[DROP] Compiled view cleanup for '%s', views=%zu, staged=%d\n",
 	                    drop_info.GetQualifiedName().Name().GetIdentifierName().c_str(), drop_views.size(),
 	                    drop_program.staged);
-	// An explicit transaction must retain its own writes and native catalog-write
-	// checks, just as source/schema cleanup does. A helper would commit outside it.
-	if (drop_program.staged && OwnsTransaction(context)) {
-		ExecuteStagedDDL(context, {Value(drop_program.sql)});
-		return "SELECT true AS Success";
-	}
-	return drop_program.sql;
+	return drop_program;
 }
 
 // Whether catalog.schema.name is the user-facing view of a registered materialized view.
@@ -3309,11 +3154,16 @@ void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement 
 		if (get.function.GetName().GetIdentifierName() == OPENIVM_TRANSACTIONAL_DDL_FUNCTION) {
 			auto &info = get.function.function_info->Cast<TransactionalDDLInfo>();
 			LifecycleChanges::Get(input.context).Add(info.view_key);
-			auto program =
+			LifecycleProgram program;
+			program.sql =
 			    RenderTransactionalDDL(input.context, get.parameters, info.metadata_catalog, info.metadata_schema);
-			statement.plan =
-			    BindLifecycleProgram(input.binder, std::move(program), ProgramCreationCollation(get.parameters),
-			                         ProgramCreationTimeZone(get.parameters));
+			program.collation = ProgramCreationCollation(get.parameters);
+			program.time_zone = ProgramCreationTimeZone(get.parameters);
+			program.separate = info.separate;
+			program.view_catalog = info.view_catalog;
+			program.view_key = info.view_key;
+			const bool own_transaction = info.separate != SeparateMetadata::Commit::NONE;
+			statement.plan = BindLifecycleProgram(input.binder, {std::move(program)}, own_transaction);
 			return;
 		}
 	}
@@ -3330,7 +3180,9 @@ void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement 
 	auto program = BuildMaterializedViewDropProgram(input.context, drop);
 	OPENIVM_DEBUG_PRINT("[DROP] Binding common lifecycle for native DROP '%s'\n",
 	                    drop.GetQualifiedName().Name().GetIdentifierName().c_str());
-	statement.plan = BindLifecycleProgram(input.binder, std::move(program));
+	// An explicit transaction keeps its own writes and DuckDB's error for a second database.
+	statement.plan = BindLifecycleProgram(input.binder, std::move(program.programs),
+	                                      program.staged && OwnsTransaction(input.context));
 }
 
 } // namespace duckdb
