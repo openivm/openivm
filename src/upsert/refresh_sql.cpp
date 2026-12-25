@@ -2838,7 +2838,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		string net;
 		if (!publication_consumers_absent) {
 			auto columns = visible_publication_columns();
-			vector<LogicalType> types(publication_types.begin(), publication_types.begin() + columns.size());
+			auto types = publication_types;
+			types.resize(columns.size());
 			auto keys = row_identity.KeyList(columns, types);
 			for (idx_t i = 0; i < columns.size(); i++) {
 				auto column = SqlUtils::QuoteIdentifier(columns[i]);
