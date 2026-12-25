@@ -1261,7 +1261,9 @@ static ProgramStep RecordTransactionalRefresh(const shared_ptr<Connection> &sess
 		};
 		ProgramStep step;
 		if (executed) {
-			MetadataLocator::ConcurrentCommit(client, "concurrent_commit_after_data");
+			if (!SeparateMetadata::TryGet(client)) {
+				MetadataLocator::ConcurrentCommit(client, "concurrent_commit_after_data");
+			}
 			auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
 			                                                                         run->execution_start)
 			                       .count();

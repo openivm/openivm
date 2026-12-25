@@ -46,6 +46,7 @@ void SeparateMetadata::Run(ClientContext &caller, Connection &con, const shared_
 	result->ThrowIfError();
 	if (separate) {
 		MetadataLocator::FailPoint(*con.context, "after_data_commit");
+		MetadataLocator::ConcurrentCommit(*con.context, "concurrent_commit_after_data");
 		separate->CommitMetadata();
 	}
 }
