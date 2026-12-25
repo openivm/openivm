@@ -220,9 +220,13 @@ bool BuildWindowGroupScopeLineage(const CreateMVPlanFacts &facts, const vector<s
 /// With `global_rank`, the window on the output path must instead be an unpartitioned ROW_NUMBER ordered by
 /// the unique key of such a partition, exposed in one output column that nothing else reads. The key is then
 /// found by binding, `partition_columns` is unused, and the lineage records the rank.
+/// With `lookup_scope`, the windows share no partition key: the key is the partition key of the top window,
+/// each joined input either joins on it or is a lookup that is linear in another column of the keyed
+/// input, and `lookup_scope` receives the partition column to store.
 bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &partition_columns,
                                           const vector<string> &output_names,
-                                          RefreshMetadata::WindowPartitionLineage &lineage, bool global_rank = false);
+                                          RefreshMetadata::WindowPartitionLineage &lineage, bool global_rank = false,
+                                          vector<string> *lookup_scope = nullptr);
 /// Whether a stored TOP_N/LIMIT reads a window or supplies its input.
 bool WindowNeedsTopKScope(const LogicalOperator &root);
 /// The window at the bottom of the view's output spine (projections, filters, orders), or nullptr.
