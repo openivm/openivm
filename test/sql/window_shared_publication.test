@@ -1,0 +1,269 @@
+# name: test/sql/window_shared_publication.test
+# description: A window view without hidden columns keeps one stored table, which its consumers read
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_archive_compiled_sql = true;
+CREATE TABLE e(id INTEGER, acct INTEGER, ts INTEGER, v VARCHAR);
+INSERT INTO e SELECT i, CASE WHEN i % 50 = 0 THEN NULL ELSE i % 40 END, i % 97, 'v' || (i % 7) FROM range(600) t(i);
+INSERT INTO e VALUES (900, 3, 500, 'dup'), (900, 3, 500, 'dup');
+
+# The latest row of each account, a running total, and a view the query of which names the stored table.
+statement ok
+CREATE MATERIALIZED VIEW latest AS
+    SELECT acct, ts, v FROM (SELECT *, row_number() OVER (PARTITION BY acct ORDER BY ts DESC, id DESC) rn FROM e) WHERE rn = 1;
+CREATE VIEW latest_q AS
+    SELECT acct, ts, v FROM (SELECT *, row_number() OVER (PARTITION BY acct ORDER BY ts DESC, id DESC) rn FROM e) WHERE rn = 1;
+CREATE MATERIALIZED VIEW running AS
+    SELECT id, acct, v, sum(ts) OVER (PARTITION BY acct ORDER BY id) AS total,
+           'INSERT INTO openivm_data_running; DELETE FROM openivm_data_running' AS note
+    FROM e;
+CREATE VIEW running_q AS
+    SELECT id, acct, v, sum(ts) OVER (PARTITION BY acct ORDER BY id) AS total,
+           'INSERT INTO openivm_data_running; DELETE FROM openivm_data_running' AS note
+    FROM e;
+CREATE MATERIALIZED VIEW by_value AS SELECT v, count(*) AS n, sum(ts) AS s FROM latest GROUP BY v;
+CREATE VIEW by_value_q AS SELECT v, count(*) AS n, sum(ts) AS s FROM latest_q GROUP BY v;
+CREATE MATERIALIZED VIEW ranked AS SELECT acct, v, rank() OVER (PARTITION BY v ORDER BY ts) AS r FROM latest;
+CREATE VIEW ranked_q AS SELECT acct, v, rank() OVER (PARTITION BY v ORDER BY ts) AS r FROM latest_q;
+CREATE MATERIALIZED VIEW totals AS SELECT acct, count(*) AS n, max(total) AS m FROM running GROUP BY acct;
+CREATE VIEW totals_q AS SELECT acct, count(*) AS n, max(total) AS m FROM running_q GROUP BY acct;
+CREATE VIEW refresh_statements AS
+    SELECT s.sql FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+    WHERE v.view_sql_name = 'latest'
+      AND s.version = (SELECT max(version) FROM openivm_compiled_statements WHERE view_name = v.view_name);
+
+# One table holds the rows of each window view: its data relation is a view of the published table.
+query TT
+SELECT regexp_extract(table_name, '^openivm_[a-z]+'), table_type FROM information_schema.tables
+WHERE table_name LIKE 'openivm\_%\_' || lower(hex('latest')) || '\_' ESCAPE '\' ORDER BY 1;
+----
+openivm_data	VIEW
+openivm_delta	BASE TABLE
+openivm_delta	BASE TABLE
+openivm_visible	BASE TABLE
+
+statement ok
+INSERT INTO e VALUES (1000, 5, 999, 'new'), (1001, 77, 1, 'first'), (1002, NULL, 999, 'null');
+DELETE FROM e WHERE acct = 7;
+DELETE FROM e WHERE rowid = (SELECT min(rowid) FROM e WHERE id = 900);
+UPDATE e SET v = 'upd' WHERE id IN (39, 599);
+PRAGMA refresh('latest');
+PRAGMA refresh('running');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM latest EXCEPT ALL FROM latest_q)),
+       (SELECT count(*) FROM (FROM latest_q EXCEPT ALL FROM latest)),
+       (SELECT count(*) FROM (FROM running EXCEPT ALL FROM running_q)),
+       (SELECT count(*) FROM (FROM running_q EXCEPT ALL FROM running));
+----
+0	0	0	0
+
+# The refresh writes the published table and nets its changes for the consumers, without a published copy to diff.
+query III
+SELECT count(*) FILTER (WHERE sql LIKE '%DELETE FROM %.openivm_visible\_%' ESCAPE '\'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_publish_net%'),
+       count(*) FILTER (WHERE sql LIKE '%openivm_publish_next%' OR sql LIKE '%INTO %openivm_data\_%' ESCAPE '\')
+FROM refresh_statements;
+----
+1	1	0
+
+statement ok
+PRAGMA refresh('by_value');
+PRAGMA refresh('ranked');
+PRAGMA refresh('totals');
+
+query IIIIII
+SELECT (SELECT count(*) FROM (FROM by_value EXCEPT ALL FROM by_value_q)),
+       (SELECT count(*) FROM (FROM by_value_q EXCEPT ALL FROM by_value)),
+       (SELECT count(*) FROM (FROM ranked EXCEPT ALL FROM ranked_q)),
+       (SELECT count(*) FROM (FROM ranked_q EXCEPT ALL FROM ranked)),
+       (SELECT count(*) FROM (FROM totals EXCEPT ALL FROM totals_q)),
+       (SELECT count(*) FROM (FROM totals_q EXCEPT ALL FROM totals));
+----
+0	0	0	0	0	0
+
+# Consumers lag two refreshes, one of them inside a transaction.
+statement ok
+UPDATE e SET ts = ts + 1000 WHERE acct = 11;
+INSERT INTO e VALUES (1100, 12, 0, 'old');
+BEGIN;
+PRAGMA refresh('latest');
+COMMIT;
+PRAGMA refresh('running');
+DELETE FROM e WHERE acct IS NULL;
+INSERT INTO e SELECT 2000 + i, i % 45, 2000 + i, 'late' FROM range(60) t(i);
+PRAGMA refresh('latest');
+PRAGMA refresh('running');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM latest EXCEPT ALL FROM latest_q)),
+       (SELECT count(*) FROM (FROM latest_q EXCEPT ALL FROM latest)),
+       (SELECT count(*) FROM (FROM running EXCEPT ALL FROM running_q)),
+       (SELECT count(*) FROM (FROM running_q EXCEPT ALL FROM running));
+----
+0	0	0	0
+
+statement ok
+PRAGMA refresh('by_value');
+PRAGMA refresh('ranked');
+PRAGMA refresh('totals');
+
+query IIIIII
+SELECT (SELECT count(*) FROM (FROM by_value EXCEPT ALL FROM by_value_q)),
+       (SELECT count(*) FROM (FROM by_value_q EXCEPT ALL FROM by_value)),
+       (SELECT count(*) FROM (FROM ranked EXCEPT ALL FROM ranked_q)),
+       (SELECT count(*) FROM (FROM ranked_q EXCEPT ALL FROM ranked)),
+       (SELECT count(*) FROM (FROM totals EXCEPT ALL FROM totals_q)),
+       (SELECT count(*) FROM (FROM totals_q EXCEPT ALL FROM totals));
+----
+0	0	0	0	0	0
+
+# Without the setting the view keeps a published copy of its rows.
+statement ok
+SET openivm_shared_native_publication = false;
+CREATE MATERIALIZED VIEW latest_copy AS
+    SELECT acct, ts, v FROM (SELECT *, row_number() OVER (PARTITION BY acct ORDER BY ts DESC, id DESC) rn FROM e) WHERE rn = 1;
+SET openivm_shared_native_publication = true;
+
+query TT
+SELECT regexp_extract(table_name, '^openivm_[a-z]+'), table_type FROM information_schema.tables
+WHERE table_name LIKE 'openivm\_%\_' || lower(hex('latest_copy')) || '\_' ESCAPE '\' ORDER BY 1;
+----
+openivm_data	BASE TABLE
+openivm_delta	BASE TABLE
+openivm_delta	BASE TABLE
+openivm_visible	BASE TABLE
+
+statement ok
+DELETE FROM e WHERE acct = 12;
+UPDATE e SET v = 'last' WHERE id > 2050;
+PRAGMA refresh('latest');
+PRAGMA refresh('latest_copy');
+PRAGMA refresh('by_value');
+
+query IIIIII
+SELECT (SELECT count(*) FROM (FROM latest EXCEPT ALL FROM latest_q)),
+       (SELECT count(*) FROM (FROM latest_q EXCEPT ALL FROM latest)),
+       (SELECT count(*) FROM (FROM latest_copy EXCEPT ALL FROM latest_q)),
+       (SELECT count(*) FROM (FROM latest_q EXCEPT ALL FROM latest_copy)),
+       (SELECT count(*) FROM (FROM by_value EXCEPT ALL FROM by_value_q)),
+       (SELECT count(*) FROM (FROM by_value_q EXCEPT ALL FROM by_value));
+----
+0	0	0	0	0	0
+
+# A window without partitions writes the rows that differ, and names them for its consumers.
+statement ok
+CREATE MATERIALIZED VIEW share AS SELECT id, v, ts, sum(ts) OVER () AS whole, count(*) OVER (ORDER BY id) AS pos FROM e;
+CREATE VIEW share_q AS SELECT id, v, ts, sum(ts) OVER () AS whole, count(*) OVER (ORDER BY id) AS pos FROM e;
+CREATE MATERIALIZED VIEW share_by_value AS SELECT v, count(*) AS n, sum(pos) AS p, max(whole) AS w FROM share GROUP BY v;
+CREATE VIEW share_by_value_q AS SELECT v, count(*) AS n, sum(pos) AS p, max(whole) AS w FROM share_q GROUP BY v;
+
+query T
+SELECT table_type FROM information_schema.tables
+WHERE table_name = 'openivm_data___openivm_mv_6d656d6f7279_6d61696e_' || lower(hex('share')) || '_';
+----
+VIEW
+
+# One changed row at the end, then a change that moves every row.
+statement ok
+UPDATE e SET v = 'tail' WHERE id = (SELECT max(id) FROM e);
+PRAGMA refresh('share');
+PRAGMA refresh('share_by_value');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM share EXCEPT ALL FROM share_q)),
+       (SELECT count(*) FROM (FROM share_q EXCEPT ALL FROM share)),
+       (SELECT count(*) FROM (FROM share_by_value EXCEPT ALL FROM share_by_value_q)),
+       (SELECT count(*) FROM (FROM share_by_value_q EXCEPT ALL FROM share_by_value));
+----
+0	0	0	0
+
+statement ok
+INSERT INTO e VALUES (-5, 1, 7, 'head');
+DELETE FROM e WHERE id = 100;
+PRAGMA refresh('share');
+PRAGMA refresh('share_by_value');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM share EXCEPT ALL FROM share_q)),
+       (SELECT count(*) FROM (FROM share_q EXCEPT ALL FROM share)),
+       (SELECT count(*) FROM (FROM share_by_value EXCEPT ALL FROM share_by_value_q)),
+       (SELECT count(*) FROM (FROM share_by_value_q EXCEPT ALL FROM share_by_value));
+----
+0	0	0	0
+
+statement ok
+UPDATE e SET v = 'mid' WHERE id = 300;
+PRAGMA refresh('share');
+UPDATE e SET v = 'mid2' WHERE id = 301;
+PRAGMA refresh('share');
+PRAGMA refresh('share_by_value');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM share EXCEPT ALL FROM share_q)),
+       (SELECT count(*) FROM (FROM share_q EXCEPT ALL FROM share)),
+       (SELECT count(*) FROM (FROM share_by_value EXCEPT ALL FROM share_by_value_q)),
+       (SELECT count(*) FROM (FROM share_by_value_q EXCEPT ALL FROM share_by_value));
+----
+0	0	0	0
+
+query I
+SELECT count(*) FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+WHERE v.view_sql_name = 'share' AND s.sql LIKE 'CREATE TEMP TABLE %openivm_window_signed_%'
+  AND s.version = (SELECT max(version) FROM openivm_compiled_statements WHERE view_name = v.view_name);
+----
+1
+
+# A window view over an outer join stores no join key: its refresh recomputes rows from the query.
+statement ok
+CREATE TABLE tag AS SELECT 'v' || i AS v, i % 3 AS grp FROM range(0, 7, 2) t(i);
+CREATE VIEW joined_q AS
+SELECT d.id, d.v, tag.grp FROM (SELECT *, row_number() OVER (PARTITION BY v ORDER BY ts DESC, id) AS rn FROM e) d
+LEFT JOIN tag ON d.v = tag.v WHERE rn <= 2;
+CREATE MATERIALIZED VIEW joined AS
+SELECT d.id, d.v, tag.grp FROM (SELECT *, row_number() OVER (PARTITION BY v ORDER BY ts DESC, id) AS rn FROM e) d
+LEFT JOIN tag ON d.v = tag.v WHERE rn <= 2;
+CREATE MATERIALIZED VIEW joined_by_grp AS SELECT grp, count(*) AS n FROM joined GROUP BY grp;
+CREATE VIEW joined_by_grp_q AS SELECT grp, count(*) AS n FROM joined_q GROUP BY grp;
+
+query TI
+SELECT table_type, (SELECT count(*) FROM information_schema.columns c
+                    WHERE c.table_name = t.table_name AND c.column_name LIKE 'openivm%')
+FROM information_schema.tables t
+WHERE table_name = 'openivm_data___openivm_mv_6d656d6f7279_6d61696e_' || lower(hex('joined')) || '_';
+----
+VIEW	0
+
+statement ok
+UPDATE tag SET grp = 9 WHERE v = 'v2';
+DELETE FROM tag WHERE v = 'v4';
+INSERT INTO tag VALUES ('v1', 5), ('v1', 6);
+UPDATE e SET ts = ts + 1000 WHERE id % 7 = 0;
+PRAGMA refresh('joined');
+PRAGMA refresh('joined_by_grp');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM joined EXCEPT ALL FROM joined_q)),
+       (SELECT count(*) FROM (FROM joined_q EXCEPT ALL FROM joined)),
+       (SELECT count(*) FROM (FROM joined_by_grp EXCEPT ALL FROM joined_by_grp_q)),
+       (SELECT count(*) FROM (FROM joined_by_grp_q EXCEPT ALL FROM joined_by_grp));
+----
+0	0	0	0
+
+statement ok
+DELETE FROM e WHERE id % 5 = 0;
+INSERT INTO tag VALUES ('v4', 1);
+PRAGMA refresh('joined');
+PRAGMA refresh('joined_by_grp');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM joined EXCEPT ALL FROM joined_q)),
+       (SELECT count(*) FROM (FROM joined_q EXCEPT ALL FROM joined)),
+       (SELECT count(*) FROM (FROM joined_by_grp EXCEPT ALL FROM joined_by_grp_q)),
+       (SELECT count(*) FROM (FROM joined_by_grp_q EXCEPT ALL FROM joined_by_grp));
+----
+0	0	0	0

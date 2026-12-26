@@ -242,6 +242,10 @@ public:
 	// Table-reference helpers accept SQL identifier spellings. Use QuoteIdentifier for
 	// raw table names from the catalog so embedded dots and quotes retain their meaning.
 	static string ReplaceTableReferences(const string &sql, const string &table_name, const string &replacement);
+	//! Point the statements that write `table_name` at `replacement`, leaving the statements that read it.
+	//! An INSERT without a column list names `insert_columns`.
+	static string RetargetDataModifications(const string &sql, const string &table_name, const string &replacement,
+	                                        const string &insert_columns);
 	static string ReplaceTableReferenceOccurrence(const string &sql, const string &table_name, idx_t occurrence,
 	                                              const string &replacement, bool &replaced);
 	static vector<string> ReplaceEachTableReference(const string &sql, const string &table_name,

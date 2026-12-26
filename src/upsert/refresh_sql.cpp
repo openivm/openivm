@@ -867,6 +867,13 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		data_table_bare = PublishedViewName(view_name);
 	}
 	string data_table = internal_catalog_prefix + SqlUtils::QuoteIdentifier(data_table_bare);
+	// A window view's partitions are recomputed by statements that read its rows as the view stores them:
+	// they read the data view, which leaves the publication ordinal out, and write the table under it.
+	const bool shared_recompute = shared_storage && view_query_type == RefreshType::WINDOW_PARTITION;
+	const string recompute_table =
+	    shared_recompute
+	        ? internal_catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name))
+	        : data_table;
 	const bool needs_group_key_collation =
 	    duckdb_target && SqlUtils::ContainsCollatedString(LogicalType::VARCHAR, row_identity.collation) &&
 	    (view_query_type == RefreshType::AGGREGATE_GROUP || view_query_type == RefreshType::AGGREGATE_HAVING ||
@@ -1448,7 +1455,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		window_publication_keys = visible_publication_columns();
 	}
 	bool emit_cascade_delta_for_recompute =
-	    (active_facts.force_view_delta_cascade || !window_publication_keys.empty()) &&
+	    (active_facts.force_view_delta_cascade || !window_publication_keys.empty() ||
+	     (shared_recompute && !group_cols.empty())) &&
 	    (dispatch_refresh_type == RefreshType::WINDOW_PARTITION ||
 	     dispatch_refresh_type == RefreshType::GROUP_RECOMPUTE);
 	auto column_metadata_start = profile_now();
@@ -2080,19 +2088,37 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	}
 	case RefreshType::WINDOW_PARTITION: {
 		bool has_join = refresh_delta_activity ? refresh_delta_activity->has_join : metadata.HasJoin(view_name);
-		retained_publication_scope.keys_replace_delta =
-		    !has_downstream && !active_facts.force_view_delta_cascade && !window_publication_keys.empty();
-		upsert_query = BuildWindowPartitionRefresh(
-		    metadata, con, target, view_query_sql, delta_table_names, column_names, column_types, data_table,
-		    delta_ts_filter, internal_catalog_prefix, has_join,
-		    active_facts.compile_only ? nullptr : refresh_delta_activity, !context.transaction.IsAutoCommit(),
-		    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix,
-		    // A native whole-view recompute tells publication which keys it changed.
-		    publication_scope || publication_query.empty() || global_publication || !duckdb_target
-		        ? publication_scope
-		        : &retained_publication_scope,
-		    !cross_system && !active_facts.compile_only && duckdb_target ? views_metadata_table : string(),
-		    row_identity, render_window_partition_keys);
+		auto compile_window = [&](RefreshPublicationScope *scope) {
+			return BuildWindowPartitionRefresh(
+			    metadata, con, target, view_query_sql, delta_table_names, column_names, column_types, recompute_table,
+			    delta_ts_filter, internal_catalog_prefix, has_join,
+			    active_facts.compile_only ? nullptr : refresh_delta_activity, !context.transaction.IsAutoCommit(),
+			    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix, scope,
+			    !cross_system && !active_facts.compile_only && duckdb_target ? views_metadata_table : string(),
+			    row_identity, render_window_partition_keys);
+		};
+		if (!shared_recompute) {
+			retained_publication_scope.keys_replace_delta =
+			    !has_downstream && !active_facts.force_view_delta_cascade && !window_publication_keys.empty();
+			// A native whole-view recompute tells publication which keys it changed.
+			upsert_query =
+			    compile_window(publication_scope || publication_query.empty() || global_publication || !duckdb_target
+			                       ? publication_scope
+			                       : &retained_publication_scope);
+			break;
+		}
+		// Consumers of a shared table read the rows the refresh changed: the rows it names, or else the rows
+		// it removes and adds.
+		retained_publication_scope.stored_table = data_table;
+		upsert_query = compile_window(&retained_publication_scope);
+		if (!emit_cascade_delta_for_recompute && retained_publication_scope.signed_rows.empty()) {
+			retained_publication_scope = RefreshPublicationScope();
+			emit_cascade_delta_for_recompute = true;
+			upsert_query = compile_window(nullptr);
+		}
+		upsert_query = SqlUtils::RetargetDataModifications(
+		    upsert_query, recompute_table, data_table,
+		    SqlUtils::JoinQuotedColumns(SqlUtils::WithoutMultiplicity(column_names)));
 		break;
 	}
 	case RefreshType::COUNT_DISTINCT_INCREMENTAL: {
@@ -2799,7 +2825,36 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		    RefreshMetadata::ViewKeyPredicate(view_name, "openivm_m.view_name") +
 		    " AND openivm_m.table_name = w.table_name COLLATE \"binary\";\n" + update_timestamp_query;
 	}
-	if (shared_storage) {
+	if (shared_recompute && !use_full_recompute) {
+		// Consumers read what is left of the rows the recompute named, or removed and added.
+		string net;
+		if (!publication_consumers_absent) {
+			auto columns = visible_publication_columns();
+			auto types = publication_types;
+			types.resize(columns.size());
+			auto keys = row_identity.KeyList(columns, types);
+			for (idx_t i = 0; i < columns.size(); i++) {
+				auto column = SqlUtils::QuoteIdentifier(columns[i]);
+				if (row_identity.KeySQL(column, types[i]).empty()) {
+					auto key =
+					    SqlUtils::ComparisonIdentitySQL(column, types[i], SqlDialect::DUCKDB, row_identity.collation);
+					keys += key.empty() ? "" : ", " + key;
+				}
+			}
+			auto mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
+			net = SqlUtils::QuoteIdentifier("openivm_publish_net_" + view_name);
+			const auto &changed = retained_publication_scope.signed_rows.empty()
+			                          ? delta_view_name
+			                          : retained_publication_scope.signed_rows;
+			publication_sql = "CREATE OR REPLACE TEMP TABLE " + net + " AS SELECT " +
+			                  row_identity.GroupedSelect(columns, types) + ", SUM(" + mul + ") AS _net FROM " +
+			                  changed + " GROUP BY " + keys + " HAVING SUM(" + mul + ") <> 0;\n";
+		}
+		publication_sql +=
+		    BuildSharedProjectionDeltaSQL(view_name, publication_prefix, "", publication_columns, delta_metadata_table,
+		                                  delta_metadata_tables, net, publication_consumers_absent);
+		publication_sql += retained_publication_scope.cleanup_sql;
+	} else if (shared_storage) {
 		if (!use_full_recompute) {
 			publication_sql = BuildSharedProjectionDeltaSQL(
 			    view_name, publication_prefix, appended_projection_rows, publication_columns, delta_metadata_table,

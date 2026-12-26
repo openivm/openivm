@@ -1894,6 +1894,10 @@ void PlanRewrite(ClientContext &context, Binder &binder, unique_ptr<LogicalOpera
 			OPENIVM_DEBUG_PRINT("[PlanRewrite] Skipped outer-join state across blocking set operation\n");
 			return;
 		}
+		if (needs.has_window && !needs.has_aggregate) {
+			// A view with a window recomputes its rows from the query: nothing reads a stored join key.
+			return;
+		}
 		RewriteOuterJoinSupport(context, binder, plan, needs.has_aggregate);
 	});
 	run(needs.semi_anti_subqueries, "semi_anti_subqueries", [&] {

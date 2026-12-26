@@ -669,7 +669,8 @@ SELECT count(*) FROM (
 ----
 0
 
-# A partition replace that nothing but publication observes hands its affected keys to publication.
+# A partition replace that nothing but publication observes hands its affected keys to publication. A view that
+# keeps one stored table has no publication step to hand them to.
 statement ok
 SET openivm_cascade_refresh='downstream';
 SET openivm_disable_daemon=true;
@@ -678,8 +679,10 @@ CREATE TABLE cte_window_source(id INTEGER,k INTEGER,v INTEGER);
 INSERT INTO cte_window_source VALUES (1,1,10),(2,1,20),(3,NULL,30),(4,2,NULL);
 CREATE VIEW cte_window_expected AS
 SELECT *,row_number() OVER(PARTITION BY k ORDER BY v NULLS LAST,id) rn FROM cte_window_source;
+SET openivm_shared_native_publication=false;
 CREATE MATERIALIZED VIEW cte_window_mv AS
 SELECT *,row_number() OVER(PARTITION BY k ORDER BY v NULLS LAST,id) rn FROM cte_window_source;
+RESET openivm_shared_native_publication;
 CREATE MATERIALIZED VIEW cte_window_child AS SELECT k,count(*) c FROM cte_window_mv GROUP BY k;
 
 statement ok
