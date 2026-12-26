@@ -83,6 +83,8 @@ struct RefreshTarget {
 	string view_name;
 	string view_catalog_name;
 	string view_schema_name;
+	//! Where its metadata is.
+	MetadataLocation location;
 	bool cross_system = false;
 	string attached_db_catalog_name;
 	string attached_db_schema_name;
@@ -95,7 +97,8 @@ struct RefreshTarget {
 	const string &SourceSchema() const {
 		return attached_db_schema_name.empty() ? view_schema_name : attached_db_schema_name;
 	}
-	RefreshTarget ForView(Connection &con, const string &node) const;
+	//! Selects the metadata location of `node` on `con`.
+	RefreshTarget ForView(Connection &con, const RefreshMetadata::RegisteredView &node) const;
 };
 RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &con, const string &view_name);
 

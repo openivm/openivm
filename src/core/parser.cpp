@@ -359,12 +359,19 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	string view_name = RefreshMetadata(con).AllocateViewKey(target.catalog_name, target.schema_name, sql_view_name);
 	info->view_key = view_name;
 	if (remote_metadata) {
-		auto descendants =
-		    parse_data_ref.is_replace ? RefreshMetadata(con).GetDownstreamViewsStrict(view_name) : vector<string>();
-		auto lease_keys = descendants;
-		lease_keys.push_back(view_name);
-		LifecycleLeaseState::Get(context).Acquire(context, metadata_location, std::move(lease_keys));
-		if (parse_data_ref.is_replace && descendants != RefreshMetadata(con).GetDownstreamViewsStrict(view_name)) {
+		auto find_lease_keys = [&]() {
+			vector<string> keys;
+			for (auto &view : RefreshMetadata(con).RefreshOrder(
+			         {{metadata_location, view_name}}, parse_data_ref.is_replace ? "downstream" : "off", false)) {
+				if (view.first.Matches(metadata_location)) {
+					keys.push_back(view.second);
+				}
+			}
+			return keys;
+		};
+		auto lease_keys = find_lease_keys();
+		LifecycleLeaseState::Get(context).Acquire(context, metadata_location, lease_keys);
+		if (lease_keys != find_lease_keys()) {
 			throw TransactionException(
 			    "Materialized view dependencies changed while acquiring lifecycle leases; retry CREATE OR REPLACE");
 		}

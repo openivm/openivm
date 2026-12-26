@@ -1839,18 +1839,20 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 	resolved.view_catalog_name = location.catalog_name;
 	resolved.view_schema_name = location.schema_name;
 	resolved.view_name = key;
-	resolved.cross_system =
-	    MetadataLocator::SpansDatabases(RefreshMetadata::CurrentLocation(con), resolved.view_catalog_name);
+	resolved.location = RefreshMetadata::CurrentLocation(con);
+	resolved.cross_system = MetadataLocator::SpansDatabases(resolved.location, resolved.view_catalog_name);
 	return resolved;
 }
 
-RefreshTarget RefreshTarget::ForView(Connection &con, const string &node) const {
-	auto location = RefreshMetadata(con).GetStoredViewLocation(node, view_catalog_name, view_schema_name);
+RefreshTarget RefreshTarget::ForView(Connection &con, const RefreshMetadata::RegisteredView &node) const {
+	RefreshMetadata::UseLocation(con, node.first);
+	auto location = RefreshMetadata(con).GetStoredViewLocation(node.second, view_catalog_name, view_schema_name);
 	auto result = *this;
-	result.view_name = node;
+	result.view_name = node.second;
+	result.location = node.first;
 	result.view_catalog_name = location.catalog_name;
 	result.view_schema_name = location.schema_name;
-	result.cross_system = MetadataLocator::SpansDatabases(RefreshMetadata::CurrentLocation(con), location.catalog_name);
+	result.cross_system = MetadataLocator::SpansDatabases(node.first, location.catalog_name);
 	return result;
 }
 

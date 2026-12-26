@@ -1,0 +1,192 @@
+# name: test/sql/ducklake_cascade_registries.test
+# description: Refreshes include views whose metadata is in another lake or database
+# group: [sql]
+
+require openivm
+
+require parquet
+
+require ducklake
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cascade_registry_a.db' AS la (DATA_PATH '{TEST_DIR}/cascade_registry_a');
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cascade_registry_b.db' AS lb (DATA_PATH '{TEST_DIR}/cascade_registry_b');
+
+statement ok
+ATTACH '{TEST_DIR}/cascade_registry_native.db' AS nat;
+
+statement ok
+CREATE TABLE la.t(i INTEGER);
+
+statement ok
+INSERT INTO la.t VALUES (10);
+
+statement ok
+CREATE MATERIALIZED VIEW la.p AS SELECT i FROM la.t;
+
+statement ok
+CREATE MATERIALIZED VIEW lb.c AS SELECT i FROM la.p;
+
+statement ok
+CREATE MATERIALIZED VIEW nat.n AS SELECT i, count(*) AS n FROM la.p GROUP BY i;
+
+statement ok
+CREATE MATERIALIZED VIEW lb.leaf AS SELECT i + 1 AS i FROM lb.c;
+
+# The default cascade refreshes the dependents in every registry.
+statement ok
+INSERT INTO la.t VALUES (20);
+
+statement ok
+PRAGMA refresh('la.p');
+
+query I
+(FROM lb.c EXCEPT ALL SELECT i FROM la.t) UNION ALL (SELECT i FROM la.t EXCEPT ALL FROM lb.c);
+----
+
+query II
+(FROM nat.n EXCEPT ALL SELECT i, count(*) FROM la.t GROUP BY i)
+UNION ALL
+(SELECT i, count(*) FROM la.t GROUP BY i EXCEPT ALL FROM nat.n);
+----
+
+query I
+(FROM lb.leaf EXCEPT ALL SELECT i + 1 FROM la.t) UNION ALL (SELECT i + 1 FROM la.t EXCEPT ALL FROM lb.leaf);
+----
+
+# The parent was read at its current snapshot, so there is nothing left to do.
+query I
+SELECT count(*) FROM __ducklake_metadata_lb.openivm.openivm_delta_tables
+WHERE source_catalog = 'la'
+  AND last_snapshot_id < (SELECT max(snapshot_id) FROM __ducklake_metadata_la.ducklake_snapshot);
+----
+0
+
+# DuckDB cannot commit two databases together: refuse before the parent changes.
+statement ok
+INSERT INTO la.t VALUES (30);
+
+statement ok
+BEGIN;
+
+statement error
+PRAGMA refresh('la.p');
+----
+is in another database than materialized view
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT (SELECT count(*) FROM la.p), (SELECT count(*) FROM lb.c);
+----
+2	2
+
+# Without the dependents it is one database.
+statement ok
+SET openivm_cascade_refresh = 'off';
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('la.p');
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM la.p), (SELECT count(*) FROM lb.c);
+----
+3	2
+
+# A pipeline finds every target, in either argument order, and refreshes parents first.
+statement ok
+INSERT INTO la.t VALUES (40);
+
+statement ok
+PRAGMA refresh_pipeline('la.p', 'lb.c');
+
+query I
+(FROM lb.c EXCEPT ALL SELECT i FROM la.t) UNION ALL (SELECT i FROM la.t EXCEPT ALL FROM lb.c);
+----
+
+statement ok
+INSERT INTO la.t VALUES (50);
+
+statement ok
+PRAGMA refresh_pipeline('lb.c', 'la.p');
+
+query I
+(FROM lb.c EXCEPT ALL SELECT i FROM la.t) UNION ALL (SELECT i FROM la.t EXCEPT ALL FROM lb.c);
+----
+
+query I
+SELECT count(*) FROM nat.n;
+----
+2
+
+# Upstream crosses registries as well.
+statement ok
+SET openivm_cascade_refresh = 'upstream';
+
+statement ok
+INSERT INTO la.t VALUES (60);
+
+statement ok
+PRAGMA refresh('lb.leaf');
+
+query I
+(FROM lb.leaf EXCEPT ALL SELECT i + 1 FROM la.t) UNION ALL (SELECT i + 1 FROM la.t EXCEPT ALL FROM lb.leaf);
+----
+
+statement ok
+RESET openivm_cascade_refresh;
+
+# Two native databases.
+statement ok
+ATTACH '{TEST_DIR}/cascade_registry_native2.db' AS nat2;
+
+statement ok
+CREATE TABLE nat.t(i INTEGER);
+
+statement ok
+CREATE MATERIALIZED VIEW nat.p AS SELECT i FROM nat.t;
+
+statement ok
+CREATE MATERIALIZED VIEW nat2.c AS SELECT i FROM nat.p;
+
+statement ok
+INSERT INTO nat.t VALUES (1), (2);
+
+statement ok
+PRAGMA refresh('nat.p');
+
+query I
+(FROM nat2.c EXCEPT ALL SELECT i FROM nat.t) UNION ALL (SELECT i FROM nat.t EXCEPT ALL FROM nat2.c);
+----
+
+# A copy of a database still lists the views of the original. They are not its views.
+statement ok
+ATTACH '{TEST_DIR}/cascade_registry_copy.db' AS copied;
+
+statement ok
+CHECKPOINT nat2;
+
+statement ok
+COPY FROM DATABASE nat2 TO copied;
+
+statement ok
+INSERT INTO nat.t VALUES (3);
+
+statement ok
+PRAGMA refresh('nat.p');
+
+query I
+(FROM nat2.c EXCEPT ALL SELECT i FROM nat.t) UNION ALL (SELECT i FROM nat.t EXCEPT ALL FROM nat2.c);
+----

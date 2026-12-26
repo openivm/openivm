@@ -186,36 +186,31 @@ struct DueView {
 	int64_t interval;
 };
 
-static void OrderDueViews(Connection &con, RefreshMetadata &metadata, vector<DueView> &due,
-                          const string &cascade_mode) {
-	// Scheduled views arrive grouped by metadata location, where view keys are unique.
-	for (auto first = due.begin(); first != due.end();) {
-		auto &view = *first->schedule;
-		auto last = std::find_if(first + 1, due.end(), [&](const DueView &entry) {
-			return entry.schedule->metadata_catalog != view.metadata_catalog ||
-			       entry.schedule->metadata_schema != view.metadata_schema;
-		});
-		if (last - first > 1) {
-			vector<string> targets;
-			for (auto it = first; it != last; ++it) {
-				targets.push_back(it->schedule->view_name);
-			}
-			RefreshMetadata::UseLocation(con, MetadataLocation(view.metadata_catalog, view.metadata_schema));
-			auto order = metadata.GetPipelineRefreshOrder(targets, cascade_mode);
-			if (cascade_mode == "upstream") {
-				// Start at the leaves so their ancestors are handled in the same cascade.
-				std::reverse(order.begin(), order.end());
-			}
-			std::unordered_map<string, idx_t> rank;
-			for (idx_t i = 0; i < order.size(); ++i) {
-				rank.emplace(std::move(order[i]), i);
-			}
-			std::sort(first, last, [&](const DueView &left, const DueView &right) {
-				return rank.at(left.schedule->view_name) < rank.at(right.schedule->view_name);
-			});
-		}
-		first = last;
+static string RegistryKey(const string &catalog, const string &schema, const string &view_name) {
+	return SqlUtils::FullName(catalog, schema, view_name);
+}
+
+static void OrderDueViews(RefreshMetadata &metadata, vector<DueView> &due, const string &cascade_mode) {
+	vector<RefreshMetadata::RegisteredView> targets;
+	for (auto &entry : due) {
+		auto &view = *entry.schedule;
+		targets.emplace_back(MetadataLocation(view.metadata_catalog, view.metadata_schema), view.view_name);
 	}
+	auto order = metadata.RefreshOrder(targets, cascade_mode, true);
+	if (cascade_mode == "upstream") {
+		// Start at the leaves so their ancestors are handled in the same cascade.
+		std::reverse(order.begin(), order.end());
+	}
+	std::unordered_map<string, idx_t> rank;
+	for (idx_t i = 0; i < order.size(); ++i) {
+		rank.emplace(RegistryKey(order[i].first.catalog, order[i].first.schema, order[i].second), i);
+	}
+	auto rank_of = [&](const DueView &entry) {
+		auto &view = *entry.schedule;
+		return rank.at(RegistryKey(view.metadata_catalog, view.metadata_schema, view.view_name));
+	};
+	std::sort(due.begin(), due.end(),
+	          [&](const DueView &left, const DueView &right) { return rank_of(left) < rank_of(right); });
 }
 
 void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
@@ -290,16 +285,14 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			due.push_back({&sv, interval});
 		}
 		if (due.size() > 1 && (cascade_mode == "downstream" || cascade_mode == "upstream" || cascade_mode == "both")) {
-			OrderDueViews(con, metadata, due, cascade_mode);
+			OrderDueViews(metadata, due, cascade_mode);
 		}
 
-		// CascadeOrder returns view keys scoped to their metadata location.
+		// View keys are unique within their metadata location.
 		std::unordered_set<string> refreshed_this_cycle;
 		std::unordered_map<string, const RefreshMetadata::ScheduledView *> scheduled_by_key;
 		for (auto &view : scheduled) {
-			MetadataLocation view_location(view.metadata_catalog, view.metadata_schema);
-			scheduled_by_key.emplace(SqlUtils::FullName(view_location.catalog, view_location.schema, view.view_name),
-			                         &view);
+			scheduled_by_key.emplace(RegistryKey(view.metadata_catalog, view.metadata_schema, view.view_name), &view);
 		}
 		for (auto &entry : due) {
 			if (state.ShuttingDown()) {
@@ -308,7 +301,7 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			auto &sv = *entry.schedule;
 			auto interval = entry.interval;
 			MetadataLocation location(sv.metadata_catalog, sv.metadata_schema);
-			if (refreshed_this_cycle.count(SqlUtils::FullName(location.catalog, location.schema, sv.view_name))) {
+			if (refreshed_this_cycle.count(RegistryKey(location.catalog, location.schema, sv.view_name))) {
 				continue;
 			}
 			RefreshMetadata::UseLocation(con, location);
@@ -354,8 +347,8 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			{
 				std::lock_guard<std::mutex> guard(state.backoff_mutex);
 				state.last_scheduled_refresh[view_key] = {started_at, before, sv.last_update};
-				for (auto &node : metadata.CascadeOrder(sv.view_name, cascade_mode)) {
-					auto node_key = SqlUtils::FullName(location.catalog, location.schema, node);
+				for (auto &node : metadata.RefreshOrder({{location, sv.view_name}}, cascade_mode, false)) {
+					auto node_key = RegistryKey(node.first.catalog, node.first.schema, node.second);
 					refreshed_this_cycle.insert(node_key);
 					auto cascaded = scheduled_by_key.find(node_key);
 					if (cascaded != scheduled_by_key.end()) {

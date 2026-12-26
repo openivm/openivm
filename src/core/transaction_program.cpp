@@ -25,6 +25,7 @@
 #include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/planner/statement_preprocessor.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
@@ -187,6 +188,17 @@ void ReadyRecursivePipelines(const PhysicalOperator &op) {
 	}
 }
 
+// Whether a query without declared writes certainly has none. A table function can write without declaring it, as
+// ducklake_add_data_files does, and so can the operator of an extension.
+bool ReadsOnlyTables(LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR ||
+	    (op.type == LogicalOperatorType::LOGICAL_GET && !op.Cast<LogicalGet>().GetTable())) {
+		return false;
+	}
+	return std::all_of(op.children.begin(), op.children.end(),
+	                   [](const unique_ptr<LogicalOperator> &child) { return ReadsOnlyTables(*child); });
+}
+
 struct ProgramSourceState : public GlobalSourceState {
 	bool finished = false;
 	//! Whether a statement that modifies a database has started.
@@ -305,7 +317,7 @@ private:
 				auto expanded = StatementPreprocessor(client).ExpandStatement(std::move(statement));
 				for (auto &part : expanded.statements) {
 					RejectTransactionControl(*part);
-					RunStatement(client, state, std::move(part));
+					RunStatement(client, state, std::move(part), string(), step.flag.get());
 				}
 			}
 			return;
@@ -369,7 +381,8 @@ public:
 	// Returns the statement's rows when it returns a single column named result_column, or when that is "*".
 	static shared_ptr<ColumnDataCollection> RunStatement(ClientContext &client, ProgramSourceState &state,
 	                                                     unique_ptr<SQLStatement> statement,
-	                                                     const string &result_column = string()) {
+	                                                     const string &result_column = string(),
+	                                                     optional_ptr<bool> may_write = nullptr) {
 		auto fail_point = "program_statement_" + to_string(state.statements.size() + 1);
 		if (MetadataLocator::TestPoint(client, fail_point)) {
 			throw IOException("openivm_test_fail_point '%s'", fail_point);
@@ -388,7 +401,12 @@ public:
 			parameters.unbound_statement = statement->Copy();
 			parameters.properties.parameter_count = statement->named_param_map.size();
 		}
+		const bool is_select = statement->type == StatementType::SELECT_STATEMENT;
 		planner.CreatePlan(std::move(statement));
+		if (may_write) {
+			*may_write |=
+			    !is_select || !planner.properties.modified_databases.empty() || !ReadsOnlyTables(*planner.plan);
+		}
 		if (parameters.unbound_statement) {
 			parameters.value_map = planner.value_map;
 			parameters.Bind(client, {});

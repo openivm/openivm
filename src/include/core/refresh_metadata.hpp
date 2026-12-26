@@ -300,20 +300,11 @@ public:
 	vector<RegisteredView> FindDependents(const vector<string> &tables, const string &catalog, const string &schema,
 	                                      optional<bool> ducklake = optional<bool>());
 
-	// Get all upstream MV dependencies in topological order (ancestors first).
-	// For table→mv1→mv2→mv3, GetUpstreamViews("mv3") returns ["mv1", "mv2"].
-	vector<string> GetUpstreamViews(const string &view_name);
-
-	// Get all downstream MV dependents in topological order (closest first).
-	// For table→mv1→mv2→mv3, GetDownstreamViews("mv1") returns ["mv2", "mv3"].
-	vector<string> GetDownstreamViews(const string &view_name);
-	vector<string> GetDownstreamViewsStrict(const string &view_name);
-	// Refresh order of a single-view cascade: upstream views, the view itself, then downstream views.
-	vector<string> CascadeOrder(const string &view_name, const string &cascade_mode);
+	// The views that a refresh of `targets` includes under a cascade mode, whichever metadata location registers them,
+	// parents first. "both" adds the ancestors of the targets, and with `co_parents` those of all selected views.
+	vector<RegisteredView> RefreshOrder(const vector<RegisteredView> &targets, const string &cascade_mode,
+	                                    bool co_parents);
 	bool HasDownstreamViews(const string &view_name, bool include_published = true);
-
-	// Select a multi-target pipeline and topologically order its induced dependency graph.
-	vector<string> GetPipelineRefreshOrder(const vector<string> &targets, const string &cascade_mode);
 
 	// Get refresh_interval in seconds for a view. Returns -1 if not set (manual only).
 	int64_t GetRefreshInterval(const string &view_name);

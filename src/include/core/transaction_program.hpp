@@ -33,7 +33,8 @@ struct ProgramStep {
 	// Called after each statement of generated SQL with its text and the time it started.
 	std::function<void(const string &sql, std::chrono::steady_clock::time_point start)> statement_finished;
 	// When a statement of the step returns a single boolean column named flag_column, flag records whether any of its
-	// rows is true. A later step can decide on it in `expand`.
+	// rows is true. A later step can decide on it in `expand`. For user_sql, flag becomes true when one of its
+	// statements may write.
 	string flag_column;
 	shared_ptr<bool> flag;
 	// When set, builds the steps to run in place of this one once the previous steps finished, so they can depend on

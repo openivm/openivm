@@ -132,6 +132,8 @@ PRAGMA refresh_pipeline('sales_report', 'inventory_report');
 
 OpenIVM discovers the graph from current source metadata on each call. No pipeline registration is needed. Arguments are MV names resolved as with `refresh`: `view`, `schema.view`, `catalog.view`, or `catalog.schema.view`; unqualified names resolve first in the current catalog and schema, with an unambiguous metadata lookup as fallback. Qualify ambiguous names, and use `USE` to select an attached native metadata database. DuckLake views use their native controller's metadata.
 
+Both `refresh` and `refresh_pipeline` follow dependencies between views in different databases, each with its own metadata: a refresh of `lake_a.parent` also refreshes `lake_b.child`. DuckDB cannot commit two databases together, so such a refresh is staged, and an explicit transaction rejects it before any view changes. There, set `openivm_cascade_refresh = 'off'` and refresh the views one database at a time. A dependent view whose database is not attached is not refreshed.
+
 | Cascade mode | Selected views |
 |---|---|
 | `off` | Only the named MVs |
@@ -144,7 +146,7 @@ Every selected MV is visited once, with selected parents before their children, 
 A pipeline over views of one database, native or a lake with its metadata inside, runs in one transaction:
 when any refresh or hook fails, every view keeps its previous contents. DuckLake lists the changes of a table only once
 they committed, so a lake view over another view of the pipeline that was refreshed is recomputed. Other views stay
-incremental, unless a hook ran before them or the pipeline belongs to an explicit transaction that wrote to the lake. Pipelines that write more than one database (lakes
+incremental, unless a hook before them did more than read tables, or the pipeline belongs to an explicit transaction that had already written to the lake. Pipelines that write more than one database (lakes
 beside native views, metadata outside the lake, or hooks that write elsewhere) are staged instead, and each view commits when it is done. For those,
 the default preflight binds all selected definitions and public views before the first
 refresh, so that a broken definition is found before anything commits. Set

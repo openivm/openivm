@@ -1725,206 +1725,181 @@ bool RefreshMetadata::TableColumnsMatch(const string &catalog_name, const string
 	                  [](const string &a, const string &b) { return StringUtil::CIEquals(a, b); });
 }
 
-vector<string> RefreshMetadata::GetUpstreamViews(const string &view_name) {
-	// Walk upstream: for view V, find its delta tables. If a delta table is "delta_X"
-	// and X is a registered MV, then X is an upstream dependency. Recurse.
-	vector<string> result;
-	unordered_set<string> visited;
-
-	std::function<void(const string &)> collect = [&](const string &vn) {
-		auto delta_tables = GetDeltaTables(vn);
-		for (auto &dt : delta_tables) {
-			// Extract source MV name from delta table name.
-			// Standard: "delta_<source>", DuckLake: "openivm_data_<source>"
-			string source;
-			static const string delta_prefix(openivm::DELTA_PREFIX);
-			static const string data_prefix(openivm::DATA_TABLE_PREFIX);
-			if (dt.size() > delta_prefix.size() && dt.substr(0, delta_prefix.size()) == delta_prefix) {
-				source = dt.substr(delta_prefix.size());
-			} else if (dt.size() > data_prefix.size() && dt.substr(0, data_prefix.size()) == data_prefix) {
-				source = dt.substr(data_prefix.size());
-			}
-			source = PublishedSourceViewName(source.empty() ? dt : source);
-			if (!source.empty() && !IsBaseTable(source) && visited.find(source) == visited.end()) {
-				visited.insert(source);
-				collect(source); // recurse deeper first (ancestors before descendants)
-				result.push_back(source);
+vector<RefreshMetadata::RegisteredView> RefreshMetadata::RefreshOrder(const vector<RegisteredView> &targets,
+                                                                      const string &cascade_mode, bool co_parents) {
+	if (targets.size() == 1 && cascade_mode == "off") {
+		return targets;
+	}
+	vector<MetadataLocation> locations;
+	auto number = [&](const MetadataLocation &location) -> idx_t {
+		for (idx_t i = 0; i < locations.size(); i++) {
+			if (locations[i].Matches(location)) {
+				return i;
 			}
 		}
+		locations.push_back(location);
+		return locations.size() - 1;
 	};
-	collect(view_name);
-	return result; // topological order: ancestors first
-}
-
-static vector<string> GetDownstreamViewsInternal(Connection &con, const string &view_name, bool throw_on_error) {
-	// Find all reachable views that depend on delta_<view_name> or openivm_data_<view_name> as a source.
-	// DuckLake chained MVs use openivm_data_* (data table) instead of delta_* (delta table).
-	//
-	// The returned order must be topological over the reachable downstream DAG. Reverse postorder DFS keeps
-	// fanout branches before their fan-in children.
-	auto sources = ReadMetadata(con, MetadataRead {openivm::DELTA_TABLES_TABLE, {"table_name", "view_name"}, {}});
-	if (sources.error.HasError() && throw_on_error) {
-		throw CatalogException("Cannot resolve downstream consumers for '%s': %s", view_name, sources.error.Message());
-	}
-	unordered_map<string, std::set<string>> consumers;
-	for (auto &source : sources.rows) {
-		consumers[source[0].ToString()].insert(source[1].ToString());
-	}
-	vector<string> result;
-	unordered_set<string> visited;
-
-	std::function<void(const string &)> collect = [&](const string &vn) {
-		std::set<string> dependents;
-		for (auto &table : {SqlUtils::DeltaName(vn), IncrementalTableNames::DataTableName(vn), PublishedViewName(vn),
-		                    SqlUtils::DeltaName(PublishedViewName(vn))}) {
-			auto entry = consumers.find(table);
-			if (entry != consumers.end()) {
-				dependents.insert(entry->second.begin(), entry->second.end());
-			}
-		}
-		for (auto &dep : dependents) {
-			if (dep != view_name && visited.insert(dep).second) {
-				collect(dep);
-				result.push_back(dep);
-			}
-		}
-	};
-	collect(view_name);
-	std::reverse(result.begin(), result.end());
-	OPENIVM_DEBUG_PRINT("[CASCADE] View '%s' has %zu downstream refresh nodes\n", view_name.c_str(), result.size());
-	return result; // topological order: downstream parents before fan-in children
-}
-
-vector<string> RefreshMetadata::GetDownstreamViews(const string &view_name) {
-	return GetDownstreamViewsInternal(con, view_name, false);
-}
-
-vector<string> RefreshMetadata::GetDownstreamViewsStrict(const string &view_name) {
-	return GetDownstreamViewsInternal(con, view_name, true);
-}
-
-vector<string> RefreshMetadata::CascadeOrder(const string &view_name, const string &cascade_mode) {
-	vector<string> order;
-	if (cascade_mode == "upstream" || cascade_mode == "both") {
-		order = GetUpstreamViews(view_name);
-	}
-	order.push_back(view_name);
-	if (cascade_mode == "downstream" || cascade_mode == "both") {
-		auto downstream = GetDownstreamViews(view_name);
-		order.insert(order.end(), downstream.begin(), downstream.end());
-	}
-	return order;
-}
-
-vector<string> RefreshMetadata::GetPipelineRefreshOrder(const vector<string> &targets, const string &cascade_mode) {
-	if (cascade_mode != "off" && cascade_mode != "upstream" && cascade_mode != "downstream" && cascade_mode != "both") {
-		throw InvalidInputException("refresh_pipeline: unknown cascade mode '%s'", cascade_mode);
-	}
+	// A view key and the number of its registry. Views that do not depend on each other are ordered by it.
+	using Key = pair<string, idx_t>;
 	struct Node {
-		vector<string> parents;
-		vector<string> children;
+		std::set<Key> parents;
+		std::set<Key> children;
+		bool registered = false;
 		idx_t pending = 0;
 	};
-	std::map<string, Node> graph;
-	auto metadata = ReadMetadata(
-	    con, vector<MetadataRead> {
-	             {openivm::VIEWS_TABLE, {"view_name", "view_catalog", "view_schema", "internal_schema"}, {}},
-	             {openivm::DELTA_TABLES_TABLE, {"view_name", "table_name", "source_catalog", "source_schema"}, {}},
-	         });
-	if (metadata[0].error.HasError()) {
-		throw CatalogException("refresh_pipeline: cannot read materialized views: %s", metadata[0].error.Message());
-	}
-	if (metadata[1].error.HasError()) {
-		throw CatalogException("refresh_pipeline: cannot read dependencies: %s", metadata[1].error.Message());
-	}
-	for (auto &view : metadata[0].rows) {
-		graph.emplace(view[0].ToString(), Node());
-	}
-	std::set<string> selected;
+	std::map<Key, Node> graph;
+	std::set<Key> selected;
 	for (auto &target : targets) {
-		if (graph.find(target) == graph.end()) {
-			throw CatalogException("refresh_pipeline: materialized view '%s' does not exist", target);
-		}
-		selected.insert(target);
+		selected.emplace(target.second, number(target.first));
 	}
-	// Read the same source metadata used by single-view cascades, not the optional matcher edges.
-	// A child reads the parent's internal tables, which may live in the parent's internal schema.
-	unordered_map<string, vector<reference<const vector<Value>>>> owners;
-	for (auto &view : metadata[0].rows) {
-		auto visible = openivm::VISIBLE_TABLE_PREFIX + view[0].ToString();
-		for (auto &table : {openivm::DELTA_PREFIX + view[0].ToString(), openivm::DATA_TABLE_PREFIX + view[0].ToString(),
-		                    visible, openivm::DELTA_PREFIX + visible}) {
-			owners[table].push_back(view);
-		}
+	const auto target_locations = locations.size();
+	// A view can depend on one that is registered in another database. One whose database or registry is not attached
+	// cannot be refreshed here.
+	for (auto &location : AllLocations(con, openivm::VIEWS_TABLE, true)) {
+		number(location);
 	}
-	auto may_match = [](const Value &source, const Value &owner) {
-		return source.IsNull() || owner.IsNull() || StringUtil::CIEquals(source.ToString(), owner.ToString());
+	auto transaction = TransactionRead(con);
+	// A copy of a database, or metadata that has moved, still lists views that another registry owns by now.
+	unordered_map<string, optional_idx> owning_locations;
+	auto owns = [&](idx_t location, const Value &view_catalog) {
+		if (location < target_locations) {
+			return true;
+		}
+		if (view_catalog.IsNull()) {
+			return false;
+		}
+		auto owner = owning_locations.emplace(view_catalog.ToString(), optional_idx());
+		if (owner.second) {
+			try {
+				owner.first->second =
+				    number(ResolveLocation(transaction ? *transaction : *con.context, con, owner.first->first));
+			} catch (const std::exception &) {
+				OPENIVM_DEBUG_PRINT("[CASCADE] No registry for catalog '%s'\n", owner.first->first.c_str());
+			}
+		}
+		return owner.first->second == optional_idx(location);
 	};
-	std::set<pair<string, string>> edges;
-	for (auto &source : metadata[1].rows) {
-		auto candidates = owners.find(source[1].ToString());
+	struct Relation {
+		Key view;
+		Value catalog;
+		Value schema;
+	};
+	// A child reads the parent's internal tables, which may live in the parent's internal schema.
+	unordered_map<string, vector<Relation>> owners;
+	vector<pair<string, Relation>> sources;
+	const auto registries = locations.size();
+	for (idx_t i = 0; i < registries; i++) {
+		auto location = locations[i];
+		auto metadata =
+		    ReadMetadata(con, vector<MetadataRead> {{openivm::VIEWS_TABLE,
+		                                             {"view_name", "view_catalog", "view_schema", "internal_schema"},
+		                                             {},
+		                                             "",
+		                                             location},
+		                                            {openivm::DELTA_TABLES_TABLE,
+		                                             {"view_name", "table_name", "source_catalog", "source_schema"},
+		                                             {},
+		                                             "",
+		                                             location}});
+		auto &error = metadata[0].error.HasError() ? metadata[0].error : metadata[1].error;
+		if (error.HasError()) {
+			if (i >= target_locations && error.Type() == ExceptionType::BINDER) {
+				// Written by a version that did not record in which database a source is.
+				continue;
+			}
+			throw CatalogException("Cannot read the dependencies between materialized views in %s: %s",
+			                       location.DisplayName(), error.Message());
+		}
+		for (auto &view : metadata[0].rows) {
+			if (!owns(i, view[1])) {
+				continue;
+			}
+			Relation owner {{view[0].ToString(), i}, view[1], view[2].IsNull() || view[3].IsNull() ? view[2] : view[3]};
+			graph[owner.view].registered = true;
+			auto visible = PublishedViewName(owner.view.first);
+			for (auto &table :
+			     {SqlUtils::DeltaName(owner.view.first), IncrementalTableNames::DataTableName(owner.view.first),
+			      visible, SqlUtils::DeltaName(visible)}) {
+				owners[table].push_back(owner);
+			}
+		}
+		for (auto &source : metadata[1].rows) {
+			sources.emplace_back(source[1].ToString(), Relation {{source[0].ToString(), i}, source[2], source[3]});
+		}
+	}
+	for (auto &entry : sources) {
+		auto &source = entry.second;
+		auto candidates = owners.find(entry.first);
 		if (candidates == owners.end()) {
 			continue;
 		}
-		for (auto &candidate : candidates->second) {
-			auto &view = candidate.get();
-			if (may_match(source[2], view[1]) &&
-			    (view[2].IsNull() || may_match(source[3], view[3].IsNull() ? view[2] : view[3]))) {
-				edges.emplace(view[0].ToString(), source[0].ToString());
+		for (auto &owner : candidates->second) {
+			// Older metadata without a catalog or schema means its own registry.
+			const bool same_registry = owner.view.second == source.view.second;
+			auto matches = [&](const Value &stored, const Value &expected) {
+				return stored.IsNull() || expected.IsNull()
+				           ? same_registry
+				           : StringUtil::CIEquals(stored.ToString(), expected.ToString());
+			};
+			if (matches(source.catalog, owner.catalog) && matches(source.schema, owner.schema) &&
+			    (same_registry || graph[source.view].registered)) {
+				graph[owner.view].children.insert(source.view);
+				graph[source.view].parents.insert(owner.view);
 			}
 		}
 	}
-	for (auto &edge : edges) {
-		if (graph.find(edge.second) == graph.end()) {
-			throw CatalogException("refresh_pipeline: dependency refers to missing materialized view '%s'",
-			                       edge.second);
-		}
-		graph.at(edge.first).children.push_back(edge.second);
-		graph.at(edge.second).parents.push_back(edge.first);
-	}
 	auto expand = [&](bool upstream) {
-		vector<string> queue(selected.begin(), selected.end());
+		vector<Key> queue(selected.begin(), selected.end());
 		for (idx_t i = 0; i < queue.size(); i++) {
-			auto &node = graph.at(queue[i]);
+			auto &node = graph[queue[i]];
 			for (auto &next : upstream ? node.parents : node.children) {
-				if (selected.insert(next).second) {
-					queue.push_back(next);
+				if (!selected.insert(next).second) {
+					continue;
 				}
+				if (!graph[next].registered) {
+					throw CatalogException("A dependency refers to the missing materialized view '%s'",
+					                       KeyDisplayName(next.first));
+				}
+				queue.push_back(next);
 			}
 		}
 	};
+	const bool upstream = cascade_mode == "upstream" || cascade_mode == "both";
+	if (upstream && !co_parents) {
+		expand(true);
+	}
 	if (cascade_mode == "downstream" || cascade_mode == "both") {
 		expand(false);
 	}
-	// Both completes the dependencies of the downstream selection, including co-parents.
-	if (cascade_mode == "upstream" || cascade_mode == "both") {
+	if (upstream && co_parents) {
 		expand(true);
 	}
-	std::set<string> ready;
-	for (auto &name : selected) {
-		auto &node = graph.at(name);
+	std::set<Key> ready;
+	for (auto &view : selected) {
+		auto &node = graph[view];
 		for (auto &parent : node.parents) {
 			node.pending += selected.count(parent);
 		}
 		if (node.pending == 0) {
-			ready.insert(name);
+			ready.insert(view);
 		}
 	}
-	vector<string> order;
+	vector<RegisteredView> order;
 	while (!ready.empty()) {
-		auto name = *ready.begin();
+		auto view = *ready.begin();
 		ready.erase(ready.begin());
-		order.push_back(name);
-		for (auto &child : graph.at(name).children) {
-			if (selected.count(child) && --graph.at(child).pending == 0) {
+		order.emplace_back(locations[view.second], view.first);
+		for (auto &child : graph[view].children) {
+			if (selected.count(child) && --graph[child].pending == 0) {
 				ready.insert(child);
 			}
 		}
 	}
 	if (order.size() != selected.size()) {
-		throw InvalidInputException("refresh_pipeline: selected dependencies contain a cycle");
+		throw InvalidInputException("The dependencies of the selected materialized views contain a cycle");
 	}
-	OPENIVM_DEBUG_PRINT("[PIPELINE] Selected %zu views for %zu targets (mode=%s)\n", order.size(), targets.size(),
+	OPENIVM_DEBUG_PRINT("[CASCADE] Selected %zu views for %zu targets (mode=%s)\n", order.size(), targets.size(),
 	                    cascade_mode.c_str());
 	return order;
 }
