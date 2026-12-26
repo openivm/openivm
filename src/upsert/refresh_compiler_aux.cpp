@@ -1324,7 +1324,7 @@ RowIdentity BindRefreshRowIdentity(ClientContext &context, SqlDialect dialect, c
 	if (dialect == SqlDialect::DUCKDB) {
 		auto select = columns.empty() ? "*" : BuildAliasedSourceLists(columns, expressions, alias).select;
 		auto bound = BindQueryColumns(context, "SELECT " + select + " FROM " + relation + " " + alias);
-		identity.columns = columns.empty() ? std::move(bound.first) : columns;
+		identity.columns = columns.empty() ? bound.first : columns;
 		identity.types = std::move(bound.second);
 	}
 	return identity;
