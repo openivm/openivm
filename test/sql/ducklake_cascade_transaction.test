@@ -403,3 +403,136 @@ SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELEC
        (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
 ----
 0	0
+
+# A hook that only reads tables, or a transaction that wrote nothing before, does not make an unchanged view run its hook.
+statement ok
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO dl.audit VALUES (-2)', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'z';
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'SELECT count(*) FROM dl.t', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+PRAGMA refresh_pipeline('dl.a', 'dl.z');
+DELETE FROM dl.audit WHERE n = -2;
+
+statement ok
+INSERT INTO dl.t VALUES (5, 5);
+
+statement ok
+PRAGMA refresh_pipeline('dl.a', 'dl.z');
+
+statement ok
+INSERT INTO dl.t VALUES (6, 6);
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh_pipeline('dl.a', 'dl.z');
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
+       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query I
+SELECT count(*) FROM dl.audit WHERE n = -2;
+----
+0
+
+# One that wrote to the source before does.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO dl.u VALUES (6);
+
+statement ok
+PRAGMA refresh_pipeline('dl.a', 'dl.z');
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.z EXCEPT ALL SELECT count(*) FROM dl.u)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.u EXCEPT ALL SELECT * FROM dl.z));
+----
+0	0
+
+query I
+SELECT count(*) FROM dl.audit WHERE n = -2;
+----
+1
+
+# Neither a commit message nor the tables of another lake count as changes of a view's source.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cascade_changes.db' AS changes (DATA_PATH '{TEST_DIR}/cascade_changes');
+
+statement ok
+CREATE TABLE changes.t(i INTEGER);
+
+statement ok
+INSERT INTO changes.t VALUES (1);
+
+statement ok
+CREATE MATERIALIZED VIEW changes.a AS SELECT count(*) AS n FROM changes.t;
+
+query I
+SELECT source_table_id FROM __ducklake_metadata_changes.openivm.openivm_delta_tables;
+----
+1
+
+statement ok
+INSERT INTO changes.t VALUES (2);
+
+statement ok
+BEGIN;
+
+statement ok
+CALL ducklake_set_commit_message('changes', 'it''s :1,', 'batch:1', extra_info => 'x:1,');
+
+statement ok
+PRAGMA refresh('changes.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM changes.a EXCEPT ALL SELECT count(*) FROM changes.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM changes.t EXCEPT ALL SELECT * FROM changes.a));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query I
+SELECT refresh_in_progress FROM __ducklake_metadata_changes.openivm.openivm_views;
+----
+false
+
+# The hook writes a table of this lake with the id that dl.t has in its own.
+statement ok
+CREATE MATERIALIZED VIEW changes.other AS SELECT count(*) AS n, sum(v) AS s FROM dl.t;
+
+query I
+SELECT source_table_id = 1 FROM __ducklake_metadata_changes.openivm.openivm_delta_tables WHERE source_catalog = 'dl';
+----
+true
+
+statement ok
+INSERT INTO __ducklake_metadata_changes.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO changes.t VALUES (0)', 'after' FROM __ducklake_metadata_changes.openivm.openivm_views WHERE view_sql_name = 'other';
+
+statement ok
+INSERT INTO dl.t VALUES (7, 7);
+
+statement ok
+PRAGMA refresh('changes.other');
+
+query I
+SELECT refresh_in_progress FROM __ducklake_metadata_changes.openivm.openivm_views WHERE view_sql_name = 'other';
+----
+false
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM changes.other EXCEPT ALL SELECT count(*), sum(v) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*), sum(v) FROM dl.t EXCEPT ALL SELECT * FROM changes.other));
+----
+0	0

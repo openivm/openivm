@@ -324,48 +324,87 @@ void LakeTransaction::QueryBegin(ClientContext &context) {
 	}
 }
 
+// The ids of the tables that a commit changed. DuckLake inserts (snapshot, changes, author, message, extra info), with
+// the changes as one string: kind:id or kind:"schema"."name", separated by commas. Only a kind:id is about a table that
+// existed before.
+static unordered_set<string> ChangedTables(const string &commit) {
+	unordered_set<string> ids;
+	auto position = commit.find(',');
+	position = position == string::npos ? position : commit.find_first_not_of(' ', position + 1);
+	if (position == string::npos || commit[position] != '\'') {
+		return ids; // NULL: no changes
+	}
+	string change;
+	bool quoted = false;
+	auto finish = [&]() {
+		auto id = change.substr(change.find(':') + 1);
+		if (!id.empty() && std::all_of(id.begin(), id.end(), StringUtil::CharacterIsDigit)) {
+			ids.insert(std::move(id));
+		}
+		change.clear();
+	};
+	for (position++; position < commit.size(); position++) {
+		auto c = commit[position];
+		if (c == '\'') {
+			position++;
+			if (position == commit.size() || commit[position] != '\'') {
+				break; // the end of the string, not an escaped quote
+			}
+		}
+		quoted ^= c == '"';
+		if (c == ',' && !quoted) {
+			finish();
+		} else {
+			change += c;
+		}
+	}
+	finish();
+	return ids;
+}
+
 // A view stores the lake snapshot up to which it includes each source. The one it read lacks the changes of its own
 // transaction. When such a source is a view that was refreshed before it and not again, the commit is that snapshot:
 // only OpenIVM writes views, and it holds the mutation gate. For any other source no snapshot fits, because the commit
 // can also hold rows that another commit, or a later statement of this transaction, added after the refresh. So the
 // next refresh of the view recomputes it.
 void LakeTransaction::RecordOwnChanges(ClientContext &context, const string &commit) {
+	if (refreshed.empty()) {
+		return;
+	}
 	const auto snapshot = Value(commit.substr(0, commit.find(','))).DefaultCastAs(LogicalType::BIGINT);
-	unordered_set<string> later;
-	for (idx_t i = refreshed.size(); i-- > 0;) {
-		auto &location = refreshed[i].first;
-		auto &view_name = refreshed[i].second;
-		if (!later.insert(view_name).second) {
+	const auto changed = ChangedTables(commit);
+	unordered_map<string, idx_t> last_refresh;
+	for (idx_t i = 0; i < refreshed.size(); i++) {
+		last_refresh[refreshed[i].second] = i;
+	}
+	// A lake has one registry.
+	auto &location = refreshed[0].first;
+	const auto lake = location.catalog.substr(strlen(METADATA_PREFIX));
+	vector<pair<string, string>> affected;
+	auto &sources = SqlUtils::GetTable(context, location.catalog, location.schema, openivm::DELTA_TABLES_TABLE);
+	ScanNativeTable(context, sources, {"view_name", "table_name", "catalog_type", "source_catalog", "source_table_id"},
+	                nullptr, [&](DataChunk &rows) {
+		                for (idx_t row = 0; row < rows.size(); row++) {
+			                auto view_name = rows.GetValue(0, row).ToString();
+			                auto source_catalog = rows.GetValue(3, row);
+			                auto id = rows.GetValue(4, row);
+			                // Table ids of another lake mean nothing here, and this transaction cannot have written it.
+			                if (last_refresh.count(view_name) && rows.GetValue(2, row).ToString() == "ducklake" &&
+			                    (source_catalog.IsNull() || StringUtil::CIEquals(source_catalog.ToString(), lake)) &&
+			                    (id.IsNull() || changed.count(id.ToString()))) {
+				                affected.emplace_back(std::move(view_name), rows.GetValue(1, row).ToString());
+			                }
+		                }
+	                });
+	for (auto &source : affected) {
+		auto &view_name = source.first;
+		auto parent = last_refresh.find(PublishedSourceViewName(source.second));
+		if (parent != last_refresh.end() && parent->second < last_refresh.at(view_name)) {
+			MetadataUpdate::Source(view_name, source.second).Set("last_snapshot_id", snapshot).Apply(context, location);
 			continue;
 		}
-		vector<string> changed;
-		auto &sources = SqlUtils::GetTable(context, location.catalog, location.schema, openivm::DELTA_TABLES_TABLE);
-		ScanNativeTable(context, sources, {"view_name", "catalog_type", "source_table_id", "table_name"}, nullptr,
-		                [&](DataChunk &rows) {
-			                for (idx_t row = 0; row < rows.size(); row++) {
-				                if (rows.GetValue(0, row).ToString() != view_name ||
-				                    rows.GetValue(1, row).ToString() != "ducklake") {
-					                continue;
-				                }
-				                auto id = rows.GetValue(2, row);
-				                auto change = ":" + id.ToString();
-				                if (id.IsNull() || StringUtil::Contains(commit, change + ",") ||
-				                    StringUtil::Contains(commit, change + "'")) {
-					                changed.push_back(rows.GetValue(3, row).ToString());
-				                }
-			                }
-		                });
-		for (auto &source : changed) {
-			auto parent = PublishedSourceViewName(source);
-			const bool refreshed_before = std::any_of(refreshed.begin(), refreshed.begin() + NumericCast<int64_t>(i),
-			                                          [&](const auto &view) { return view.second == parent; });
-			if (refreshed_before && !later.count(parent)) {
-				MetadataUpdate::Source(view_name, source).Set("last_snapshot_id", snapshot).Apply(context, location);
-				continue;
-			}
-			OPENIVM_DEBUG_PRINT("[LAKE] %s includes changes of its own transaction\n", view_name.c_str());
-			MetadataUpdate::View(view_name).Set("refresh_in_progress", Value::BOOLEAN(true)).Apply(context, location);
-		}
+		OPENIVM_DEBUG_PRINT("[LAKE] %s includes changes of its own transaction\n", view_name.c_str());
+		MetadataUpdate::View(view_name).Set("refresh_in_progress", Value::BOOLEAN(true)).Apply(context, location);
 	}
 }
 
