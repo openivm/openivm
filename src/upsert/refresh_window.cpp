@@ -432,8 +432,9 @@ TrackedSources::KeyedWindowSourceQuery(const string &view_query_sql, const strin
                                        const vector<RefreshMetadata::WindowPartitionLineageOp> &key_ops) const {
 	if (std::all_of(key_ops.begin(), key_ops.end(), [](const RefreshMetadata::WindowPartitionLineageOp &op) {
 		    return op.source_cast.empty() && !op.source_col.empty() &&
-		           (op.kind == WindowLineageKind::DIRECT || (op.kind == WindowLineageKind::LOOKUP && op.null_safe &&
-		                                                     op.lookup_cast.empty() && op.lookup_out_cast.empty()));
+		           (op.kind == WindowLineageKind::DIRECT || op.kind == WindowLineageKind::LINEAR ||
+		            (op.kind == WindowLineageKind::LOOKUP && op.null_safe && op.lookup_cast.empty() &&
+		             op.lookup_out_cast.empty()));
 	    })) {
 		// Rows of an affected key read only source rows of that key, and lookup rows of a join value that
 		// a current row of that key carries. Every scan of a source keeps the rows any of its scans needs:
@@ -465,7 +466,7 @@ TrackedSources::KeyedWindowSourceQuery(const string &view_query_sql, const strin
 				filters.back().predicate = [=](const string &alias) {
 					vector<string> needed;
 					for (auto &op : ops) {
-						if (op.kind == WindowLineageKind::DIRECT) {
+						if (op.kind != WindowLineageKind::LOOKUP) {
 							needed.push_back(
 							    AffectedSourceKeyFilter(alias, affected_table, op.source_col, key_collation));
 							continue;
@@ -786,7 +787,10 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, Conne
 	}
 	auto build_arm = [&](const RefreshMetadata::WindowPartitionLineageOp &op, string &arm, string &source) {
 		auto *source_spec = FindDuckLakeSourceSpec(specs, op.source);
-		if (source_spec && op.kind == WindowLineageKind::DIRECT) {
+		// A linear arm with a source column passes this key through unchanged.
+		if (source_spec &&
+		    (op.kind == WindowLineageKind::DIRECT ||
+		     (op.kind == WindowLineageKind::LINEAR && !op.source_col.empty() && op.source_cast.empty()))) {
 			arm = BuildDuckLakeChangedValuesSQL(*source_spec, op.source_col, op.source_cast, output_col);
 		} else if (source_spec && op.kind == WindowLineageKind::LOOKUP) {
 			auto *lookup_spec = FindDuckLakeSourceSpec(specs, op.lookup);
@@ -1136,7 +1140,8 @@ BuildDuckLakeWindowRefreshWithLineage(RefreshMetadata &metadata, Connection &con
 		// Conservative lineage can over-include partitions, but must cover every changed source.
 		// If lineage is incomplete, the full logical view diff below preserves correctness.
 		AffectedScopedQuery scoped;
-		if (lineage.keyed_sources && lineage.IsProven(proof_col)) {
+		if (lineage.IsProven(proof_col) &&
+		    (lineage.keyed_sources || lineage.ops.front().kind == WindowLineageKind::LINEAR)) {
 			TrackedSources sources {metadata, view_name, delta_table_names, target.SourceCatalog(),
 			                        target.SourceSchema()};
 			scoped = sources.KeyedWindowSourceQuery(view_query_sql, output.KeyCollation(output_col), lineage.ops);
@@ -1446,30 +1451,17 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		    top_k_scope == WindowLineageKind::DIRECT && stored_lineage.ops.size() == 1 && !emit_cascade_delta &&
 		    !running_window_incremental && dialect == SqlDialect::DUCKDB) {
 			auto &rank = *stored_lineage.global_rank;
-			auto &op = stored_lineage.ops.front();
-			vector<DuckLakeSourceSpec> specs;
-			if (op.kind == WindowLineageKind::LINEAR && !op.source_col.empty() && op.source_cast.empty() &&
-			    StringUtil::CIEquals(rank.key_col, op.output_col) && stored_lineage.IsProven(rank.key_col) &&
-			    BuildDuckLakeSourceSpecs(metadata, con, target, delta_table_names, specs) &&
-			    FindDuckLakeSourceSpec(specs, op.source)) {
-				auto &spec = specs.front();
-				auto &loc = spec.loc;
-				auto source = QualifiedName(Identifier(loc.catalog_name), Identifier(loc.schema_name),
-				                            Identifier(loc.table_name));
-				auto public_source =
-				    ResolvePublicRefreshSource(metadata, loc.table_name, loc.catalog_name, loc.schema_name);
-				auto collation = output.KeyCollation(rank.key_col);
-				auto keys = ChangedPartitionKeysSQL(
-				    ProjectWindowKey(SqlUtils::QuoteIdentifier(rank.key_col), rank.key_col, collation),
-				    {BuildDuckLakeChangedValuesSQL(spec, op.source_col, "", rank.key_col)});
-				auto scoped = [&](const string &affected) {
-					return SqlUtils::AddSourceFilters(
-					    view_query_sql, {{source, public_source, [&](const string &alias) {
-						                      return AffectedSourceKeyFilter(alias, affected, op.source_col, collation);
-					                      }}});
-				};
-				auto sql = BuildGlobalRankRefresh(NewCompilationId(view_name), data_table, rank, keys, scoped,
-				                                  column_names, column_types, identity, publication_scope);
+			string keys;
+			auto collation = output.KeyCollation(rank.key_col);
+			if (stored_lineage.ops.front().kind == WindowLineageKind::LINEAR &&
+			    BuildLineageDuckLakeAffectedKeysSQL(metadata, con, target, delta_table_names, rank.key_col,
+			                                        rank.key_col, collation, stored_lineage, keys)) {
+				TrackedSources sources {metadata, view_name, delta_table_names, target.SourceCatalog(),
+				                        target.SourceSchema()};
+				auto scoped = sources.KeyedWindowSourceQuery(view_query_sql, collation, stored_lineage.ops);
+				auto sql = scoped ? BuildGlobalRankRefresh(NewCompilationId(view_name), data_table, rank, keys, scoped,
+				                                           column_names, column_types, identity, publication_scope)
+				                  : "";
 				if (!sql.empty()) {
 					return sql;
 				}

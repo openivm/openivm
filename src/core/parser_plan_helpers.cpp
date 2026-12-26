@@ -3863,6 +3863,15 @@ vector<string> DuckLakeWindowScope(const vector<string> &partition_cols, const v
 	return {std::move(physical_spec)};
 }
 
+static const BoundWindowExpression *GetSingleRowNumber(const LogicalWindow &window) {
+	if (window.expressions.size() != 1 ||
+	    window.expressions.front()->GetExpressionClass() != ExpressionClass::BOUND_WINDOW ||
+	    window.expressions.front()->GetExpressionType() != ExpressionType::WINDOW_ROW_NUMBER) {
+		return nullptr;
+	}
+	return &window.expressions.front()->Cast<BoundWindowExpression>();
+}
+
 bool WindowPlanRequiresResultDiff(const CreateMVPlanFacts &facts, vector<string> &partition_columns,
                                   const vector<string> &output_names,
                                   const RefreshMetadata::WindowPartitionLineage &lineage) {
@@ -3886,6 +3895,17 @@ bool WindowPlanRequiresResultDiff(const CreateMVPlanFacts &facts, vector<string>
 		}
 	}
 	if (distinct_ops.empty()) {
+		// DuckLake can scope a composite latest-row partition by one proven
+		// component. Every partition it retains is still complete.
+		if (!facts.ducklake_table_info.empty() && facts.source_occurrences.size() == 1 &&
+		    partition_columns.size() > 1 && facts.windows.size() == 1 && GetSingleRowNumber(*facts.windows.front()) &&
+		    std::all_of(partition_columns.begin(), partition_columns.end(), [&](const string &column) {
+			    auto key = RefreshMetadata::ParseWindowColumn(column);
+			    return !RefreshMetadata::IsTaggedWindowColumn(column) && key.first == key.second &&
+			           lineage.IsProven(key.first);
+		    })) {
+			partition_columns.resize(1);
+		}
 		return false;
 	}
 
@@ -3956,15 +3976,6 @@ static bool RawWindowKeyIsProjected(const CreateMVPlanFacts &facts, const vector
 		}
 	}
 	return false;
-}
-
-static const BoundWindowExpression *GetSingleRowNumber(const LogicalWindow &window) {
-	if (window.expressions.size() != 1 ||
-	    window.expressions.front()->GetExpressionClass() != ExpressionClass::BOUND_WINDOW ||
-	    window.expressions.front()->GetExpressionType() != ExpressionType::WINDOW_ROW_NUMBER) {
-		return nullptr;
-	}
-	return &window.expressions.front()->Cast<BoundWindowExpression>();
 }
 
 static bool HasSinglePartitionRowNumber(const BoundWindowExpression &row_number) {
@@ -5203,8 +5214,7 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		                           [&](const string &name) { return StringUtil::CIEquals(name, output_col); });
 		if (output == output_names.end() || IncrementalTableNames::IsInternalColumn(output_col) ||
 		    std::count_if(output_names.begin(), output_names.end(),
-		                  [&](const string &name) { return StringUtil::CIEquals(name, output_col); }) != 1 ||
-		    (!lookup_scope && !facts.ducklake_table_info.empty())) {
+		                  [&](const string &name) { return StringUtil::CIEquals(name, output_col); }) != 1) {
 			return decline("joined windows need one visible partition key");
 		}
 		ColumnBinding output_key(facts.first_projection->table_index,
