@@ -92,7 +92,7 @@ private:
 	bool recorded = false;
 
 	// About the transaction of a connection that uses lakes: the connections whose images its statement outdated.
-	vector<weak_ptr<ClientContext>> written_lakes;
+	unordered_map<ClientContext *, weak_ptr<ClientContext>> written_lakes;
 	// Whether something other than a refresh wrote to the database that the transaction modifies.
 	bool other_writes = false;
 	// Whether something may have changed a lake without declaring it. Unknown for a transaction that was already open

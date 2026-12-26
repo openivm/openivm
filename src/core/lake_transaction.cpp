@@ -302,7 +302,7 @@ void LakeTransaction::RecordWrite(ClientContext &caller, ClientContext &lake, co
 		image->name = table;
 	}
 	image->complete = false;
-	Get(caller).written_lakes.push_back(lake.shared_from_this());
+	Get(caller).written_lakes[&lake] = lake.shared_from_this();
 }
 
 void LakeTransaction::RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name) {
@@ -414,13 +414,11 @@ void LakeTransaction::QueryBegin(ClientContext &context) {
 }
 
 void LakeTransaction::StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) {
-	if (error && error->HasError()) {
-		return;
-	}
+	// Also after an error, because the transaction can go on.
 	// An autocommit statement commits right after this, and an explicit COMMIT is a later statement. So DuckLake starts
 	// to commit when all images are complete.
 	for (auto &written : written_lakes) {
-		auto lake = written.lock();
+		auto lake = written.second.lock();
 		if (!lake || !lake->transaction.HasActiveTransaction()) {
 			continue;
 		}
@@ -432,6 +430,9 @@ void LakeTransaction::StatementEnd(ClientContext &context, optional_ptr<ErrorDat
 		}
 	}
 	written_lakes.clear();
+	if (error && error->HasError()) {
+		return;
+	}
 	if (!refreshed.empty() && !recorded && context.transaction.HasActiveTransaction()) {
 		ReadOwnCommit(context);
 	}
@@ -455,8 +456,14 @@ void LakeTransaction::ReadOwnCommit(ClientContext &context) {
 	}
 	auto &storage = table.GetStorage();
 	auto &local = DuckTransaction::Get(context, table.catalog).GetLocalStorage();
-	if (!local.AddedRows(storage)) {
+	const auto added = local.AddedRows(storage);
+	if (added == 0) {
 		return; // DuckLake is not committing yet.
+	}
+	if (added != 1) {
+		throw NotImplementedException(
+		    "OpenIVM does not support this version of DuckLake: a commit adds %llu rows to %s", added,
+		    table.name.GetIdentifierName());
 	}
 	TableScanState scan;
 	scan.Initialize(columns, context, nullptr);
@@ -465,9 +472,8 @@ void LakeTransaction::ReadOwnCommit(ClientContext &context) {
 	rows.Initialize(Allocator::Get(context), types);
 	local.Scan(scan.local_state, columns, rows);
 	if (rows.size() != 1 || rows.GetValue(0, 0).IsNull()) {
-		throw NotImplementedException(
-		    "OpenIVM does not support this version of DuckLake: a commit adds %llu rows to %s", rows.size(),
-		    table.name.GetIdentifierName());
+		throw NotImplementedException("OpenIVM does not support this version of DuckLake: a commit has no id in %s",
+		                              table.name.GetIdentifierName());
 	}
 	auto changes = rows.GetValue(1, 0);
 	RecordOwnChanges(context, rows.GetValue(0, 0), changes.IsNull() ? string() : StringValue::Get(changes));
