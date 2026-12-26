@@ -330,6 +330,10 @@ When another commit takes the snapshot id first, DuckLake rolls back and tries a
 wrote. OpenIVM keeps a copy of every metadata table it wrote in the transaction, taken when the statement that wrote it
 finished. It puts the copies back before the next attempt, which then gets its own snapshot recorded.
 
+In autocommit mode, DuckLake also commits its metadata transaction before it compacts files, when the lake has no
+changes yet. For a hook that compacts, that is too early: the refresh can still fail. DuckLake does not do so inside an
+explicit transaction, and OpenIVM plans every statement of a refresh as part of one (`WithinTransactionScope`).
+
 ## Metadata of lakes from older versions
 
 Older versions kept the metadata of a lake's views in the default database. The first refresh, CREATE, ALTER or DROP in

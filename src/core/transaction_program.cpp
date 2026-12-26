@@ -173,6 +173,24 @@ private:
 	optional_ptr<ProgramSourceState> enclosing;
 };
 
+//! Plans a statement of a program as part of a transaction that goes on after it, which is also true in autocommit
+//! mode. DuckLake asks: in autocommit mode it commits its metadata transaction before it compacts, and with it the
+//! metadata that OpenIVM wrote there.
+class WithinTransactionScope {
+public:
+	explicit WithinTransactionScope(ClientContext &context)
+	    : transaction(context.transaction), auto_commit(transaction.IsAutoCommit()) {
+		transaction.SetAutoCommit(false);
+	}
+	~WithinTransactionScope() {
+		transaction.SetAutoCommit(auto_commit);
+	}
+
+private:
+	TransactionContext &transaction;
+	const bool auto_commit;
+};
+
 ProgramStatementState &GetStatementState(ClientContext &context) {
 	return *context.registered_state->GetOrCreate<ProgramStatementState>("openivm_program_statement");
 }
@@ -421,8 +439,11 @@ public:
 		state.statements.push_back(make_uniq<StatementPipelines>());
 		auto &pipelines = *state.statements.back();
 		auto &plans = GetStatementState(client).plans;
-		PhysicalPlanGenerator physical_planner(client);
-		plans.push_back(physical_planner.Plan(std::move(logical)));
+		{
+			WithinTransactionScope within(client);
+			PhysicalPlanGenerator physical_planner(client);
+			plans.push_back(physical_planner.Plan(std::move(logical)));
+		}
 		auto &plan = *plans.back();
 		auto &sink = plan.Make<PhysicalProgramSink>(rows);
 		pipelines.root = make_shared_ptr<MetaPipeline>(executor, pipelines.build_state, &sink);

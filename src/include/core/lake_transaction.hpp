@@ -66,7 +66,6 @@ public:
 	void QueryBegin(ClientContext &context) override;
 	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override;
 	void TransactionBegin(MetaTransaction &transaction, ClientContext &context) override;
-	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override;
 
 private:
 	// A metadata table that OpenIVM wrote, as the last finished statement of the caller left it: when that dropped it,

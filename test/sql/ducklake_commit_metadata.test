@@ -582,15 +582,56 @@ SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHE
 ----
 false
 
-# Before DuckLake compacts, it commits its metadata transaction when that has no changes of the lake yet, and begins
-# another one. That is no commit to retry.
+# In autocommit mode, DuckLake commits its metadata transaction before it compacts, unless the lake has changes. The
+# metadata of a refresh that goes on after it must not commit then. The source of view z has a new row that the view
+# leaves out, so its refresh changes only metadata.
 statement ok
 CREATE TABLE dl.u(i INT);
-CREATE MATERIALIZED VIEW dl.z AS SELECT count(*) AS n FROM dl.u;
-INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'CALL ducklake_merge_adjacent_files(''dl'')', 'replace' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'z';
+CREATE MATERIALIZED VIEW dl.z AS SELECT i FROM dl.u WHERE i > 100;
 INSERT INTO dl.other SELECT range FROM range(3000);
 INSERT INTO dl.other SELECT range FROM range(3000);
 INSERT INTO dl.u VALUES (1);
+CREATE TABLE compaction_hooks(mode VARCHAR, hook VARCHAR);
+INSERT INTO compaction_hooks VALUES
+  ('after', 'CALL ducklake_merge_adjacent_files(''dl''); SELECT error(''fail z'')'),
+  ('replace', 'CALL ducklake_merge_adjacent_files(''dl''); SELECT error(''fail z'')'),
+  ('after', 'CALL ducklake_merge_adjacent_files(''dl'')');
+CREATE TABLE before_compaction AS FROM __ducklake_metadata_dl.openivm.openivm_delta_tables;
+CREATE MACRO changed_metadata() AS (SELECT count(*) FROM (FROM __ducklake_metadata_dl.openivm.openivm_delta_tables EXCEPT ALL FROM before_compaction));
+CREATE MACRO compactions() AS (SELECT count(*) FROM __ducklake_metadata_dl.ducklake_snapshot_changes WHERE changes_made LIKE 'merge_adjacent:%');
+
+foreach mode after replace
+
+statement ok
+DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_hooks;
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, hook, mode FROM __ducklake_metadata_dl.openivm.openivm_views, compaction_hooks WHERE view_sql_name = 'z' AND mode = '{mode}' AND hook LIKE '%error%';
+
+# A repeated refresh runs the hook that failed again, after a view that only gets a new watermark too.
+statement error
+PRAGMA refresh('dl.z');
+----
+-hook for 'main.z' failed: fail z
+
+statement error
+PRAGMA refresh('dl.z');
+----
+-hook for 'main.z' failed: fail z
+
+statement error
+PRAGMA refresh_pipeline('dl.a', 'dl.z');
+----
+-hook for 'main.z' failed: fail z
+
+query II
+SELECT changed_metadata(), compactions();
+----
+0	0
+
+endloop
+
+statement ok
+DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_hooks;
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, hook, mode FROM __ducklake_metadata_dl.openivm.openivm_views, compaction_hooks WHERE view_sql_name = 'z' AND hook NOT LIKE '%error%';
 PRAGMA refresh_pipeline('dl.a', 'dl.z');
 
 query II
@@ -599,7 +640,13 @@ SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM
 ----
 0	0
 
-query I
-SELECT changes_made LIKE 'merge_adjacent:%' FROM __ducklake_metadata_dl.ducklake_snapshot_changes ORDER BY snapshot_id DESC LIMIT 1;
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.z EXCEPT ALL SELECT i FROM dl.u WHERE i > 100)),
+       (SELECT count(*) FROM (SELECT i FROM dl.u WHERE i > 100 EXCEPT ALL SELECT * FROM dl.z));
 ----
-true
+0	0
+
+query II
+SELECT changed_metadata() > 0, compactions();
+----
+true	1

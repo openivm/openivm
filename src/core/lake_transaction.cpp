@@ -406,12 +406,6 @@ void LakeTransaction::TransactionBegin(MetaTransaction &transaction, ClientConte
 	recorded = false;
 }
 
-void LakeTransaction::TransactionCommit(MetaTransaction &transaction, ClientContext &context) {
-	// DuckLake also commits before it compacts, when the lake transaction changed nothing yet, and then begins again.
-	images.clear();
-	refreshed.clear();
-}
-
 void LakeTransaction::QueryBegin(ClientContext &context) {
 	if (retried) {
 		retried = false;
