@@ -401,9 +401,15 @@ void LakeTransaction::TransactionBegin(MetaTransaction &transaction, ClientConte
 		auto &path = ClientData::Get(context).catalog_search_path->GetDefault();
 		LakeConnections::Get(context).Add(caller.GetValue<idx_t>(), path.GetCatalog().GetIdentifierName(), context);
 	}
-	// DuckLake uses a connection for one transaction, so a second one repeats a commit that failed.
+	// DuckLake uses a connection for one lake transaction, so another one repeats a commit that failed.
 	retried = !images.empty();
 	recorded = false;
+}
+
+void LakeTransaction::TransactionCommit(MetaTransaction &transaction, ClientContext &context) {
+	// DuckLake also commits before it compacts, when the lake transaction changed nothing yet, and then begins again.
+	images.clear();
+	refreshed.clear();
 }
 
 void LakeTransaction::QueryBegin(ClientContext &context) {
