@@ -72,6 +72,22 @@ SELECT (SELECT count(*) FROM dl.units), (SELECT count(*) FROM dl.pairs);
 ----
 5	2
 
+# A change within one household preserves every rank. Adding/removing a key
+# shifts other ranks even though the other households have no input changes.
+statement ok
+CREATE MATERIALIZED VIEW dl.positions AS
+WITH winners AS (
+    SELECT household, units, ROW_NUMBER() OVER (PARTITION BY household ORDER BY units DESC) AS rn
+    FROM dl.daily
+)
+SELECT CAST(ROW_NUMBER() OVER (ORDER BY household NULLS FIRST) AS INTEGER) AS position, household, units
+FROM winners WHERE rn = 1;
+
+statement ok
+CREATE VIEW expected_positions AS
+SELECT CAST(ROW_NUMBER() OVER (ORDER BY household NULLS FIRST) AS INTEGER) AS position, household, MAX(units) AS units
+FROM dl.events GROUP BY household;
+
 statement ok
 DELETE FROM dl.events WHERE household = 1;
 
@@ -87,6 +103,25 @@ query I
 SELECT count(*) FROM (SELECT day, household, units, ready FROM dl.events EXCEPT ALL SELECT * FROM dl.daily);
 ----
 0
+
+statement ok
+PRAGMA refresh('positions');
+
+query I
+SELECT count(*) FROM (SELECT * FROM dl.positions EXCEPT ALL SELECT * FROM expected_positions);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM expected_positions EXCEPT ALL SELECT * FROM dl.positions);
+----
+0
+
+query I
+SELECT contains(content, 'openivm_window_stable_') AND contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_706f736974696f6e73_.sql');
+----
+true
 
 statement ok
 PRAGMA refresh('latest');
@@ -191,6 +226,19 @@ SELECT count(*) FROM (SELECT day, household, units, ready FROM dl.events EXCEPT 
 0
 
 statement ok
+PRAGMA refresh('positions');
+
+query I
+SELECT count(*) FROM (SELECT * FROM dl.positions EXCEPT ALL SELECT * FROM expected_positions);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM expected_positions EXCEPT ALL SELECT * FROM dl.positions);
+----
+0
+
+statement ok
 PRAGMA refresh('latest');
 
 query I
@@ -265,6 +313,36 @@ query II
 SELECT (SELECT count(*) FROM dl.units), (SELECT count(*) FROM dl.pairs);
 ----
 4	3
+
+# Only the winner changes, so the existing key positions must be preserved.
+statement ok
+INSERT INTO dl.events VALUES (50, 2, 200, true);
+
+statement ok
+PRAGMA refresh('daily');
+
+query I
+SELECT count(*) FROM (SELECT * FROM dl.daily EXCEPT ALL SELECT day, household, units, ready FROM dl.events);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT day, household, units, ready FROM dl.events EXCEPT ALL SELECT * FROM dl.daily);
+----
+0
+
+statement ok
+PRAGMA refresh('positions');
+
+query I
+SELECT count(*) FROM (SELECT * FROM dl.positions EXCEPT ALL SELECT * FROM expected_positions);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM expected_positions EXCEPT ALL SELECT * FROM dl.positions);
+----
+0
 
 # ==========================================
 # A join over DuckLake tables only gets one term per table, so it may exceed 16

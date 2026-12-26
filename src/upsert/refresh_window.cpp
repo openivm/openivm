@@ -1403,6 +1403,42 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			                                             ducklake_scope, proof_col, data_table, lineage, output,
 			                                             publication_scope);
 		}
+		// A global row number over a unique key has no partition column. For a single
+		// keyed input, both images of its DuckLake changes identify the affected keys.
+		// The same rank repair as for native tables can keep all other stored rows.
+		if (any_ducklake && stored_lineage.global_rank && partition_cols.empty() && !require_lineage &&
+		    top_k_scope == WindowLineageKind::DIRECT && stored_lineage.ops.size() == 1 && !emit_cascade_delta &&
+		    !running_window_incremental && dialect == SqlDialect::DUCKDB) {
+			auto &rank = *stored_lineage.global_rank;
+			auto &op = stored_lineage.ops.front();
+			vector<DuckLakeSourceSpec> specs;
+			if (op.kind == WindowLineageKind::LINEAR && !op.source_col.empty() && op.source_cast.empty() &&
+			    StringUtil::CIEquals(rank.key_col, op.output_col) && stored_lineage.IsProven(rank.key_col) &&
+			    BuildDuckLakeSourceSpecs(metadata, con, target, delta_table_names, specs) &&
+			    FindDuckLakeSourceSpec(specs, op.source)) {
+				auto &spec = specs.front();
+				auto &loc = spec.loc;
+				auto source = QualifiedName(Identifier(loc.catalog_name), Identifier(loc.schema_name),
+				                            Identifier(loc.table_name));
+				auto public_source =
+				    ResolvePublicRefreshSource(metadata, loc.table_name, loc.catalog_name, loc.schema_name);
+				auto collation = output.KeyCollation(rank.key_col);
+				auto keys = ChangedPartitionKeysSQL(
+				    ProjectWindowKey(SqlUtils::QuoteIdentifier(rank.key_col), rank.key_col, collation),
+				    {BuildDuckLakeChangedValuesSQL(spec, op.source_col, "", rank.key_col)});
+				auto scoped = [&](const string &affected) {
+					return SqlUtils::AddSourceFilters(
+					    view_query_sql, {{source, public_source, [&](const string &alias) {
+						                      return AffectedSourceKeyFilter(alias, affected, op.source_col, collation);
+					                      }}});
+				};
+				auto sql = BuildGlobalRankRefresh(NewCompilationId(view_name), data_table, rank, keys, scoped,
+				                                  column_names, column_types, identity, publication_scope);
+				if (!sql.empty()) {
+					return sql;
+				}
+			}
+		}
 		if (any_ducklake) {
 			OPENIVM_DEBUG_PRINT(
 			    "[UPSERT] Compiling upsert for type: WINDOW_PARTITION (DuckLake, full recompute fallback)\n");
