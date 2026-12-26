@@ -301,7 +301,8 @@ public:
 	                                      optional<bool> ducklake = optional<bool>());
 
 	// The views that a refresh of `targets` includes under a cascade mode, whichever metadata location registers them,
-	// parents first. "both" adds the ancestors of the targets, and with `co_parents` those of all selected views.
+	// parents first. "both" selects the ancestors and the descendants of the targets, and with `co_parents` also the
+	// other ancestors of those descendants.
 	vector<RegisteredView> RefreshOrder(const vector<RegisteredView> &targets, const string &cascade_mode,
 	                                    bool co_parents);
 	bool HasDownstreamViews(const string &view_name, bool include_published = true);

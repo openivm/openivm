@@ -1849,12 +1849,14 @@ vector<RefreshMetadata::RegisteredView> RefreshMetadata::RefreshOrder(const vect
 			}
 		}
 	}
-	auto expand = [&](bool upstream) {
-		vector<Key> queue(selected.begin(), selected.end());
+	// The views that `seeds` reach in one direction, with the seeds.
+	auto reach = [&](const std::set<Key> &seeds, bool upstream) {
+		auto reached = seeds;
+		vector<Key> queue(seeds.begin(), seeds.end());
 		for (idx_t i = 0; i < queue.size(); i++) {
 			auto &node = graph[queue[i]];
 			for (auto &next : upstream ? node.parents : node.children) {
-				if (!selected.insert(next).second) {
+				if (!reached.insert(next).second) {
 					continue;
 				}
 				if (!graph[next].registered) {
@@ -1864,16 +1866,16 @@ vector<RefreshMetadata::RegisteredView> RefreshMetadata::RefreshOrder(const vect
 				queue.push_back(next);
 			}
 		}
+		return reached;
 	};
-	const bool upstream = cascade_mode == "upstream" || cascade_mode == "both";
-	if (upstream && !co_parents) {
-		expand(true);
-	}
+	// Each direction starts at the targets: a child of an ancestor is not a descendant of a target.
+	const auto target_views = selected;
 	if (cascade_mode == "downstream" || cascade_mode == "both") {
-		expand(false);
+		selected = reach(target_views, false);
 	}
-	if (upstream && co_parents) {
-		expand(true);
+	if (cascade_mode == "upstream" || cascade_mode == "both") {
+		auto ancestors = reach(co_parents ? selected : target_views, true);
+		selected.insert(ancestors.begin(), ancestors.end());
 	}
 	std::set<Key> ready;
 	for (auto &view : selected) {

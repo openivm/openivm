@@ -1,0 +1,201 @@
+# name: test/sql/ducklake_cascade_both.test
+# description: In mode `both`, a refresh selects the ancestors and the descendants of its target, and no other view
+# group: [sql]
+
+require openivm
+
+require parquet
+
+require ducklake
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_cascade_refresh = 'both';
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cascade_both_a.db' AS la (DATA_PATH '{TEST_DIR}/cascade_both_a');
+ATTACH 'ducklake:{TEST_DIR}/cascade_both_b.db' AS lb (DATA_PATH '{TEST_DIR}/cascade_both_b');
+
+# p feeds a, and also two views that a refresh of a does not need: s in the same lake and z in another one.
+statement ok
+CREATE TABLE la.t(i INTEGER);
+CREATE TABLE la.audit(v VARCHAR);
+CREATE TABLE lb.audit(v VARCHAR);
+INSERT INTO la.t VALUES (10);
+CREATE MATERIALIZED VIEW la.p AS SELECT count(*) AS n FROM la.t;
+CREATE MATERIALIZED VIEW la.a AS SELECT CASE WHEN n = 2 THEN error('fail a') ELSE n END AS n FROM la.p;
+CREATE MATERIALIZED VIEW la.s AS SELECT n FROM la.p;
+CREATE MATERIALIZED VIEW lb.z AS SELECT n FROM la.p;
+
+statement ok
+INSERT INTO __ducklake_metadata_la.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO la.audit VALUES (''p'')', 'after' FROM __ducklake_metadata_la.openivm.openivm_views WHERE view_sql_name = 'p';
+INSERT INTO __ducklake_metadata_la.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO la.audit VALUES (''s'')', 'after' FROM __ducklake_metadata_la.openivm.openivm_views WHERE view_sql_name = 's';
+INSERT INTO __ducklake_metadata_lb.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO lb.audit VALUES (''z'')', 'after' FROM __ducklake_metadata_lb.openivm.openivm_views WHERE view_sql_name = 'z';
+
+statement ok
+CREATE VIEW counts AS SELECT (SELECT n FROM la.p) AS p, (SELECT n FROM la.a) AS a, (SELECT n FROM la.s) AS s, (SELECT n FROM lb.z) AS z, (SELECT count(*) FROM la.audit) + (SELECT count(*) FROM lb.audit) AS hooks;
+CREATE VIEW state AS SELECT 'watermark' AS what, view_name, last_snapshot_id AS id FROM __ducklake_metadata_la.openivm.openivm_delta_tables UNION ALL SELECT 'recover', view_name, 1 FROM __ducklake_metadata_la.openivm.openivm_views WHERE refresh_in_progress UNION ALL SELECT 'snapshot', '', max(snapshot_id) FROM __ducklake_metadata_la.ducklake_snapshot;
+
+# The target fails after its parent was refreshed. Nothing of the parent remains.
+statement ok
+INSERT INTO la.t VALUES (20);
+CREATE TABLE before AS FROM state;
+
+statement error
+PRAGMA refresh('la.a');
+----
+fail a
+
+query IIIII
+FROM counts;
+----
+1	1	1	1	0
+
+query III
+(FROM state EXCEPT ALL FROM before) UNION ALL (FROM before EXCEPT ALL FROM state);
+----
+
+statement error
+PRAGMA refresh_pipeline('la.a');
+----
+fail a
+
+query IIIII
+FROM counts;
+----
+1	1	1	1	0
+
+query III
+(FROM state EXCEPT ALL FROM before) UNION ALL (FROM before EXCEPT ALL FROM state);
+----
+
+# In a transaction of the caller. The view in the other lake is no reason to refuse it.
+statement ok
+BEGIN;
+
+statement error
+PRAGMA refresh('la.a');
+----
+fail a
+
+statement ok
+ROLLBACK;
+
+query IIIII
+FROM counts;
+----
+1	1	1	1	0
+
+query III
+(FROM state EXCEPT ALL FROM before) UNION ALL (FROM before EXCEPT ALL FROM state);
+----
+
+# Without the error, exactly the parent and the target change, in one snapshot.
+statement ok
+INSERT INTO la.t VALUES (30);
+CREATE OR REPLACE TABLE before AS FROM state;
+
+statement ok
+PRAGMA refresh('la.a');
+
+query I
+(FROM la.a EXCEPT ALL SELECT count(*) FROM la.t) UNION ALL (SELECT count(*) FROM la.t EXCEPT ALL FROM la.a);
+----
+
+query IIIII
+FROM counts;
+----
+3	3	1	1	1
+
+query I
+SELECT (SELECT id FROM state WHERE what = 'snapshot') - (SELECT id FROM before WHERE what = 'snapshot');
+----
+1
+
+statement ok
+INSERT INTO la.t VALUES (40);
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('la.a');
+
+query I
+(FROM la.a EXCEPT ALL SELECT count(*) FROM la.t) UNION ALL (SELECT count(*) FROM la.t EXCEPT ALL FROM la.a);
+----
+
+statement ok
+COMMIT;
+
+query IIIII
+FROM counts;
+----
+4	4	1	1	2
+
+statement ok
+INSERT INTO la.t VALUES (50);
+
+statement ok
+PRAGMA refresh_pipeline('la.a');
+
+query I
+(FROM la.a EXCEPT ALL SELECT count(*) FROM la.t) UNION ALL (SELECT count(*) FROM la.t EXCEPT ALL FROM la.a);
+----
+
+query IIIII
+FROM counts;
+----
+5	5	1	1	3
+
+# The other views catch up once when a refresh does select them.
+statement ok
+PRAGMA refresh('la.p');
+
+query I
+(FROM la.s EXCEPT ALL SELECT count(*) FROM la.t) UNION ALL (SELECT count(*) FROM la.t EXCEPT ALL FROM la.s);
+----
+
+query I
+(FROM lb.z EXCEPT ALL SELECT count(*) FROM la.t) UNION ALL (SELECT count(*) FROM la.t EXCEPT ALL FROM lb.z);
+----
+
+query IIIII
+FROM counts;
+----
+5	5	5	5	5
+
+# j reads p1 and p2. A refresh of p1 leaves p2 alone. A pipeline refreshes both parents of j, but not what else reads p2.
+statement ok
+CREATE TABLE t1(i INTEGER);
+CREATE TABLE t2(i INTEGER);
+CREATE MATERIALIZED VIEW p1 AS SELECT i FROM t1;
+CREATE MATERIALIZED VIEW p2 AS SELECT i FROM t2;
+CREATE MATERIALIZED VIEW j AS SELECT i FROM p1 UNION ALL SELECT i FROM p2;
+CREATE MATERIALIZED VIEW r AS SELECT i FROM p2;
+INSERT INTO t1 VALUES (1);
+INSERT INTO t2 VALUES (2);
+
+statement ok
+PRAGMA refresh('p1');
+
+query I
+(FROM j EXCEPT ALL SELECT i FROM t1) UNION ALL (SELECT i FROM t1 EXCEPT ALL FROM j);
+----
+
+query II
+SELECT (SELECT count(*) FROM p2), (SELECT count(*) FROM r);
+----
+0	0
+
+statement ok
+PRAGMA refresh_pipeline('p1');
+
+query I
+(FROM j EXCEPT ALL (FROM t1 UNION ALL FROM t2)) UNION ALL ((FROM t1 UNION ALL FROM t2) EXCEPT ALL FROM j);
+----
+
+query II
+SELECT (SELECT count(*) FROM p2), (SELECT count(*) FROM r);
+----
+1	0
