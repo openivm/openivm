@@ -536,7 +536,7 @@ void LakeTransaction::RecordOwnChanges(ClientContext &context, const Value &snap
 			                auto view_name = rows.GetValue(0, row).ToString();
 			                auto source_catalog = rows.GetValue(3, row);
 			                auto id = rows.GetValue(4, row);
-			                // Table ids of another lake mean nothing here, and this transaction cannot have written it.
+			                // Table ids of another lake mean nothing here. MayCommitUnnoticed() is about its changes.
 			                if (last_refresh.count(view_name) && rows.GetValue(2, row).ToString() == "ducklake" &&
 			                    (source_catalog.IsNull() || StringUtil::CIEquals(source_catalog.ToString(), lake)) &&
 			                    (!known || id.IsNull() || changed.count(id.ToString()))) {

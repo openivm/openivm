@@ -184,8 +184,10 @@ FROM state();
 a	0	2	7	7	2
 c	0	0	70	7	2
 
+# The same twice in a row, in an explicit transaction.
 statement ok
 TRUNCATE dl.other;
+SET openivm_test_concurrent_sql = 'INSERT INTO dl.other SELECT 1 WHERE (SELECT count(*) FROM dl.other) < 2';
 BEGIN;
 INSERT INTO dl.t VALUES (6);
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
@@ -209,12 +211,12 @@ SET openivm_test_fail_point = '';
 query I
 SELECT count(*) FROM dl.other;
 ----
-1
+2
 
 query TIIIII
 FROM state();
 ----
-a	1	2	8	8	3
+a	1	3	8	8	3
 c	0	0	80	8	3
 
 statement ok
