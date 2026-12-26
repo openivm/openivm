@@ -457,17 +457,18 @@ public:
 		// the active executor and drain it before compiling the next statement.
 		while (true) {
 			executor.WorkOnTasks();
+			const bool finished = std::all_of(events.begin(), events.end(),
+			                                  [](const shared_ptr<Event> &event) { return event->IsFinished(); });
+			const bool interrupted = client.IsInterrupted();
+			// Checked after those two are read: a failing task records its error first and interrupts the query then,
+			// so an interrupt without an error is one of the user.
 			if (executor.HasError()) {
 				executor.ThrowException();
-			}
-			bool finished = true;
-			for (auto &event : events) {
-				finished &= event->IsFinished();
 			}
 			if (finished) {
 				break;
 			}
-			if (client.IsInterrupted()) {
+			if (interrupted) {
 				throw InterruptException();
 			}
 		}
