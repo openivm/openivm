@@ -58,9 +58,6 @@ using ProgramCompiler = std::function<TransactionProgram(ClientContext &context)
 // statement ends that transaction once an earlier one wrote.
 unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex table_index, ProgramCompiler compile);
 
-// Whether BindTransactionProgram made this operator. A program accounts for what its statements write.
-bool IsTransactionProgram(const LogicalOperator &op);
-
 // Throws for a statement of a hook that starts or ends a transaction: the hook runs in one of the refresh.
 void RejectTransactionControl(const SQLStatement &statement);
 

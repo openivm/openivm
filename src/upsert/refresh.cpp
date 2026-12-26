@@ -502,6 +502,12 @@ struct HookConnection : public HelperConnection {
 		ClientData::Get(*context).catalog_search_path->Set(ClientData::Get(caller).catalog_search_path->GetSetPaths(),
 		                                                   CatalogSetPathType::SET_DIRECTLY);
 	}
+
+	// A hook is part of a refresh, so DuckDB learns of all that it writes.
+	void Begin() {
+		BeginTransaction();
+		LakeTransaction::DeclareWrites(*context);
+	}
 };
 
 // Whether a hook writes to another database than the view, so that it must commit apart from the refresh. Only a
@@ -517,7 +523,7 @@ static bool HookNeedsStaging(ClientContext &context, const string &hook_sql, con
 	for (auto &statement : con.ExtractStatements(hook_sql)) {
 		// Planning a CREATE MATERIALIZED VIEW in autocommit commits its source delta. A transaction of its own for each
 		// statement leaves nothing behind, and an error in one does not affect the next.
-		con.BeginTransaction();
+		con.Begin();
 		auto prepared = con.Prepare(std::move(statement));
 		bool other_database = false;
 		if (!prepared->HasError()) {
@@ -568,7 +574,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	auto run_hook = [&]() {
 		HookConnection hook_con(context);
 		// One transaction for the whole hook, so a retry repeats nothing that a failed attempt already wrote.
-		hook_con.BeginTransaction();
+		hook_con.Begin();
 		try {
 			RunHook(hook_con, std::move(hook_statements));
 			hook_con.Commit();
@@ -1179,15 +1185,6 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 			           ";\n";
 		}
 	}
-	if (std::any_of(sources.begin(), sources.end(), [&](const RefreshMetadata::DeltaSource &source) {
-		    return StringUtil::CIEquals(source.catalog_type, "ducklake") &&
-		           LakeTransaction::MayCommitUnnoticed(context, source.catalog_name, metadata_location);
-	    })) {
-		program +=
-		    "\n" +
-		    MetadataUpdate::View(view_name).Set("refresh_in_progress", Value::BOOLEAN(true)).ToSQL(metadata_location) +
-		    ";\n";
-	}
 	ParserOptions options = SqlUtils::BuiltinParserOptions(context);
 	options.extensions = nullptr;
 	auto archived = make_shared_ptr<CompiledProgram>();
@@ -1532,7 +1529,6 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 	}
 	ScopedDisabledOptimizers refresh_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
 	RefreshMetadata metadata(metadata_con);
-	LakeTransaction::RecordEarlierWrites(context);
 	auto nodes =
 	    cascade ? RefreshOrder(context, metadata_con, arguments, pipeline, target) : vector<RefreshTarget> {target};
 	auto separate = SeparateMetadata::TryGet(context);

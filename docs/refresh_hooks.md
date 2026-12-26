@@ -42,8 +42,8 @@ The examples below register hooks by selecting the key this way. A hook row whos
   One exception: when a transaction both changes a lake table and refreshes a view over it, the next
   refresh recomputes that view and runs its hook, even without further changes. Within one refresh or
   transaction, a view over a lake is also refreshed, with its hook, after an earlier hook or statement
-  that may have written to that lake. A query that only reads does not count, unless it calls a function of
-  DuckLake: some of them, such as `ducklake_add_data_files`, write without DuckDB knowing it.
+  that wrote to that lake. Functions of DuckLake that write, such as `ducklake_add_data_files`, count too.
+  Queries that only read, and statements that are only prepared or explained, do not.
 - **Cascades:** every view a refresh reaches through `openivm_cascade_refresh` (ancestors and
   descendants) runs its own hook exactly as if it had been refreshed by name, including the
   empty-delta skip above.
@@ -60,6 +60,7 @@ The examples below register hooks by selecting the key this way. A hook row whos
   `SET VARIABLE` in a hook ends with that hook; inside an explicit transaction it changes the
   caller's session. A statement prepared in a hook (`PREPARE`) stays in the session.
 - **Hooks that write to another database:** DuckDB cannot write two databases in one transaction.
+  A function of DuckLake that writes, such as `ducklake_add_data_files`, counts as a write to its lake.
   If a hook statement binds before the refresh starts and writes to another database than the view's,
   an autocommit refresh is staged: it commits view by view, and such an after-hook runs after its
   view's commit. Each hook is then one transaction of its own on another connection: if it fails,

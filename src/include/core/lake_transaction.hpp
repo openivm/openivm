@@ -50,20 +50,19 @@ public:
 	static void RecordWrite(ClientContext &caller, ClientContext &lake, const QualifiedName &table);
 	// The transaction of `caller` creates or refreshes a view with its metadata at `location`.
 	static void RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name);
-	// A statement of the user is planned in the transaction of `caller`, by itself or in a hook. DuckDB does not tell
-	// whether it will run, so one that is only prepared or explained counts too.
-	static void RecordStatement(ClientContext &caller, LogicalOperator &plan, const StatementProperties &properties);
-	// What the transaction of `caller` wrote so far may be more than refreshes.
-	static void RecordEarlierWrites(ClientContext &caller);
+	// A statement of the user is planned in the transaction of `caller`, by itself or in a hook. DuckLake's functions
+	// write to a lake without telling DuckDB. Once OpenIVM takes part in the transaction, this adds such a lake to the
+	// databases that the statement modifies, so that DuckDB refuses a second one before the statement runs.
+	static void RecordStatement(ClientContext &caller, LogicalOperator &plan, StatementProperties &properties);
+	// OpenIVM takes part in the transaction of `caller` from here on. Tells DuckDB which lakes it wrote before.
+	static void DeclareWrites(ClientContext &caller);
 	// Whether the transaction of `caller` may have changed a source in `lake`, which DuckLake's change feed lacks. When
 	// it only refreshed views there, that is a source `source_view` that is one of them, with metadata at `location`.
 	static bool MayHaveChanged(ClientContext &caller, const string &lake, const MetadataLocation &location,
 	                           const string &source_view);
-	// Whether the commit of `caller` may change `lake` without the metadata at `location`, in another database, getting
-	// to know its snapshot. The next refresh must recompute a view that reads the lake now: no snapshot fits it.
-	static bool MayCommitUnnoticed(ClientContext &caller, const string &lake, const MetadataLocation &location);
 
 	void QueryBegin(ClientContext &context) override;
+	void StatementBegin(ClientContext &context) override;
 	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override;
 	void TransactionBegin(MetaTransaction &transaction, ClientContext &context) override;
 
@@ -95,9 +94,13 @@ private:
 	unordered_map<ClientContext *, weak_ptr<ClientContext>> written_lakes;
 	// Whether something other than a refresh wrote to the database that the transaction modifies.
 	bool other_writes = false;
-	// Whether something may have changed a lake without declaring it. Unknown for a transaction that was already open
-	// when OpenIVM was loaded.
-	bool undeclared_writes = true;
+	// Lakes, without DuckDB knowing: those the active statement writes if it runs, and those that finished ones wrote.
+	set<string> planned_writes;
+	set<string> undeclared_writes;
+	// Whether OpenIVM takes part in the transaction, so that DuckDB is told of each write.
+	bool declares_writes = false;
+	// False for a transaction that was already open when OpenIVM was loaded.
+	bool seen_from_start = false;
 };
 
 } // namespace duckdb

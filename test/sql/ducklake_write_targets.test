@@ -1,0 +1,396 @@
+# name: test/sql/ducklake_write_targets.test
+# description: What a DuckLake function writes counts as a write to that lake, so no refresh commits apart from it
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+# The columns of state(): the rows of the source, the view in the other lake and the native view, how many hooks ran,
+# and how many views the next refresh must repair.
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_skip_empty_deltas = true;
+SET openivm_cascade_refresh = 'off';
+ATTACH 'ducklake:{TEST_DIR}/write_targets.db' AS dl (DATA_PATH '{TEST_DIR}/write_targets');
+ATTACH 'ducklake:{TEST_DIR}/write_targets_other.db' AS lb (DATA_PATH '{TEST_DIR}/write_targets_other');
+CREATE TABLE dl.t(i INT);
+INSERT INTO dl.t VALUES (1);
+CREATE TABLE lb.t(i INT);
+CREATE TABLE audit(i INT);
+CREATE MATERIALIZED VIEW lb.a AS SELECT count(*) AS n FROM dl.t;
+CREATE MATERIALIZED VIEW l AS SELECT count(*) AS n FROM dl.t;
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO audit VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'l';
+COPY (SELECT 2 AS i) TO '{TEST_DIR}/write_targets.parquet' (FORMAT parquet);
+CREATE MACRO state() AS TABLE
+SELECT (SELECT count(*) FROM dl.t), (SELECT n FROM lb.a), (SELECT n FROM l), (SELECT count(*) FROM audit),
+       (SELECT count(*) FROM openivm_views WHERE refresh_in_progress) +
+       (SELECT count(*) FROM __ducklake_metadata_lb.openivm.openivm_views WHERE refresh_in_progress);
+CREATE TABLE before AS
+SELECT (SELECT max(snapshot_id) FROM dl.snapshots()) AS dl, (SELECT max(snapshot_id) FROM lb.snapshots()) AS lb,
+       (SELECT list(last_snapshot_id) FROM openivm_delta_tables) AS native,
+       (SELECT list(last_snapshot_id) FROM __ducklake_metadata_lb.openivm.openivm_delta_tables) AS lake;
+CREATE MACRO unchanged() AS (
+SELECT (SELECT max(snapshot_id) FROM dl.snapshots()) = dl AND (SELECT max(snapshot_id) FROM lb.snapshots()) = lb AND
+       (SELECT list(last_snapshot_id) FROM openivm_delta_tables) = native AND
+       (SELECT list(last_snapshot_id) FROM __ducklake_metadata_lb.openivm.openivm_delta_tables) = lake FROM before);
+
+# A view in another database than the file that was added: the refresh would commit without the file, or the file
+# without the refresh. DuckDB commits first what the transaction used last, so both orders matter.
+foreach first dl.t lb.a
+
+foreach view lb.a l
+
+foreach finish COMMIT ROLLBACK
+
+statement ok
+BEGIN;
+SELECT count(*) FROM {first};
+CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_targets.parquet');
+
+statement error
+PRAGMA refresh('{view}');
+----
+in a transaction that has already modified database "dl"
+
+statement maybe
+{finish};
+----
+
+query IIIII
+SELECT * FROM state();
+----
+1	1	1	0	0
+
+query I
+SELECT unchanged();
+----
+true
+
+endloop
+
+endloop
+
+# The file after the refresh, which changed the view.
+statement ok
+BEGIN;
+SELECT count(*) FROM {first};
+INSERT INTO lb.t VALUES (1);
+PRAGMA refresh('lb.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM lb.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM lb.a));
+----
+0	0
+
+statement error
+CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_targets.parquet');
+----
+in a transaction that has already modified database "lb"
+
+statement maybe
+COMMIT;
+----
+
+query IIIII
+SELECT * FROM state();
+----
+1	1	1	0	0
+
+# A view that the transaction would create.
+foreach view lb.created created
+
+statement ok
+BEGIN;
+SELECT count(*) FROM {first};
+CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_targets.parquet');
+
+statement error
+CREATE MATERIALIZED VIEW {view} AS SELECT count(*) AS n FROM dl.t;
+----
+in a transaction that has already modified database "dl"
+
+statement maybe
+COMMIT;
+----
+
+statement error
+SELECT * FROM {view};
+----
+does not exist
+
+query II
+SELECT (SELECT count(*) FROM openivm_views) + (SELECT count(*) FROM __ducklake_metadata_lb.openivm.openivm_views), unchanged();
+----
+2	true
+
+endloop
+
+endloop
+
+# The refused transactions left nothing in the files either.
+statement ok
+DETACH lb;
+DETACH dl;
+ATTACH 'ducklake:{TEST_DIR}/write_targets.db' AS dl;
+ATTACH 'ducklake:{TEST_DIR}/write_targets_other.db' AS lb;
+
+query IIIII
+SELECT * FROM state();
+----
+1	1	1	0	0
+
+query I
+SELECT unchanged();
+----
+true
+
+# A prepared import, and one that EXPLAIN ANALYZE runs.
+statement ok
+PREPARE add_file AS FROM ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_targets.parquet');
+
+statement ok
+BEGIN;
+EXECUTE add_file;
+
+statement error
+PRAGMA refresh('lb.a');
+----
+in a transaction that has already modified database "dl"
+
+statement ok
+ROLLBACK;
+BEGIN;
+EXPLAIN ANALYZE FROM ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_targets.parquet');
+
+statement error
+PRAGMA refresh('lb.a');
+----
+in a transaction that has already modified database "dl"
+
+statement ok
+ROLLBACK;
+
+# A flush writes files too.
+statement ok
+BEGIN;
+CALL ducklake_flush_inlined_data('dl');
+
+statement error
+PRAGMA refresh('lb.a');
+----
+in a transaction that has already modified database "dl"
+
+statement ok
+ROLLBACK;
+
+# Without a refresh, the transaction is none of OpenIVM's business.
+statement ok
+BEGIN;
+INSERT INTO lb.t VALUES (1);
+CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_targets.parquet');
+
+statement ok
+ROLLBACK;
+
+# Planning an import, or reading from the lake, writes nothing: the refresh finds no change.
+statement ok
+BEGIN;
+PREPARE only_planned AS FROM ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_targets.parquet');
+EXPLAIN FROM ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_targets.parquet');
+EXPLAIN EXECUTE add_file;
+SELECT count(*) FROM dl.snapshots();
+SELECT count(*) FROM ducklake_table_info('dl');
+FROM ducklake_table_insertions('dl', 'main', 't', 0, 1);
+CALL dl.set_commit_message('OpenIVM', 'nothing to say');
+PRAGMA refresh('l');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM l EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM l));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query IIIII
+SELECT * FROM state();
+----
+1	1	1	0	0
+
+statement ok
+BEGIN;
+EXPLAIN FROM ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_targets.parquet');
+PRAGMA refresh('lb.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM lb.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM lb.a));
+----
+0	0
+
+statement ok
+COMMIT;
+PRAGMA refresh('l');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM l EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM l));
+----
+0	0
+
+query IIIII
+SELECT * FROM state();
+----
+1	1	1	0	0
+
+query I
+SELECT unchanged();
+----
+true
+
+# Now for hooks. A file for another lake than the view, and the commit of either lake fails.
+statement ok
+CREATE MATERIALIZED VIEW dl.h AS SELECT count(*) AS n FROM dl.t;
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'CALL ducklake_add_data_files(''lb'', ''t'', ''{TEST_DIR}/write_targets.parquet'')', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'h';
+INSERT INTO dl.t VALUES (2);
+CREATE MACRO hook_state() AS TABLE SELECT (SELECT n FROM dl.h), (SELECT count(*) FROM lb.t), (SELECT coalesce(pending_after_hook, false) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'h');
+
+# In an explicit transaction the hook is refused, whichever lake was used first.
+foreach first dl.t lb.t
+
+statement ok
+BEGIN;
+SELECT count(*) FROM {first};
+
+statement error
+PRAGMA refresh('dl.h');
+----
+in a transaction that has already modified database "dl"
+
+statement maybe
+COMMIT;
+----
+
+query III
+SELECT * FROM hook_state();
+----
+1	0	false
+
+endloop
+
+# In autocommit the refresh commits first, and a refresh that fails leaves the hook out: it is only noted as pending.
+statement ok
+CALL dl.set_option('require_commit_message', true);
+
+statement error
+PRAGMA refresh('dl.h');
+----
+Commit Information
+
+query III
+SELECT * FROM hook_state();
+----
+1	0	true
+
+statement ok
+CALL dl.set_option('require_commit_message', false);
+CALL lb.set_option('require_commit_message', true);
+
+# A hook that fails stays pending.
+statement error
+PRAGMA refresh('dl.h');
+----
+Commit Information
+
+query III
+SELECT * FROM hook_state();
+----
+2	0	true
+
+# Its delivery and the record of it are in two databases, so an explicit transaction refuses it.
+statement ok
+CALL lb.set_option('require_commit_message', false);
+BEGIN;
+
+statement error
+PRAGMA refresh('dl.h');
+----
+single transaction can only write to a single attached database
+
+statement maybe
+COMMIT;
+----
+
+query III
+SELECT * FROM hook_state();
+----
+2	0	true
+
+statement ok
+PRAGMA refresh('dl.h');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.h EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.h));
+----
+0	0
+
+query III
+SELECT * FROM hook_state();
+----
+2	1	false
+
+# The target of a hook that is known only when its turn comes.
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'CREATE TEMP TABLE target AS SELECT ''lb'' AS lake; SET VARIABLE lake = (SELECT lake FROM target); DROP TABLE target; CALL ducklake_add_data_files(getvariable(''lake''), ''t'', ''{TEST_DIR}/write_targets.parquet'')';
+INSERT INTO dl.t VALUES (3);
+
+statement error
+PRAGMA refresh('dl.h');
+----
+in a transaction that has already modified database "dl"
+
+query III
+SELECT * FROM hook_state();
+----
+2	1	false
+
+# A hook that adds a file to the lake of the view stays in the transaction of the refresh.
+statement ok
+CREATE TABLE dl.log(i INT);
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'CALL ducklake_add_data_files(''dl'', ''log'', ''{TEST_DIR}/write_targets.parquet'')';
+CALL dl.set_option('require_commit_message', true);
+
+statement error
+PRAGMA refresh('dl.h');
+----
+Commit Information
+
+query II
+SELECT (SELECT n FROM dl.h), (SELECT count(*) FROM dl.log);
+----
+2	0
+
+statement ok
+CALL dl.set_option('require_commit_message', false);
+PRAGMA refresh('dl.h');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.h EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.h));
+----
+0	0
+
+query II
+SELECT (SELECT n FROM dl.h), (SELECT count(*) FROM dl.log);
+----
+3	1

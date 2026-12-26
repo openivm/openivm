@@ -220,6 +220,12 @@ other dialects.
   database are serialized by a single mutation gate, so unrelated OpenIVM writes also
   wait for each other; see [Concurrency](internals/concurrency.md).
 
+- **DuckLake functions that write** (such as `ducklake_add_data_files` and `ducklake_set_option`). DuckDB
+  does not know that they write, so it lets a transaction combine them with a write to another
+  database, and their commits can then succeed or fail apart. OpenIVM refuses that in a
+  transaction that creates, refreshes, alters or drops a materialized view: the lake that such a
+  function writes must be the database of the view. Otherwise commit before the refresh.
+
 - **Separately placed metadata** (`openivm_metadata_catalog` in another database than the
   view; see [metadata placement](internals/metadata-placement.md)):
   - CREATE, REFRESH, DROP VIEW, DROP TABLE ... CASCADE and RENAME COLUMN of a source that

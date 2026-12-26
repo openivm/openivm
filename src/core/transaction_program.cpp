@@ -251,6 +251,7 @@ private:
 	void RunProgram(ClientContext &client, ProgramSourceState &state) const {
 		auto &statement = GetStatementState(client);
 		statement.Claim(parent);
+		LakeTransaction::DeclareWrites(client);
 		// A compile error leaves nothing half done, so it follows DuckDB's own rule for whether the transaction
 		// survives.
 		auto program = compile(client);
@@ -544,10 +545,6 @@ unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex ta
 	// created by earlier ones. Never pre-bind the entire program here.
 	binder.GetStatementProperties().always_require_rebind = true;
 	return make_uniq<LogicalTransactionProgram>(table_index, std::move(compile));
-}
-
-bool IsTransactionProgram(const LogicalOperator &op) {
-	return dynamic_cast<const LogicalTransactionProgram *>(&op) != nullptr;
 }
 
 void RejectTransactionControl(const SQLStatement &statement) {

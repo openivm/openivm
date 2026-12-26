@@ -2420,9 +2420,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// made AFTER the MV was created (not the initial data load).
 	add_profile_marker("create_mv_snapshot_metadata");
 	for (auto &entry : snapshot_update_tables_by_catalog) {
-		if (LakeTransaction::MayCommitUnnoticed(context, entry.first, metadata_location)) {
-			aux_metadata_ddl.push_back(set_view_column("refresh_in_progress", Value::BOOLEAN(true)));
-		}
 		unordered_set<string> seen_tables;
 		// Use the DuckLake catalog for current_snapshot() — NOT view_catalog_prefix
 		// or current_catalog. For cross-system MVs (native MV reading from dl.*),

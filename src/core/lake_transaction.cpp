@@ -13,8 +13,6 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
-#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
-#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/connection_manager.hpp"
@@ -39,7 +37,7 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/bound_constraint.hpp"
 #include "duckdb/planner/extension_callback.hpp"
-#include "duckdb/planner/operator/logical_execute.hpp"
+#include "duckdb/planner/operator/logical_explain.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/database_size.hpp"
@@ -57,6 +55,9 @@ constexpr const char *STATE = "openivm_lake_transaction";
 constexpr const char *DUCKLAKE_CONNECTION_STATE = "ducklake_internal_connection";
 constexpr const char *CONNECTION_SETTING = "openivm_connection_id";
 constexpr const char *METADATA_PREFIX = "__ducklake_metadata_";
+constexpr DatabaseModificationType LAKE_WRITE = DatabaseModificationType::INSERT_DATA |
+                                                DatabaseModificationType::UPDATE_DATA |
+                                                DatabaseModificationType::DELETE_DATA;
 
 // DuckLake's open metadata connections, by the connection they work for and the database they write.
 class LakeConnections : public ObjectCacheEntry {
@@ -303,6 +304,12 @@ void LakeTransaction::RecordWrite(ClientContext &caller, ClientContext &lake, co
 	}
 	image->complete = false;
 	Get(caller).written_lakes[&lake] = lake.shared_from_this();
+	auto &transaction = MetaTransaction::Get(caller);
+	if (transaction.ModifiedDatabase()) {
+		// DuckLake commits this with the lake, so it is a write to the lake. DuckDB refuses it after one elsewhere.
+		auto name = table.Catalog().GetIdentifierName().substr(strlen(METADATA_PREFIX));
+		transaction.ModifyDatabase(Catalog::GetCatalog(caller, Identifier(name)).GetAttached(), LAKE_WRITE);
+	}
 }
 
 void LakeTransaction::RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name) {
@@ -312,87 +319,122 @@ void LakeTransaction::RecordRefresh(ClientContext &caller, const MetadataLocatio
 	}
 }
 
-// Whether a function may write to a lake without declaring it, as ducklake_add_data_files does. Within the caller's
-// transaction only DuckLake's own functions can.
-static bool MayWriteLake(ClientContext &context, const BoundTableFunction &function,
-                         optional_ptr<const FunctionData> bind_data) {
-	if (function.get_table_entry && function.get_table_entry(bind_data)) {
-		return false;
-	}
-	auto entry = Catalog::GetSystemCatalog(context).GetEntry<TableFunctionCatalogEntry>(
-	    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), function.GetName()),
-	    OnEntryNotFound::RETURN_NULL);
-	return !entry || entry->extension_name == Identifier("ducklake");
+// The functions of DuckLake that do not change a lake. Any other one counts as a write.
+static bool OnlyReadsLake(const string &function) {
+	static const unordered_set<string> READERS = {"ducklake_current_snapshot",
+	                                              "ducklake_last_committed_snapshot",
+	                                              "ducklake_list_files",
+	                                              "ducklake_options",
+	                                              "ducklake_scan",
+	                                              "ducklake_set_commit_message",
+	                                              "ducklake_settings",
+	                                              "ducklake_snapshots",
+	                                              "ducklake_table_changes",
+	                                              "ducklake_table_deletions",
+	                                              "ducklake_table_info",
+	                                              "ducklake_table_insertions"};
+	return READERS.count(function);
 }
 
-static bool MayWriteLake(ClientContext &context, const PhysicalOperator &op) {
-	if (op.type == PhysicalOperatorType::EXTENSION) {
-		return true;
+static void FindTableCatalogs(LogicalOperator &op, set<string> &catalogs) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		if (auto table = op.Cast<LogicalGet>().GetTable()) {
+			catalogs.insert(table->ParentCatalog().GetName().GetIdentifierName());
+		}
 	}
-	if (op.type == PhysicalOperatorType::TABLE_SCAN) {
-		auto &scan = op.Cast<PhysicalTableScan>();
-		return MayWriteLake(context, scan.function, scan.bind_data.get());
+	for (auto &child : op.children) {
+		FindTableCatalogs(*child, catalogs);
 	}
-	auto children = op.GetChildren();
-	return std::any_of(children.begin(), children.end(),
-	                   [&](const PhysicalOperator &child) { return MayWriteLake(context, child); });
 }
 
-static bool MayWriteLake(ClientContext &context, LogicalOperator &op) {
-	if (op.type == LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR && !IsTransactionProgram(op)) {
-		return true;
+// The lakes that a plan writes when it runs, without declaring it, as ducklake_add_data_files does. Within the caller's
+// transaction only DuckLake's own functions can. DuckDB plans them again for each EXECUTE.
+static void FindUndeclaredWrites(ClientContext &context, LogicalOperator &op, set<string> &lakes) {
+	if (op.type == LogicalOperatorType::LOGICAL_PREPARE ||
+	    (op.type == LogicalOperatorType::LOGICAL_EXPLAIN &&
+	     op.Cast<LogicalExplain>().explain_type != ExplainType::EXPLAIN_ANALYZE)) {
+		return; // Only plans its child.
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR &&
+	    StringUtil::StartsWith(op.GetName(), "DUCKLAKE_")) {
+		// Rewrites the files of the tables it reads.
+		FindTableCatalogs(op, lakes);
+		return;
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_GET) {
 		auto &get = op.Cast<LogicalGet>();
-		if (MayWriteLake(context, get.function, get.bind_data.get())) {
-			return true;
+		auto &name = get.function.GetName();
+		auto entry = Catalog::GetSystemCatalog(context).GetEntry<TableFunctionCatalogEntry>(
+		    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), name),
+		    OnEntryNotFound::RETURN_NULL);
+		if (entry && entry->extension_name == Identifier("ducklake") &&
+		    !OnlyReadsLake(StringUtil::Lower(name.GetIdentifierName())) && !get.parameters.empty()) {
+			// Their first argument is the lake.
+			auto lake = DatabaseManager::Get(context).GetDatabase(context, Identifier(get.parameters[0].ToString()));
+			if (lake) {
+				lakes.insert(lake->GetName().GetIdentifierName());
+			}
 		}
 	}
-	if (op.type == LogicalOperatorType::LOGICAL_EXECUTE && op.children.empty()) {
-		// A prepared statement that is not planned again.
-		return MayWriteLake(context, op.Cast<LogicalExecute>().prepared->physical_plan->Root());
+	for (auto &child : op.children) {
+		FindUndeclaredWrites(context, *child, lakes);
 	}
-	return std::any_of(op.children.begin(), op.children.end(),
-	                   [&](const unique_ptr<LogicalOperator> &child) { return MayWriteLake(context, *child); });
 }
 
-void LakeTransaction::RecordStatement(ClientContext &caller, LogicalOperator &plan,
-                                      const StatementProperties &properties) {
+void LakeTransaction::RecordStatement(ClientContext &caller, LogicalOperator &plan, StatementProperties &properties) {
 	auto &state = Get(caller);
-	for (auto &modified : properties.modified_databases) {
-		// Temporary tables are no sources.
-		state.other_writes |= modified.first != Identifier(TEMP_CATALOG);
+	set<string> lakes;
+	FindUndeclaredWrites(caller, plan, lakes);
+	if (!state.declares_writes) {
+		// DuckDB plans the statement inside a PREPARE or EXECUTE first, and the statement itself last.
+		state.planned_writes = std::move(lakes);
+		return;
 	}
-	state.undeclared_writes = state.undeclared_writes || MayWriteLake(caller, plan);
+	for (auto &lake : lakes) {
+		properties.RegisterDBModify(Catalog::GetCatalog(caller, Identifier(lake)), caller, LAKE_WRITE);
+	}
+	if (RunsTransactionProgram(caller)) {
+		for (auto &modified : properties.modified_databases) {
+			// Temporary tables are no sources.
+			state.other_writes |= modified.first != Identifier(TEMP_CATALOG);
+		}
+	}
 }
 
-void LakeTransaction::RecordEarlierWrites(ClientContext &caller) {
-	if (MetaTransaction::Get(caller).ModifiedDatabase()) {
-		Get(caller).other_writes = true;
+void LakeTransaction::DeclareWrites(ClientContext &caller) {
+	auto &state = Get(caller);
+	auto &transaction = MetaTransaction::Get(caller);
+	if (!state.seen_from_start) {
+		for (auto &database : transaction.OpenedTransactions()) {
+			if (database.get().GetCatalog().GetCatalogType() == "ducklake") {
+				state.undeclared_writes.insert(database.get().GetName().GetIdentifierName());
+			}
+		}
+		state.seen_from_start = true;
 	}
+	state.declares_writes = true;
+	for (auto &lake : state.undeclared_writes) {
+		transaction.ModifyDatabase(Catalog::GetCatalog(caller, Identifier(lake)).GetAttached(), LAKE_WRITE);
+	}
+	state.undeclared_writes.clear();
+	state.other_writes |= bool(transaction.ModifiedDatabase());
 }
 
 bool LakeTransaction::MayHaveChanged(ClientContext &caller, const string &lake, const MetadataLocation &location,
                                      const string &source_view) {
-	auto &state = Get(caller);
-	if (state.undeclared_writes) {
-		return true;
-	}
 	auto written = MetaTransaction::Get(caller).ModifiedDatabase();
 	if (!written || !StringUtil::CIEquals(written->GetName().GetIdentifierName(), lake)) {
 		return false;
 	}
 	auto &refreshed = Get(For(caller, location.catalog)).refreshed;
-	return state.other_writes || std::any_of(refreshed.begin(), refreshed.end(),
-	                                         [&](const auto &view) { return view.second == source_view; });
-}
-
-bool LakeTransaction::MayCommitUnnoticed(ClientContext &caller, const string &lake, const MetadataLocation &location) {
-	return Get(caller).undeclared_writes && !KeepsMetadataOf(location.catalog, lake);
+	return Get(caller).other_writes || std::any_of(refreshed.begin(), refreshed.end(),
+	                                               [&](const auto &view) { return view.second == source_view; });
 }
 
 void LakeTransaction::TransactionBegin(MetaTransaction &transaction, ClientContext &context) {
-	other_writes = undeclared_writes = false;
+	other_writes = declares_writes = false;
+	undeclared_writes.clear();
+	seen_from_start = true;
 	if (!IsLakeConnection(context) || context.transaction.IsAutoCommit()) {
 		return;
 	}
@@ -413,8 +455,15 @@ void LakeTransaction::QueryBegin(ClientContext &context) {
 	}
 }
 
+void LakeTransaction::StatementBegin(ClientContext &context) {
+	// Also what the client only planned since the last statement.
+	planned_writes.clear();
+}
+
 void LakeTransaction::StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) {
-	// Also after an error, because the transaction can go on.
+	// Also after an error: the transaction can go on, with what the statement wrote until then.
+	undeclared_writes.insert(planned_writes.begin(), planned_writes.end());
+	planned_writes.clear();
 	// An autocommit statement commits right after this, and an explicit COMMIT is a later statement. So DuckLake starts
 	// to commit when all images are complete.
 	for (auto &written : written_lakes) {
@@ -536,7 +585,7 @@ void LakeTransaction::RecordOwnChanges(ClientContext &context, const Value &snap
 			                auto view_name = rows.GetValue(0, row).ToString();
 			                auto source_catalog = rows.GetValue(3, row);
 			                auto id = rows.GetValue(4, row);
-			                // Table ids of another lake mean nothing here. MayCommitUnnoticed() is about its changes.
+			                // Table ids of another lake mean nothing here, and this transaction does not write it.
 			                if (last_refresh.count(view_name) && rows.GetValue(2, row).ToString() == "ducklake" &&
 			                    (source_catalog.IsNull() || StringUtil::CIEquals(source_catalog.ToString(), lake)) &&
 			                    (!known || id.IsNull() || changed.count(id.ToString()))) {

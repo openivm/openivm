@@ -20,13 +20,9 @@ CREATE TABLE dl.t(i INT);
 CREATE TABLE dl.audit(n BIGINT);
 INSERT INTO dl.t VALUES (1);
 CREATE MATERIALIZED VIEW dl.a AS SELECT count(*) AS n FROM dl.t;
-CREATE TABLE local(i INT);
-CREATE MATERIALIZED VIEW l AS SELECT count(*) AS n FROM dl.t;
-ATTACH 'ducklake:{TEST_DIR}/undeclared_other.db' AS other (DATA_PATH '{TEST_DIR}/undeclared_other');
-CREATE MATERIALIZED VIEW other.o AS SELECT count(*) AS n FROM dl.t;
 INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO dl.audit SELECT n FROM dl.a', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
 
-foreach file 1 2 3 4 5 6 7
+foreach file 1 2 3 4 5
 
 statement ok
 COPY (SELECT 10 + {file} AS i) TO '{TEST_DIR}/undeclared_{file}.parquet' (FORMAT parquet);
@@ -187,25 +183,25 @@ SELECT n FROM dl.a;
 ----
 5
 
-# The database that DuckDB knows the transaction to write is another one than the lake.
+# A file that is added after a refresh of the same transaction.
 statement ok
-PRAGMA refresh('l');
+INSERT INTO dl.t VALUES (4);
+BEGIN;
+PRAGMA refresh('dl.a');
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM l EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM l));
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
 ----
 0	0
 
 statement ok
-BEGIN;
-INSERT INTO local VALUES (1);
 CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/undeclared_5.parquet');
-PRAGMA refresh('l');
+PRAGMA refresh('dl.a');
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM l EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM l));
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
 ----
 0	0
 
@@ -213,72 +209,20 @@ statement ok
 COMMIT;
 
 query I
-SELECT n FROM l;
+SELECT n FROM dl.a;
 ----
-6
-
-# The metadata of this view is not in the lake, so it could not learn the snapshot that added the file.
-statement ok
-PRAGMA refresh('l');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM l EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM l));
-----
-0	0
-
-# The same for a view in another lake, and for one that the transaction creates.
-statement ok
-PRAGMA refresh('other.o');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM other.o EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM other.o));
-----
-0	0
-
-statement ok
-BEGIN;
-CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/undeclared_6.parquet');
-PRAGMA refresh('other.o');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM other.o EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM other.o));
-----
-0	0
-
-statement ok
-COMMIT;
-BEGIN;
-CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/undeclared_7.parquet');
-CREATE MATERIALIZED VIEW created AS SELECT count(*) AS n FROM dl.t;
-COMMIT;
-
-query II
-SELECT (SELECT n FROM other.o), (SELECT n FROM created);
-----
-7	8
-
-statement ok
-PRAGMA refresh('other.o');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM other.o EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM other.o));
-----
-0	0
-
-statement ok
-PRAGMA refresh('created');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM created EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM created));
-----
-0	0
+7
 
 query I
-SELECT count(*) FROM openivm_views WHERE refresh_in_progress;
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE refresh_in_progress;
 ----
-0
+1
+
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
