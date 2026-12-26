@@ -4,6 +4,10 @@
 
 require openivm
 
+# These assertions read the statements that maintain a window view's separate published table.
+statement ok
+SET openivm_shared_native_publication = false;
+
 statement ok
 PRAGMA enable_verification
 

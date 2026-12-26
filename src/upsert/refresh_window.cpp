@@ -1126,7 +1126,8 @@ BuildDuckLakeWindowRefreshWithLineage(RefreshMetadata &metadata, Connection &con
 
 // Computes the new result once in a temp table and writes only the rows that differ, or rewrites the table
 // when a quarter of it changed. With `skip`, a one-row boolean subquery, nothing is compared or written when
-// it holds; `scope_sources` are FROM clauses of rows the caller changes itself in that case.
+// it holds; `scope_sources` are FROM clauses of rows the caller changes itself in that case, the rows it adds
+// and then the rows it removes.
 static string BuildChangedRowsRefresh(const string &id, const string &data_table, const string &current_query,
                                       const vector<string> &column_names, const vector<LogicalType> &column_types,
                                       const RowIdentity &identity, RefreshPublicationScope *publication_scope,
@@ -1162,6 +1163,22 @@ static string BuildChangedRowsRefresh(const string &id, const string &data_table
 		publication_scope->columns = {visible.front()};
 		publication_scope->rows = scope;
 		publication_scope->cleanup_sql = "DROP TABLE IF EXISTS " + scope + ";\n";
+	}
+	if (publication_scope && !publication_scope->stored_table.empty()) {
+		// The stored rows are still as they were: a rewrite removes all of them and adds every new row.
+		D_ASSERT(scope_sources.empty() || scope_sources.size() == 2);
+		auto signed_rows = temp_table("openivm_window_signed_");
+		auto mul = string(openivm::MULTIPLICITY_COL);
+		choose += "CREATE TEMP TABLE " + signed_rows + " AS SELECT " + columns + ", CAST(_net AS INTEGER) AS " + mul +
+		          " FROM " + net + " WHERE NOT " + rewriting + " UNION ALL SELECT " + columns + ", 1 FROM " + current +
+		          " WHERE " + rewriting + " UNION ALL SELECT " + columns + ", -1 FROM " + data_table + " WHERE " +
+		          rewriting;
+		for (idx_t i = 0; i < scope_sources.size(); i++) {
+			choose += " UNION ALL SELECT " + columns + (i == 0 ? ", 1 FROM " : ", -1 FROM ") + scope_sources[i];
+		}
+		choose += ";\n";
+		publication_scope->signed_rows = signed_rows;
+		publication_scope->cleanup_sql += "DROP TABLE IF EXISTS " + signed_rows + ";\n";
 	}
 	choose += "DELETE FROM " + net + " WHERE " + rewriting + ";\n";
 	return "CREATE TEMP TABLE " + current + " AS\n" + current_query + ";\n" +
@@ -1399,6 +1416,11 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		}
 		string affected_keys_sql;
 		AffectedScopedQuery scoped_query;
+		// A refresh that writes single rows addresses them in the table that stores them.
+		auto row_table = [&]() -> const string & {
+			return publication_scope && !publication_scope->stored_table.empty() ? publication_scope->stored_table
+			                                                                     : data_table;
+		};
 		vector<string> derived_cols;
 		if (!stored_lineage.derived_keys.empty() && delta_table_names.size() == 1 && !has_join &&
 		    dialect == SqlDialect::DUCKDB && !target.cross_system && !running_window_incremental &&
@@ -1427,7 +1449,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			                                        activity, stored_lineage, affected_keys_sql, scoped_query);
 			auto sql =
 			    result == LineageAffectedKeysResult::AVAILABLE && scoped_query
-			        ? BuildGlobalRankRefresh(NewCompilationId(view_name), data_table, rank, affected_keys_sql,
+			        ? BuildGlobalRankRefresh(NewCompilationId(view_name), row_table(), rank, affected_keys_sql,
 			                                 scoped_query, column_names, column_types, identity, publication_scope)
 			        : "";
 			if (!sql.empty()) {
@@ -1509,7 +1531,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		    changed_rows_refresh) {
 			// Nothing scopes the recompute, but most rows usually survive it.
 			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION writes the changed rows of '%s'\n", view_name.c_str());
-			return BuildChangedRowsRefresh(NewCompilationId(view_name), data_table, view_query_sql, column_names,
+			return BuildChangedRowsRefresh(NewCompilationId(view_name), row_table(), view_query_sql, column_names,
 			                               column_types, identity, publication_scope);
 		}
 		// result_diff stays empty unless use_result_diff.

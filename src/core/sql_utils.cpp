@@ -1820,6 +1820,83 @@ static bool HasTableAlias(const string &sql, idx_t pos) {
 	return category != KeywordCategory::KEYWORD_RESERVED && category != KeywordCategory::KEYWORD_TYPE_FUNC;
 }
 
+string SqlUtils::RetargetDataModifications(const string &sql, const string &table_name, const string &replacement,
+                                           const string &insert_columns) {
+	auto target_parts = ParseQualifiedIdentifier(table_name);
+	string result;
+	idx_t copied = 0;
+	// The two keywords before a name tell a written table (`INSERT INTO t`, `DELETE FROM t`, `UPDATE t`,
+	// `MERGE INTO t`) from one that is read.
+	string keyword;
+	string previous_keyword;
+	bool expect_table = false;
+	bool in_single_quote = false;
+	for (idx_t i = 0; i < sql.size();) {
+		char c = sql[i];
+		if (c == '\'') {
+			i++;
+			if (in_single_quote && i < sql.size() && sql[i] == '\'') {
+				i++;
+				continue;
+			}
+			in_single_quote = !in_single_quote;
+			continue;
+		}
+		if (!in_single_quote && (c == '"' || IsIdentStart(c))) {
+			idx_t start = i;
+			idx_t end;
+			auto parts = ReadQualifiedIdentifier(sql, start, end);
+			if (!parts.empty()) {
+				bool written =
+				    StringUtil::CIEquals(keyword, "into") || StringUtil::CIEquals(keyword, "update") ||
+				    (StringUtil::CIEquals(keyword, "from") && StringUtil::CIEquals(previous_keyword, "delete"));
+				if (expect_table && written && parts.size() >= target_parts.size() &&
+				    std::equal(target_parts.rbegin(), target_parts.rend(), parts.rbegin(),
+				               [](const string &a, const string &b) { return StringUtil::CIEquals(a, b); })) {
+					result.append(sql, copied, start - copied);
+					result += replacement;
+					if (StringUtil::CIEquals(previous_keyword, "insert")) {
+						// A positional insert names the columns the replacement shares with the table.
+						auto next = SkipWhitespace(sql, end);
+						bool has_columns = false;
+						if (next < sql.size() && sql[next] == '(') {
+							idx_t word_end;
+							string word;
+							has_columns =
+							    !TryReadIdentifierToken(sql, SkipWhitespace(sql, next + 1), word_end, word) ||
+							    (!StringUtil::CIEquals(word, "select") && !StringUtil::CIEquals(word, "with") &&
+							     !StringUtil::CIEquals(word, "values") && !StringUtil::CIEquals(word, "from"));
+						}
+						if (!has_columns && !StringUtil::CIStartsWith(sql.substr(next, 3), "by ")) {
+							result += " (" + insert_columns + ")";
+						}
+					} else if (!HasTableAlias(sql, end)) {
+						result += " AS " + QuoteIdentifier(parts.back());
+					}
+					copied = end;
+				}
+				i = end;
+				if (parts.size() == 1 && sql[start] != '"') {
+					previous_keyword = std::move(keyword);
+					keyword = parts[0];
+				} else {
+					keyword.clear();
+				}
+				expect_table = parts.size() == 1 && sql[start] != '"' && IsTableReferenceKeyword(parts[0]);
+				continue;
+			}
+		}
+		if (!std::isspace(static_cast<unsigned char>(c)) && c != '(') {
+			expect_table = false;
+		}
+		i++;
+	}
+	if (copied == 0) {
+		return sql;
+	}
+	return result.append(sql, copied, string::npos);
+}
+
 // A subquery in place of an unaliased table must keep the table's implicit alias,
 // or qualified references such as `t.col` no longer bind.
 static string ReplacementFor(const string &sql, const TableReferenceMatch &match, const string &replacement) {

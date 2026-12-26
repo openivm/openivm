@@ -195,8 +195,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    {"openivm_snapshot_publication", "publish unordered DuckLake materialized views through retained snapshots",
 	     LogicalType::BOOLEAN, off},
 	    {"openivm_shared_native_publication",
-	     "publish new unordered native projection materialized views from their maintenance table instead of a "
-	     "second physical copy; false keeps the copy",
+	     "publish new unordered native projection and window materialized views from their maintenance table "
+	     "instead of a second physical copy; false keeps the copy",
 	     LogicalType::BOOLEAN, on},
 	    {openivm::INTERNAL_SCHEMA_SETTING,
 	     "schema for OpenIVM internal maintenance tables within each data catalog; empty keeps them beside the "

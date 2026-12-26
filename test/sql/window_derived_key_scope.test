@@ -28,6 +28,18 @@ statement ok
 CREATE VIEW wdk_latest_expected AS
 SELECT lower(trim(k)) AS k, CASE WHEN trim(tag) = '' THEN NULL ELSE trim(tag) END AS tag, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
 
+# The same view with a stored table of its own beside the published one.
+
+statement ok
+SET openivm_shared_native_publication = false;
+
+statement ok
+CREATE MATERIALIZED VIEW wdk_two AS
+SELECT lower(trim(k)) AS k, CASE WHEN trim(tag) = '' THEN NULL ELSE trim(tag) END AS tag, v, ts FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id DESC NULLS LAST) AS rn FROM wdk_src WHERE live = true) WHERE rn = 1;
+
+statement ok
+RESET openivm_shared_native_publication;
+
 # Several keys, the NULL key among them, map to a NULL output.
 
 statement ok
@@ -342,58 +354,67 @@ INSERT INTO wdk_src VALUES ('A ', 'r1', 'q', 21, 7, 21, true);
 
 query II
 SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
-       count(*) FILTER (WHERE sql LIKE 'INSERT INTO%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
+       count(*) FILTER (WHERE sql LIKE '%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
 FROM openivm_compile_with_facts('wdk_latest', '{"target_dialect":"duckdb","compile_only":true}');
 ----
 0	1
 
 query II
 SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
-       count(*) FILTER (WHERE sql LIKE 'INSERT INTO%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
+       count(*) FILTER (WHERE sql LIKE '%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
 FROM openivm_compile_with_facts('wdk_nullf', '{"target_dialect":"duckdb","compile_only":true}');
 ----
 0	1
 
 query II
 SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
-       count(*) FILTER (WHERE sql LIKE 'INSERT INTO%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
+       count(*) FILTER (WHERE sql LIKE '%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
 FROM openivm_compile_with_facts('wdk_pair', '{"target_dialect":"duckdb","compile_only":true}');
 ----
 0	1
 
 query II
 SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
-       count(*) FILTER (WHERE sql LIKE 'INSERT INTO%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
+       count(*) FILTER (WHERE sql LIKE '%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
 FROM openivm_compile_with_facts('wdk_part', '{"target_dialect":"duckdb","compile_only":true}');
 ----
 0	1
 
 query II
 SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
-       count(*) FILTER (WHERE sql LIKE 'INSERT INTO%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
+       count(*) FILTER (WHERE sql LIKE '%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
 FROM openivm_compile_with_facts('wdk_both', '{"target_dialect":"duckdb","compile_only":true}');
 ----
 0	1
 
 query II
 SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
-       count(*) FILTER (WHERE sql LIKE 'INSERT INTO%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
+       count(*) FILTER (WHERE sql LIKE '%main.wdk_src WHERE%TRY(%= ANY(SELECT openivm_derived_key_%')
 FROM openivm_compile_with_facts('wdk_num', '{"target_dialect":"duckdb","compile_only":true}');
 ----
 0	1
 
-# Publication reads the affected values.
+# Publication reads the affected values where the view keeps a stored table of its own, and the rows the
+# refresh replaced where it keeps one table.
 
-query I
-SELECT count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_publish_next%%SEMI JOIN%%affected%%')
+query II
+SELECT count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_publish_next%%SEMI JOIN%%affected%%'),
+       count(*) FILTER (WHERE sql LIKE 'INSERT INTO%%main.wdk_src WHERE%%TRY(%%= ANY(SELECT openivm_derived_key_%%')
+FROM openivm_compile_with_facts('wdk_two', '{"target_dialect":"duckdb","compile_only":true}');
+----
+1	1
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%%openivm_publish_next%%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_publish_net%%')
 FROM openivm_compile_with_facts('wdk_latest', '{"target_dialect":"duckdb","compile_only":true}');
 ----
-1
+0	1
 
 # Both key columns restrict the source.
 
 query I
-SELECT count(*) FILTER (WHERE sql LIKE 'INSERT INTO%%main.wdk_src WHERE%%= ANY(SELECT openivm_derived_key_0%%= ANY(SELECT openivm_derived_key_1%%')
+SELECT count(*) FILTER (WHERE sql LIKE '%%main.wdk_src WHERE%%= ANY(SELECT openivm_derived_key_0%%= ANY(SELECT openivm_derived_key_1%%')
 FROM openivm_compile_with_facts('wdk_pair', '{"target_dialect":"duckdb","compile_only":true}');
 ----
 1
