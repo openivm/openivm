@@ -100,6 +100,10 @@ statement ok
 PRAGMA refresh('pa.p');
 
 query I
+(FROM pa.p EXCEPT ALL FROM pa.t) UNION ALL (FROM pa.t EXCEPT ALL FROM pa.p);
+----
+
+query I
 (FROM ch.c EXCEPT ALL FROM pa.t) UNION ALL (FROM pa.t EXCEPT ALL FROM ch.c);
 ----
 
@@ -110,6 +114,10 @@ SELECT (SELECT list(i ORDER BY i) FROM pa.p), (SELECT list(i ORDER BY i) FROM ch
 
 statement ok
 PRAGMA refresh('pa.p');
+
+query I
+(FROM pa.p EXCEPT ALL FROM pa.t) UNION ALL (FROM pa.t EXCEPT ALL FROM pa.p);
+----
 
 query I
 (FROM ch.c EXCEPT ALL FROM pa.t) UNION ALL (FROM pa.t EXCEPT ALL FROM ch.c);
@@ -193,6 +201,10 @@ ATTACH '{TEST_DIR}/read_only_shared_2.db' AS s2;
 
 statement ok
 PRAGMA refresh('s1.p');
+
+query I
+(FROM s1.p EXCEPT ALL FROM s1.t) UNION ALL (FROM s1.t EXCEPT ALL FROM s1.p);
+----
 
 query I
 (FROM s2.c EXCEPT ALL FROM s1.t) UNION ALL (FROM s1.t EXCEPT ALL FROM s2.c);

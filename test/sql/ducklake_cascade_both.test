@@ -153,6 +153,10 @@ statement ok
 PRAGMA refresh('la.p');
 
 query I
+(FROM la.p EXCEPT ALL SELECT count(*) FROM la.t) UNION ALL (SELECT count(*) FROM la.t EXCEPT ALL FROM la.p);
+----
+
+query I
 (FROM la.s EXCEPT ALL SELECT count(*) FROM la.t) UNION ALL (SELECT count(*) FROM la.t EXCEPT ALL FROM la.s);
 ----
 
@@ -178,6 +182,10 @@ INSERT INTO t2 VALUES (2);
 
 statement ok
 PRAGMA refresh('p1');
+
+query I
+(FROM p1 EXCEPT ALL SELECT i FROM t1) UNION ALL (SELECT i FROM t1 EXCEPT ALL FROM p1);
+----
 
 query I
 (FROM j EXCEPT ALL SELECT i FROM t1) UNION ALL (SELECT i FROM t1 EXCEPT ALL FROM j);
