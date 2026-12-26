@@ -46,6 +46,10 @@ statement ok
 PRAGMA refresh('la.p');
 
 query I
+(FROM la.p EXCEPT ALL SELECT i FROM la.t) UNION ALL (SELECT i FROM la.t EXCEPT ALL FROM la.p);
+----
+
+query I
 (FROM lb.c EXCEPT ALL SELECT i FROM la.t) UNION ALL (SELECT i FROM la.t EXCEPT ALL FROM lb.c);
 ----
 
@@ -96,6 +100,10 @@ BEGIN;
 
 statement ok
 PRAGMA refresh('la.p');
+
+query I
+(FROM la.p EXCEPT ALL SELECT i FROM la.t) UNION ALL (SELECT i FROM la.t EXCEPT ALL FROM la.p);
+----
 
 statement ok
 COMMIT;
@@ -168,6 +176,10 @@ statement ok
 PRAGMA refresh('nat.p');
 
 query I
+(FROM nat.p EXCEPT ALL SELECT i FROM nat.t) UNION ALL (SELECT i FROM nat.t EXCEPT ALL FROM nat.p);
+----
+
+query I
 (FROM nat2.c EXCEPT ALL SELECT i FROM nat.t) UNION ALL (SELECT i FROM nat.t EXCEPT ALL FROM nat2.c);
 ----
 
@@ -186,6 +198,10 @@ INSERT INTO nat.t VALUES (3);
 
 statement ok
 PRAGMA refresh('nat.p');
+
+query I
+(FROM nat.p EXCEPT ALL SELECT i FROM nat.t) UNION ALL (SELECT i FROM nat.t EXCEPT ALL FROM nat.p);
+----
 
 query I
 (FROM nat2.c EXCEPT ALL SELECT i FROM nat.t) UNION ALL (SELECT i FROM nat.t EXCEPT ALL FROM nat2.c);
