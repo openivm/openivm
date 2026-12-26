@@ -2369,14 +2369,15 @@ static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &node, column_binding
 }
 
 static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &term, const vector<idx_t> &positions,
-                               const vector<JoinLeafInfo> &leaves, uint64_t current) {
+                               const vector<JoinLeafInfo> &leaves = {}, uint64_t current = 0) {
 	column_binding_set_t needed;
 	auto bindings = term->GetColumnBindings();
 	for (auto position : positions) {
 		needed.insert(bindings[position]);
 	}
 	vector<size_t> path;
-	EmptyUnreadLookups(term, needed, path, leaves, current, false);
+	// With no leaf restriction the whole term is eligible, starting at its root.
+	EmptyUnreadLookups(term, needed, path, leaves, current, leaves.empty());
 }
 
 // The positions of the group's output that a scope-key delta's consumer reads, when the refresh reads only scope keys
@@ -2778,6 +2779,13 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 		}
 		terms = BuildDuckLakeJoinTerms(input, context, binder, leaves, has_left_join, flattened_ducklake, key_probes,
 		                               source_cache, guard);
+		if (scope_keys_only && join_facts.only_inner_or_one_sided_outer_joins) {
+			// The join leading to this term's changed lookup is now inner. Other outer
+			// lookups cannot change the set of keys unless a kept expression reads them.
+			for (auto &term : terms) {
+				EmptyUnreadLookups(term, scope_key_positions);
+			}
+		}
 	} else if (regular_nterm) {
 		terms = BuildRegularJoinTerms(input, context, binder, leaves, unchanged_mask, has_left_join,
 		                              join_facts.existing_multiplicity_bindings, source_cache,

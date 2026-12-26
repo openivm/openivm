@@ -2035,7 +2035,10 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				    internal_catalog_prefix, has_full_outer, has_left_join, skip_proj_delete, insert_only,
 				    fast_paths.active_delta_table_names, cross_system && !active_facts.compile_only, retry,
 				    appended_rows, row_identity,
-				    inner_facts_slot_facts->left_join_scope_keys_only ? &retained_publication_scope : nullptr);
+				    inner_facts_slot_facts->left_join_scope_keys_only ? &retained_publication_scope : nullptr,
+				    use_transient_mv_delta && !active_facts.compile_only && !active_facts.force_view_delta_cascade
+				        ? &inner_facts_slot_facts->left_join_scope_keys_only
+				        : nullptr);
 			};
 			// Natively every LEFT JOIN projection refresh but the insert-only append deletes and recomputes the
 			// delta's scope keys, and reads nothing else from it.

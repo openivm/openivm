@@ -1683,7 +1683,8 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
                                              const string &view_query_sql, const string &delta_ts_filter,
                                              const string &catalog_prefix, bool can_use_runtime_delta_shape,
                                              bool nullable_side_quiet, ProjectionDeleteRetryPlan *delete_retry_plan,
-                                             const RowIdentity &identity, RefreshPublicationScope *signed_scope) {
+                                             const RowIdentity &identity, RefreshPublicationScope *signed_scope,
+                                             bool *scratch_keys_only) {
 	string qdv = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string lk = SqlUtils::QuoteIdentifier(string(openivm::LEFT_KEY_COL));
 	string mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
@@ -1715,6 +1716,11 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
 		                                             affected + "openivm_lj." + lk + delta_where + ")");
 	}
 	if (negative_delta_guard.empty()) {
+		// Only the key-replacement path can discard row images. The hybrid above and
+		// the guarded append below also consume payloads and signed multiplicities.
+		if (scratch_keys_only) {
+			*scratch_keys_only = true;
+		}
 		return pushed_refresh;
 	}
 
@@ -1763,7 +1769,7 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
                                 bool skip_proj_delete, bool insert_only, const vector<string> &active_delta_table_names,
                                 bool can_use_runtime_delta_shape, ProjectionDeleteRetryPlan *delete_retry_plan,
                                 string *appended_rows, const RowIdentity &identity,
-                                RefreshPublicationScope *left_join_signed_scope) {
+                                RefreshPublicationScope *left_join_signed_scope, bool *scratch_keys_only) {
 	if (has_full_outer) {
 		return BuildFullOuterProjectionRefresh(metadata, view_name, delta_table_names, data_table, view_query_sql,
 		                                       delta_ts_filter, catalog_prefix);
@@ -1774,7 +1780,7 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
 			return BuildLeftJoinProjectionRefresh(metadata, view_name, identity.columns, delta_table_names, data_table,
 			                                      view_query_sql, delta_ts_filter, catalog_prefix,
 			                                      can_use_runtime_delta_shape, nullable_side_quiet, delete_retry_plan,
-			                                      identity, left_join_signed_scope);
+			                                      identity, left_join_signed_scope, scratch_keys_only);
 		}
 		OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN insert-only append for %s (nullable side quiet)\n", view_name.c_str());
 		skip_proj_delete = true;
