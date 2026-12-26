@@ -2138,13 +2138,11 @@ CREATE TABLE dl.w16 (k INT, v INT);
 statement ok
 INSERT INTO dl.w16 VALUES (1, 16);
 
-# Projected subjoins of 8 and 9 inputs flatten to 17 DuckLake scans at refresh: reject at CREATE.
-statement error
+# Projected subjoins of 8 and 9 inputs flatten to 17 DuckLake scans, which refresh as one term each.
+statement ok
 CREATE MATERIALIZED VIEW dl.w_wide17 AS SELECT l.lk, l.lv + 1 AS lv1, r.rk, r.rv + 1 AS rv1 FROM (SELECT dl.w0.k + 0 AS lk, dl.w7.v AS lv FROM dl.w0 JOIN dl.w1 ON dl.w1.k = dl.w0.k JOIN dl.w2 ON dl.w2.k = dl.w0.k JOIN dl.w3 ON dl.w3.k = dl.w0.k JOIN dl.w4 ON dl.w4.k = dl.w0.k JOIN dl.w5 ON dl.w5.k = dl.w0.k JOIN dl.w6 ON dl.w6.k = dl.w0.k JOIN dl.w7 ON dl.w7.k = dl.w0.k) l, (SELECT dl.w8.k + 0 AS rk, dl.w16.v AS rv FROM dl.w8 JOIN dl.w9 ON dl.w9.k = dl.w8.k JOIN dl.w10 ON dl.w10.k = dl.w8.k JOIN dl.w11 ON dl.w11.k = dl.w8.k JOIN dl.w12 ON dl.w12.k = dl.w8.k JOIN dl.w13 ON dl.w13.k = dl.w8.k JOIN dl.w14 ON dl.w14.k = dl.w8.k JOIN dl.w15 ON dl.w15.k = dl.w8.k JOIN dl.w16 ON dl.w16.k = dl.w8.k) r;
-----
-joins 17 tables
 
-# 8 + 8 inputs flatten to 16, within the limit, and refresh exactly after batched changes.
+# 8 + 8 inputs flatten to 16. Both refresh exactly after batched changes.
 statement ok
 CREATE MATERIALIZED VIEW dl.w_wide16 AS SELECT l.lk, l.lv + 1 AS lv1, r.rk, r.rv + 1 AS rv1 FROM (SELECT dl.w0.k + 0 AS lk, dl.w7.v AS lv FROM dl.w0 JOIN dl.w1 ON dl.w1.k = dl.w0.k JOIN dl.w2 ON dl.w2.k = dl.w0.k JOIN dl.w3 ON dl.w3.k = dl.w0.k JOIN dl.w4 ON dl.w4.k = dl.w0.k JOIN dl.w5 ON dl.w5.k = dl.w0.k JOIN dl.w6 ON dl.w6.k = dl.w0.k JOIN dl.w7 ON dl.w7.k = dl.w0.k) l, (SELECT dl.w8.k + 0 AS rk, dl.w15.v AS rv FROM dl.w8 JOIN dl.w9 ON dl.w9.k = dl.w8.k JOIN dl.w10 ON dl.w10.k = dl.w8.k JOIN dl.w11 ON dl.w11.k = dl.w8.k JOIN dl.w12 ON dl.w12.k = dl.w8.k JOIN dl.w13 ON dl.w13.k = dl.w8.k JOIN dl.w14 ON dl.w14.k = dl.w8.k JOIN dl.w15 ON dl.w15.k = dl.w8.k) r;
 
@@ -2182,5 +2180,18 @@ SELECT count(*) FROM (SELECT * FROM dl.w_wide16 EXCEPT ALL SELECT * FROM (SELECT
 
 query I
 SELECT count(*) FROM (SELECT * FROM (SELECT l.lk, l.lv + 1 AS lv1, r.rk, r.rv + 1 AS rv1 FROM (SELECT dl.w0.k + 0 AS lk, dl.w7.v AS lv FROM dl.w0 JOIN dl.w1 ON dl.w1.k = dl.w0.k JOIN dl.w2 ON dl.w2.k = dl.w0.k JOIN dl.w3 ON dl.w3.k = dl.w0.k JOIN dl.w4 ON dl.w4.k = dl.w0.k JOIN dl.w5 ON dl.w5.k = dl.w0.k JOIN dl.w6 ON dl.w6.k = dl.w0.k JOIN dl.w7 ON dl.w7.k = dl.w0.k) l, (SELECT dl.w8.k + 0 AS rk, dl.w15.v AS rv FROM dl.w8 JOIN dl.w9 ON dl.w9.k = dl.w8.k JOIN dl.w10 ON dl.w10.k = dl.w8.k JOIN dl.w11 ON dl.w11.k = dl.w8.k JOIN dl.w12 ON dl.w12.k = dl.w8.k JOIN dl.w13 ON dl.w13.k = dl.w8.k JOIN dl.w14 ON dl.w14.k = dl.w8.k JOIN dl.w15 ON dl.w15.k = dl.w8.k) r) EXCEPT ALL SELECT * FROM dl.w_wide16);
+----
+0
+
+statement ok
+PRAGMA refresh('dl.w_wide17');
+
+query I
+SELECT count(*) FROM (SELECT * FROM dl.w_wide17 EXCEPT ALL SELECT * FROM (SELECT l.lk, l.lv + 1 AS lv1, r.rk, r.rv + 1 AS rv1 FROM (SELECT dl.w0.k + 0 AS lk, dl.w7.v AS lv FROM dl.w0 JOIN dl.w1 ON dl.w1.k = dl.w0.k JOIN dl.w2 ON dl.w2.k = dl.w0.k JOIN dl.w3 ON dl.w3.k = dl.w0.k JOIN dl.w4 ON dl.w4.k = dl.w0.k JOIN dl.w5 ON dl.w5.k = dl.w0.k JOIN dl.w6 ON dl.w6.k = dl.w0.k JOIN dl.w7 ON dl.w7.k = dl.w0.k) l, (SELECT dl.w8.k + 0 AS rk, dl.w16.v AS rv FROM dl.w8 JOIN dl.w9 ON dl.w9.k = dl.w8.k JOIN dl.w10 ON dl.w10.k = dl.w8.k JOIN dl.w11 ON dl.w11.k = dl.w8.k JOIN dl.w12 ON dl.w12.k = dl.w8.k JOIN dl.w13 ON dl.w13.k = dl.w8.k JOIN dl.w14 ON dl.w14.k = dl.w8.k JOIN dl.w15 ON dl.w15.k = dl.w8.k JOIN dl.w16 ON dl.w16.k = dl.w8.k) r));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT l.lk, l.lv + 1 AS lv1, r.rk, r.rv + 1 AS rv1 FROM (SELECT dl.w0.k + 0 AS lk, dl.w7.v AS lv FROM dl.w0 JOIN dl.w1 ON dl.w1.k = dl.w0.k JOIN dl.w2 ON dl.w2.k = dl.w0.k JOIN dl.w3 ON dl.w3.k = dl.w0.k JOIN dl.w4 ON dl.w4.k = dl.w0.k JOIN dl.w5 ON dl.w5.k = dl.w0.k JOIN dl.w6 ON dl.w6.k = dl.w0.k JOIN dl.w7 ON dl.w7.k = dl.w0.k) l, (SELECT dl.w8.k + 0 AS rk, dl.w16.v AS rv FROM dl.w8 JOIN dl.w9 ON dl.w9.k = dl.w8.k JOIN dl.w10 ON dl.w10.k = dl.w8.k JOIN dl.w11 ON dl.w11.k = dl.w8.k JOIN dl.w12 ON dl.w12.k = dl.w8.k JOIN dl.w13 ON dl.w13.k = dl.w8.k JOIN dl.w14 ON dl.w14.k = dl.w8.k JOIN dl.w15 ON dl.w15.k = dl.w8.k JOIN dl.w16 ON dl.w16.k = dl.w8.k) r) EXCEPT ALL SELECT * FROM dl.w_wide17);
 ----
 0

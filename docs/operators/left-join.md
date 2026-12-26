@@ -174,7 +174,7 @@ The inclusion-exclusion generates 2^3 - 1 = 7 terms. Every term whose mask inclu
 - `AGGREGATE_GROUP` views with LEFT JOIN sources use MERGE only for supported aggregate shapes. If `openivm_left_join_merge=false`, or if the aggregate shape is unsafe, OpenIVM uses affected-group recompute.
 - **LEFT JOIN with a *computed* aggregate argument** (anything other than a plain bound column reference — `COALESCE`, `CASE`, an arithmetic expression, a constant), or a projection wrapper that computes over non-group columns, is also forced onto the group-recompute path even when the delta is insert-only. The Larson-Zhou MERGE template doesn't correctly handle the case where a new right-side row converts an existing NULL-padded row into a match for these expressions, so the classifier (`OuterJoinAggregateNeedsRecompute`, called from `src/core/ivm_view_classifier.cpp`) sets `has_minmax=true` (overloaded as a "use group-recompute" signal) and `CompileAggregateGroups` in `src/upsert/refresh_compiler.cpp` skips the MERGE path when no real MIN/MAX is present.
 - LEFT/RIGHT JOIN aggregates with a table function on the preserved side also use affected-group recompute.
-- Maximum 16 tables in the join (same limit as [inner join](inner-join.md)).
+- Maximum 16 tables in the join, or 32 for a projection over DuckLake tables only (same limits as [inner join](inner-join.md)).
 
 ## Settings
 

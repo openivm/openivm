@@ -247,10 +247,20 @@ string BuildGroupRecomputeDeltaRowsSQL(const GroupRecomputeDeltaSpec &spec, bool
 	if (!spec.is_ducklake) {
 		return BuildStandardDeltaRowsSQL(spec.delta_table_sql, spec.last_update, predicate);
 	}
-	return BuildStandardDeltaRowsSQL(
+	auto rows = BuildStandardDeltaRowsSQL(
 	    BuildDuckLakeSignedDeltaRelation({spec.ducklake_catalog, spec.ducklake_schema, spec.base_table},
 	                                     spec.last_snapshot_id, spec.current_snapshot_id),
 	    "", predicate);
+	if (spec.published_query.empty()) {
+		return rows;
+	}
+	// Changes to the maintenance table, in the shape its publication exposes to the view.
+	auto data_table = SqlUtils::FullName(spec.ducklake_catalog, spec.ducklake_schema, spec.base_table);
+	auto published = SqlUtils::ReplaceTableReferences(spec.published_query, data_table, rows);
+	if (published == spec.published_query) {
+		throw InternalException("Snapshot publication query does not reference its maintenance table");
+	}
+	return "(" + published + ")";
 }
 
 static string BuildDeleteInsertRefreshSQL(const string &data_table, const string &view_query_sql,
@@ -1904,6 +1914,20 @@ vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &m
 			spec.ducklake_schema = loc.schema_name;
 			spec.last_snapshot_id = metadata.GetLastSnapshotId(view_name, dt);
 			spec.current_snapshot_id = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
+			// A view created over a parent that was published at a pinned snapshot names the publication, while the
+			// parent's changes are tracked on its maintenance table. Any other view names that table itself.
+			auto parent = PublishedSourceViewName(spec.base_table);
+			auto publication = SqlUtils::FullName(source.catalog_name, source.schema_name, PublishedViewName(parent));
+			if (StringUtil::StartsWith(spec.base_table, openivm::DATA_TABLE_PREFIX) &&
+			    IsSnapshotPublication(*con.context, loc.catalog_name, loc.schema_name, parent) &&
+			    !SqlUtils::ReplaceEachTableReference(metadata.GetViewQuery(view_name), publication, publication)
+			         .empty()) {
+				auto published_query = metadata.GetPublishedQuery(parent);
+				if (!published_query.IsNull()) {
+					spec.source_sql = std::move(publication);
+					spec.published_query = published_query.ToString();
+				}
+			}
 		} else {
 			spec.delta_table_sql = metadata.ResolveDeltaQualifiedName(view_name, dt);
 		}
