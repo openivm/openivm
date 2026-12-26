@@ -1,0 +1,185 @@
+# name: test/sql/ducklake_published_parent.test
+# description: Views over snapshot-published DuckLake materialized views, and wide DuckLake joins
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+ATTACH '{TEST_DIR}/ducklake_published_parent.db' AS dl (TYPE ducklake);
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+SET openivm_snapshot_publication=true;
+
+statement ok
+SET openivm_files_path='{TEST_DIR}';
+
+# ==========================================
+# A group whose rows all leave the parent leaves the child
+# ==========================================
+
+statement ok
+CREATE TABLE dl.events(day INTEGER, household INTEGER, units DOUBLE, ready BOOLEAN);
+
+statement ok
+INSERT INTO dl.events VALUES (1,1,2.0,true),(2,1,3.0,false),(1,2,4.0,true),(2,2,5.0,true),(3,NULL,6.0,true);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.daily AS SELECT day, household, units, ready FROM dl.events;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.latest AS
+SELECT day, household, units, ready
+FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY household, day ORDER BY units DESC) AS rn FROM dl.events)
+WHERE rn = 1;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.units AS
+SELECT day, household, CAST(SUM(d) AS BIGINT) AS daily, CAST(SUM(w) AS BIGINT) AS latest
+FROM (
+  SELECT day, household, n AS d, 0::BIGINT AS w
+  FROM (SELECT day, household, CAST(SUM(CASE WHEN ready THEN units ELSE 0.0 END) AS BIGINT) AS n FROM dl.daily GROUP BY day, household)
+  UNION ALL
+  SELECT day, household, 0::BIGINT, n
+  FROM (SELECT day, household, CAST(SUM(CASE WHEN ready THEN units ELSE 0.0 END) AS BIGINT) AS n FROM dl.latest GROUP BY day, household)
+)
+GROUP BY day, household;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'units';
+----
+6
+
+# Two parents joined below the aggregate: a deleted pair is absent from both current states.
+statement ok
+CREATE MATERIALIZED VIEW dl.pairs AS
+SELECT d.household, MAX(d.units + l.units) AS top
+FROM dl.daily d JOIN dl.latest l ON d.household = l.household AND d.day = l.day
+GROUP BY d.household;
+
+query IIIIII
+SELECT (SELECT count(*) FROM dl.units), (SELECT count(*) FROM dl.pairs),
+       (SELECT count(*) FROM (FROM dl.units EXCEPT ALL (SELECT day, household, CAST(SUM(d) AS BIGINT), CAST(SUM(w) AS BIGINT) FROM (SELECT day, household, CAST(SUM(CASE WHEN ready THEN units ELSE 0.0 END) AS BIGINT) AS d, 0 AS w FROM dl.events GROUP BY day, household UNION ALL SELECT day, household, 0, CAST(max_by(CASE WHEN ready THEN units ELSE 0.0 END, units) AS BIGINT) FROM dl.events GROUP BY day, household) GROUP BY day, household))),
+       (SELECT count(*) FROM ((SELECT day, household, CAST(SUM(d) AS BIGINT), CAST(SUM(w) AS BIGINT) FROM (SELECT day, household, CAST(SUM(CASE WHEN ready THEN units ELSE 0.0 END) AS BIGINT) AS d, 0 AS w FROM dl.events GROUP BY day, household UNION ALL SELECT day, household, 0, CAST(max_by(CASE WHEN ready THEN units ELSE 0.0 END, units) AS BIGINT) FROM dl.events GROUP BY day, household) GROUP BY day, household) EXCEPT ALL FROM dl.units)),
+       (SELECT count(*) FROM (FROM dl.pairs EXCEPT ALL (SELECT household, MAX(2 * units) FROM (SELECT household, day, MAX(units) AS units FROM dl.events GROUP BY household, day) WHERE household IS NOT NULL GROUP BY household))),
+       (SELECT count(*) FROM ((SELECT household, MAX(2 * units) FROM (SELECT household, day, MAX(units) AS units FROM dl.events GROUP BY household, day) WHERE household IS NOT NULL GROUP BY household) EXCEPT ALL FROM dl.pairs));
+----
+5	2	0	0	0	0
+
+statement ok
+DELETE FROM dl.events WHERE household = 1;
+
+statement ok
+PRAGMA refresh('daily');
+
+statement ok
+PRAGMA refresh('latest');
+
+statement ok
+PRAGMA refresh('units');
+
+statement ok
+PRAGMA refresh('pairs');
+
+query IIIIII
+SELECT (SELECT count(*) FROM dl.units), (SELECT count(*) FROM dl.pairs),
+       (SELECT count(*) FROM (FROM dl.units EXCEPT ALL (SELECT day, household, CAST(SUM(d) AS BIGINT), CAST(SUM(w) AS BIGINT) FROM (SELECT day, household, CAST(SUM(CASE WHEN ready THEN units ELSE 0.0 END) AS BIGINT) AS d, 0 AS w FROM dl.events GROUP BY day, household UNION ALL SELECT day, household, 0, CAST(max_by(CASE WHEN ready THEN units ELSE 0.0 END, units) AS BIGINT) FROM dl.events GROUP BY day, household) GROUP BY day, household))),
+       (SELECT count(*) FROM ((SELECT day, household, CAST(SUM(d) AS BIGINT), CAST(SUM(w) AS BIGINT) FROM (SELECT day, household, CAST(SUM(CASE WHEN ready THEN units ELSE 0.0 END) AS BIGINT) AS d, 0 AS w FROM dl.events GROUP BY day, household UNION ALL SELECT day, household, 0, CAST(max_by(CASE WHEN ready THEN units ELSE 0.0 END, units) AS BIGINT) FROM dl.events GROUP BY day, household) GROUP BY day, household) EXCEPT ALL FROM dl.units)),
+       (SELECT count(*) FROM (FROM dl.pairs EXCEPT ALL (SELECT household, MAX(2 * units) FROM (SELECT household, day, MAX(units) AS units FROM dl.events GROUP BY household, day) WHERE household IS NOT NULL GROUP BY household))),
+       (SELECT count(*) FROM ((SELECT household, MAX(2 * units) FROM (SELECT household, day, MAX(units) AS units FROM dl.events GROUP BY household, day) WHERE household IS NOT NULL GROUP BY household) EXCEPT ALL FROM dl.pairs));
+----
+3	1	0	0	0	0
+
+# Discovery reads the parents' changes: their current rows alone would name every remaining group.
+query I
+SELECT contains(content, 'ducklake_table_deletions')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_756e697473_.sql');
+----
+true
+
+statement ok
+INSERT INTO dl.events VALUES (1,2,9.0,true),(7,8,1.0,true);
+
+statement ok
+UPDATE dl.events SET household = 3 WHERE household IS NULL;
+
+statement ok
+PRAGMA refresh('daily');
+
+statement ok
+PRAGMA refresh('latest');
+
+statement ok
+PRAGMA refresh('units');
+
+statement ok
+PRAGMA refresh('pairs');
+
+query IIIIII
+SELECT (SELECT count(*) FROM dl.units), (SELECT count(*) FROM dl.pairs),
+       (SELECT count(*) FROM (FROM dl.units EXCEPT ALL (SELECT day, household, CAST(SUM(d) AS BIGINT), CAST(SUM(w) AS BIGINT) FROM (SELECT day, household, CAST(SUM(CASE WHEN ready THEN units ELSE 0.0 END) AS BIGINT) AS d, 0 AS w FROM dl.events GROUP BY day, household UNION ALL SELECT day, household, 0, CAST(max_by(CASE WHEN ready THEN units ELSE 0.0 END, units) AS BIGINT) FROM dl.events GROUP BY day, household) GROUP BY day, household))),
+       (SELECT count(*) FROM ((SELECT day, household, CAST(SUM(d) AS BIGINT), CAST(SUM(w) AS BIGINT) FROM (SELECT day, household, CAST(SUM(CASE WHEN ready THEN units ELSE 0.0 END) AS BIGINT) AS d, 0 AS w FROM dl.events GROUP BY day, household UNION ALL SELECT day, household, 0, CAST(max_by(CASE WHEN ready THEN units ELSE 0.0 END, units) AS BIGINT) FROM dl.events GROUP BY day, household) GROUP BY day, household) EXCEPT ALL FROM dl.units)),
+       (SELECT count(*) FROM (FROM dl.pairs EXCEPT ALL (SELECT household, MAX(2 * units) FROM (SELECT household, day, MAX(units) AS units FROM dl.events GROUP BY household, day) WHERE household IS NOT NULL GROUP BY household))),
+       (SELECT count(*) FROM ((SELECT household, MAX(2 * units) FROM (SELECT household, day, MAX(units) AS units FROM dl.events GROUP BY household, day) WHERE household IS NOT NULL GROUP BY household) EXCEPT ALL FROM dl.pairs));
+----
+4	3	0	0	0	0
+
+# ==========================================
+# A join over DuckLake tables only gets one term per table, so it may exceed 16
+# ==========================================
+
+foreach n 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16
+
+statement ok
+CREATE TABLE dl.j{n}(k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO dl.j{n} VALUES (1, {n}), (2, {n});
+
+endloop
+
+statement ok
+CREATE MATERIALIZED VIEW dl.wide AS SELECT j0.k, j1.v AS v1, j8.v AS v8, j16.v AS v16 FROM dl.j0 LEFT JOIN dl.j1 ON j1.k = j0.k LEFT JOIN dl.j2 ON j2.k = j0.k LEFT JOIN dl.j3 ON j3.k = j0.k LEFT JOIN dl.j4 ON j4.k = j0.k LEFT JOIN dl.j5 ON j5.k = j0.k LEFT JOIN dl.j6 ON j6.k = j0.k LEFT JOIN dl.j7 ON j7.k = j0.k LEFT JOIN dl.j8 ON j8.k = j0.k LEFT JOIN dl.j9 ON j9.k = j0.k LEFT JOIN dl.j10 ON j10.k = j0.k LEFT JOIN dl.j11 ON j11.k = j0.k LEFT JOIN dl.j12 ON j12.k = j0.k LEFT JOIN dl.j13 ON j13.k = j0.k LEFT JOIN dl.j14 ON j14.k = j0.k LEFT JOIN dl.j15 ON j15.k = j0.k LEFT JOIN dl.j16 ON j16.k = j0.k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'wide';
+----
+2
+
+statement ok
+INSERT INTO dl.j0 VALUES (3, 0);
+
+statement ok
+UPDATE dl.j16 SET v = 99 WHERE k = 1;
+
+statement ok
+DELETE FROM dl.j8 WHERE k = 2;
+
+statement ok
+INSERT INTO dl.j1 VALUES (3, 5), (3, 6);
+
+statement ok
+PRAGMA refresh('wide');
+
+query IIII
+FROM dl.wide ORDER BY ALL;
+----
+1	1	8	99
+2	1	NULL	16
+3	5	NULL	NULL
+3	6	NULL	NULL
+
+statement error
+CREATE MATERIALIZED VIEW dl.too_wide AS SELECT j0.k, s32.v FROM dl.j0 JOIN dl.j1 AS s1 ON s1.k = j0.k JOIN dl.j1 AS s2 ON s2.k = j0.k JOIN dl.j1 AS s3 ON s3.k = j0.k JOIN dl.j1 AS s4 ON s4.k = j0.k JOIN dl.j1 AS s5 ON s5.k = j0.k JOIN dl.j1 AS s6 ON s6.k = j0.k JOIN dl.j1 AS s7 ON s7.k = j0.k JOIN dl.j1 AS s8 ON s8.k = j0.k JOIN dl.j1 AS s9 ON s9.k = j0.k JOIN dl.j1 AS s10 ON s10.k = j0.k JOIN dl.j1 AS s11 ON s11.k = j0.k JOIN dl.j1 AS s12 ON s12.k = j0.k JOIN dl.j1 AS s13 ON s13.k = j0.k JOIN dl.j1 AS s14 ON s14.k = j0.k JOIN dl.j1 AS s15 ON s15.k = j0.k JOIN dl.j1 AS s16 ON s16.k = j0.k JOIN dl.j1 AS s17 ON s17.k = j0.k JOIN dl.j1 AS s18 ON s18.k = j0.k JOIN dl.j1 AS s19 ON s19.k = j0.k JOIN dl.j1 AS s20 ON s20.k = j0.k JOIN dl.j1 AS s21 ON s21.k = j0.k JOIN dl.j1 AS s22 ON s22.k = j0.k JOIN dl.j1 AS s23 ON s23.k = j0.k JOIN dl.j1 AS s24 ON s24.k = j0.k JOIN dl.j1 AS s25 ON s25.k = j0.k JOIN dl.j1 AS s26 ON s26.k = j0.k JOIN dl.j1 AS s27 ON s27.k = j0.k JOIN dl.j1 AS s28 ON s28.k = j0.k JOIN dl.j1 AS s29 ON s29.k = j0.k JOIN dl.j1 AS s30 ON s30.k = j0.k JOIN dl.j1 AS s31 ON s31.k = j0.k JOIN dl.j1 AS s32 ON s32.k = j0.k;
+----
+it joins 33 tables, and incremental maintenance supports at most 32 tables per join
