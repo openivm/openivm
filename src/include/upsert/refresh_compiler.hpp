@@ -33,6 +33,8 @@ struct GroupRecomputeDeltaSpec {
 	int64_t last_snapshot_id = -1;
 	int64_t current_snapshot_id = -1;
 	string source_key;
+	// The query publishing this source from its maintenance table; empty when the view reads the table itself.
+	string published_query;
 };
 
 using GroupRecomputeQueryRenderer = std::function<string(const string &, const vector<string> &)>;

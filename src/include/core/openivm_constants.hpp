@@ -110,6 +110,8 @@ constexpr const char *TEMP_TABLE_PREFIX = "openivm_old_";
 
 // Limits
 static constexpr idx_t MAX_JOIN_TABLES = 16;
+// DuckLake telescoping builds one term per input, not one per subset of them.
+static constexpr idx_t MAX_DUCKLAKE_JOIN_TABLES = 32;
 // Changed join leaves from which a native projection refresh telescopes (one term per changed leaf) instead of
 // expanding inclusion-exclusion (one term per non-empty subset of them).
 static constexpr idx_t REGULAR_NTERM_NATIVE_MIN_CHANGED = 3;

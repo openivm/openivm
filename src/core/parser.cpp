@@ -1356,7 +1356,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		                           facts, output_names, view_model.left_join_key_source);
 	}
 	RefreshType refresh_type = view_model.type;
-	// These strategies rewrite each join tree into per-input delta terms, which supports at most MAX_JOIN_TABLES
+	// These strategies rewrite each join tree into per-input delta terms, which supports a limited number of
 	// inputs. Reject a larger join here rather than accept a view whose every refresh would fail. Group and
 	// partition recompute derive affected keys without that rewrite and keep working for wider joins.
 	const bool delta_join_refresh =
@@ -1366,18 +1366,17 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// CompileJoinDelta flattens DuckLake inputs through projection and filter wrappers for SIMPLE_PROJECTION.
 		const bool flatten_ducklake = refresh_type == RefreshType::SIMPLE_PROJECTION &&
 		                              SqlUtils::GetBoolSetting(context, "openivm_ducklake_nterm", true);
-		idx_t join_inputs = 0;
 		for (auto *op : facts.plan_nodes_post_order) {
 			if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
 			    op->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
 			    op->type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
-				join_inputs = MaxValue(join_inputs, CountJoinDeltaInputs(*op, flatten_ducklake));
+				auto inputs = CountJoinDeltaInputs(*op, flatten_ducklake);
+				if (inputs.count > inputs.limit) { // mull-ignore: cxx_gt_to_ge
+					throw NotImplementedException("Cannot create materialized view '%s': it joins %llu tables, and "
+					                              "incremental maintenance supports at most %llu tables per join",
+					                              sql_view_name, inputs.count, inputs.limit);
+				}
 			}
-		}
-		if (join_inputs > openivm::MAX_JOIN_TABLES) { // mull-ignore: cxx_gt_to_ge
-			throw NotImplementedException("Cannot create materialized view '%s': it joins %llu tables, and incremental "
-			                              "maintenance supports at most %llu tables per join",
-			                              sql_view_name, join_inputs, openivm::MAX_JOIN_TABLES);
 		}
 	}
 	// A window over a nested top-k keeps the LPTS SQL with its totalized order and hidden keys.

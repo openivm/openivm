@@ -427,9 +427,12 @@ static idx_t CountJoinLeaves(const LogicalOperator &op, bool flatten) {
 	return count;
 }
 
-idx_t CountJoinDeltaInputs(const LogicalOperator &op, bool flatten_ducklake) {
+JoinDeltaInputs CountJoinDeltaInputs(const LogicalOperator &op, bool flatten_ducklake) {
 	auto flattened = flatten_ducklake ? CountJoinLeaves(op, true) : 0;
-	return flattened ? flattened : CountJoinLeaves(op, false);
+	if (flattened) {
+		return {flattened, openivm::MAX_DUCKLAKE_JOIN_TABLES};
+	}
+	return {CountJoinLeaves(op, false), openivm::MAX_JOIN_TABLES};
 }
 
 // Remove NULL-padding from inputs that do not carry this term's delta. FULL
@@ -2666,10 +2669,6 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	if (N == 0) {
 		throw InternalException("DeltaJoin: no leaves found in join tree");
 	}
-	// MAX_JOIN_TABLES is inclusive; >= would reject the documented 16-table boundary.
-	if (N > openivm::MAX_JOIN_TABLES) { // mull-ignore: cxx_gt_to_ge
-		throw NotImplementedException("Inclusion-exclusion IVM not supported for joins with more than 16 tables");
-	}
 	// 2. Output types
 	types.emplace_back(input.mul_type);
 
@@ -2697,9 +2696,10 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 		                    auto *get = GetLeafScan(l);
 		                    return get && get->function.GetName().GetIdentifierName() == "ducklake_scan";
 	                    });
-	// DuckLake flattening may change N, but the same inclusive boundary applies.
-	if (N > openivm::MAX_JOIN_TABLES) { // mull-ignore: cxx_gt_to_ge
-		throw NotImplementedException("IVM not supported for joins with more than 16 tables");
+	// The limit is inclusive; >= would reject the documented boundary.
+	const idx_t max_inputs = all_ducklake ? openivm::MAX_DUCKLAKE_JOIN_TABLES : openivm::MAX_JOIN_TABLES;
+	if (N > max_inputs) { // mull-ignore: cxx_gt_to_ge
+		throw NotImplementedException("IVM not supported for joins with more than %llu tables", max_inputs);
 	}
 	auto unchanged_mask = ComputeFactsUnchangedMask(compile_facts, leaves);
 	// Equality probes between leaf columns, shared by FK detection and key-domain pruning. The DuckLake path only

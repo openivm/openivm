@@ -2920,7 +2920,10 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			}
 		}
 		if (filtered_variants.empty()) {
-			filtered_variants.push_back(affected_view_query_sql);
+			// The view over its current rows cannot name a group that lost all of them.
+			OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys; '%s' does not read %s\n",
+			                    view_name.c_str(), spec.source_sql.c_str());
+			return current_diff();
 		}
 
 		for (idx_t occurrence = 0; occurrence < filtered_variants.size(); occurrence++) {
