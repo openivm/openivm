@@ -55,13 +55,16 @@ static vector<WindowPartitionDeltaSpec> BuildWindowPartitionDeltaSpecs(RefreshMe
 	return partition_delta_specs;
 }
 
-// A native view's tracked sources, with the catalog and schema their unqualified names fall back to.
+// A view's tracked sources, with the catalog and schema their unqualified names fall back to.
 struct TrackedSources {
 	RefreshMetadata &metadata;
 	const string &view_name;
 	const vector<string> &delta_table_names;
 	string fallback_catalog;
 	string fallback_schema;
+
+	AffectedScopedQuery KeyedWindowSourceQuery(const string &view_query_sql, const string &key_collation,
+	                                           const vector<RefreshMetadata::WindowPartitionLineageOp> &key_ops) const;
 
 	// The physical base or delta table of a source, or "" when it has none.
 	string Resolve(const string &table_name, bool delta_table) const {
@@ -402,8 +405,32 @@ static LineageAffectedKeysResult BuildLineageStandardAffectedKeysSQL(
 	}
 
 	affected_keys_sql = ChangedPartitionKeysSQL(key_cols, arms);
-	if (proven && lineage.keyed_sources &&
-	    std::all_of(key_ops.begin(), key_ops.end(), [](const RefreshMetadata::WindowPartitionLineageOp &op) {
+	if (proven && lineage.keyed_sources) {
+		scoped_query = sources.KeyedWindowSourceQuery(view_query_sql, key_collation, key_ops);
+	} else if (proven && delta_table_names.size() == 1 && key_ops.size() == 1 &&
+	           key_ops[0].kind == WindowLineageKind::DIRECT && key_ops[0].source_cast.empty()) {
+		// The key proof covers every window, so untouched keys contribute no rows to any affected
+		// partition. Filter the one source before running the windows.
+		auto source = QualifiedName::Parse(sources.Resolve(key_ops[0].source, /*delta_table=*/false));
+		auto public_source =
+		    ResolvePublicRefreshSource(metadata, source.Name().GetIdentifierName(),
+		                               source.Catalog().GetIdentifierName(), source.Schema().GetIdentifierName());
+		auto source_col = key_ops[0].source_col;
+		scoped_query = [=](const string &affected_table) {
+			auto filtered =
+			    SqlUtils::TryAddSingleSourceFilter(view_query_sql, source, public_source, [&](const string &alias) {
+				    return AffectedSourceKeyFilter(alias, affected_table, source_col, key_collation);
+			    });
+			return filtered ? *filtered : view_query_sql;
+		};
+	}
+	return LineageAffectedKeysResult::AVAILABLE;
+}
+
+AffectedScopedQuery
+TrackedSources::KeyedWindowSourceQuery(const string &view_query_sql, const string &key_collation,
+                                       const vector<RefreshMetadata::WindowPartitionLineageOp> &key_ops) const {
+	if (std::all_of(key_ops.begin(), key_ops.end(), [](const RefreshMetadata::WindowPartitionLineageOp &op) {
 		    return op.source_cast.empty() && !op.source_col.empty() &&
 		           (op.kind == WindowLineageKind::DIRECT || (op.kind == WindowLineageKind::LOOKUP && op.null_safe &&
 		                                                     op.lookup_cast.empty() && op.lookup_out_cast.empty()));
@@ -414,7 +441,7 @@ static LineageAffectedKeysResult BuildLineageStandardAffectedKeysSQL(
 		vector<std::pair<SqlUtils::SourceFilter, vector<RefreshMetadata::WindowPartitionLineageOp>>> keyed_sources;
 		for (auto op : key_ops) {
 			if (op.kind == WindowLineageKind::LOOKUP) {
-				op.lookup = sources.Resolve(op.lookup, /*delta_table=*/false);
+				op.lookup = Resolve(op.lookup, /*delta_table=*/false);
 			}
 			auto known = std::find_if(keyed_sources.begin(), keyed_sources.end(), [&](const auto &source) {
 				return StringUtil::CIEquals(source.second.front().source, op.source);
@@ -423,14 +450,14 @@ static LineageAffectedKeysResult BuildLineageStandardAffectedKeysSQL(
 				known->second.push_back(op);
 				continue;
 			}
-			auto source = QualifiedName::Parse(sources.Resolve(op.source, /*delta_table=*/false));
+			auto source = QualifiedName::Parse(Resolve(op.source, /*delta_table=*/false));
 			auto public_source =
 			    ResolvePublicRefreshSource(metadata, source.Name().GetIdentifierName(),
 			                               source.Catalog().GetIdentifierName(), source.Schema().GetIdentifierName());
 			keyed_sources.emplace_back(SqlUtils::SourceFilter {std::move(source), std::move(public_source), nullptr},
 			                           vector<RefreshMetadata::WindowPartitionLineageOp> {op});
 		}
-		scoped_query = [=](const string &affected_table) {
+		return [=](const string &affected_table) {
 			vector<SqlUtils::SourceFilter> filters;
 			for (auto &source : keyed_sources) {
 				filters.push_back(source.first);
@@ -455,24 +482,8 @@ static LineageAffectedKeysResult BuildLineageStandardAffectedKeysSQL(
 			}
 			return SqlUtils::AddSourceFilters(view_query_sql, filters);
 		};
-	} else if (proven && delta_table_names.size() == 1 && key_ops.size() == 1 &&
-	           key_ops[0].kind == WindowLineageKind::DIRECT && key_ops[0].source_cast.empty()) {
-		// The key proof covers every window, so untouched keys contribute no rows to any affected
-		// partition. Filter the one source before running the windows.
-		auto source = QualifiedName::Parse(sources.Resolve(key_ops[0].source, /*delta_table=*/false));
-		auto public_source =
-		    ResolvePublicRefreshSource(metadata, source.Name().GetIdentifierName(),
-		                               source.Catalog().GetIdentifierName(), source.Schema().GetIdentifierName());
-		auto source_col = key_ops[0].source_col;
-		scoped_query = [=](const string &affected_table) {
-			auto filtered =
-			    SqlUtils::TryAddSingleSourceFilter(view_query_sql, source, public_source, [&](const string &alias) {
-				    return AffectedSourceKeyFilter(alias, affected_table, source_col, key_collation);
-			    });
-			return filtered ? *filtered : view_query_sql;
-		};
 	}
-	return LineageAffectedKeysResult::AVAILABLE;
+	return nullptr;
 }
 
 static string BuildDuckLakeLookupChangedKeysSQL(const DuckLakeSourceSpec &source_spec,
@@ -1124,8 +1135,16 @@ BuildDuckLakeWindowRefreshWithLineage(RefreshMetadata &metadata, Connection &con
 		                    delta_table_names.size());
 		// Conservative lineage can over-include partitions, but must cover every changed source.
 		// If lineage is incomplete, the full logical view diff below preserves correctness.
-		return BuildAffectedPartitionRefreshSQL(view_name, data_table, view_query_sql, affected_keys, partition_cols,
-		                                        output, publication_scope);
+		AffectedScopedQuery scoped;
+		if (lineage.keyed_sources && lineage.IsProven(proof_col)) {
+			TrackedSources sources {metadata, view_name, delta_table_names, target.SourceCatalog(),
+			                        target.SourceSchema()};
+			scoped = sources.KeyedWindowSourceQuery(view_query_sql, output.KeyCollation(output_col), lineage.ops);
+		}
+		return BuildAffectedPartitionRefreshSQL(view_name, data_table,
+		                                        scoped ? scoped("temp.main." + AffectedPartitionsTempTable(view_name))
+		                                               : view_query_sql,
+		                                        affected_keys, partition_cols, output, publication_scope);
 	}
 
 	OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: WINDOW_PARTITION (DuckLake view-diff, %zu "

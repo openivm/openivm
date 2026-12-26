@@ -386,6 +386,53 @@ FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6e6
 ----
 true
 
+# A score moving between groups changes the winner both for its own key
+# and for other members of the old and new groups.
+statement ok
+CREATE TABLE dl.members(k INT, g INT);
+
+statement ok
+CREATE TABLE dl.scores(k INT, g INT, v INT);
+
+statement ok
+INSERT INTO dl.members VALUES (1, 10), (2, 10), (2, 11), (3, 11), (4, 12), (NULL, 10);
+
+statement ok
+INSERT INTO dl.scores VALUES (1, 10, 9), (5, 11, 6), (6, 10, 2), (7, 12, 4);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.choices AS
+WITH a AS (SELECT DISTINCT k, g FROM dl.members),
+     best AS (SELECT k, v FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY v DESC) rn FROM dl.scores) WHERE rn = 1),
+     fallback AS (SELECT g, v FROM (SELECT *, row_number() OVER (PARTITION BY g ORDER BY v DESC) rn FROM dl.scores) WHERE rn = 1),
+     candidates AS (SELECT a.k, a.g, coalesce(b.v, f.v) AS v
+                    FROM a LEFT JOIN best b ON a.k = b.k LEFT JOIN fallback f ON a.g = f.g)
+SELECT k, g, v FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY v DESC NULLS LAST, g) rn FROM candidates) WHERE rn = 1;
+
+statement ok
+UPDATE dl.scores SET g = 11, v = 12 WHERE k = 1;
+
+statement ok
+PRAGMA refresh('choices');
+
+query II
+WITH expected AS (WITH a AS (SELECT DISTINCT k, g FROM dl.members),
+     best AS (SELECT k, v FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY v DESC) rn FROM dl.scores) WHERE rn = 1),
+     fallback AS (SELECT g, v FROM (SELECT *, row_number() OVER (PARTITION BY g ORDER BY v DESC) rn FROM dl.scores) WHERE rn = 1),
+     candidates AS (SELECT a.k, a.g, coalesce(b.v, f.v) AS v
+                    FROM a LEFT JOIN best b ON a.k = b.k LEFT JOIN fallback f ON a.g = f.g)
+SELECT k, g, v FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY v DESC NULLS LAST, g) rn FROM candidates) WHERE rn = 1)
+SELECT (SELECT count(*) FROM (FROM dl.choices EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.choices));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_lookup') AND contains(content, 'ducklake_table_deletions')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_63686f69636573_.sql');
+----
+true
+
 # ==========================================
 # A join over DuckLake tables only gets one term per table, so it may exceed 16
 # ==========================================

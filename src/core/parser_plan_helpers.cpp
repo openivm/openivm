@@ -5204,8 +5204,8 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		if (output == output_names.end() || IncrementalTableNames::IsInternalColumn(output_col) ||
 		    std::count_if(output_names.begin(), output_names.end(),
 		                  [&](const string &name) { return StringUtil::CIEquals(name, output_col); }) != 1 ||
-		    !facts.ducklake_table_info.empty()) {
-			return decline("joined windows need one visible partition key over native sources");
+		    (!lookup_scope && !facts.ducklake_table_info.empty())) {
+			return decline("joined windows need one visible partition key");
 		}
 		ColumnBinding output_key(facts.first_projection->table_index,
 		                         ProjectionIndex(static_cast<idx_t>(output - output_names.begin())));
