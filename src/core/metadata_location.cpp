@@ -1,9 +1,13 @@
 #include "core/metadata_location.hpp"
+#include "core/metadata_rows.hpp"
 #include "core/refresh_metadata.hpp"
+#include "core/transaction_program.hpp"
 
 #include "core/openivm_constants.hpp"
+#include "core/lake_transaction.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/refresh_locks.hpp"
+#include "core/separate_metadata.hpp"
 #include "core/sql_utils.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -74,10 +78,17 @@ AttachedCatalog DescribeCatalog(Connection &con, const string &catalog) {
 	}
 	// Attached-database names compare case-insensitively (ASCII), like catalog lookup.
 	auto database = DatabaseManager::Get(*con.context->db).GetDatabase(Identifier(catalog));
-	if (!database || !IsUserVisible(*database)) {
+	if (!database || !(IsUserVisible(*database) || LakeTransaction::IsMetadataCatalog(*con.context->db, catalog))) {
 		return AttachedCatalog();
 	}
 	return Describe(*database);
+}
+
+// Whether metadata outside the lake, where older versions kept it, has views of `lake`.
+bool RegistersViewsOf(Connection &con, const MetadataLocation &location, const string &lake) {
+	auto views = ReadMetadata(con, {openivm::VIEWS_TABLE, {"view_catalog"}, {}, "", location});
+	return std::any_of(views.rows.begin(), views.rows.end(),
+	                   [&](const vector<Value> &row) { return StringUtil::CIEquals(row[0].ToString(), lake); });
 }
 
 void RequireSupportedType(const AttachedCatalog &info) {
@@ -167,17 +178,17 @@ MetadataLocation MetadataLocator::At(Connection &con, const string &catalog, con
 	return FromCatalog(info, schema, true, false);
 }
 
-MetadataLocation MetadataLocator::Resolve(ClientContext &context, Connection &con, const string &view_catalog) {
+static MetadataLocation Locate(ClientContext &context, Connection &con, const string &view_catalog,
+                               const string &configured_catalog, optional_ptr<MetadataLocation> old_location) {
 	auto catalog = view_catalog.empty()
 	                   ? ClientData::Get(context).catalog_search_path->GetDefault().GetCatalog().GetIdentifierName()
 	                   : view_catalog;
 	auto info = DescribeCatalog(con, catalog);
 	if (!info.found || !StringUtil::CIEquals(info.type, NATIVE_CATALOG_TYPE)) {
-		info = DescribeCatalog(con, PhysicalDefaultCatalog(DatabaseInstance::GetDatabase(context)));
+		info = DescribeCatalog(con, MetadataLocator::PhysicalDefaultCatalog(DatabaseInstance::GetDatabase(context)));
 	}
 	MetadataLocation marked;
 	bool has_marker = info.found && ReadMarker(con, info.name, marked);
-	auto configured_catalog = SqlUtils::GetStringSetting(context, openivm::METADATA_CATALOG_SETTING);
 	auto configured_schema = SqlUtils::GetStringSetting(context, openivm::METADATA_SCHEMA_SETTING);
 	if (!configured_catalog.empty()) {
 		if (has_marker && !StringUtil::CIEquals(marked.catalog, configured_catalog)) {
@@ -204,13 +215,49 @@ MetadataLocation MetadataLocator::Resolve(ClientContext &context, Connection &co
 		return FromCatalog(info, schema, true, !configured_catalog.empty());
 	}
 	auto preferred = configured_schema.empty() && has_marker ? marked.schema : configured_schema;
-	return FromCatalog(info, RefreshMetadata::ResolveMetadataSchema(con, info.name, preferred),
-	                   has_marker || !configured_catalog.empty() || !configured_schema.empty(),
-	                   !configured_catalog.empty());
+	auto location = FromCatalog(info, RefreshMetadata::ResolveMetadataSchema(con, info.name, preferred),
+	                            has_marker || !configured_catalog.empty() || !configured_schema.empty(),
+	                            !configured_catalog.empty());
+	auto lake = LakeTransaction::MetadataCatalog(DatabaseInstance::GetDatabase(context), catalog);
+	if (lake.empty() || has_marker || !configured_catalog.empty()) {
+		return location;
+	}
+	auto schema = configured_schema.empty() ? openivm::LAKE_METADATA_SCHEMA : configured_schema;
+	auto inside = FromCatalog(DescribeCatalog(con, lake), RefreshMetadata::ResolveMetadataSchema(con, lake, schema),
+	                          false, false);
+	if (RegistersViewsOf(con, location, catalog)) {
+		if (old_location) {
+			*old_location = location;
+		} else if (!con.TableInfo(Identifier(lake), Identifier(inside.schema), Identifier(openivm::VIEWS_TABLE))) {
+			return location;
+		}
+	}
+	return inside;
 }
 
-vector<MetadataLocation> MetadataLocator::All(Connection &con, const string &table) {
+MetadataLocation MetadataLocator::Resolve(ClientContext &context, Connection &con, const string &view_catalog,
+                                          optional_ptr<MetadataLocation> old_location) {
+	return Locate(context, con, view_catalog, SqlUtils::GetStringSetting(context, openivm::METADATA_CATALOG_SETTING),
+	              old_location);
+}
+
+MetadataLocation MetadataLocator::Owner(ClientContext &context, Connection &con, const string &view_catalog) {
+	return Locate(context, con, view_catalog, "", nullptr);
+}
+
+vector<MetadataLocation> MetadataLocator::All(Connection &con, const string &table, bool only_attached) {
 	vector<MetadataLocation> result;
+	auto find = [&](const std::function<void()> &resolve) {
+		try {
+			resolve();
+		} catch (std::exception &ex) {
+			if (!only_attached) {
+				throw;
+			}
+			OPENIVM_DEBUG_PRINT("[METADATA] Skipping a location that cannot be reached: %s\n",
+			                    ErrorData(ex).Message().c_str());
+		}
+	};
 	auto add = [&](const MetadataLocation &location) {
 		if (!std::any_of(result.begin(), result.end(),
 		                 [&](const MetadataLocation &existing) { return existing.Matches(location); }) &&
@@ -218,14 +265,23 @@ vector<MetadataLocation> MetadataLocator::All(Connection &con, const string &tab
 			result.push_back(location);
 		}
 	};
-	add(Resolve(*con.context, con, ""));
+	find([&]() { add(Resolve(*con.context, con, "")); });
 	// Source metadata lives in native catalogs. Enumerating external tables also
 	// opens their metadata transactions and can block on unrelated DuckLake writes.
-	for (auto &info : MetadataLocator::AttachedCatalogs(*con.context->db, NATIVE_CATALOG_TYPE)) {
-		MetadataLocation marked;
-		if (ReadMarker(con, info.name, marked)) {
-			add(marked);
+	auto catalogs = MetadataLocator::AttachedCatalogs(*con.context->db, NATIVE_CATALOG_TYPE);
+	for (auto &lake : MetadataLocator::AttachedCatalogs(*con.context->db, "ducklake")) {
+		auto metadata = LakeTransaction::MetadataCatalog(*con.context->db, lake.name);
+		if (!metadata.empty()) {
+			catalogs.push_back(DescribeCatalog(con, metadata));
 		}
+	}
+	for (auto &info : catalogs) {
+		find([&]() {
+			MetadataLocation marked;
+			if (ReadMarker(con, info.name, marked)) {
+				add(marked);
+			}
+		});
 		for (auto &schema : RefreshMetadata::FindMetadataSchemas(con, info.name, table)) {
 			add(FromCatalog(info, schema, false, false));
 		}
@@ -256,7 +312,7 @@ void MetadataLocator::ValidateExclusive(Connection &con, const MetadataLocation 
 }
 
 void MetadataLocator::RequireWritable(const MetadataLocation &location, const string &operation) {
-	if (location.explicit_placement && location.read_only) {
+	if (location.read_only) {
 		throw InvalidInputException("Cannot %s: OpenIVM metadata catalog '%s' is attached read-only. Reading "
 		                            "materialized views does not need write access; reattach it read-write to change "
 		                            "them.",
@@ -264,13 +320,24 @@ void MetadataLocator::RequireWritable(const MetadataLocation &location, const st
 	}
 }
 
+string MetadataLocator::ReadOnlyDatabase(ClientContext &context, const vector<string> &catalogs) {
+	for (auto &catalog : catalogs) {
+		auto database = catalog.empty() ? nullptr : DatabaseManager::Get(context).GetDatabase(Identifier(catalog));
+		if (database && database->IsReadOnly()) {
+			return catalog;
+		}
+	}
+	return "";
+}
+
 bool MetadataLocator::SpansDatabases(const MetadataLocation &location, const string &data_catalog) {
-	return !data_catalog.empty() && !StringUtil::CIEquals(location.catalog, data_catalog);
+	return !data_catalog.empty() && !StringUtil::CIEquals(location.catalog, data_catalog) &&
+	       !LakeTransaction::KeepsMetadataOf(location.catalog, data_catalog);
 }
 
 void MetadataLocator::RejectExplicitTransaction(ClientContext &context, const MetadataLocation &location,
                                                 const string &data_catalog, const string &operation) {
-	if (context.transaction.IsAutoCommit() || !location.explicit_placement || !SpansDatabases(location, data_catalog)) {
+	if (OwnsTransaction(context) || !location.explicit_placement || !SpansDatabases(location, data_catalog)) {
 		return;
 	}
 	throw TransactionException(
@@ -290,21 +357,6 @@ vector<string> MetadataLocator::MarkerDDL(Connection &con, const MetadataLocatio
 	auto marker = SqlUtils::FullName(data_catalog, DEFAULT_SCHEMA, openivm::METADATA_MARKER_TABLE);
 	return {"CREATE OR REPLACE TABLE " + marker + " AS SELECT " + Value(location.catalog).ToSQLString() +
 	        "::VARCHAR AS metadata_catalog, " + Value(location.schema).ToSQLString() + "::VARCHAR AS metadata_schema"};
-}
-
-vector<string> MetadataLocator::ReplaceRowsSQL(const MetadataLocation &location, const string &insert_or_replace_sql,
-                                               const string &delete_predicate_sql) {
-	static const string PREFIX = "insert or replace into ";
-	if (location.catalog_type.empty() || location.IsNative() ||
-	    !StringUtil::StartsWith(StringUtil::Lower(insert_or_replace_sql), PREFIX)) {
-		return {insert_or_replace_sql};
-	}
-	// Remote SQL catalogs have no INSERT OR REPLACE. CREATE publishes metadata last, so
-	// an interruption between the two statements leaves no row for a half-created view;
-	// CREATE OR REPLACE then rebuilds it.
-	auto rest = insert_or_replace_sql.substr(PREFIX.size());
-	auto table = rest.substr(0, rest.find_first_of(" ("));
-	return {"DELETE FROM " + table + " WHERE " + delete_predicate_sql, "INSERT INTO " + rest};
 }
 
 bool MetadataLocator::IsNativeCatalog(Connection &con, const string &catalog) {
@@ -346,6 +398,15 @@ bool MetadataLocator::TestPoint(ClientContext &context, const string &point) {
 	return StringUtil::CIEquals(SqlUtils::GetStringSetting(context, openivm::TEST_FAIL_POINT_SETTING), point);
 }
 
+timestamp_t MetadataLocator::WallClock(ClientContext &context) {
+	auto now = Timestamp::GetCurrentTimestamp();
+	Value offset;
+	if (context.TryGetCurrentSetting(Identifier(openivm::TEST_CLOCK_OFFSET_SETTING), offset) && !offset.IsNull()) {
+		now.value += offset.GetValue<int64_t>() * Interval::MICROS_PER_SEC;
+	}
+	return now;
+}
+
 void MetadataLocator::ConcurrentCommit(ClientContext &context, const string &point) {
 	if (!TestPoint(context, point)) {
 		return;
@@ -355,14 +416,16 @@ void MetadataLocator::ConcurrentCommit(ClientContext &context, const string &poi
 	    sql.ToString().empty()) {
 		throw InvalidInputException("openivm_test_fail_point '%s' requires openivm_test_concurrent_sql", point);
 	}
-	Connection writer(*context.db.get());
-	TransactionalMVLockState::ShareMutationOwner(context, *writer.context);
+	HelperConnection writer(context);
 	SqlUtils::QueryOrThrow<InvalidInputException>(writer, sql.ToString(), "openivm_test_concurrent_sql failed: %s");
 }
 
 void MetadataLocator::FailPoint(ClientContext &context, const string &point) {
 	if (TestPoint(context, point)) {
 		OPENIVM_DEBUG_PRINT("[METADATA] Fail point %s reached\n", point.c_str());
+		if (auto metadata = SeparateMetadata::TryGet(context)) {
+			metadata->Abandon();
+		}
 		throw SimulatedCrashException(point);
 	}
 }
@@ -653,35 +716,9 @@ string RefreshLease::Fence(Connection &con) const {
 		return "OpenIVM could not confirm the refresh lease for '" + view_name + "': " + error;
 	}
 	if (!owned) {
-		return "OpenIVM lost the refresh lease for '" + view_name +
-		       "' to another client; its watermark was not advanced and the next refresh recomputes it";
+		return "OpenIVM lost the refresh lease for '" + view_name + "' to another client, so it undid this change";
 	}
 	return "";
-}
-
-bool RefreshLease::ConfirmOwnership() const {
-	if (!Active()) {
-		return true;
-	}
-	if (Expired()) {
-		return false;
-	}
-	try {
-		auto pause = PauseRenewal();
-		Connection con(db);
-		con.BeginTransaction();
-		auto error = Fence(con);
-		if (!error.empty()) {
-			con.Rollback();
-			OPENIVM_DEBUG_PRINT("[LEASE] Cleanup ownership check failed: %s\n", error.c_str());
-			return false;
-		}
-		con.Commit();
-		return !Expired();
-	} catch (std::exception &ex) {
-		OPENIVM_DEBUG_PRINT("[LEASE] Cannot confirm cleanup ownership: %s\n", ex.what());
-		return false;
-	}
 }
 
 std::unique_lock<std::timed_mutex> RefreshLease::PauseRenewal() const {
@@ -769,17 +806,6 @@ void LifecycleLeaseState::Require() const {
 	for (auto &lease : leases) {
 		lease.second->Require(lease.first);
 	}
-}
-
-bool LifecycleLeaseState::CanCleanup() const {
-	return std::all_of(leases.begin(), leases.end(), [](const pair<string, unique_ptr<RefreshLease>> &lease) {
-		return lease.second->ConfirmOwnership();
-	});
-}
-
-void LifecycleLeaseState::SimulateTakeover() {
-	D_ASSERT(!leases.empty());
-	leases.front().second->SimulateTakeover(false);
 }
 
 void LifecycleLeaseState::QueryEnd() {

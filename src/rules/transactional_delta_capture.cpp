@@ -128,6 +128,8 @@ public:
 	PhysicalIndex collection_index = PhysicalIndex(DConstants::INVALID_INDEX);
 	unique_ptr<OptimisticDataWriter> optimistic_writer;
 	bool entered_write_phase = false;
+	// Set on entering the write phase.
+	Value timestamp;
 	bool append_finalized = false;
 };
 
@@ -146,7 +148,11 @@ public:
 		}
 		// Normally a no-op: the statement already took the gate before execution (see
 		// RefreshInsertRule and TransactionalMVLockState::OnRebindPreparedStatement).
-		TransactionalMVLockState::Get(context).AcquireMutationLock(true);
+		auto &locks = TransactionalMVLockState::Get(context);
+		locks.AcquireMutationLock(true);
+		state.timestamp = Value::TIMESTAMP(locks.NextDeltaTimestamp(delta_table.catalog.GetName().GetIdentifierName(),
+		                                                            delta_table.schema.name.GetIdentifierName(),
+		                                                            delta_table.name.GetIdentifierName()));
 		state.entered_write_phase = true;
 	}
 
@@ -165,8 +171,7 @@ public:
 			if (delta_index == multiplicity_index.GetIndex()) {
 				delta_rows.data[delta_index].Reference(Value::INTEGER(multiplicity), count_t(base_rows.size()));
 			} else if (delta_index == timestamp_index.GetIndex()) {
-				delta_rows.data[delta_index].Reference(Value::TIMESTAMP(Timestamp::GetCurrentTimestamp()),
-				                                       count_t(base_rows.size()));
+				delta_rows.data[delta_index].Reference(state.timestamp, count_t(base_rows.size()));
 			} else {
 				auto generated_index = generated_column_map[delta_index];
 				if (generated_index != DConstants::INVALID_INDEX) {

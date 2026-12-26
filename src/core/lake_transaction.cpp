@@ -1,0 +1,746 @@
+#include "core/lake_transaction.hpp"
+
+#include "core/metadata_rows.hpp"
+#include "core/metadata_writes.hpp"
+#include "core/published_view.hpp"
+#include "core/openivm_constants.hpp"
+#include "core/openivm_debug.hpp"
+#include "core/refresh_locks.hpp"
+#include "core/separate_metadata.hpp"
+#include "core/sql_utils.hpp"
+#include "core/transaction_program.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/main/connection_manager.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/parsed_data/create_schema_info.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parsed_data/drop_info.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/statement/alter_statement.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/statement/drop_statement.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/bound_constraint.hpp"
+#include "duckdb/planner/extension_callback.hpp"
+#include "duckdb/planner/operator/logical_execute.hpp"
+#include "duckdb/planner/operator/logical_explain.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/database_size.hpp"
+#include "duckdb/storage/table/scan_state.hpp"
+#include "duckdb/transaction/duck_transaction.hpp"
+#include "duckdb/transaction/local_storage.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
+
+namespace duckdb {
+
+namespace {
+
+constexpr const char *STATE = "openivm_lake_transaction";
+// DuckLake marks its connections with this state and copies the extension settings of its caller to them.
+constexpr const char *DUCKLAKE_CONNECTION_STATE = "ducklake_internal_connection";
+constexpr const char *CONNECTION_SETTING = "openivm_connection_id";
+constexpr const char *METADATA_PREFIX = "__ducklake_metadata_";
+constexpr DatabaseModificationType LAKE_WRITE = DatabaseModificationType::INSERT_DATA |
+                                                DatabaseModificationType::UPDATE_DATA |
+                                                DatabaseModificationType::DELETE_DATA;
+
+// DuckLake's open metadata connections, by the connection they work for and the database they write.
+class LakeConnections : public ObjectCacheEntry {
+public:
+	static string ObjectType() {
+		return "openivm_lake_connections";
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	optional_idx GetEstimatedCacheMemory() const override {
+		return optional_idx(); // Never evicted.
+	}
+	static LakeConnections &Get(ClientContext &context) {
+		return *context.db->GetObjectCache().GetOrCreate<LakeConnections>(ObjectType());
+	}
+
+	void Add(idx_t caller, const string &catalog, ClientContext &lake) {
+		lock_guard<mutex> guard(lock);
+		for (auto entry = connections.begin(); entry != connections.end();) {
+			entry = entry->second.expired() ? connections.erase(entry) : std::next(entry);
+		}
+		connections[{caller, StringUtil::Lower(catalog)}] = lake.shared_from_this();
+	}
+	shared_ptr<ClientContext> Find(idx_t caller, const string &catalog) {
+		lock_guard<mutex> guard(lock);
+		auto entry = connections.find({caller, StringUtil::Lower(catalog)});
+		auto lake = entry == connections.end() ? nullptr : entry->second.lock();
+		return lake && lake->transaction.HasActiveTransaction() ? lake : nullptr;
+	}
+
+private:
+	mutex lock;
+	map<pair<idx_t, string>, weak_ptr<ClientContext>> connections;
+};
+
+class LakeConnectionCallback : public ExtensionCallback {
+public:
+	void OnConnectionOpened(ClientContext &context) override {
+		context.registered_state->GetOrCreate<LakeTransaction>(STATE);
+		LakeTransaction::Identify(context);
+	}
+};
+
+bool IsLakeConnection(ClientContext &context) {
+	return context.registered_state->Get<ClientContextState>(DUCKLAKE_CONNECTION_STATE) != nullptr;
+}
+
+optional_ptr<TableCatalogEntry> FindTable(ClientContext &context, const QualifiedName &name) {
+	return SqlUtils::TryGetTable(context, name.Catalog().GetIdentifierName(), name.Schema().GetIdentifierName(),
+	                             name.Name().GetIdentifierName());
+}
+
+} // namespace
+
+LakeTransaction &LakeTransaction::Get(ClientContext &context) {
+	return *context.registered_state->GetOrCreate<LakeTransaction>(STATE);
+}
+
+void LakeTransaction::Register(DatabaseInstance &db) {
+	auto &config = DBConfig::GetConfig(db);
+	config.AddExtensionOption(CONNECTION_SETTING, "internal: the connection that DuckLake's own connection works for",
+	                          LogicalType::UBIGINT, Value());
+	auto callback = make_shared_ptr<LakeConnectionCallback>();
+	// The connection that loads OpenIVM is open already.
+	for (auto &context : ConnectionManager::Get(db).GetConnectionList()) {
+		callback->OnConnectionOpened(*context);
+	}
+	ExtensionCallback::Register(config, std::move(callback));
+}
+
+void LakeTransaction::Identify(ClientContext &context) {
+	ExtensionOption option;
+	if (DBConfig::GetConfig(context).TryGetExtensionOption(CONNECTION_SETTING, option)) {
+		context.config.user_settings.SetUserSetting(option.setting_index.GetIndex(),
+		                                            Value::UBIGINT(context.GetConnectionId()));
+	}
+}
+
+string LakeTransaction::MetadataCatalog(DatabaseInstance &db, const string &lake) {
+	auto &databases = DatabaseManager::Get(db);
+	auto database = databases.GetDatabase(Identifier(lake));
+	if (!database || database->GetCatalog().GetCatalogType() != "ducklake") {
+		return "";
+	}
+	auto metadata = databases.GetDatabase(Identifier(METADATA_PREFIX + database->GetName().GetIdentifierName()));
+	return metadata && metadata->GetCatalog().IsDuckCatalog() ? metadata->GetName().GetIdentifierName() : "";
+}
+
+bool LakeTransaction::IsMetadataCatalog(DatabaseInstance &db, const string &catalog) {
+	return StringUtil::CIStartsWith(catalog, METADATA_PREFIX) &&
+	       !MetadataCatalog(db, catalog.substr(strlen(METADATA_PREFIX))).empty();
+}
+
+bool LakeTransaction::KeepsMetadataOf(const string &catalog, const string &lake) {
+	return StringUtil::CIEquals(catalog, METADATA_PREFIX + lake);
+}
+
+ClientContext &LakeTransaction::For(ClientContext &caller, const string &catalog, bool join) {
+	if (IsLakeConnection(caller) || !IsMetadataCatalog(*caller.db, catalog)) {
+		return caller;
+	}
+	auto lake = catalog.substr(strlen(METADATA_PREFIX));
+	if (!MetadataLocator::ReadOnlyDatabase(caller, {catalog, lake}).empty()) {
+		// Nothing in it changes, so there is no transaction to share.
+		return caller;
+	}
+	auto &connections = LakeConnections::Get(caller);
+	auto connection = connections.Find(caller.GetConnectionId(), catalog);
+	if (!connection && !join) {
+		return caller;
+	}
+	if (!connection) {
+		// DuckLake opens its connection with the first metadata query of a transaction.
+		Catalog::GetCatalog(caller, Identifier(lake)).GetDatabaseSize(caller);
+		connection = connections.Find(caller.GetConnectionId(), catalog);
+	}
+	if (!connection) {
+		throw NotImplementedException("OpenIVM cannot join the transaction of DuckLake catalog '%s': this DuckLake "
+		                              "version does not identify its metadata connection",
+		                              lake);
+	}
+	// It works for the caller, which holds the mutation gate.
+	TransactionalMVLockState::Get(*connection)
+	    .SetMutationOwner(TransactionalMVLockState::Get(caller).GetMutationOwner());
+	return *connection;
+}
+
+static QualifiedName WrittenObject(SQLStatement &statement) {
+	optional_ptr<TableRef> table;
+	switch (statement.type) {
+	case StatementType::INSERT_STATEMENT:
+		return statement.Cast<InsertStatement>().node->qualified_name;
+	case StatementType::CREATE_STATEMENT:
+		return statement.Cast<CreateStatement>().info->GetQualifiedName();
+	case StatementType::ALTER_STATEMENT:
+		return statement.Cast<AlterStatement>().info->GetQualifiedName();
+	case StatementType::DROP_STATEMENT:
+		return statement.Cast<DropStatement>().info->GetQualifiedName();
+	case StatementType::UPDATE_STATEMENT:
+		table = statement.Cast<UpdateStatement>().node->table.get();
+		break;
+	case StatementType::DELETE_STATEMENT:
+		table = statement.Cast<DeleteStatement>().node->table.get();
+		break;
+	default:
+		break;
+	}
+	return table && table->type == TableReferenceType::BASE_TABLE ? table->Cast<BaseTableRef>().GetQualifiedName()
+	                                                              : QualifiedName();
+}
+
+// Whether a query reads metadata at most: tables of `separate` when set, else of one lake's metadata database. An empty
+// `catalog` is set to the latter. Generated statements qualify every table, so a name without a catalog is a CTE.
+static bool ReadsOnlyMetadata(SQLStatement &query, string &catalog,
+                              optional_ptr<const SeparateMetadata> separate = nullptr) {
+	bool other = false;
+	SqlUtils::VisitSourceReferences(
+	    query,
+	    [&](BaseTableRef &table) {
+		    auto name = table.GetQualifiedName().Catalog().GetIdentifierName();
+		    if (catalog.empty() && StringUtil::CIStartsWith(name, METADATA_PREFIX)) {
+			    catalog = name;
+		    }
+		    other |= !name.empty() &&
+		             (separate ? !separate->Contains(table.GetQualifiedName()) : !StringUtil::CIEquals(catalog, name));
+	    },
+	    &other);
+	return !other;
+}
+
+static void EvaluateOutsideReads(unique_ptr<ParsedExpression> &expression, string &catalog,
+                                 optional_ptr<const SeparateMetadata> separate,
+                                 const LakeTransaction::Evaluate &evaluate) {
+	if (!expression) {
+		return;
+	}
+	if (expression->GetExpressionClass() == ExpressionClass::SUBQUERY &&
+	    !ReadsOnlyMetadata(*expression->Cast<SubqueryExpression>().Subquery(), catalog, separate)) {
+		expression = ConstantExpression::FromValue(evaluate("SELECT " + expression->ToString()));
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(*expression, [&](unique_ptr<ParsedExpression> &child) {
+		EvaluateOutsideReads(child, catalog, separate, evaluate);
+	});
+}
+
+bool LakeTransaction::TryExecute(ClientContext &caller, SQLStatement &statement, const Evaluate &evaluate,
+                                 unique_ptr<QueryResult> &result) {
+	auto target = WrittenObject(statement);
+	const bool reads = statement.type == StatementType::SELECT_STATEMENT;
+	auto catalog = target.Catalog().GetIdentifierName();
+	if (reads && !ReadsOnlyMetadata(statement, catalog)) {
+		return false;
+	}
+	auto separate = SeparateMetadata::TryGet(caller);
+	if (separate && !separate->Contains(target)) {
+		separate = nullptr;
+	}
+	auto &lake = For(caller, catalog);
+	if (&lake == &caller && !separate) {
+		return false;
+	}
+	auto evaluate_in = [&](unique_ptr<ParsedExpression> &expression) {
+		EvaluateOutsideReads(expression, catalog, separate.get(), evaluate);
+	};
+	switch (statement.type) {
+	case StatementType::INSERT_STATEMENT:
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(*statement.Cast<InsertStatement>().node, evaluate_in);
+		break;
+	case StatementType::UPDATE_STATEMENT:
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(*statement.Cast<UpdateStatement>().node, evaluate_in);
+		break;
+	case StatementType::DELETE_STATEMENT:
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(*statement.Cast<DeleteStatement>().node, evaluate_in);
+		break;
+	default:
+		break;
+	}
+	if (separate) {
+		separate->Defer(statement.Copy());
+		return true;
+	}
+	const bool exists = statement.type == StatementType::CREATE_STATEMENT && FindTable(lake, target);
+	if (!reads && !exists && !target.Name().empty()) {
+		RecordWrite(caller, lake, target);
+	}
+	result = lake.Query(statement.Copy(), QueryParameters());
+	if (result->HasError()) {
+		result->ThrowError();
+	}
+	return true;
+}
+
+void LakeTransaction::RecordWrite(ClientContext &caller, ClientContext &lake, const QualifiedName &table) {
+	if (&lake == &caller) {
+		return;
+	}
+	auto &images = Get(lake).images;
+	auto image = std::find_if(images.begin(), images.end(), [&](const TableImage &it) { return it.name == table; });
+	if (image == images.end()) {
+		image = images.emplace(image);
+		image->name = table;
+	}
+	image->complete = false;
+	Get(caller).written_lakes[&lake] = lake.shared_from_this();
+	// DuckLake commits this with the lake, so it is a write to the lake. DuckDB refuses one elsewhere, before or after.
+	auto name = table.Catalog().GetIdentifierName().substr(strlen(METADATA_PREFIX));
+	MetaTransaction::Get(caller).ModifyDatabase(Catalog::GetCatalog(caller, Identifier(name)).GetAttached(),
+	                                            LAKE_WRITE);
+}
+
+void LakeTransaction::RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name) {
+	auto &lake = For(caller, location.catalog);
+	if (&lake != &caller) {
+		Get(lake).refreshed.emplace_back(location, view_name);
+	}
+}
+
+// The functions of DuckLake that do not change a lake. Any other one counts as a write.
+static bool OnlyReadsLake(const string &function) {
+	static const unordered_set<string> READERS = {"ducklake_current_snapshot",
+	                                              "ducklake_last_committed_snapshot",
+	                                              "ducklake_list_files",
+	                                              "ducklake_options",
+	                                              "ducklake_scan",
+	                                              "ducklake_set_commit_message",
+	                                              "ducklake_settings",
+	                                              "ducklake_snapshots",
+	                                              "ducklake_table_changes",
+	                                              "ducklake_table_deletions",
+	                                              "ducklake_table_info",
+	                                              "ducklake_table_insertions"};
+	return READERS.count(function);
+}
+
+static void FindTableCatalogs(LogicalOperator &op, set<string> &catalogs) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		if (auto table = op.Cast<LogicalGet>().GetTable()) {
+			catalogs.insert(table->ParentCatalog().GetName().GetIdentifierName());
+		}
+	}
+	for (auto &child : op.children) {
+		FindTableCatalogs(*child, catalogs);
+	}
+}
+
+// Whether a statement only plans another one.
+static bool OnlyPlans(LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_PREPARE:
+		return true;
+	case LogicalOperatorType::LOGICAL_EXPLAIN:
+		return op.Cast<LogicalExplain>().explain_type != ExplainType::EXPLAIN_ANALYZE;
+	case LogicalOperatorType::LOGICAL_EXECUTE: {
+		auto &statement = op.Cast<LogicalExecute>().prepared->unbound_statement;
+		return statement && statement->type == StatementType::EXPLAIN_STATEMENT &&
+		       statement->Cast<ExplainStatement>().explain_type != ExplainType::EXPLAIN_ANALYZE;
+	}
+	default:
+		return false;
+	}
+}
+
+// Whether an operator always runs its children.
+static bool RunsChildren(LogicalOperatorType type) {
+	switch (type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+	case LogicalOperatorType::LOGICAL_UNION:
+	case LogicalOperatorType::LOGICAL_CREATE_TABLE:
+	case LogicalOperatorType::LOGICAL_INSERT:
+	case LogicalOperatorType::LOGICAL_EXPLAIN:
+	case LogicalOperatorType::LOGICAL_EXECUTE:
+		return true;
+	default:
+		return false;
+	}
+}
+
+// The lakes that a plan writes without declaring it, as ducklake_add_data_files does, and whether it does so whenever
+// it runs: a filter, a limit or a join above such a function can keep it from running. Within the caller's transaction
+// only DuckLake's own functions write like this. DuckDB plans them again for each EXECUTE.
+static void FindUndeclaredWrites(ClientContext &context, LogicalOperator &op, map<string, bool> &lakes,
+                                 bool certain = true) {
+	if (OnlyPlans(op)) {
+		return;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR &&
+	    StringUtil::StartsWith(op.GetName(), "DUCKLAKE_")) {
+		// Rewrites the files of the tables it reads.
+		set<string> catalogs;
+		FindTableCatalogs(op, catalogs);
+		for (auto &catalog : catalogs) {
+			lakes[catalog] |= certain;
+		}
+		return;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_GET && !op.Cast<LogicalGet>().parameters.empty()) {
+		auto &get = op.Cast<LogicalGet>();
+		auto &name = get.function.GetName();
+		auto entry = Catalog::GetSystemCatalog(context).GetEntry<TableFunctionCatalogEntry>(
+		    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), name),
+		    OnEntryNotFound::RETURN_NULL);
+		auto option = get.named_parameters.find(Identifier("dry_run"));
+		const bool dry_run = option != get.named_parameters.end() && !option->second.IsNull() &&
+		                     option->second.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
+		if (entry && entry->extension_name == Identifier("ducklake") && !dry_run &&
+		    !OnlyReadsLake(StringUtil::Lower(name.GetIdentifierName()))) {
+			// Their first argument is the lake.
+			auto lake = DatabaseManager::Get(context).GetDatabase(context, Identifier(get.parameters[0].ToString()));
+			if (lake) {
+				lakes[lake->GetName().GetIdentifierName()] |= certain;
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		FindUndeclaredWrites(context, *child, lakes, certain && RunsChildren(op.type));
+	}
+}
+
+void LakeTransaction::RecordStatement(ClientContext &caller, LogicalOperator &plan, StatementProperties &properties) {
+	auto &state = Get(caller);
+	const bool in_program = RunsTransactionProgram(caller);
+	if (in_program && OnlyPlans(plan)) {
+		// DuckDB would count what it explains as written.
+		properties.modified_databases.clear();
+	}
+	map<string, bool> lakes;
+	FindUndeclaredWrites(caller, plan, lakes);
+	set<string> certain;
+	if (!OnlyPlans(plan)) {
+		for (auto &modified : properties.modified_databases) {
+			// Temporary tables are no sources, and can join any transaction.
+			if (modified.first != Identifier(TEMP_CATALOG)) {
+				certain.insert(modified.first.GetIdentifierName());
+			}
+		}
+	}
+	const bool changes = !certain.empty() || !lakes.empty();
+	if (in_program) {
+		state.other_writes |= changes;
+	} else {
+		// DuckDB plans the statement inside a PREPARE or EXECUTE first, and the statement itself last.
+		state.plans_change = changes;
+		state.planned_writes.clear();
+	}
+	for (auto &lake : lakes) {
+		if (lake.second) {
+			certain.insert(lake.first);
+		}
+		if (state.declares_writes) {
+			properties.RegisterDBModify(Catalog::GetCatalog(caller, Identifier(lake.first)), caller, LAKE_WRITE);
+		} else {
+			state.planned_writes.insert(lake.first);
+		}
+	}
+	if (plan.type != LogicalOperatorType::LOGICAL_PREPARE) {
+		state.certain_writes = std::move(certain);
+	}
+}
+
+const set<string> &LakeTransaction::CertainWrites(ClientContext &caller) {
+	return Get(caller).certain_writes;
+}
+
+void LakeTransaction::RejectWrites(ClientContext &context, LogicalOperator &plan) {
+	map<string, bool> lakes;
+	FindUndeclaredWrites(context, plan, lakes);
+	if (!lakes.empty()) {
+		throw NotImplementedException("The query of a materialized view cannot call a function that writes to a lake, "
+		                              "here '%s'",
+		                              lakes.begin()->first);
+	}
+}
+
+void LakeTransaction::DeclareWrites(ClientContext &caller) {
+	auto &state = Get(caller);
+	auto &transaction = MetaTransaction::Get(caller);
+	if (!state.seen_from_start) {
+		for (auto &database : transaction.OpenedTransactions()) {
+			if (database.get().GetCatalog().GetCatalogType() == "ducklake") {
+				state.undeclared_writes.insert(database.get().GetName().GetIdentifierName());
+			}
+		}
+		state.other_writes = true;
+		state.seen_from_start = true;
+	}
+	state.declares_writes = true;
+	for (auto &lake : state.undeclared_writes) {
+		transaction.ModifyDatabase(Catalog::GetCatalog(caller, Identifier(lake)).GetAttached(), LAKE_WRITE);
+	}
+	state.undeclared_writes.clear();
+}
+
+bool LakeTransaction::MayHaveChanged(ClientContext &caller, const string &lake, const MetadataLocation &location,
+                                     const string &source_view) {
+	auto written = MetaTransaction::Get(caller).ModifiedDatabase();
+	if (!written || !StringUtil::CIEquals(written->GetName().GetIdentifierName(), lake)) {
+		return false;
+	}
+	auto &refreshed = Get(For(caller, location.catalog)).refreshed;
+	return Get(caller).other_writes || std::any_of(refreshed.begin(), refreshed.end(),
+	                                               [&](const auto &view) { return view.second == source_view; });
+}
+
+void LakeTransaction::TransactionBegin(MetaTransaction &transaction, ClientContext &context) {
+	other_writes = declares_writes = false;
+	undeclared_writes.clear();
+	certain_writes.clear();
+	seen_from_start = true;
+	if (!IsLakeConnection(context) || context.transaction.IsAutoCommit()) {
+		return;
+	}
+	Value caller;
+	if (context.TryGetCurrentSetting(CONNECTION_SETTING, caller) && !caller.IsNull()) {
+		auto &path = ClientData::Get(context).catalog_search_path->GetDefault();
+		LakeConnections::Get(context).Add(caller.GetValue<idx_t>(), path.GetCatalog().GetIdentifierName(), context);
+	}
+	// DuckLake uses a connection for one lake transaction, so another one repeats a commit that failed.
+	retried = !images.empty();
+	recorded = false;
+}
+
+void LakeTransaction::QueryBegin(ClientContext &context) {
+	if (retried) {
+		retried = false;
+		Restore(context);
+	}
+}
+
+void LakeTransaction::StatementBegin(ClientContext &context) {
+	// Also what the client only planned since the last statement.
+	planned_writes.clear();
+	plans_change = false;
+}
+
+void LakeTransaction::StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) {
+	// Also after an error: the transaction can go on, with what the statement wrote until then.
+	undeclared_writes.insert(planned_writes.begin(), planned_writes.end());
+	planned_writes.clear();
+	other_writes |= plans_change;
+	plans_change = false;
+	// An autocommit statement commits right after this, and an explicit COMMIT is a later statement. So DuckLake starts
+	// to commit when all images are complete.
+	for (auto &written : written_lakes) {
+		auto lake = written.second.lock();
+		if (!lake || !lake->transaction.HasActiveTransaction()) {
+			continue;
+		}
+		try {
+			Get(*lake).CompleteImages(*lake);
+		} catch (std::exception &ex) {
+			// Only a retry needs the images, and it refuses an incomplete one.
+			OPENIVM_DEBUG_PRINT("[LAKE] Could not copy a metadata table: %s\n", ex.what());
+		}
+	}
+	written_lakes.clear();
+	if (error && error->HasError()) {
+		return;
+	}
+	if (!refreshed.empty() && !recorded && context.transaction.HasActiveTransaction()) {
+		ReadOwnCommit(context);
+	}
+}
+
+// To commit, DuckLake adds one row to its table of commits: the id of the new snapshot and a list of what changed. The
+// row is only in this transaction until then, and holds what this attempt commits. An error here fails the attempt.
+void LakeTransaction::ReadOwnCommit(ClientContext &context) {
+	auto &path = ClientData::Get(context).catalog_search_path->GetDefault();
+	auto &table = SqlUtils::GetTable(context, path.GetCatalog().GetIdentifierName(),
+	                                 path.GetSchema().GetIdentifierName(), "ducklake_snapshot_changes");
+	vector<StorageIndex> columns;
+	const vector<LogicalType> types {LogicalType::BIGINT, LogicalType::VARCHAR};
+	for (auto name : {"snapshot_id", "changes_made"}) {
+		auto &column = table.GetColumn(Identifier(name));
+		if (column.Type() != types[columns.size()]) {
+			throw NotImplementedException("OpenIVM does not support this version of DuckLake: %s.%s is a %s",
+			                              table.name.GetIdentifierName(), name, column.Type().ToString());
+		}
+		columns.emplace_back(column.StorageOid());
+	}
+	auto &storage = table.GetStorage();
+	auto &local = DuckTransaction::Get(context, table.catalog).GetLocalStorage();
+	const auto added = local.AddedRows(storage);
+	if (added == 0) {
+		return; // DuckLake is not committing yet.
+	}
+	if (added != 1) {
+		throw NotImplementedException(
+		    "OpenIVM does not support this version of DuckLake: a commit adds %llu rows to %s", added,
+		    table.name.GetIdentifierName());
+	}
+	TableScanState scan;
+	scan.Initialize(columns, context, nullptr);
+	local.InitializeScan(storage, scan.local_state, nullptr);
+	DataChunk rows;
+	rows.Initialize(Allocator::Get(context), types);
+	local.Scan(scan.local_state, columns, rows);
+	if (rows.size() != 1 || rows.GetValue(0, 0).IsNull()) {
+		throw NotImplementedException("OpenIVM does not support this version of DuckLake: a commit has no id in %s",
+		                              table.name.GetIdentifierName());
+	}
+	auto changes = rows.GetValue(1, 0);
+	RecordOwnChanges(context, rows.GetValue(0, 0), changes.IsNull() ? string() : StringValue::Get(changes));
+	MetadataLocator::ConcurrentCommit(context, "concurrent_commit_after_own_changes");
+	MetadataLocator::FailPoint(context, "after_own_changes");
+	recorded = true;
+}
+
+// Reads the ids of the changed tables from DuckLake's list of changes: kind:id for what existed before and
+// kind:"schema"."name" for what is new, separated by commas. False when some of it is unknown.
+static bool ReadChangedTables(const string &changes, unordered_set<string> &ids) {
+	static const unordered_set<string> TABLE_CHANGES = {"inserted_into_table", "deleted_from_table", "inlined_insert",
+	                                                    "inlined_delete",      "inline_flush",       "flushed_inlined",
+	                                                    "altered_table",       "dropped_table",      "compacted_table",
+	                                                    "merge_adjacent",      "rewrite_delete"};
+	static const unordered_set<string> OTHER_CHANGES = {
+	    "created_schema", "created_table", "created_view", "created_scalar_macro", "created_table_macro",
+	    "dropped_schema", "dropped_view",  "altered_view", "dropped_scalar_macro", "dropped_table_macro"};
+	for (idx_t start = 0, end; start < changes.size(); start = end + 1) {
+		bool quoted = false;
+		for (end = start; end < changes.size() && (quoted || changes[end] != ','); end++) {
+			quoted ^= changes[end] == '"';
+		}
+		auto change = changes.substr(start, end - start);
+		auto colon = change.find(':');
+		auto kind = change.substr(0, colon);
+		if (OTHER_CHANGES.count(kind)) {
+			continue;
+		}
+		auto id = colon == string::npos ? string() : change.substr(colon + 1);
+		if (!TABLE_CHANGES.count(kind) || id.empty() ||
+		    !std::all_of(id.begin(), id.end(), StringUtil::CharacterIsDigit)) {
+			return false;
+		}
+		ids.insert(std::move(id));
+	}
+	return true;
+}
+
+// A view stores the lake snapshot up to which it includes each source. The one it read lacks the changes of its own
+// transaction. When such a source is a view that was refreshed before it and not again, the commit is that snapshot:
+// only OpenIVM writes views, and it holds the mutation gate. For any other source no snapshot fits, because the commit
+// can also hold rows that another commit, or a later statement of this transaction, added after the refresh. So the
+// next refresh of the view recomputes it.
+void LakeTransaction::RecordOwnChanges(ClientContext &context, const Value &snapshot, const string &changes) {
+	unordered_set<string> changed;
+	const bool known = ReadChangedTables(changes, changed);
+	unordered_map<string, idx_t> last_refresh;
+	for (idx_t i = 0; i < refreshed.size(); i++) {
+		last_refresh[refreshed[i].second] = i;
+	}
+	// A lake has one registry.
+	auto &location = refreshed[0].first;
+	const auto lake = location.catalog.substr(strlen(METADATA_PREFIX));
+	vector<pair<string, string>> affected;
+	auto &sources = SqlUtils::GetTable(context, location.catalog, location.schema, openivm::DELTA_TABLES_TABLE);
+	ScanNativeTable(context, sources, {"view_name", "table_name", "catalog_type", "source_catalog", "source_table_id"},
+	                nullptr, [&](DataChunk &rows) {
+		                for (idx_t row = 0; row < rows.size(); row++) {
+			                auto view_name = rows.GetValue(0, row).ToString();
+			                auto source_catalog = rows.GetValue(3, row);
+			                auto id = rows.GetValue(4, row);
+			                // Table ids of another lake mean nothing here, and this transaction does not write it.
+			                if (last_refresh.count(view_name) && rows.GetValue(2, row).ToString() == "ducklake" &&
+			                    (source_catalog.IsNull() || StringUtil::CIEquals(source_catalog.ToString(), lake)) &&
+			                    (!known || id.IsNull() || changed.count(id.ToString()))) {
+				                affected.emplace_back(std::move(view_name), rows.GetValue(1, row).ToString());
+			                }
+		                }
+	                });
+	for (auto &source : affected) {
+		auto &view_name = source.first;
+		auto parent = last_refresh.find(PublishedSourceViewName(source.second));
+		if (parent != last_refresh.end() && parent->second < last_refresh.at(view_name)) {
+			MetadataUpdate::Source(view_name, source.second).Set("last_snapshot_id", snapshot).Apply(context, location);
+			continue;
+		}
+		OPENIVM_DEBUG_PRINT("[LAKE] %s includes changes of its own transaction\n", view_name.c_str());
+		MetadataUpdate::View(view_name).Set("refresh_in_progress", Value::BOOLEAN(true)).Apply(context, location);
+	}
+}
+
+void LakeTransaction::CompleteImages(ClientContext &context) {
+	for (auto &image : images) {
+		if (image.complete) {
+			continue;
+		}
+		image.info.reset();
+		image.rows.reset();
+		if (auto table = FindTable(context, image.name)) {
+			image.info = table->GetInfo();
+			vector<string> columns;
+			for (auto &column : table->GetColumns().Physical()) {
+				columns.push_back(column.Name().GetIdentifierName());
+			}
+			image.rows = make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator(), table->GetTypes());
+			ScanNativeTable(context, *table, columns, nullptr, [&](DataChunk &rows) { image.rows->Append(rows); });
+		}
+		image.complete = true;
+	}
+}
+
+// Replaces whole tables: only OpenIVM writes them, and it still holds the mutation gate, so no other transaction can
+// have changed them since. DuckDB runs no statement inside this callback, hence the catalog and storage calls.
+void LakeTransaction::Restore(ClientContext &context) {
+	if (std::any_of(images.begin(), images.end(), [](const TableImage &image) { return !image.complete; })) {
+		throw TransactionException("DuckLake undid the OpenIVM metadata of this transaction before OpenIVM could keep "
+		                           "a copy; run the statement again");
+	}
+	for (auto &image : images) {
+		auto &catalog = Catalog::GetCatalog(context, image.name.Catalog());
+		MetaTransaction::Get(context).ModifyDatabase(
+		    catalog.GetAttached(), DatabaseModificationType::CREATE_CATALOG_ENTRY |
+		                               DatabaseModificationType::DROP_CATALOG_ENTRY |
+		                               DatabaseModificationType::INSERT_DATA | DatabaseModificationType::UPDATE_DATA);
+		if (TransactionalMVLockState::IsOwnershipRegistry(image.name.Name().GetIdentifierName())) {
+			TransactionalMVLockState::Get(context).MarkOwnershipMetadataWrite();
+		}
+		if (FindTable(context, image.name)) {
+			DropInfo drop;
+			drop.type = CatalogType::TABLE_ENTRY;
+			drop.SetQualifiedName(image.name);
+			catalog.DropEntry(context, drop);
+		}
+		if (!image.info) {
+			continue;
+		}
+		CreateSchemaInfo schema;
+		schema.SetQualifiedName(QualifiedName(image.name.Catalog(), image.name.Schema(), Identifier()));
+		schema.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
+		catalog.CreateSchema(context, schema);
+		catalog.CreateTable(context, unique_ptr_cast<CreateInfo, CreateTableInfo>(image.info->Copy()));
+		auto &table = FindTable(context, image.name)->Cast<DuckTableEntry>();
+		auto constraints = Binder::CreateBinder(context)->BindConstraints(table);
+		table.GetStorage().LocalAppend(table, context, *image.rows, constraints, nullptr);
+	}
+	OPENIVM_DEBUG_PRINT("[LAKE] Restored %zu metadata tables after a concurrent lake commit\n", images.size());
+}
+
+} // namespace duckdb

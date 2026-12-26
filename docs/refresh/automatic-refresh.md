@@ -39,7 +39,7 @@ pending changes. See [running scheduled refresh](../concurrency.md#scheduled-ref
 Each database that loads OpenIVM gets its own refresh daemon, a background `std::thread` started at extension load and owned by that database. Several databases in one process each keep their own schedule. Closing a database stops its daemon; if a scheduling cycle is running at that moment, its refreshes finish first (as long as the process keeps running) and the daemon then closes the database. Nothing waits for a daemon at process exit: exiting during a cycle can crash the process, and the unfinished refresh's deltas stay pending for the next refresh. The daemon:
 
 1. Wakes every `openivm_daemon_wake_seconds` seconds (default 30)
-2. Queries `openivm_views` in every attached catalog that has OpenIVM metadata for views with `refresh_interval IS NOT NULL`
+2. Queries `openivm_views` in every attached, writable catalog that has OpenIVM metadata for views with `refresh_interval IS NOT NULL`
 3. For each view where `now() - MIN(last_update)` over its sources is at least the (possibly backed-off) interval, or that has no source watermark, and the daemon has not refreshed it within that interval: calls `PRAGMA refresh_options('<catalog>', '<schema>', '<view>')`
 4. Waits for any active OpenIVM mutation, then refreshes the due view
 
@@ -100,14 +100,14 @@ If the process crashes mid-refresh (after the MERGE updates the MV but before `l
 Warning: recovering 'mv_sales' from interrupted refresh via full recompute.
 ```
 
-This adds two small UPDATE statements per refresh cycle (one before, one after the critical section). The flag is never visible to users during normal operation. Native refreshes write the flag, MV changes, and `last_update` in one transaction, so the recovery path matters mainly for DuckLake MVs, whose data and metadata commit separately.
+This adds two small UPDATE statements per refresh cycle (one before, one after the critical section). The flag is never visible to users during normal operation. Native refreshes write the flag, MV changes, and `last_update` in one transaction, so the recovery path matters mainly for MVs whose metadata is in another database, where data and metadata commit separately.
 
 ## Concurrency
 
 Automatic refresh uses the same database-wide mutation gate as manual `PRAGMA refresh()`:
 
 - **Reads during refresh** see the previous or the new committed result of each native or DuckLake view.
-  DuckLake control metadata can commit separately. See [concurrency and operations](../concurrency.md).
+  Metadata in another database commits separately. See [concurrency and operations](../concurrency.md).
 - **Concurrent refreshes**: serialized by the mutation gate. The daemon and manual refreshes wait for the active mutation to finish.
 - **Tracked DML during refresh**: serialized by the same gate, preventing delta writes from racing with refresh bookkeeping.
 

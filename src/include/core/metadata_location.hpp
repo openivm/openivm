@@ -18,12 +18,16 @@ constexpr const char *METADATA_CATALOG_SETTING = "openivm_metadata_catalog";
 constexpr const char *METADATA_LEASE_SETTING = "openivm_metadata_lease_seconds";
 // Test-only crash and lease-takeover injection for the split metadata/data refresh protocol.
 constexpr const char *TEST_FAIL_POINT_SETTING = "openivm_test_fail_point";
+// Test-only: seconds added to the wall clock that stamps change rows and refreshes.
+constexpr const char *TEST_CLOCK_OFFSET_SETTING = "openivm_test_clock_offset";
 // Test-only SQL that the concurrent_commit_* fail points commit from another connection.
 constexpr const char *TEST_CONCURRENT_SQL_SETTING = "openivm_test_concurrent_sql";
 // Durable pointer, stored in <data catalog>.main, to the metadata location that owns
 // the OpenIVM objects of that catalog. Read on every resolution so a reopened
 // database finds its metadata without session configuration.
 constexpr const char *METADATA_MARKER_TABLE = "openivm_metadata_location";
+// Where a lake's own metadata database keeps OpenIVM's: apart from DuckLake's tables in `main`.
+constexpr const char *LAKE_METADATA_SCHEMA = "openivm";
 // An atomic remote schema move leaves a pointer alongside the old schema so
 // frontend markers can follow it without a cross-database metadata write.
 constexpr const char *METADATA_REDIRECT_TABLE = "openivm_metadata_redirect";
@@ -72,24 +76,30 @@ public:
 	// default catalog). Throws when the selected catalog is missing or unsupported,
 	// or when a durable marker contradicts the configured placement.
 	static MetadataLocation At(Connection &con, const string &catalog, const string &schema);
-	static MetadataLocation Resolve(ClientContext &context, Connection &con, const string &view_catalog);
+	// Older versions kept the metadata of a lake outside it, where it stays until PrepareMetadataSchema moves it.
+	// `old_location` receives that place, and the result is then the one in the lake.
+	static MetadataLocation Resolve(ClientContext &context, Connection &con, const string &view_catalog,
+	                                optional_ptr<MetadataLocation> old_location = nullptr);
+	// The location that already has the views of `view_catalog`, whatever openivm_metadata_catalog selects.
+	static MetadataLocation Owner(ClientContext &context, Connection &con, const string &view_catalog);
 	// Every location that holds OpenIVM delta-table metadata: the configured location,
 	// marker targets and legacy native catalogs. Delta cleanup must consult all of them.
-	static vector<MetadataLocation> All(Connection &con, const string &table = openivm::DELTA_TABLES_TABLE);
+	// Throws when a location is not attached, unless `only_attached` asks for the ones that can be read now.
+	static vector<MetadataLocation> All(Connection &con, const string &table = openivm::DELTA_TABLES_TABLE,
+	                                    bool only_attached = false);
 
 	// Configured placement only refuses to coexist with materialized views registered
 	// in another location; existing databases must be migrated explicitly.
 	static void ValidateExclusive(Connection &con, const MetadataLocation &location);
 	static void RequireWritable(const MetadataLocation &location, const string &operation);
+	// The first of these catalogs that is attached read-only; empty when all can be written.
+	static string ReadOnlyDatabase(ClientContext &context, const vector<string> &catalogs);
 	// DuckDB commits writes to only one attached database per transaction.
 	static bool SpansDatabases(const MetadataLocation &location, const string &data_catalog);
 	static void RejectExplicitTransaction(ClientContext &context, const MetadataLocation &location,
 	                                      const string &data_catalog, const string &operation);
 	// DDL that records `location` as the owner of the OpenIVM objects in `data_catalog`.
 	static vector<string> MarkerDDL(Connection &con, const MetadataLocation &location, const string &data_catalog);
-	// Portable form of "INSERT OR REPLACE": remote catalogs need delete + insert.
-	static vector<string> ReplaceRowsSQL(const MetadataLocation &location, const string &insert_or_replace_sql,
-	                                     const string &delete_predicate_sql);
 	static bool IsNativeCatalog(Connection &con, const string &catalog);
 	// Whether `catalog` is attached with catalog type `type` ("duckdb", "ducklake", ...).
 	static bool IsCatalogType(Connection &con, const string &catalog, const string &type);
@@ -106,6 +116,8 @@ public:
 	static void FailPoint(ClientContext &context, const string &point);
 	// Test-only: whether openivm_test_fail_point equals `point`.
 	static bool TestPoint(ClientContext &context, const string &point);
+	// The current time, shifted by openivm_test_clock_offset.
+	static timestamp_t WallClock(ClientContext &context);
 	// Test-only: at `point`, commit openivm_test_concurrent_sql from another connection.
 	static void ConcurrentCommit(ClientContext &context, const string &point);
 };
@@ -141,9 +153,6 @@ public:
 	// transaction or makes it fail. Returns an error unless exactly one row was owned.
 	// Always succeeds for native metadata.
 	string Fence(Connection &con) const;
-	// Reconfirm ownership before destructive failure cleanup. Failure to contact the
-	// metadata server must retain objects, never remove a new owner's objects.
-	bool ConfirmOwnership() const;
 	// Holds back this client's background renewal; keep it from before Fence() until the
 	// fenced transaction commits or rolls back. Empty for native metadata.
 	std::unique_lock<std::timed_mutex> PauseRenewal() const;
@@ -167,8 +176,7 @@ private:
 
 class MutationLockGuard;
 
-// DDL leases outlive planning and its transaction, including staged execution and
-// failure cleanup. QueryEnd also releases them after a planning error.
+// DDL leases outlive planning and its transaction. QueryEnd also releases them after a planning error.
 class LifecycleLeaseState : public ClientContextState {
 public:
 	static LifecycleLeaseState &Get(ClientContext &context);
@@ -180,8 +188,6 @@ public:
 	}
 	void Acquire(ClientContext &context, const MetadataLocation &location, vector<string> view_names);
 	void Require() const;
-	bool CanCleanup() const;
-	void SimulateTakeover();
 	void QueryEnd() override;
 
 private:

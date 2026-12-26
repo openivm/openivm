@@ -1,0 +1,211 @@
+# name: test/sql/ducklake_cascade_read_only.test
+# description: A refresh that includes a view in a read-only database is refused before it changes anything
+# group: [sql]
+
+require openivm
+
+require parquet
+
+require ducklake
+
+statement ok
+SET openivm_disable_daemon = true;
+
+# A parent in one database and its child in another one: native, and in two lakes.
+foreach kind duckdb ducklake
+
+statement ok
+ATTACH '{TEST_DIR}/read_only_parent_{kind}.db' AS pa (TYPE {kind});
+ATTACH '{TEST_DIR}/read_only_child_{kind}.db' AS ch (TYPE {kind});
+ATTACH '{TEST_DIR}/read_only_other_{kind}.db' AS other;
+CREATE TABLE pa.t(i INTEGER);
+CREATE TABLE pa.audit(v VARCHAR);
+CREATE TABLE ch.audit(v VARCHAR);
+INSERT INTO pa.t VALUES (10);
+CREATE MATERIALIZED VIEW pa.p AS SELECT i FROM pa.t;
+CREATE MATERIALIZED VIEW ch.c AS SELECT i FROM pa.p;
+CREATE MATERIALIZED VIEW other.o AS SELECT i FROM pa.t;
+
+onlyif kind=duckdb
+statement ok
+CREATE VIEW parent_metadata AS SELECT view_name, last_update::VARCHAR AS mark, NULL::BIGINT AS id FROM pa.openivm_delta_tables;
+CREATE VIEW child_metadata AS SELECT view_name, last_update::VARCHAR AS mark, NULL::BIGINT AS id FROM ch.openivm_delta_tables;
+INSERT INTO pa.openivm_refresh_hooks SELECT view_name, 'INSERT INTO pa.audit VALUES (''p'')', 'before' FROM pa.openivm_views WHERE view_sql_name = 'p';
+INSERT INTO ch.openivm_refresh_hooks SELECT view_name, 'INSERT INTO ch.audit VALUES (''c'')', 'after' FROM ch.openivm_views;
+
+onlyif kind=ducklake
+statement ok
+CREATE VIEW parent_metadata AS SELECT view_name, last_update::VARCHAR AS mark, last_snapshot_id AS id FROM __ducklake_metadata_pa.openivm.openivm_delta_tables UNION ALL SELECT 'snapshot', NULL, max(snapshot_id) FROM __ducklake_metadata_pa.ducklake_snapshot;
+CREATE VIEW child_metadata AS SELECT view_name, last_update::VARCHAR AS mark, last_snapshot_id AS id FROM __ducklake_metadata_ch.openivm.openivm_delta_tables UNION ALL SELECT 'snapshot', NULL, max(snapshot_id) FROM __ducklake_metadata_ch.ducklake_snapshot;
+INSERT INTO __ducklake_metadata_pa.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO pa.audit VALUES (''p'')', 'before' FROM __ducklake_metadata_pa.openivm.openivm_views WHERE view_sql_name = 'p';
+INSERT INTO __ducklake_metadata_ch.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO ch.audit VALUES (''c'')', 'after' FROM __ducklake_metadata_ch.openivm.openivm_views;
+
+statement ok
+INSERT INTO pa.t VALUES (20);
+CREATE TABLE before AS FROM parent_metadata UNION ALL FROM child_metadata;
+DETACH ch;
+ATTACH '{TEST_DIR}/read_only_child_{kind}.db' AS ch (TYPE {kind}, READ_ONLY);
+
+foreach refresh refresh('pa.p') refresh_pipeline('pa.p','ch.c') refresh_pipeline('ch.c','pa.p') refresh('ch.c')
+
+statement error
+PRAGMA {refresh};
+----
+Cannot refresh materialized view 'main.c': database 'ch' is attached read-only
+
+statement ok
+BEGIN;
+
+statement error
+PRAGMA {refresh};
+----
+Cannot refresh materialized view 'main.c': database 'ch' is attached read-only
+
+statement ok
+ROLLBACK;
+
+endloop
+
+query IIII
+SELECT (SELECT list(i ORDER BY i) FROM pa.p), (SELECT list(i ORDER BY i) FROM ch.c), (SELECT count(*) FROM pa.audit), (SELECT count(*) FROM ch.audit);
+----
+[10]	[10]	0	0
+
+query III
+(FROM parent_metadata UNION ALL FROM child_metadata) EXCEPT ALL FROM before;
+----
+
+query III
+FROM before EXCEPT ALL (FROM parent_metadata UNION ALL FROM child_metadata);
+----
+
+# The parent alone can be refreshed. The child catches up once when it can be written again.
+statement ok
+SET openivm_cascade_refresh = 'off';
+
+statement ok
+PRAGMA refresh('pa.p');
+
+query I
+(FROM pa.p EXCEPT ALL FROM pa.t) UNION ALL (FROM pa.t EXCEPT ALL FROM pa.p);
+----
+
+statement ok
+RESET openivm_cascade_refresh;
+INSERT INTO pa.t VALUES (30);
+DETACH ch;
+ATTACH '{TEST_DIR}/read_only_child_{kind}.db' AS ch (TYPE {kind});
+
+statement ok
+PRAGMA refresh('pa.p');
+
+query I
+(FROM pa.p EXCEPT ALL FROM pa.t) UNION ALL (FROM pa.t EXCEPT ALL FROM pa.p);
+----
+
+query I
+(FROM ch.c EXCEPT ALL FROM pa.t) UNION ALL (FROM pa.t EXCEPT ALL FROM ch.c);
+----
+
+query IIII
+SELECT (SELECT list(i ORDER BY i) FROM pa.p), (SELECT list(i ORDER BY i) FROM ch.c), (SELECT count(*) FROM pa.audit), (SELECT count(*) FROM ch.audit);
+----
+[10, 20, 30]	[10, 20, 30]	2	1
+
+statement ok
+PRAGMA refresh('pa.p');
+
+query I
+(FROM pa.p EXCEPT ALL FROM pa.t) UNION ALL (FROM pa.t EXCEPT ALL FROM pa.p);
+----
+
+query I
+(FROM ch.c EXCEPT ALL FROM pa.t) UNION ALL (FROM pa.t EXCEPT ALL FROM ch.c);
+----
+
+query I
+SELECT count(*) FROM ch.audit;
+----
+1
+
+# A read-only database that a refresh only reads from is no obstacle. Its views can still be read.
+statement ok
+INSERT INTO pa.t VALUES (40);
+DETACH pa;
+ATTACH '{TEST_DIR}/read_only_parent_{kind}.db' AS pa (TYPE {kind}, READ_ONLY);
+
+statement ok
+PRAGMA refresh('other.o');
+
+query I
+(FROM other.o EXCEPT ALL FROM pa.t) UNION ALL (FROM pa.t EXCEPT ALL FROM other.o);
+----
+
+statement ok
+PRAGMA refresh('ch.c');
+
+query I
+(FROM ch.c EXCEPT ALL FROM pa.p) UNION ALL (FROM pa.p EXCEPT ALL FROM ch.c);
+----
+
+statement error
+PRAGMA refresh('pa.p');
+----
+Cannot refresh materialized view 'main.p': database 'pa' is attached read-only
+
+statement ok
+DROP VIEW parent_metadata;
+DROP VIEW child_metadata;
+DROP TABLE before;
+DETACH pa;
+DETACH ch;
+DETACH other;
+
+endloop
+
+# Metadata of both databases in one place. A dependent whose own database is read-only is refused as well, and one
+# whose database is not attached is left out.
+statement ok
+ATTACH '{TEST_DIR}/read_only_shared_1.db' AS s1;
+ATTACH '{TEST_DIR}/read_only_shared_2.db' AS s2;
+SET openivm_metadata_catalog = 's1';
+CREATE TABLE s1.t(i INTEGER);
+CREATE MATERIALIZED VIEW s1.p AS SELECT i FROM s1.t;
+CREATE MATERIALIZED VIEW s2.c AS SELECT i FROM s1.p;
+INSERT INTO s1.t VALUES (1);
+DETACH s2;
+ATTACH '{TEST_DIR}/read_only_shared_2.db' AS s2 (READ_ONLY);
+
+statement error
+PRAGMA refresh('s1.p');
+----
+Cannot refresh materialized view 'main.c': database 's2' is attached read-only
+
+query I
+SELECT count(*) FROM s1.p;
+----
+0
+
+statement ok
+DETACH s2;
+
+statement ok
+PRAGMA refresh('s1.p');
+
+query I
+(FROM s1.p EXCEPT ALL FROM s1.t) UNION ALL (FROM s1.t EXCEPT ALL FROM s1.p);
+----
+
+statement ok
+ATTACH '{TEST_DIR}/read_only_shared_2.db' AS s2;
+
+statement ok
+PRAGMA refresh('s1.p');
+
+query I
+(FROM s1.p EXCEPT ALL FROM s1.t) UNION ALL (FROM s1.t EXCEPT ALL FROM s1.p);
+----
+
+query I
+(FROM s2.c EXCEPT ALL FROM s1.t) UNION ALL (FROM s1.t EXCEPT ALL FROM s2.c);
+----

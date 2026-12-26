@@ -62,7 +62,7 @@ AND (starts_with(table_name,'openivm_data_') OR starts_with(table_name,'openivm_
 
 # One fixture covers every durable boundary and the ordinary rollback path.
 # Before the data commit the old bag survives; afterward the new bag is visible.
-foreach point,committed,pending,mode after_intent,false,true,incremental partial_data,false,true,incremental before_data_commit,false,true,incremental after_data_commit,true,true,incremental after_data_commit,true,true,full data_statement_error,false,false,incremental
+foreach point,committed,pending,mode after_intent,false,true,incremental partial_data,false,true,incremental before_data_commit,false,true,incremental after_data_commit,true,true,incremental after_data_commit,true,true,full program_statement_2,false,false,incremental
 
 statement ok
 CREATE OR REPLACE TEMP TABLE before_refresh AS SELECT * FROM data.observation.totals;
@@ -76,7 +76,7 @@ CASE WHEN '${backend}'='ducklake' THEN 'after_view_delta' ELSE 'before_data_comm
 statement error
 PRAGMA refresh('data.observation.totals');
 ----
-<REGEX>:(?s).*(after_intent|after_view_delta|before_data_commit|after_data_commit|data_statement_error).*
+<REGEX>:(?s).*(after_intent|after_view_delta|before_data_commit|after_data_commit|program_statement_2).*
 
 statement ok
 SET openivm_test_fail_point='';

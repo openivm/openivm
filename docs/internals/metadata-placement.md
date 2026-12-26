@@ -127,6 +127,8 @@ empty; existing metadata is discovered in its current schema.
 
 Changing the metadata **catalog** still requires an explicit migration. Select the
 catalog before creating views; OpenIVM rejects a conflicting catalog ownership marker.
+A refresh that includes a view registered outside the selected catalog is refused before
+any view changes.
 
 ## Why metadata and MV data cannot commit together
 
@@ -149,19 +151,23 @@ DROP COLUMN` of a tracked source writes no metadata (it fails if a view referenc
 column, otherwise it alters only the delta table in the caller transaction) and is
 allowed.
 
-`RENAME COLUMN` rewrites the stored view SQL through a helper connection, which commits
-before the caller's ALTER. In autocommit mode a failing ALTER restores the snapshotted
-metadata rows, one transaction per metadata table: `INSERT OR REPLACE` on native
-catalogs, delete by key plus insert on PostgreSQL. If that restore itself fails, OpenIVM prints
-`could not restore materialized view metadata` instead of failing silently.
+`RENAME COLUMN` rewrites the metadata of dependent views in the caller's transaction. DuckDB
+cannot do that for a view registered in another database than the source: an explicit
+transaction rejects the rename, and in autocommit mode a helper connection commits that
+view's metadata before the ALTER and restores the old values if the ALTER fails. If that
+restore itself fails, OpenIVM prints `could not restore materialized view metadata` instead
+of failing silently.
 
 ### Refresh protocol (autocommit)
 
 1. **Intent.** One metadata transaction sets `refresh_in_progress = true`.
 2. **Data.** One data transaction in the view's own database (native catalog or DuckLake)
-   applies the MV changes, including the view's own delta rows.
-3. **Watermarks.** One metadata transaction advances every source watermark and clears
-   `refresh_in_progress`.
+   applies the MV changes, including the view's own delta rows. This is the same program
+   that refreshes a view stored next to its metadata. Its metadata statements are held
+   back, with the values they need read in this transaction.
+3. **Watermarks.** One metadata transaction advances every source watermark, writes the
+   history and clears `refresh_in_progress`. Its statements run before step 2 commits, so
+   an error in one of them rolls back both; it commits right after step 2.
 4. **Cleanup.** Consumed source-delta rows are deleted after step 3. This only removes rows
    every consumer's committed watermark has passed, so a failure here retains rows that
    later refreshes ignore. Step 2 only reads source delta tables, so it writes one
@@ -191,51 +197,19 @@ once:
 - A DuckLake view's downstream views read the snapshot changes of its backing table, so
   they see exactly the committed backing-table states, and the recompute's own changes are
   the remaining difference. Step 2 is one lake transaction, so no partial backing-table
-  state is ever committed. The view's own delta table only feeds its upsert. Its rows are
-  read only when they are newer than the last refresh, and the next incremental refresh
-  deletes them, so a delta row left by an interrupted refresh outside this protocol is
-  never applied.
+  state is ever committed.
 
-A non-native view with downstream views that read its delta table also runs its data
-statements in one transaction outside this protocol, and likewise deletes consumed
-native source-delta rows only after its watermarks commit. Full recomputes take
-the same three steps, and recovery clears the marker only in step 3, together with the
-new watermarks. A view marked interrupted never uses the empty-delta shortcut.
+Full recomputes take the same three steps, and recovery clears the marker only in step 3,
+together with the new watermarks. A view marked interrupted never uses the empty-delta
+shortcut.
 
 Within one process the database-wide mutation gate serializes tracked writes with
 refresh, so the watermarks written in step 3 equal those observed by step 2. A native
 DuckDB data file has a single writer process.
 
 DuckLake sources can change under a refresh, because other processes commit to the lake
-without the gate. A DuckLake watermark is therefore never the snapshot that is current
-when step 3 runs: such a snapshot can contain another client's commit that step 2 never
-read, and the next refresh would start after it. Instead:
-
-- Before compiling, the refresh pins the current snapshot S of every attached DuckLake
-  catalog and the table id each DuckLake source name denotes at S. Compilation, the
-  empty-delta shortcut and every data statement run later, so they read S or a later
-  snapshot.
-- After step 2 (before the commit when the data runs in one transaction), it checks the
-  DuckLake change manifest (`ducklake_snapshots().changes`) for inserts, deletes, ALTER or
-  DROP of those table ids in snapshots after S. If the manifest is unavailable it counts
-  `ducklake_table_insertions`/`deletions` instead; an unverifiable source counts as
-  changed. Only source tables are checked, so the refresh's own commits to its backing,
-  delta and aux tables are excluded explicitly.
-- No source changed: every read saw exactly the state at S. Step 3 stores the snapshot T
-  through which the check ran (S or later); no source changed in between, so T and S denote
-  the same source state, and T skips the refresh's own data commits. Changes committed after
-  the check have snapshot ids above T and are read by the next refresh. When the data runs
-  in one transaction, a source commit that lands after the check but before step 3 is
-  therefore applied by the next refresh, not by this one.
-- A source changed: step 3 does not run. A transactional data step rolls back (under the
-  split protocol the marker is then retracted). Outside the split protocol, a DuckLake view
-  commits its data statements one by one; its committed data keeps the marker set. The
-  refresh then retries immediately, which for a marked view is a full recompute pinned to
-  a new S. After three such attempts it fails with `changed while refreshing`, leaving the
-  last stored watermarks or the marker in place.
-
-The same pinned watermark and check apply to every DuckLake source, whichever catalog
-holds the metadata.
+without the gate. The refresh reads the whole lake in one transaction, so at one snapshot S,
+and stores S as the watermark. A commit after S is read by the next refresh.
 
 ### Remote SQL metadata and concurrent clients
 
@@ -253,9 +227,8 @@ REPLACE and cascading DROP acquire the affected view leases in sorted order and 
 dependencies before changing objects. CREATE also leases its sources while registering
 dependencies, so a concurrent source drop cannot miss the new consumer. Conflicts fail
 promptly; retry the operation after the competing operation finishes. These leases are
-held through staged execution and failure cleanup, then released when the statement ends.
-Cleanup confirms ownership with PostgreSQL before deleting objects. If ownership is lost
-or cannot be confirmed, it retains staged objects for recovery with CREATE OR REPLACE.
+held until the statement ends. The transaction that commits the metadata writes the lease row first, so an
+operation whose lease another client took over cannot commit.
 
 The lease protocol is:
 
@@ -318,7 +291,7 @@ SET openivm_refresh_mode = 'incremental';
 
 Choose L so that L/3 exceeds the longest single refresh statement. The lease serializes
 refreshes, not source writers: DuckLake sources changed by other processes during a
-refresh are handled by the pinned watermark and source check described above.
+refresh are read by the next one, as described above.
 
 ## Missing and read-only metadata catalogs
 
@@ -331,13 +304,43 @@ refresh are handled by the pinned watermark and source check described above.
 ## Replacement and drop
 
 `CREATE OR REPLACE` keeps exactly one metadata row in the selected location. When that
-location is in another database than the view, CREATE runs as a staged program in
-autocommit mode, and `CREATE OR REPLACE` of an existing view is refused because its data and
-metadata would commit separately: drop the view and create it again. DROP removes
-data objects before metadata rows. A DROP interrupted between the two leaves only metadata,
-never an unmaintained view; `DROP VIEW IF EXISTS <name>` removes the leftover metadata.
-CREATE writes metadata last; a CREATE interrupted earlier leaves objects that
-`CREATE OR REPLACE` cleans up.
+location is in another database than the view, `CREATE OR REPLACE` of an existing view is refused because
+its data and metadata would commit separately: drop the view and create it again.
+
+CREATE and DROP are then the same programs as for any other view, in autocommit mode only. The metadata
+statements are held back and commit in their own transaction (`SeparateMetadata`), in the order that a retry
+can repair. CREATE commits the metadata right before the data, and undoes it if the data does not commit. After
+a crash between the two, the next CREATE discards the registration of a view that does not exist. DROP commits
+the data first: a crash in between leaves only metadata, never an unmaintained view, and
+`DROP VIEW IF EXISTS <name>` removes it. A cascade over several databases drops each view in a transaction of
+its own, dependent views first.
+
+## Metadata inside a lake
+
+DuckLake commits a transaction by writing to its metadata database, in one transaction of a connection of its own.
+OpenIVM writes its rows on that connection, so they commit or roll back with the lake (`LakeTransaction`).
+
+The snapshot that a refresh reads lacks the changes of its own transaction. As part of its commit, DuckLake adds a row
+with the new snapshot id and the list of changes to `ducklake_snapshot_changes`. OpenIVM reads that row while it is
+uncommitted, from the local storage of the transaction, and updates its own rows in the same transaction. A view over a
+view that was refreshed before it gets the new snapshot as its watermark. Any other view over a changed table is marked,
+so that its next refresh recomputes it. An error fails the commit.
+
+When another commit takes the snapshot id first, DuckLake rolls back and tries again with the data files it already
+wrote. OpenIVM keeps a copy of every metadata table it wrote in the transaction, taken when the statement that wrote it
+finished. It puts the copies back before the next attempt, which then gets its own snapshot recorded.
+
+In autocommit mode, DuckLake also commits its metadata transaction before it compacts files, when the lake has no
+changes yet. For a hook that compacts, that is too early: the refresh can still fail. DuckLake does not do so inside an
+explicit transaction, and OpenIVM plans every statement of a refresh as part of one (`WithinTransactionScope`).
+
+## Metadata of lakes from older versions
+
+Older versions kept the metadata of a lake's views in the default database. The first refresh, CREATE, ALTER or DROP in
+autocommit mode moves the rows of that lake into it (`MoveMetadataIntoLake`), unless `openivm_metadata_catalog` is set.
+One transaction copies them into the lake, and from then on the copy counts. A second one deletes the old rows; after a
+crash between the two, the next statement repeats the move. Until the move, a refresh works as for any metadata outside
+the lake. An older OpenIVM version finds no views in a lake that has moved.
 
 ## Tests
 
@@ -350,7 +353,10 @@ continue to cover incremental query semantics.
 | Native/DuckLake metadata and maintenance placement, qualified names, profiles, same-named join sources and DAG refresh | `test/sql/metadata_location.test`, `test/sql/internal_schema.test`, `test/sql/internal_schema_ducklake.test` |
 | Explicit cross-database transaction rejection, same-database commit/rollback, missing/read-only controllers, offline writes and reopen markers | `test/sql/metadata_location.test` |
 | Schema migration, initialization, rollback, shared ownership, fresh-configuration reopen and CREATE/DML/DROP races | `test/integration/source_delta_publication_test.cpp` |
+| Errors and crashes of CREATE and DROP with metadata in another database | `test/sql/separate_metadata_lifecycle.test` |
 | Crash before/after data commit, partial data writes, clean failure, chained recovery and native-source cleanup | `test/sql/metadata_location.test`, `test/sql/ducklake_chained_recovery.test` |
+| Move of a lake's metadata from the place of older versions | `test/sql/ducklake_metadata_move.test` |
+| Metadata in the lake's own commit, its failure and its retry | `test/sql/ducklake_transaction.test`, `test/sql/ducklake_commit_metadata.test` |
 | Source changes committed during refresh, snapshot watermarks and retry | `test/sql/ducklake_concurrent_source_commit.test` |
 | Ordered SQL archive, controls, retention, failure, commit/rollback and migration | `test/sql/metadata.test`, `test/sql/metadata_schema.test` |
 | Scheduler discovery and schema synchronization with an unrelated locked catalog | `test/integration/scheduler_catalog_test.cpp` |
@@ -359,14 +365,14 @@ continue to cover incremental query semantics.
 `openivm_test_fail_point` is a testing hook. `after_intent`, `before_data_commit` and
 `after_data_commit` simulate a process crash at a protocol step and run no compensation.
 `after_view_delta` crashes right after the statement that writes the view's own delta
-rows for downstream views, before the backing table changes. `data_statement_error` makes
-the data step fail with an ordinary error after its first statement, so the normal failure
+rows for downstream views, before the backing table changes. `program_statement_<number>`
+fails that statement of the data step with an ordinary error, so the normal failure
 handling (rollback, then retracting the marker) runs.
 `concurrent_commit_before_data` and `concurrent_commit_after_data` commit the SQL in
 `openivm_test_concurrent_sql` from another connection during the first refresh attempt,
 after compilation or after the data statements, as a concurrent client would.
 `concurrent_commit_then_data_error` commits it after the interruption marker and then
-fails the data step like `data_statement_error`.
+fails the data step in the same way.
 `lease_lost_before_data` and `lease_lost_mid_data` hand the lease to another (already
 expired) owner and make the client observe the loss, as its deadline would;
 `lease_lost_before_watermark` hands it over without local notice, so only the fence can
@@ -437,8 +443,8 @@ compiles and executes creation. No lifecycle writes run in the discovery phase.
 This prevents initial loading from an older snapshot after waiting for an
 uncaptured writer. Lake-only discovery also ends its read snapshot before shared
 native metadata initialization, even though it requires no native source guards.
-The staged executor retains the same source guards while
-suspending the planning transaction, through publication or allocation cleanup.
+A CREATE in a transaction of its own ends the planning transaction and retains the
+same source guards until it published the view or cleaned up its allocations.
 An explicit transaction keeps its snapshot: first-source capture requires a retry
 if an admitted writer committed changes to that qualified source after
 the snapshot and there is no existing delta to cover them. Admission records a
@@ -473,18 +479,13 @@ replacement or DROP followed by CREATE can therefore allocate a new delta (even
 in another internal schema) without mistaking its own cleanup for a stale
 snapshot. Commit and rollback both clear that record; concurrent allocation
 still requires reconciliation with committed ownership.
-DROP's transaction-local metadata replay retains complete ownership, including
-committed siblings outside the affected view's dependency closure. Cleanup checks
-this replayed state before deleting a shared source delta, so transaction-local
-ownership additions and removals are considered alongside committed consumers.
-Replay retains the fully qualified metadata targets of CREATE, replacement,
-view DROP, and source-table CASCADE. A helper redirects only mutations for its
-selected metadata catalog and schema to temporary shadows, rebuilding those
-shadows when it inspects another location. Qualified CASCADE deletions therefore
-remain visible to a later final-consumer DROP in the same transaction.
-Delta ownership probes explicitly name the selected metadata location or its
-temporary replay tables. Source planning may change a helper's search path without
-redirecting replacement, DROP, or commit-time consumer checks to a user schema.
+Inside an explicit transaction, lifecycle planning scans the metadata tables in that
+transaction, so ownership it added or removed is visible to its later statements. The
+consumers of a shared source delta also include views that others committed after its
+snapshot; `LifecycleChanges` records the views this transaction created, replaced or
+dropped, whose committed rows no longer count. Every read names its metadata location:
+source planning may change a helper's search path without redirecting replacement,
+DROP, or commit-time consumer checks to a user schema.
 Ordinary table DROP binds through the native planner after earlier batch statements
 execute. Scratch tables are therefore resolved in the temporary catalog, rather
 than assigned the control metadata schema before their CREATE has executed.
@@ -499,9 +500,6 @@ and a later CREATE sees uncommitted DROP. A failed step invalidates the lifecycl
 transaction, preventing partial writes from being committed. Native query profiling
 reports the enclosing lifecycle operator's time; dynamically compiled steps do not
 add operators to DuckDB's already initialized profiling tree.
-Source watermarks are recorded as evaluated timestamp values when the caller
-executes CREATE or replacement. Replay uses those values without reading physical
-delta tables that may still be invisible outside the caller transaction.
 `openivm_delta_tables` records each source's catalog and schema, the physical delta
 name (`delta_table_name`), and, for moved deltas, the internal schema (`delta_schema`).
 Older rows without a stored physical name retain their original naming rule.
@@ -548,8 +546,7 @@ nothing has to be moved by hand:
   re-checks committed ownership, and is discarded on rollback.
 - Deltas of OpenIVM's own tables (a parent MV's publication) stay beside them and
   belong to that MV until it is dropped, even after its last child is dropped or
-  replaced. Cleanup checks owners and consumers across all metadata locations,
-  including transaction-local metadata replay.
+  replaced. Cleanup checks owners and consumers across all metadata locations.
 - Publication emits signed deltas for consumers in every metadata catalog, using
   the same qualified source identity and consumer watermarks as cleanup. A slower
   consumer keeps its pending deltas when another consumer refreshes. Replacement

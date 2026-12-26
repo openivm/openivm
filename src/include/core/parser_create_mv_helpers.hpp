@@ -18,20 +18,25 @@ void AppendMetadataMigrationSQL(vector<string> &ddl, const string &table,
                                 optional_ptr<TableCatalogEntry> existing = nullptr, bool remote = false);
 // Classify has_join for views migrated before the column existed (it references openivm_delta_tables).
 vector<string> HasJoinBackfillSQL();
+// The statements that create or upgrade the metadata tables, for a connection that selected their location.
+void AppendMetadataSchemaDDL(ClientContext &context, const string &catalog, const string &schema, vector<string> &ddl,
+                             bool remote);
 void InitializeMVMetadata(ClientContext &context, Connection &con, const string &catalog, const string &schema,
                           bool remote = false, vector<MVProfileStep> *profile_steps = nullptr);
+// Bring the metadata that a database already holds up to date in one transaction. A database without materialized views
+// is left untouched: its first CREATE MATERIALIZED VIEW creates the metadata. Throws if the upgrade fails.
+void UpgradeExistingMetadata(DatabaseInstance &db);
 // True when the helper committed a new, empty source delta.
 bool InitializeSourceDelta(ClientContext &context, Connection &con, const string &delta_table, const string &ddl,
                            const string &mapping_probe);
-string ViewListSqlLiteralOrNull(const vector<string> &values, bool window_columns = false,
-                                optional<bool> requires_result_diff = {});
+Value ViewListValue(const vector<string> &values, bool window_columns = false,
+                    optional<bool> requires_result_diff = {});
 // ART indexes support scalar storage types; nested group keys still use incremental MERGE.
 bool CanCreateGroupIndex(const vector<string> &groups, const vector<string> &names, const vector<LogicalType> &types);
 void AppendCreateMVSystemTablesDDL(ClientContext &context, const string &catalog, const string &schema,
                                    vector<string> &ddl, const string &view_name, bool is_replace,
                                    const string &view_catalog, const string &view_schema, const string &sql_view_name,
                                    bool remote = false);
-string BuildUpdateViewJsonSQL(const string &column_name, const string &json, const string &view_name);
 
 } // namespace duckdb
 

@@ -55,7 +55,8 @@ names and use the same metadata configuration.
 `PRAGMA refresh_cross_system(view_catalog, view_schema, attached_catalog, attached_schema, view_name)`
 takes five strings. The first two locate the view. The third and fourth provide a
 fallback source catalog and schema when the stored source location lacks them. The
-last argument is the unqualified view name. Configure control metadata separately
+last argument is the unqualified view name. Naming the source catalog does not change how
+the refresh commits: that depends only on where the view and its metadata are. Configure control metadata separately
 with `openivm_metadata_catalog` and `openivm_metadata_schema`.
 
 The explicit form for the example above is
@@ -71,8 +72,9 @@ The explicit form for the example above is
   cannot be created inside the remote metadata catalog, and that catalog does not
   store view-matching signature columns. PostgreSQL integration tests use PostgreSQL
   16. See [limitations](../limitations.md).
-- With control metadata in a separate database, CREATE, refresh, and DROP run in
-  autocommit mode. Refresh records intent, commits the view changes, then advances
+- With control metadata in a separate database, CREATE,
+  refresh and DROP run in autocommit mode only. They are refused inside an explicit transaction and
+  inside a refresh hook, before anything is written. Refresh records intent, commits the view changes, then advances
   source watermarks. A refresh interrupted before the watermark commit can require a
   full recompute on retry. PostgreSQL metadata also provides a per-view lease for
   concurrent clients. See the [refresh protocol](../internals/metadata-placement.md#refresh-protocol-autocommit).

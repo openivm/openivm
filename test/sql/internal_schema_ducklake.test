@@ -1,5 +1,5 @@
 # name: test/sql/internal_schema_ducklake.test
-# description: Dedicated internal schemas in DuckLake keep native metadata separate through refresh, replacement, reopen and drop
+# description: Dedicated internal schemas in DuckLake keep metadata separate through refresh, replacement, reopen and drop
 # group: [sql]
 
 require openivm
@@ -127,12 +127,12 @@ statement ok
 CREATE MATERIALIZED VIEW dl."Other Schema".totals AS SELECT grp, SUM(amount) AS total, COUNT(*) AS cnt FROM dl."Other Schema".items GROUP BY grp;
 
 query I
-SELECT count(*) FROM internal_schema_host."Control Space".openivm_views WHERE view_sql_name = 'totals' AND view_catalog = 'dl' AND internal_schema = 'Lake Internal';
+SELECT count(*) FROM __ducklake_metadata_dl."Control Space".openivm_views WHERE view_sql_name = 'totals' AND view_catalog = 'dl' AND internal_schema = 'Lake Internal';
 ----
 2
 
 query I
-SELECT count(*) FROM duckdb_tables() t JOIN internal_schema_host."Control Space".openivm_views v ON t.table_name IN ('openivm_data_' || v.view_name, 'openivm_delta_' || v.view_name, 'openivm_visible_' || v.view_name) WHERE v.view_sql_name = 'totals' AND t.database_name = 'dl' AND t.schema_name = 'Lake Internal';
+SELECT count(*) FROM duckdb_tables() t JOIN __ducklake_metadata_dl."Control Space".openivm_views v ON t.table_name IN ('openivm_data_' || v.view_name, 'openivm_delta_' || v.view_name, 'openivm_visible_' || v.view_name) WHERE v.view_sql_name = 'totals' AND t.database_name = 'dl' AND t.schema_name = 'Lake Internal';
 ----
 6
 
@@ -193,18 +193,12 @@ SELECT count(*) FROM ((SELECT * FROM dl."Other Schema"."Quoted MV" EXCEPT ALL SE
 ----
 0
 
-# Replacing a DuckLake view is refused; dropping and creating it keeps the internal schema setting.
-statement error
-CREATE OR REPLACE MATERIALIZED VIEW dl.s1.totals AS SELECT grp, SUM(amount) AS total, COUNT(*) AS cnt FROM dl.s1.items WHERE amount > 1 GROUP BY grp;
-----
-would not be atomic
-
+# Replacing a DuckLake view keeps the internal schema setting.
 statement ok
-DROP MATERIALIZED VIEW dl.s1.totals;
-CREATE MATERIALIZED VIEW dl.s1.totals AS SELECT grp, SUM(amount) AS total, COUNT(*) AS cnt FROM dl.s1.items WHERE amount > 1 GROUP BY grp;
+CREATE OR REPLACE MATERIALIZED VIEW dl.s1.totals AS SELECT grp, SUM(amount) AS total, COUNT(*) AS cnt FROM dl.s1.items WHERE amount > 1 GROUP BY grp;
 
 query T
-SELECT internal_schema FROM internal_schema_host."Control Space".openivm_views WHERE view_sql_name = 'totals' AND view_schema = 's1';
+SELECT internal_schema FROM __ducklake_metadata_dl."Control Space".openivm_views WHERE view_sql_name = 'totals' AND view_schema = 's1';
 ----
 Lake Internal
 
@@ -233,12 +227,12 @@ statement ok
 CREATE MATERIALIZED VIEW dl.s1.counted AS SELECT grp, COUNT(DISTINCT amount) AS n FROM dl.s1.items GROUP BY grp;
 
 query I
-SELECT type FROM internal_schema_host."Control Space".openivm_views WHERE view_sql_name = 'counted' AND view_catalog = 'dl';
+SELECT type FROM __ducklake_metadata_dl."Control Space".openivm_views WHERE view_sql_name = 'counted' AND view_catalog = 'dl';
 ----
 11
 
 query I
-SELECT count(*) FROM duckdb_tables() t JOIN internal_schema_host."Control Space".openivm_views v ON t.table_name = 'openivm_aux_' || v.view_name WHERE v.view_sql_name = 'counted' AND t.database_name = 'dl' AND t.schema_name = 'Lake Internal';
+SELECT count(*) FROM duckdb_tables() t JOIN __ducklake_metadata_dl."Control Space".openivm_views v ON t.table_name = 'openivm_aux_' || v.view_name WHERE v.view_sql_name = 'counted' AND t.database_name = 'dl' AND t.schema_name = 'Lake Internal';
 ----
 1
 
@@ -327,7 +321,7 @@ DROP MATERIALIZED VIEW dl.s1.counted;
 CREATE MATERIALIZED VIEW dl.s1.counted AS SELECT grp, COUNT(*) AS n FROM dl.s1.items GROUP BY grp;
 
 query I
-SELECT count(*) FROM duckdb_tables() t JOIN internal_schema_host."Control Space".openivm_views v ON t.table_name = 'openivm_aux_' || v.view_name WHERE v.view_sql_name = 'counted';
+SELECT count(*) FROM duckdb_tables() t JOIN __ducklake_metadata_dl."Control Space".openivm_views v ON t.table_name = 'openivm_aux_' || v.view_name WHERE v.view_sql_name = 'counted';
 ----
 0
 
@@ -352,12 +346,12 @@ SELECT count(*) FROM ((SELECT * FROM dl."Other Schema".child EXCEPT ALL SELECT i
 0
 
 query I
-SELECT count(*) FROM duckdb_views() t JOIN internal_schema_host."Control Space".openivm_views v ON t.view_name = 'openivm_visible_' || v.view_name WHERE v.view_sql_name IN ('parent','child') AND t.database_name = 'dl' AND t.schema_name = 'Lake Internal';
+SELECT count(*) FROM duckdb_views() t JOIN __ducklake_metadata_dl."Control Space".openivm_views v ON t.view_name = 'openivm_visible_' || v.view_name WHERE v.view_sql_name IN ('parent','child') AND t.database_name = 'dl' AND t.schema_name = 'Lake Internal';
 ----
 2
 
 query I
-SELECT count(*) FROM duckdb_views() t JOIN internal_schema_host."Control Space".openivm_views v ON t.view_name = 'openivm_visible_' || v.view_name WHERE v.view_sql_name IN ('parent','child') AND t.database_name = 'dl' AND t.schema_name = 'Lake Internal' AND contains(t.sql, 'AT (VERSION =>');
+SELECT count(*) FROM duckdb_views() t JOIN __ducklake_metadata_dl."Control Space".openivm_views v ON t.view_name = 'openivm_visible_' || v.view_name WHERE v.view_sql_name IN ('parent','child') AND t.database_name = 'dl' AND t.schema_name = 'Lake Internal' AND NOT contains(t.sql, 'AT (VERSION =>');
 ----
 2
 
@@ -434,7 +428,7 @@ statement ok
 DROP VIEW dl."Other Schema".totals;
 
 query I
-SELECT count(*) FROM internal_schema_host."Control Space".openivm_views WHERE view_sql_name = 'totals';
+SELECT count(*) FROM __ducklake_metadata_dl."Control Space".openivm_views WHERE view_sql_name = 'totals';
 ----
 1
 
@@ -459,6 +453,6 @@ SELECT count(*) FROM duckdb_tables() WHERE database_name = 'dl' AND schema_name 
 0
 
 query I
-SELECT count(*) FROM internal_schema_host."Control Space".openivm_views;
+SELECT count(*) FROM __ducklake_metadata_dl."Control Space".openivm_views;
 ----
 0

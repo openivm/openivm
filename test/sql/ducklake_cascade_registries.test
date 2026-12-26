@@ -1,0 +1,272 @@
+# name: test/sql/ducklake_cascade_registries.test
+# description: Refreshes include views whose metadata is in another lake or database
+# group: [sql]
+
+require openivm
+
+require parquet
+
+require ducklake
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cascade_registry_a.db' AS la (DATA_PATH '{TEST_DIR}/cascade_registry_a');
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/cascade_registry_b.db' AS lb (DATA_PATH '{TEST_DIR}/cascade_registry_b');
+
+statement ok
+ATTACH '{TEST_DIR}/cascade_registry_native.db' AS nat;
+
+statement ok
+CREATE TABLE la.t(i INTEGER);
+
+statement ok
+INSERT INTO la.t VALUES (10);
+
+statement ok
+CREATE MATERIALIZED VIEW la.p AS SELECT i FROM la.t;
+
+statement ok
+CREATE MATERIALIZED VIEW lb.c AS SELECT i FROM la.p;
+
+statement ok
+CREATE MATERIALIZED VIEW nat.n AS SELECT i, count(*) AS n FROM la.p GROUP BY i;
+
+statement ok
+CREATE MATERIALIZED VIEW lb.leaf AS SELECT i + 1 AS i FROM lb.c;
+
+# The default cascade refreshes the dependents in every registry.
+statement ok
+INSERT INTO la.t VALUES (20);
+
+statement ok
+PRAGMA refresh('la.p');
+
+query I
+(FROM la.p EXCEPT ALL SELECT i FROM la.t) UNION ALL (SELECT i FROM la.t EXCEPT ALL FROM la.p);
+----
+
+query I
+(FROM lb.c EXCEPT ALL SELECT i FROM la.t) UNION ALL (SELECT i FROM la.t EXCEPT ALL FROM lb.c);
+----
+
+query II
+(FROM nat.n EXCEPT ALL SELECT i, count(*) FROM la.t GROUP BY i)
+UNION ALL
+(SELECT i, count(*) FROM la.t GROUP BY i EXCEPT ALL FROM nat.n);
+----
+
+query I
+(FROM lb.leaf EXCEPT ALL SELECT i + 1 FROM la.t) UNION ALL (SELECT i + 1 FROM la.t EXCEPT ALL FROM lb.leaf);
+----
+
+# The parent was read at its current snapshot, so there is nothing left to do.
+query I
+SELECT count(*) FROM __ducklake_metadata_lb.openivm.openivm_delta_tables
+WHERE source_catalog = 'la'
+  AND last_snapshot_id < (SELECT max(snapshot_id) FROM __ducklake_metadata_la.ducklake_snapshot);
+----
+0
+
+# DuckDB cannot commit two databases together: refuse before the parent changes.
+statement ok
+INSERT INTO la.t VALUES (30);
+
+statement ok
+BEGIN;
+
+statement error
+PRAGMA refresh('la.p');
+----
+is in another database than materialized view
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT (SELECT count(*) FROM la.p), (SELECT count(*) FROM lb.c);
+----
+2	2
+
+# Without the dependents it is one database.
+statement ok
+SET openivm_cascade_refresh = 'off';
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('la.p');
+
+query I
+(FROM la.p EXCEPT ALL SELECT i FROM la.t) UNION ALL (SELECT i FROM la.t EXCEPT ALL FROM la.p);
+----
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM la.p), (SELECT count(*) FROM lb.c);
+----
+3	2
+
+# A pipeline finds every target, in either argument order, and refreshes parents first.
+statement ok
+INSERT INTO la.t VALUES (40);
+
+statement ok
+PRAGMA refresh_pipeline('la.p', 'lb.c');
+
+query I
+(FROM lb.c EXCEPT ALL SELECT i FROM la.t) UNION ALL (SELECT i FROM la.t EXCEPT ALL FROM lb.c);
+----
+
+statement ok
+INSERT INTO la.t VALUES (50);
+
+statement ok
+PRAGMA refresh_pipeline('lb.c', 'la.p');
+
+query I
+(FROM lb.c EXCEPT ALL SELECT i FROM la.t) UNION ALL (SELECT i FROM la.t EXCEPT ALL FROM lb.c);
+----
+
+query I
+SELECT count(*) FROM nat.n;
+----
+2
+
+# Upstream crosses registries as well.
+statement ok
+SET openivm_cascade_refresh = 'upstream';
+
+statement ok
+INSERT INTO la.t VALUES (60);
+
+statement ok
+PRAGMA refresh('lb.leaf');
+
+query I
+(FROM lb.leaf EXCEPT ALL SELECT i + 1 FROM la.t) UNION ALL (SELECT i + 1 FROM la.t EXCEPT ALL FROM lb.leaf);
+----
+
+statement ok
+RESET openivm_cascade_refresh;
+
+# Two native databases.
+statement ok
+ATTACH '{TEST_DIR}/cascade_registry_native2.db' AS nat2;
+
+statement ok
+CREATE TABLE nat.t(i INTEGER);
+
+statement ok
+CREATE MATERIALIZED VIEW nat.p AS SELECT i FROM nat.t;
+
+statement ok
+CREATE MATERIALIZED VIEW nat2.c AS SELECT i FROM nat.p;
+
+statement ok
+INSERT INTO nat.t VALUES (1), (2);
+
+statement ok
+PRAGMA refresh('nat.p');
+
+query I
+(FROM nat.p EXCEPT ALL SELECT i FROM nat.t) UNION ALL (SELECT i FROM nat.t EXCEPT ALL FROM nat.p);
+----
+
+query I
+(FROM nat2.c EXCEPT ALL SELECT i FROM nat.t) UNION ALL (SELECT i FROM nat.t EXCEPT ALL FROM nat2.c);
+----
+
+# A copy of a database still lists the views of the original. They are not its views.
+statement ok
+ATTACH '{TEST_DIR}/cascade_registry_copy.db' AS copied;
+
+statement ok
+CHECKPOINT nat2;
+
+statement ok
+COPY FROM DATABASE nat2 TO copied;
+
+statement ok
+INSERT INTO nat.t VALUES (3);
+
+statement ok
+PRAGMA refresh('nat.p');
+
+query I
+(FROM nat.p EXCEPT ALL SELECT i FROM nat.t) UNION ALL (SELECT i FROM nat.t EXCEPT ALL FROM nat.p);
+----
+
+query I
+(FROM nat2.c EXCEPT ALL SELECT i FROM nat.t) UNION ALL (SELECT i FROM nat.t EXCEPT ALL FROM nat2.c);
+----
+
+# openivm_metadata_catalog selects one place for all metadata. When a view that depends on the target is registered
+# elsewhere, the refresh is refused before anything changes, like a pipeline that names both views.
+statement ok
+CREATE VIEW nat_state AS SELECT 'rows' AS what, count(*)::VARCHAR AS v FROM nat.p UNION ALL SELECT 'dependent', count(*)::VARCHAR FROM nat2.c UNION ALL SELECT table_name, last_update::VARCHAR FROM nat.openivm_delta_tables UNION ALL SELECT table_name, last_update::VARCHAR FROM nat2.openivm_delta_tables;
+INSERT INTO nat.t VALUES (4);
+CREATE TABLE before AS FROM nat_state;
+SET openivm_metadata_catalog = 'nat';
+
+foreach refresh refresh('nat.p') refresh_pipeline('nat.p','nat2.c') refresh_pipeline('nat2.c','nat.p')
+
+statement error
+PRAGMA {refresh};
+----
+already registered in
+
+query II
+(FROM nat_state EXCEPT ALL FROM before) UNION ALL (FROM before EXCEPT ALL FROM nat_state);
+----
+
+statement ok
+BEGIN;
+
+statement error
+PRAGMA {refresh};
+----
+already registered in
+
+statement ok
+ROLLBACK;
+
+query II
+(FROM nat_state EXCEPT ALL FROM before) UNION ALL (FROM before EXCEPT ALL FROM nat_state);
+----
+
+endloop
+
+# A dependent whose registry cannot be determined is an error too, but only for a refresh that reaches it.
+statement ok
+RESET openivm_metadata_catalog;
+CREATE TABLE nat2.openivm_metadata_location AS SELECT 'gone' AS metadata_catalog, 'main' AS metadata_schema;
+
+statement error
+PRAGMA refresh('nat.p');
+----
+The metadata of materialized view 'main.c' cannot be located: OpenIVM metadata for materialized views in catalog 'nat2' is stored in gone.main, which is not attached
+
+query II
+(FROM nat_state EXCEPT ALL FROM before) UNION ALL (FROM before EXCEPT ALL FROM nat_state);
+----
+
+statement ok
+DROP TABLE nat2.openivm_metadata_location;
+
+statement ok
+PRAGMA refresh('nat.p');
+
+query I
+(FROM nat.p EXCEPT ALL SELECT i FROM nat.t) UNION ALL (SELECT i FROM nat.t EXCEPT ALL FROM nat.p);
+----
+
+query I
+(FROM nat2.c EXCEPT ALL SELECT i FROM nat.t) UNION ALL (SELECT i FROM nat.t EXCEPT ALL FROM nat2.c);
+----

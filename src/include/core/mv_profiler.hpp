@@ -20,18 +20,18 @@ public:
 	const string &RefreshId() const {
 		return refresh_id;
 	}
-	void SetProfileTable(const string &table) {
-		profile_table = table;
-	}
-	void SetViewName(const string &name, Connection &con);
 	void AddStep(const string &name, std::chrono::steady_clock::time_point start, const string &detail = "");
 	void AddMeasuredStep(const string &name, int64_t duration_ms, const string &detail = "");
 	void AddTotal();
 	void Flush();
+	// The statements that record the profile, for a caller that runs them in its own transaction instead of Flush.
+	string TakeStatements(const string &table);
 	static void FlushBatch(vector<MVProfiler> &profiles, const string &profile_table);
 
 private:
 	void AppendValues(string &values) const;
+	static string RetentionSQL(const string &profile_table, int64_t retention_days);
+	static string InsertSQL(const string &profile_table, const string &values);
 	static void WriteProfiles(Connection &con, const string &profile_table, int64_t retention_days,
 	                          const string &values);
 

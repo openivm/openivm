@@ -1,12 +1,14 @@
 #include "upsert/refresh_internal.hpp"
 #include "duckdb/main/database_manager.hpp"
 
+#include "core/metadata_writes.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/compiled_sql_archive.hpp"
 #include "core/metadata_json.hpp"
 #include "core/published_view.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/sql_utils.hpp"
+#include "core/transaction_program.hpp"
 #include "sql_dialect.hpp"
 #include "rules/column_hider.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -145,10 +147,12 @@ struct FojJoinInfo {
 		return FojJoinInfo();
 	}
 
-	// A DuckLake change feed already covers exactly the refreshed snapshot range.
-	string DeltaWhere(RefreshMetadata &metadata, const string &view_name, const string &delta_name,
-	                  const string &delta_where) const {
-		return !delta_name.empty() && metadata.IsDuckLakeTable(view_name, delta_name) ? "" : delta_where;
+	// Selects the change rows of a source that the view has not read yet. A DuckLake change feed already covers
+	// exactly the refreshed snapshot range.
+	static string Unread(RefreshMetadata &metadata, const string &view_name, const string &delta_name) {
+		return delta_name.empty() || metadata.IsDuckLakeTable(view_name, delta_name)
+		           ? ""
+		           : " WHERE " + SqlUtils::DeltaSinceWatermarkSQL(metadata.GetLastUpdate(view_name, delta_name));
 	}
 };
 
@@ -295,8 +299,8 @@ static string BuildFullOuterAffectedGroupsSubquery(RefreshMetadata &metadata, co
                                                    const string &delta_ts_filter, const string &catalog_prefix) {
 	auto foj = FojJoinInfo::Parse(metadata, view_name, delta_table_names);
 	string delta_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
-	string delta_where_left = foj.DeltaWhere(metadata, view_name, foj.dt_left_name, delta_where);
-	string delta_where_right = foj.DeltaWhere(metadata, view_name, foj.dt_right_name, delta_where);
+	string delta_where_left = FojJoinInfo::Unread(metadata, view_name, foj.dt_left_name);
+	string delta_where_right = FojJoinInfo::Unread(metadata, view_name, foj.dt_right_name);
 
 	string keys_tuple = SqlUtils::JoinQuotedColumns(group_cols);
 	string qdv = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
@@ -364,13 +368,13 @@ string BuildDeltaTimestampFilter(Connection &con, const string &view_name, bool 
 	if (!has_ts_col) {
 		return "";
 	}
-	auto last_refresh_result =
-	    con.Query("SELECT COALESCE(last_refresh_ts, last_update) FROM " + string(openivm::DELTA_TABLES_TABLE) +
-	              " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name) + " LIMIT 1");
-	if (last_refresh_result->HasError() || last_refresh_result->RowCount() == 0) {
+	auto sources = ReadMetadata(
+	    con, {openivm::DELTA_TABLES_TABLE, {"last_refresh_ts", "last_update"}, {{"view_name", view_name}}});
+	if (sources.rows.empty()) {
 		return "";
 	}
-	auto ts = last_refresh_result->Collection().GetValue(0, 0);
+	auto &source = sources.rows[0];
+	auto ts = source[0].IsNull() ? source[1] : source[0];
 	if (ts.IsNull()) {
 		return "";
 	}
@@ -854,11 +858,11 @@ string SnapshotDeltaWatermarkSQL(const string &delta_table_sql) {
 
 string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, const string &view_query_sql,
                            const string &ducklake_checkpoints, const vector<string> &upsert_columns,
-                           const vector<LogicalType> &upsert_types, bool cross_system, bool caller_transaction,
-                           SqlDialect dialect, const string &attached_catalog, const string &attached_schema,
-                           const string &catalog_prefix, const string &metadata_prefix, string *out_post_meta,
-                           vector<string> *deferred_cleanup, const vector<string> &delta_metadata_tables,
-                           const string &data_catalog, const string &shared_data_table) {
+                           const vector<LogicalType> &upsert_types, bool caller_transaction, SqlDialect dialect,
+                           const string &attached_catalog, const string &attached_schema, const string &catalog_prefix,
+                           const string &metadata_prefix, string *out_post_meta, vector<string> *deferred_cleanup,
+                           const vector<string> &delta_metadata_tables, const string &data_catalog,
+                           const string &shared_data_table) {
 	// Indexed keys cannot be deleted and reinserted in the same on-disk transaction.
 	// Non-indexable group keys use the ordinary DELETE/INSERT full-refresh form.
 	string query =
@@ -869,17 +873,21 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 	         : SqlUtils::BuildFullRecomputeSQL(shared_data_table, view_query_sql, {}, "", upsert_columns, {}, true)) +
 	    "\n";
 	auto delta_metadata_table = metadata_prefix + SqlUtils::QuoteIdentifier(openivm::DELTA_TABLES_TABLE);
-	const auto update_prefix = "UPDATE " + delta_metadata_table + " SET last_update = ";
 	const bool duckdb = dialect == SqlDialect::DUCKDB;
 	// A full refresh that can attest its binding needs a new data generation even when
 	// an explicit transaction cannot advance the source watermark.
-	const auto refresh_time_sql = duckdb && !metadata.GetFullRefreshPlan(view_name).IsNull()
-	                                  ? ", last_refresh_ts = " + string(openivm::UTC_NOW_SQL)
-	                                  : "";
+	const bool attests_plan = duckdb && !metadata.GetFullRefreshPlan(view_name).IsNull();
+	auto advance = [&](MetadataUpdate update, const string &watermark) {
+		update.Set("last_update", MetadataValue::Expression(watermark));
+		if (attests_plan) {
+			update.Set("last_refresh_ts", MetadataValue::Expression(openivm::UTC_NOW_SQL));
+		}
+		return update.ToSQL(delta_metadata_table, dialect) + ";\n";
+	};
 	string update_ts_sql;
 	if (!caller_transaction) {
-		update_ts_sql = update_prefix + openivm::UTC_NOW_SQL + refresh_time_sql + " WHERE " +
-		                RefreshMetadata::ViewKeyPredicate(view_name, "view_name", dialect) + ";\n";
+		update_ts_sql =
+		    advance({openivm::DELTA_TABLES_TABLE, {{"view_name", view_name}}}, string(openivm::UTC_NOW_SQL));
 	}
 
 	string delta_cleanup;
@@ -888,9 +896,9 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 			continue;
 		}
 		string resolved = metadata.ResolveDeltaQualifiedName(view_name, dt, attached_catalog, attached_schema);
-		if (caller_transaction) {
-			update_ts_sql += update_prefix + SnapshotDeltaWatermarkSQL(resolved) + refresh_time_sql + " WHERE " +
-			                 RefreshMetadata::DeltaSourceKeyPredicate(view_name, dt, dialect) + ";\n";
+		// Never leave the watermark below a row this recompute read: the clock may have been set back since.
+		if (duckdb) {
+			update_ts_sql += advance(MetadataUpdate::Source(view_name, dt), SnapshotDeltaWatermarkSQL(resolved));
 		}
 		// Consumers are keyed by the source; the physical delta may sit in an internal schema.
 		auto source = metadata.GetSourceLocation(view_name, dt, attached_catalog, attached_schema);
@@ -901,11 +909,7 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 	}
 
 	update_ts_sql += ducklake_checkpoints;
-	if (!cross_system) {
-		query += update_ts_sql;
-	} else if (out_post_meta) {
-		*out_post_meta += update_ts_sql;
-	}
+	(out_post_meta ? *out_post_meta : query) += update_ts_sql;
 	return query + "\n" + delta_cleanup;
 }
 
@@ -996,8 +1000,7 @@ struct FullOuterScopeRows {
 
 static FullOuterScopeRows ReadScopeRows(RefreshMetadata &metadata, const string &view_name,
                                         const vector<string> &delta_table_names, const string &query,
-                                        const RefreshMetadata::FullOuterScopeInput &input,
-                                        const string &delta_ts_filter) {
+                                        const RefreshMetadata::FullOuterScopeInput &input) {
 	auto name = FindSourceDeltaName(metadata, view_name, delta_table_names, input.table);
 	if (name.empty()) {
 		throw InternalException("Missing FULL JOIN delta source for '%s'", input.table);
@@ -1012,8 +1015,10 @@ static FullOuterScopeRows ReadScopeRows(RefreshMetadata &metadata, const string 
 		        ResolveFullOuterDeltaSource(metadata, view_name, name)};
 	}
 	auto delta = metadata.ResolveDeltaQualifiedName(view_name, name);
-	return {current, SqlUtils::BuildPreviousSourceRowsSQL(current, delta, delta_ts_filter),
-	        BuildStandardDeltaRowsSQL(delta, "", delta_ts_filter)};
+	auto last_update = metadata.GetLastUpdate(view_name, name);
+	return {current,
+	        SqlUtils::BuildPreviousSourceRowsSQL(current, delta, SqlUtils::DeltaSinceWatermarkSQL(last_update)),
+	        BuildStandardDeltaRowsSQL(delta, last_update)};
 }
 
 static string BuildScopeChanges(const FullOuterScopeRelation &relation,
@@ -1069,8 +1074,7 @@ static string ReadScopePredicate(const SelectNode &view, const FullOuterScopeRel
 }
 
 static string BuildNestedFullOuterKeys(RefreshMetadata &metadata, const string &view_name,
-                                       const vector<string> &delta_table_names, const string &view_query_sql,
-                                       const string &delta_ts_filter) {
+                                       const vector<string> &delta_table_names, const string &view_query_sql) {
 	auto scopes = metadata.GetFullOuterScopes(view_name);
 	if (scopes.empty()) {
 		return "";
@@ -1087,8 +1091,8 @@ static string BuildNestedFullOuterKeys(RefreshMetadata &metadata, const string &
 			auto &source = side == 0 ? scope.left : scope.right;
 			vector<string> previous_inputs;
 			for (auto &input : source.inputs) {
-				rows[side].push_back(ReadScopeRows(metadata, view_name, delta_table_names, relations[side].query, input,
-				                                   delta_ts_filter));
+				rows[side].push_back(
+				    ReadScopeRows(metadata, view_name, delta_table_names, relations[side].query, input));
 				previous_inputs.push_back(rows[side].back().previous);
 			}
 			endpoints[side][0] = relations[side].query;
@@ -1152,13 +1156,12 @@ static string BuildFullOuterProjectionRefresh(RefreshMetadata &metadata, const s
                                               const vector<string> &delta_table_names, const string &data_table,
                                               const string &view_query_sql, const string &delta_ts_filter,
                                               const string &catalog_prefix) {
-	string delta_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 	string lk = SqlUtils::QuoteIdentifier(string(openivm::LEFT_KEY_COL));
 	string rk = SqlUtils::QuoteIdentifier(string(openivm::RIGHT_KEY_COL));
 
 	auto foj = FojJoinInfo::Parse(metadata, view_name, delta_table_names);
-	string delta_where_left = foj.DeltaWhere(metadata, view_name, foj.dt_left_name, delta_where);
-	string delta_where_right = foj.DeltaWhere(metadata, view_name, foj.dt_right_name, delta_where);
+	string delta_where_left = FojJoinInfo::Unread(metadata, view_name, foj.dt_left_name);
+	string delta_where_right = FojJoinInfo::Unread(metadata, view_name, foj.dt_right_name);
 
 	string union_parts;
 	if (!foj.dt_left_name.empty() && !foj.left_col.empty()) {
@@ -1175,8 +1178,7 @@ static string BuildFullOuterProjectionRefresh(RefreshMetadata &metadata, const s
 		    "SELECT DISTINCT " + SqlUtils::QuoteIdentifier(foj.right_col) + " AS _k FROM " + dt + delta_where_right;
 	}
 
-	string padding_keys =
-	    BuildNestedFullOuterKeys(metadata, view_name, delta_table_names, view_query_sql, delta_ts_filter);
+	string padding_keys = BuildNestedFullOuterKeys(metadata, view_name, delta_table_names, view_query_sql);
 	if (!padding_keys.empty()) {
 		if (!union_parts.empty()) {
 			union_parts += "\nUNION\n";
@@ -1283,8 +1285,8 @@ static string ChangedLookupKeys(const LeftJoinLookupPatch &lookup, const string 
 	return sql;
 }
 
-vector<LeftJoinLookupPatch> VerifiedLeftJoinLookupPatches(RefreshMetadata &metadata, Connection &con,
-                                                          const string &view_name,
+vector<LeftJoinLookupPatch> VerifiedLeftJoinLookupPatches(ClientContext &context, RefreshMetadata &metadata,
+                                                          Connection &con, const string &view_name,
                                                           const vector<string> &delta_table_names,
                                                           const DeltaActivityResult &activity) {
 	vector<LeftJoinLookupPatch> verified;
@@ -1309,7 +1311,7 @@ vector<LeftJoinLookupPatch> VerifiedLeftJoinLookupPatches(RefreshMetadata &metad
 			// One current row per changed key, and one before the changes: current rows less the delta's net.
 			auto keys = SqlUtils::JoinQuotedColumns(patch.lookup_keys);
 			auto first_key = "openivm_lj_lookup." + SqlUtils::QuoteIdentifier(patch.lookup_keys[0]);
-			auto result = con.Query(
+			auto violation =
 			    "SELECT 1 FROM (" + ChangedLookupKeys(lookup, keys + ", SUM(" + mul + ") AS openivm_net") +
 			    " GROUP BY " + keys + ") openivm_changed LEFT JOIN " + lookup.source + " openivm_lj_lookup ON " +
 			    LookupKeyMatch(patch, "openivm_lj_lookup", patch.lookup_keys, "openivm_changed", patch.lookup_keys) +
@@ -1318,8 +1320,8 @@ vector<LeftJoinLookupPatch> VerifiedLeftJoinLookupPatches(RefreshMetadata &metad
 			        patch.lookup_keys, patch.lookup_keys.size(), ", ",
 			        [](const string &key) { return "openivm_changed." + SqlUtils::QuoteIdentifier(key); }) +
 			    ", openivm_changed.openivm_net HAVING COUNT(" + first_key + ") > 1 OR COUNT(" + first_key +
-			    ") - openivm_changed.openivm_net > 1 LIMIT 1");
-			if (!result->HasError() && result->RowCount() == 0) {
+			    ") - openivm_changed.openivm_net > 1 LIMIT 1";
+			if (QueryFindsNoRow(context, con, violation)) {
 				verified.push_back(std::move(lookup));
 			}
 		}
@@ -1515,11 +1517,13 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 	       insert_where + ";\n";
 }
 
-static string BuildLeftJoinHybridProjectionRefresh(
-    RefreshMetadata &metadata, const string &view_name, const vector<string> &column_names,
-    const vector<string> &delta_table_names, const string &data_table, const string &view_query_sql, const string &qdv,
-    const string &delta_ts_filter, const string &lk, bool can_use_runtime_delta_shape, bool nullable_side_quiet,
-    ProjectionDeleteRetryPlan *delete_retry_plan, const RowIdentity &identity) {
+static string BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, const string &view_name,
+                                                   const vector<string> &column_names,
+                                                   const vector<string> &delta_table_names, const string &data_table,
+                                                   const string &view_query_sql, const string &qdv,
+                                                   const string &delta_ts_filter, const string &lk,
+                                                   bool can_use_runtime_delta_shape, bool nullable_side_quiet,
+                                                   const RowIdentity &identity) {
 	// The primary LEFT JOIN delta omits NULL-padding transition corrections. For a single outer join,
 	// those corrections change the output cardinality of their preserved-side key, so compare the
 	// primary cardinality prediction with the current query. Exact tuple deltas are safe for matching
@@ -1600,46 +1604,31 @@ static string BuildLeftJoinHybridProjectionRefresh(
 		            " IS NOT DISTINCT FROM openivm_delta." + lk;
 		safe_where = "\nWHERE openivm_stats.openivm_safe";
 	}
-	bool try_exhaustive_delete = nullable_side_quiet && delete_retry_plan;
-	string net_projection = nullable_side_quiet && !try_exhaustive_delete
-	                            ? "openivm_grouped.*, ROW_NUMBER() OVER () AS openivm_net_id"
-	                            : "openivm_grouped.*";
+	string net_projection =
+	    nullable_side_quiet ? "openivm_grouped.*, ROW_NUMBER() OVER () AS openivm_net_id" : "openivm_grouped.*";
 	sql += "CREATE OR REPLACE TEMP TABLE " + net_table + " AS\nSELECT " + net_projection + " FROM (\nSELECT " +
 	       identity.GroupedSelect(column_names, types, "openivm_delta.") + ", SUM(openivm_delta." + mul +
 	       ")::BIGINT AS openivm_net\nFROM " + delta_source + " openivm_delta" + safe_join + safe_where +
 	       "\nGROUP BY " + identity.KeyList(column_names, types, "openivm_delta.") + "\nHAVING SUM(openivm_delta." +
 	       mul + ") <> 0\n) openivm_grouped;\n\n";
 	if (nullable_side_quiet) {
-		if (try_exhaustive_delete) {
-			delete_retry_plan->expected_count_statement =
-			    "SELECT COALESCE(SUM(-openivm_net), 0)::BIGINT AS openivm_expected_delete_rows FROM " + net_table +
-			    " WHERE openivm_net < 0";
-			delete_retry_plan->delete_statement = "DELETE FROM " + data_table + " openivm_target USING " + net_table +
-			                                      " openivm_net\nWHERE openivm_net.openivm_net < 0 AND " +
-			                                      match_conditions;
-			sql += delete_retry_plan->expected_count_statement + ";\n\n";
-			sql += delete_retry_plan->delete_statement + ";\n\n";
-			OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN attempting exhaustive tuple delete for %s\n", view_name.c_str());
-		} else {
-			sql += "CREATE OR REPLACE TEMP TABLE " + delete_matches_table +
-			       " AS\nSELECT openivm_target.rowid, openivm_net.openivm_net_id, openivm_net.openivm_net\nFROM " +
-			       data_table + " openivm_target JOIN " + net_table + " openivm_net ON " + match_conditions +
-			       "\nWHERE openivm_net.openivm_net < 0;\n\n";
-			sql += "CREATE OR REPLACE TEMP TABLE " + partial_delete_table +
-			       " AS\nSELECT openivm_net_id, openivm_net\nFROM " + delete_matches_table +
-			       "\nGROUP BY openivm_net_id, openivm_net\nHAVING COUNT(*) <> -openivm_net;\n\n";
-			sql += "DELETE FROM " + data_table + " WHERE rowid IN (\n  SELECT openivm_match.rowid\n  FROM " +
-			       delete_matches_table + " openivm_match\n  WHERE NOT EXISTS (SELECT 1 FROM " + partial_delete_table +
-			       " openivm_partial WHERE openivm_partial.openivm_net_id = openivm_match.openivm_net_id)\n);\n\n";
-			sql +=
-			    "WITH openivm_ranked_deletes AS (\n  SELECT openivm_match.rowid, openivm_match.openivm_net, "
-			    "ROW_NUMBER() OVER (PARTITION BY openivm_match.openivm_net_id ORDER BY openivm_match.rowid) AS "
-			    "openivm_rn\n  FROM " +
-			    delete_matches_table + " openivm_match JOIN " + partial_delete_table +
-			    " openivm_partial ON openivm_partial.openivm_net_id = openivm_match.openivm_net_id\n)\nDELETE FROM " +
-			    data_table +
-			    " WHERE rowid IN (SELECT rowid FROM openivm_ranked_deletes WHERE openivm_rn <= -openivm_net);\n\n";
-		}
+		sql += "CREATE OR REPLACE TEMP TABLE " + delete_matches_table +
+		       " AS\nSELECT openivm_target.rowid, openivm_net.openivm_net_id, openivm_net.openivm_net\nFROM " +
+		       data_table + " openivm_target JOIN " + net_table + " openivm_net ON " + match_conditions +
+		       "\nWHERE openivm_net.openivm_net < 0;\n\n";
+		sql += "CREATE OR REPLACE TEMP TABLE " + partial_delete_table +
+		       " AS\nSELECT openivm_net_id, openivm_net\nFROM " + delete_matches_table +
+		       "\nGROUP BY openivm_net_id, openivm_net\nHAVING COUNT(*) <> -openivm_net;\n\n";
+		sql += "DELETE FROM " + data_table + " WHERE rowid IN (\n  SELECT openivm_match.rowid\n  FROM " +
+		       delete_matches_table + " openivm_match\n  WHERE NOT EXISTS (SELECT 1 FROM " + partial_delete_table +
+		       " openivm_partial WHERE openivm_partial.openivm_net_id = openivm_match.openivm_net_id)\n);\n\n";
+		sql += "WITH openivm_ranked_deletes AS (\n  SELECT openivm_match.rowid, openivm_match.openivm_net, "
+		       "ROW_NUMBER() OVER (PARTITION BY openivm_match.openivm_net_id ORDER BY openivm_match.rowid) AS "
+		       "openivm_rn\n  FROM " +
+		       delete_matches_table + " openivm_match JOIN " + partial_delete_table +
+		       " openivm_partial ON openivm_partial.openivm_net_id = openivm_match.openivm_net_id\n)\nDELETE FROM " +
+		       data_table +
+		       " WHERE rowid IN (SELECT rowid FROM openivm_ranked_deletes WHERE openivm_rn <= -openivm_net);\n\n";
 	} else {
 		sql += "WITH openivm_delete_net AS (\n  SELECT * FROM " + net_table +
 		       " WHERE openivm_net < 0\n), openivm_delete_candidates AS (\n  SELECT openivm_target.rowid, " +
@@ -1658,7 +1647,7 @@ static string BuildLeftJoinHybridProjectionRefresh(
 		       " openivm_stats\nWHERE NOT openivm_stats.openivm_safe AND " + target_stats_match + ";\n\n";
 		sql += "INSERT INTO " + data_table + " SELECT * FROM (" + transition_query + ") openivm_transition;\n\n";
 	}
-	if (nullable_side_quiet && !try_exhaustive_delete) {
+	if (nullable_side_quiet) {
 		sql += "DROP TABLE IF EXISTS " + partial_delete_table + ";\n";
 		sql += "DROP TABLE IF EXISTS " + delete_matches_table + ";\n";
 	}
@@ -1682,8 +1671,8 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
                                              const vector<string> &delta_table_names, const string &data_table,
                                              const string &view_query_sql, const string &delta_ts_filter,
                                              const string &catalog_prefix, bool can_use_runtime_delta_shape,
-                                             bool nullable_side_quiet, ProjectionDeleteRetryPlan *delete_retry_plan,
-                                             const RowIdentity &identity, RefreshPublicationScope *signed_scope) {
+                                             bool nullable_side_quiet, const RowIdentity &identity,
+                                             RefreshPublicationScope *signed_scope) {
 	string qdv = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string lk = SqlUtils::QuoteIdentifier(string(openivm::LEFT_KEY_COL));
 	string mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
@@ -1697,7 +1686,7 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
 	}
 	string hybrid_refresh = BuildLeftJoinHybridProjectionRefresh(
 	    metadata, view_name, column_names, delta_table_names, data_table, view_query_sql, qdv, delta_ts_filter, lk,
-	    can_use_runtime_delta_shape, nullable_side_quiet, delete_retry_plan, identity);
+	    can_use_runtime_delta_shape, nullable_side_quiet, identity);
 	if (!hybrid_refresh.empty()) {
 		return hybrid_refresh;
 	}
@@ -1761,8 +1750,7 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
                                 const string &view_query_sql, const string &delta_ts_filter,
                                 const string &catalog_prefix, bool has_full_outer, bool has_left_join,
                                 bool skip_proj_delete, bool insert_only, const vector<string> &active_delta_table_names,
-                                bool can_use_runtime_delta_shape, ProjectionDeleteRetryPlan *delete_retry_plan,
-                                string *appended_rows, const RowIdentity &identity,
+                                bool can_use_runtime_delta_shape, string *appended_rows, const RowIdentity &identity,
                                 RefreshPublicationScope *left_join_signed_scope) {
 	if (has_full_outer) {
 		return BuildFullOuterProjectionRefresh(metadata, view_name, delta_table_names, data_table, view_query_sql,
@@ -1771,10 +1759,9 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
 	if (has_left_join) {
 		bool nullable_side_quiet = LeftJoinDeltaNullableQuiet(metadata, view_name, active_delta_table_names);
 		if (!insert_only || !nullable_side_quiet) {
-			return BuildLeftJoinProjectionRefresh(metadata, view_name, identity.columns, delta_table_names, data_table,
-			                                      view_query_sql, delta_ts_filter, catalog_prefix,
-			                                      can_use_runtime_delta_shape, nullable_side_quiet, delete_retry_plan,
-			                                      identity, left_join_signed_scope);
+			return BuildLeftJoinProjectionRefresh(
+			    metadata, view_name, identity.columns, delta_table_names, data_table, view_query_sql, delta_ts_filter,
+			    catalog_prefix, can_use_runtime_delta_shape, nullable_side_quiet, identity, left_join_signed_scope);
 		}
 		OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN insert-only append for %s (nullable side quiet)\n", view_name.c_str());
 		skip_proj_delete = true;
@@ -1811,9 +1798,10 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 	// Before the first materialized view there is no metadata to search or to point the user at. A missing
 	// view registry next to existing source metadata is damage, and keeps the detailed error below.
 	auto table_exists = [&](const char *table) {
-		return !con.Query("SELECT 1 FROM " + string(table) + " LIMIT 0")->HasError();
+		return !ReadMetadata(con, MetadataRead {table, {"view_name"}, {{"view_name", ""}}}).error.HasError();
 	};
-	const bool has_metadata = table_exists(openivm::VIEWS_TABLE) || table_exists(openivm::DELTA_TABLES_TABLE);
+	const bool has_metadata =
+	    !key.empty() || table_exists(openivm::VIEWS_TABLE) || table_exists(openivm::DELTA_TABLES_TABLE);
 	if (key.empty() && parts.size() == 1 && has_metadata) {
 		key = metadata.ResolveViewName(name, resolved.view_catalog_name, resolved.view_schema_name);
 		if (metadata.GetViewQuery(key).empty()) {
@@ -1861,19 +1849,20 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 	resolved.view_catalog_name = location.catalog_name;
 	resolved.view_schema_name = location.schema_name;
 	resolved.view_name = key;
-	resolved.cross_system = !StringUtil::CIEquals(resolved.view_catalog_name, SqlUtils::CurrentDatabase(con));
+	resolved.location = RefreshMetadata::CurrentLocation(con);
+	resolved.cross_system = MetadataLocator::SpansDatabases(resolved.location, resolved.view_catalog_name);
 	return resolved;
 }
 
-RefreshTarget RefreshTarget::ForView(Connection &con, const string &node) const {
-	auto location = RefreshMetadata(con).GetStoredViewLocation(node, view_catalog_name, view_schema_name);
-	auto current = SqlUtils::CurrentDatabase(con);
+RefreshTarget RefreshTarget::ForView(Connection &con, const RefreshMetadata::RegisteredView &node) const {
+	RefreshMetadata::UseLocation(con, node.first);
+	auto location = RefreshMetadata(con).GetStoredViewLocation(node.second, view_catalog_name, view_schema_name);
 	auto result = *this;
-	result.view_name = node;
+	result.view_name = node.second;
+	result.location = node.first;
 	result.view_catalog_name = location.catalog_name;
 	result.view_schema_name = location.schema_name;
-	result.cross_system =
-	    !location.catalog_name.empty() && !current.empty() && !StringUtil::CIEquals(location.catalog_name, current);
+	result.cross_system = MetadataLocator::SpansDatabases(node.first, location.catalog_name);
 	return result;
 }
 
@@ -1925,15 +1914,17 @@ vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &m
 			spec.ducklake_schema = loc.schema_name;
 			spec.last_snapshot_id = metadata.GetLastSnapshotId(view_name, dt);
 			spec.current_snapshot_id = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
-			// A view over a snapshot-published parent names the publication, while the parent's changes are
-			// tracked on its maintenance table.
+			// A view created over a parent that was published at a pinned snapshot names the publication, while the
+			// parent's changes are tracked on its maintenance table. Any other view names that table itself.
 			auto parent = PublishedSourceViewName(spec.base_table);
+			auto publication = SqlUtils::FullName(source.catalog_name, source.schema_name, PublishedViewName(parent));
 			if (StringUtil::StartsWith(spec.base_table, openivm::DATA_TABLE_PREFIX) &&
-			    IsSnapshotPublication(*con.context, loc.catalog_name, loc.schema_name, parent)) {
+			    IsSnapshotPublication(*con.context, loc.catalog_name, loc.schema_name, parent) &&
+			    !SqlUtils::ReplaceEachTableReference(metadata.GetViewQuery(view_name), publication, publication)
+			         .empty()) {
 				auto published_query = metadata.GetPublishedQuery(parent);
 				if (!published_query.IsNull()) {
-					spec.source_sql =
-					    SqlUtils::FullName(source.catalog_name, source.schema_name, PublishedViewName(parent));
+					spec.source_sql = std::move(publication);
 					spec.published_query = published_query.ToString();
 				}
 			}
@@ -2050,12 +2041,6 @@ openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const RefreshTa
 		}
 	});
 	return pins;
-}
-
-string DuckLakeSnapshotPlaceholder(const string &catalog_name) {
-	string hex(catalog_name.size() * 2, '\0');
-	CryptoHash::ToHex(const_data_ptr_cast(catalog_name.data()), catalog_name.size(), hex.data());
-	return string(DUCKLAKE_SNAPSHOT_PLACEHOLDER) + StringUtil::Upper(hex) + "__";
 }
 
 } // namespace duckdb

@@ -17,23 +17,28 @@ waits behind an active mutation and refreshes once it acquires the gate.
 
 ## Snapshot isolation
 
-Autocommit refresh executes through a locked helper connection. A native refresh
-with metadata in the view's own catalog can execute its generated program in the
-caller's explicit transaction. Its planning helper reads a copy of the metadata
-visible to the caller, so transaction-local DML and MV lifecycle changes remain
-visible and atomic. Cross-system refreshes that execute on helper connections read
-committed changes. The mutation gate prevents another tracked writer or refresh
-from changing OpenIVM state while the refresh is active. When refresh runs in the
-caller's transaction, DuckDB snapshot isolation ensures:
+A native refresh with metadata in the view's own catalog executes its generated program
+in the caller's transaction, in autocommit and inside `BEGIN ... COMMIT`. `PRAGMA refresh`
+becomes one query over `openivm_execute_refresh`, whose operator compiles and runs the
+statements of every selected view one after the other, so a cascade commits or rolls back
+as a whole. Planning scans the metadata tables in that same transaction (`ReadMetadata` in
+`src/core/metadata_rows.cpp`), so transaction-local DML and MV lifecycle changes remain
+visible and atomic.
+Staged refreshes, which write more than one database, execute on helper connections and
+read committed changes. They commit on their own, so they are allowed only when nothing uncommitted
+precedes them: `OwnsTransaction` in `src/core/transaction_program.cpp` is true for an autocommit
+statement that is not itself a step of a refresh, such as a hook. DuckDB's own autocommit flag does
+not tell the two apart. `RefreshStaged` in `src/upsert/refresh.cpp` is the only way into them. The mutation gate prevents another tracked writer or refresh
+from changing OpenIVM state while the refresh is active. It is taken before the
+transaction first touches the database, so a refresh that waited sees what it waited for.
+When refresh runs in the caller's transaction, DuckDB snapshot isolation ensures:
 
 - The refresh reads a consistent snapshot of base tables and delta tables
 - The refresh sees transaction-local changes made before it runs
 - Non-OpenIVM activity cannot change the refresh's visible snapshot
 
-Autocommit refresh uses the locked helper connection because DuckDB's query-pragma preprocessing ends the caller's
-transaction before the generated program runs; this stays until refresh has a native operator. Inside an explicit
-transaction, OpenIVM can't rely on precomputed delta activity, so it compiles conservatively (for example without
-empty-delta skipping).
+Each view is compiled when its turn comes. Its pending changes are counted in the same transaction, so the plan
+can rely on them. A DuckLake input cannot be counted there and is assumed to have changed.
 
 For DuckLake tables, the snapshot is determined by the `DuckLakeFunctionInfo::snapshot_id`
 bound at plan time. `AT VERSION` pinning reads exactly the state at that snapshot.
@@ -44,8 +49,8 @@ Each `(view, base_table)` pair tracks two timestamps in `openivm_delta_tables`:
 
 | Column | Set to | Used by |
 |---|---|---|
-| `last_update` | `MAX(openivm_timestamp) + 1µs` over rows visible in the refresh snapshot. An explicit transaction keeps the previous cursor if it sees no newer rows. An autocommit refresh with an empty delta table uses the current UTC time (`make_timestamp(epoch_us(now()))`). | The base-delta scan filter on the *next* refresh: `openivm_timestamp >= last_update`. |
-| `last_refresh_ts` | Current UTC time at refresh-transaction start. | Filtering `openivm_delta_<view>` companion rows from chained refreshes (companion rows carry refresh-time timestamps, not base-row timestamps, so they need a separate cursor). |
+| `last_update` | `MAX(openivm_timestamp) + 1µs` over rows visible in the refresh snapshot. A refresh in the caller's transaction keeps the previous cursor if it sees no newer rows. A staged refresh with an empty delta table uses the current UTC time (`make_timestamp(epoch_us(now()))`). | The base-delta scan filter on the *next* refresh: `openivm_timestamp >= last_update`. |
+| `last_refresh_ts` | The timestamp of the refresh: the current UTC time, raised as described under [clock changes](#clock-changes). | Filtering `openivm_delta_<view>` companion rows from chained refreshes (companion rows carry refresh-time timestamps, not base-row timestamps, so they need a separate cursor). |
 
 `last_update` is anchored to `MAX(base_ts)+1µs` rather than `now()` to make the cursor race-safe. The naive `now()` approach has a subtle bug:
 
@@ -60,10 +65,39 @@ commits pending. If the caller also writes to that source after an invisible com
 the visible deltas can have a gap that a single timestamp cannot represent. In that case
 the refresh reports a transaction conflict and the caller can retry in a fresh transaction.
 
-All watermark and captured delta timestamps are UTC: transactional delta capture stamps
-rows with `Timestamp::GetCurrentTimestamp()`, and generated SQL uses
-`make_timestamp(epoch_us(now()))` (`openivm::UTC_NOW_SQL`) instead of casting
-`now()`, which would apply the session time zone.
+All watermark and captured delta timestamps are UTC. Generated SQL uses `make_timestamp(epoch_us(now()))`
+(`openivm::UTC_NOW_SQL`) instead of casting `now()`, which would apply the session time zone. A DuckDB refresh
+replaces that expression by its own timestamp.
+
+### Clock changes
+
+The wall clock can be set back, by an administrator, a time server or a move to another machine. OpenIVM keeps one
+invariant that makes refreshes independent of that:
+
+> A row is never written to a delta table with a timestamp below the watermark of a view that reads the table.
+
+Every writer therefore stamps its rows with the later of the wall clock and the highest watermark any view has for that
+delta table:
+
+- Delta capture asks `TransactionalMVLockState::NextDeltaTimestamp` once per statement, while it holds the mutation
+  gate. The gate caches the watermark until a refresh or DDL statement changes the metadata.
+- A refresh and a `CREATE OR REPLACE MATERIALIZED VIEW` ask `RefreshMetadata::NextRefreshTimestamp`. The result also
+  follows the previous refresh of the view, so `last_refresh_ts` never moves back.
+
+The watermarks are stored in the database, so the invariant survives a restart, a rollback and a copied file. Rows
+written while the clock is behind can share a timestamp. That is safe: a watermark is always set above the highest
+timestamp it has read, never between two rows with the same one.
+
+A refresh selects the unread rows of a source by the view's watermark on that source (`last_update`), never by the time of
+the previous refresh (`last_refresh_ts`). A write that commits after the refresh took its snapshot is older than that
+refresh, but unread.
+
+A watermark in a metadata database that is detached, or that cannot be read when the change is captured, is not taken
+into account, because writes to a source must not depend on it. If the clock is also behind that watermark, the views
+registered there miss those changes. Refresh them once with `SET openivm_refresh_mode = 'full'` in that case.
+
+The daemon measures the time since its own last refresh of a view with a monotonic clock, and treats a view whose
+watermark lies in the future as due.
 
 ## Locking
 
@@ -83,8 +117,17 @@ retains the guard through commit or rollback.
 
 First-time creation of the shared metadata tables and native source delta tables runs
 in its own short transaction under the gate; view planning and initial materialization
-are not serialized by it. Inside an explicit transaction this setup instead stays part
+are not serialized by it. `LOAD` creates no tables. It only upgrades metadata that already exists,
+in one transaction, and fails with the reason if that is not possible. Inside an explicit transaction this setup instead stays part
 of the caller transaction and rolls back with it.
+
+The source delta is committed early on purpose. A write to the source that starts during a
+long initial load waits for the CREATE and must then capture its rows, but its snapshot
+predates the CREATE's commit. If the delta were created in the CREATE's own transaction,
+that write would fail with a conflict. The early commit only publishes an empty table,
+which a failed CREATE removes again. If the process dies during the CREATE, the table stays and
+captures changes that no view reads. That cannot make a result wrong: the next view over the
+source starts from the captured rows it can see, and its refreshes remove them.
 
 When a refresh consumes native source deltas stored in another attached DuckDB
 database, their cleanup is deferred until the caller transaction commits

@@ -1677,18 +1677,26 @@ SELECT count(*) FROM source_other.openivm_delta_cross_catalog_source;
 ----
 0
 
-# Rollback and committed rename must update every metadata owner, not just the source catalog.
+# One transaction cannot also write the metadata that another database registers.
 statement ok
 BEGIN;
 
-statement ok
+statement error
 ALTER TABLE SOURCE_OTHER.CROSS_CATALOG_SOURCE RENAME COLUMN V TO amount;
+----
+is registered in database 'memory'; a single transaction can only write to a single attached database
 
 statement ok
 ROLLBACK;
 
 statement ok
 UPDATE source_other.cross_catalog_source SET v=v+9;
+
+# A rename that fails restores the metadata it committed in the other database.
+statement error
+ALTER TABLE source_other.cross_catalog_source RENAME COLUMN v TO id;
+----
+already exists
 
 statement ok
 DELETE FROM source_other.cross_catalog_source WHERE id=1;

@@ -31,132 +31,6 @@
 
 namespace duckdb {
 
-class TransactionalHelperUndoState : public ClientContextState {
-public:
-	static TransactionalHelperUndoState &Get(ClientContext &context) {
-		auto state =
-		    context.registered_state->GetOrCreate<TransactionalHelperUndoState>("openivm_transactional_helper_undo");
-		if (!state->mutation_guard) {
-			state->mutation_guard = make_uniq<MutationLockGuard>(context);
-		}
-		return *state;
-	}
-
-	void AddRestoreSQL(string sql) {
-		restore_sql.push_back(std::move(sql));
-	}
-
-	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override {
-		Clear();
-	}
-
-	void TransactionRollback(MetaTransaction &transaction, ClientContext &context) override {
-		OPENIVM_DEBUG_PRINT("[TRANSACTIONAL DDL] restoring %zu metadata snapshots\n", restore_sql.size());
-		try {
-			Connection con(*context.db);
-			TransactionalMVLockState::ShareMutationOwner(context, *con.context);
-			for (auto it = restore_sql.rbegin(); it != restore_sql.rend(); ++it) {
-				con.BeginTransaction();
-				auto result = con.Query(*it);
-				if (!result->HasError()) {
-					result = con.Query("COMMIT");
-				} else {
-					con.Query("ROLLBACK");
-				}
-				if (result->HasError()) {
-					Printer::Print(
-					    "OpenIVM could not restore materialized view metadata after a rolled-back DDL statement: " +
-					    result->GetError());
-				}
-			}
-		} catch (std::exception &ex) {
-			// Transaction callbacks must always release the mutation gate.
-			Printer::Print(string("OpenIVM could not restore materialized view metadata after a rolled-back DDL "
-			                      "statement: ") +
-			               ex.what());
-		}
-		Clear();
-	}
-
-private:
-	void Clear() {
-		restore_sql.clear();
-		mutation_guard.reset();
-	}
-
-	vector<string> restore_sql;
-	unique_ptr<MutationLockGuard> mutation_guard;
-};
-
-// Restores the snapshotted rows. Native catalogs replace them by primary key; remote SQL
-// catalogs have no INSERT OR REPLACE, so the rows sharing their key are deleted and then
-// reinserted (the caller runs both in one transaction).
-static string BuildRestoreRowsSQL(QueryResult &rows, const string &table_name, const vector<string> &key_columns,
-                                  bool native) {
-	if (rows.RowCount() == 0) {
-		return "";
-	}
-	auto names = IdentifiersToStrings(rows.GetNames());
-	vector<idx_t> key_indexes;
-	for (auto &key : key_columns) {
-		for (idx_t col = 0; col < names.size(); col++) {
-			if (StringUtil::CIEquals(names[col], key)) {
-				key_indexes.push_back(col);
-				break;
-			}
-		}
-	}
-	if (key_indexes.size() != key_columns.size()) {
-		throw CatalogException("OpenIVM metadata snapshot of %s lacks its key columns", table_name);
-	}
-	string columns = SqlUtils::JoinQuotedColumns(names);
-	vector<string> row_values;
-	vector<string> row_keys;
-	for (idx_t row = 0; row < rows.RowCount(); row++) {
-		vector<string> cells;
-		for (idx_t col = 0; col < rows.ColumnCount(); col++) {
-			cells.push_back(rows.Collection().GetValue(col, row).ToSQLString());
-		}
-		row_values.push_back("(" + StringUtil::Join(cells, ", ") + ")");
-		row_keys.push_back("(" +
-		                   StringUtil::Join(key_indexes, key_indexes.size(), " AND ",
-		                                    [&](idx_t col) {
-			                                    return SqlUtils::QuoteIdentifier(names[col]) +
-			                                           " IS NOT DISTINCT FROM " +
-			                                           rows.Collection().GetValue(col, row).ToSQLString();
-		                                    }) +
-		                   ")");
-	}
-	string values = StringUtil::Join(row_values, ", ");
-	string keys = StringUtil::Join(row_keys, " OR ");
-	if (native) {
-		return "INSERT OR REPLACE INTO " + table_name + " (" + columns + ") VALUES " + values;
-	}
-	return "DELETE FROM " + table_name + " WHERE " + keys + ";\nINSERT INTO " + table_name + " (" + columns +
-	       ") VALUES " + values + ";\n";
-}
-
-static void RegisterMetadataRestore(ClientContext &context, Connection &con, const string &table_name,
-                                    const string &predicate) {
-	auto location = RefreshMetadata::CurrentLocation(con);
-	auto target = SqlUtils::FullName(location.catalog, location.schema, table_name);
-	auto rows = SqlUtils::QueryOrThrow(con, "SELECT * FROM " + target + " WHERE " + predicate,
-	                                   "OpenIVM could not snapshot helper metadata: %s");
-	auto restore = BuildRestoreRowsSQL(*rows, target, {"view_name"}, location.IsNative());
-	if (!restore.empty()) {
-		TransactionalHelperUndoState::Get(context).AddRestoreSQL(std::move(restore));
-	}
-}
-
-static void SnapshotSchemaEvolutionMetadata(ClientContext &context, Connection &con, const MetadataLocation &location) {
-	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
-	RefreshMetadata::UseLocation(con, location);
-	RefreshMetadata(con).SnapshotTransaction(context);
-	if (auto state = TransactionalMVMetadataState::TryGet(context)) {
-		state->Apply(con);
-	}
-}
-
 // The physical delta may sit in an internal schema; metadata still keys it by its delta name.
 static void AlterDeltaInCallerTransaction(ClientContext &context, AlterTableInfo &source_alter,
                                           const string &catalog_name, TableCatalogEntry &delta) {
@@ -593,7 +467,6 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 		}
 		// SQL identifiers are case-insensitive; metadata stores the catalog spelling.
 		string table_name = source->name.GetIdentifierName();
-		string delta_name = SqlUtils::DeltaName(table_name);
 		auto source_locus = std::make_pair(source->ParentCatalog().GetName().GetIdentifierName(),
 		                                   source->schema.name.GetIdentifierName());
 
@@ -646,16 +519,12 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 			break;
 		case AlterTableType::REMOVE_COLUMN: {
 			string col_name = alter_info->Cast<RemoveColumnInfo>().removed_column.GetIdentifierName();
-			for (auto &location : RefreshMetadata::MetadataLocations(input.context, openivm::DELTA_TABLES_TABLE)) {
-				Connection con(*input.context.db);
-				SnapshotSchemaEvolutionMetadata(input.context, con, location);
-				auto referencing_mv = FirstMVReferencingColumn(input.context, con, delta_name, source_locus.first,
-				                                               source_locus.second, table_name, col_name);
-				if (!referencing_mv.empty()) {
-					throw CatalogException("Cannot drop column '" + col_name +
-					                       "': it is referenced by materialized view '" + referencing_mv +
-					                       "'. Drop the view first.");
-				}
+			auto referencing_mv =
+			    FirstMVReferencingColumn(input.context, source_locus.first, source_locus.second, table_name, col_name);
+			if (!referencing_mv.empty()) {
+				throw CatalogException("Cannot drop column '" + col_name +
+				                       "': it is referenced by materialized view '" + referencing_mv +
+				                       "'. Drop the view first.");
 			}
 			OPENIVM_DEBUG_PRINT("[INSERT RULE] ALTER TABLE DROP COLUMN '%s' — syncing delta table\n", col_name.c_str());
 			AlterDeltaInCallerTransaction(input.context, *alter_info, source_locus.first, *delta_entry);
@@ -665,36 +534,8 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 			auto &rename_info = alter_info->Cast<RenameColumnInfo>();
 			string old_name = rename_info.old_name.GetIdentifierName();
 			string new_name = rename_info.new_name.GetIdentifierName();
-			auto dependent_view_predicate =
-			    "view_name IN (SELECT view_name FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
-			    RefreshMetadata::SourcePredicate(delta_name, source_locus.first, source_locus.second) + ")";
-			vector<MetadataLocation> affected_locations;
-			for (auto &location : RefreshMetadata::MetadataLocations(input.context, openivm::DELTA_TABLES_TABLE)) {
-				Connection con(*input.context.db);
-				SnapshotSchemaEvolutionMetadata(input.context, con, location);
-				auto rows = SqlUtils::QueryOrThrow(con,
-				                                   "SELECT 1 FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
-				                                       dependent_view_predicate + " LIMIT 1",
-				                                   "%s");
-				if (!rows->RowCount()) {
-					continue;
-				}
-				MetadataLocator::RequireWritable(location, "rename source column");
-				MetadataLocator::RejectExplicitTransaction(input.context, location, source_locus.first,
-				                                           "ALTER TABLE RENAME COLUMN");
-				affected_locations.push_back(location);
-			}
-			for (auto &location : affected_locations) {
-				Connection con(*input.context.db);
-				SnapshotSchemaEvolutionMetadata(input.context, con, location);
-				// DuckDB permits writes to one native catalog per transaction. Keep
-				// the existing audited helper/undo path for other committed catalogs.
-				if (!StringUtil::CIEquals(location.catalog, source_locus.first)) {
-					RegisterMetadataRestore(input.context, con, openivm::VIEWS_TABLE, dependent_view_predicate);
-				}
-				RewriteDependentViewMetadataForRename(input.context, con, delta_name, source_locus.first,
-				                                      source_locus.second, table_name, old_name, new_name);
-			}
+			RenameColumnInDependentViews(input.context, source_locus.first, source_locus.second, table_name, old_name,
+			                             new_name);
 			OPENIVM_DEBUG_PRINT("[INSERT RULE] ALTER TABLE RENAME COLUMN '%s' → '%s' — syncing delta table\n",
 			                    old_name.c_str(), new_name.c_str());
 			AlterDeltaInCallerTransaction(input.context, *alter_info, source_locus.first, *delta_entry);

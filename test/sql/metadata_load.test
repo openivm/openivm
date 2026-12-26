@@ -1,0 +1,71 @@
+# name: test/sql/metadata_load.test
+# description: loading the extension leaves a database without views untouched and upgrades existing metadata
+# group: [sql]
+
+require openivm
+
+load {TEST_DIR}/metadata_load.db
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE 'openivm%';
+----
+0
+
+statement ok
+CREATE TABLE t(k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20);
+
+restart
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE 'openivm%';
+----
+0
+
+statement ok
+CREATE MATERIALIZED VIEW totals AS SELECT k, SUM(v) AS total FROM t GROUP BY k;
+
+# A database written by an older release lacks later columns and tables.
+statement ok
+ALTER TABLE openivm_views DROP COLUMN internal_schema;
+
+statement ok
+ALTER TABLE openivm_views DROP COLUMN has_join;
+
+statement ok
+ALTER TABLE openivm_refresh_history DROP COLUMN strategy;
+
+statement ok
+DROP TABLE openivm_match_log;
+
+restart
+
+query II
+SELECT table_name, column_name FROM duckdb_columns()
+WHERE (table_name, column_name) IN (('openivm_views', 'internal_schema'), ('openivm_views', 'has_join'),
+                                    ('openivm_refresh_history', 'strategy'), ('openivm_match_log', 'query_hash'))
+ORDER BY ALL;
+----
+openivm_match_log	query_hash
+openivm_refresh_history	strategy
+openivm_views	has_join
+openivm_views	internal_schema
+
+query I
+SELECT has_join FROM openivm_views WHERE view_sql_name = 'totals';
+----
+false
+
+statement ok
+INSERT INTO t VALUES (1, 5), (3, 30);
+
+statement ok
+PRAGMA refresh('totals');
+
+query II
+(SELECT * FROM totals EXCEPT ALL SELECT k, SUM(v) FROM t GROUP BY k)
+UNION ALL
+(SELECT k, SUM(v) FROM t GROUP BY k EXCEPT ALL SELECT * FROM totals);
+----

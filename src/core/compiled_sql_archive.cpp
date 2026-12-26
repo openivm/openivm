@@ -17,14 +17,7 @@ bool CompiledSQLArchiveEnabled(ClientContext &context) {
 }
 
 const char *CompiledProgramOutcomeName(CompiledProgramOutcome outcome) {
-	switch (outcome) {
-	case CompiledProgramOutcome::ATTEMPTED:
-		return "attempted";
-	case CompiledProgramOutcome::COMMITTED:
-		return "committed";
-	default:
-		return "unknown";
-	}
+	return outcome == CompiledProgramOutcome::COMMITTED ? "committed" : "attempted";
 }
 
 static string ArchiveTableName(const string &catalog, const string &schema, const char *table) {
@@ -237,9 +230,7 @@ string RecordCompiledProgram(ClientContext &context, const string &view_catalog,
 		return string();
 	}
 	try {
-		Connection con(*context.db);
-		// The caller owns the database-wide mutation gate; let tracked writes re-enter it.
-		TransactionalMVLockState::ShareMutationOwner(context, *con.context);
+		HelperConnection con(context);
 		// The archive belongs to the view's metadata location (openivm_metadata_catalog/_schema).
 		RefreshMetadata::UseCatalog(context, con, view_catalog);
 		auto location = RefreshMetadata::CurrentLocation(con);

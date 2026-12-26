@@ -188,7 +188,6 @@ public:
 	/// rows not yet vacuumed. Invalid for tables of other catalogs (DuckLake, attached SQL databases).
 	static optional_idx StorageRowCount(TableCatalogEntry &table);
 	/// `DELETE FROM <table> WHERE <column> = '<view_name>'` for per-view metadata rows.
-	static string DeleteViewRowsSQL(const string &table, const string &view_name, const string &column = "view_name");
 	static bool IsDelta(const string &name);
 	/// The columns other than the multiplicity column, in their original order.
 	static vector<string> WithoutMultiplicity(const vector<string> &columns);

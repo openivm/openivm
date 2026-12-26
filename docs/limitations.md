@@ -77,14 +77,8 @@ Note: **`ORDER BY` + `LIMIT k`** (top-k) is now supported — see the partial-re
   [FK-aware pruning](optimizations/fk-aware-pruning.md) is not available.
 - **No ART indexes.** DuckLake does not support DuckDB-native index types.
   Group column identification uses metadata instead.
-- **No MV over a DuckLake table created in the same open transaction.** Inside an explicit
-  transaction, `CREATE TABLE dl.s ...; CREATE MATERIALIZED VIEW dl.mv AS ... FROM dl.s` fails
-  with `Failed to execute IVM DDL: ... Table with name s does not exist`. The CREATE program of
-  a DuckLake view does not run in the caller's transaction: it runs on a fresh connection
-  (`ExecuteDDL`), which cannot see the caller's uncommitted DuckLake table. Native views run in
-  the caller's transaction and are not affected. Workaround: commit the DuckLake source table
-  first; creating the MV inside a later transaction then works.
-  ([#36](https://github.com/openivm/openivm/issues/36))
+- **No explicit transactions when the metadata is outside the lake.** This is the case for a lake whose own metadata
+  is not in a DuckDB database, and with `openivm_metadata_catalog`. CREATE, refresh and DROP then need autocommit mode.
 
 ## Supported aggregates and their maintenance strategy
 
@@ -226,6 +220,13 @@ other dialects.
   database are serialized by a single mutation gate, so unrelated OpenIVM writes also
   wait for each other; see [Concurrency](internals/concurrency.md).
 
+- **DuckLake functions that write** (such as `ducklake_add_data_files` and `ducklake_set_option`). DuckDB
+  does not know that they write, so it lets a transaction combine them with a write to another
+  database, and their commits can then succeed or fail apart. OpenIVM refuses that in a
+  transaction that creates, refreshes, alters or drops a materialized view: the lake that such a
+  function writes must be the database of the view. Otherwise commit before the refresh.
+  The query of a materialized view cannot call such a function at all, also not through a plain view.
+
 - **Separately placed metadata** (`openivm_metadata_catalog` in another database than the
   view; see [metadata placement](internals/metadata-placement.md)):
   - CREATE, REFRESH, DROP VIEW, DROP TABLE ... CASCADE and RENAME COLUMN of a source that
@@ -272,8 +273,7 @@ other dialects.
   and get no such keys. To change a view's collation,
   recreate it (`CREATE OR REPLACE`, or `DROP` and `CREATE` where replacement is refused, below). A refresh
   inside an explicit transaction runs each view's statements in the caller's connection
-  under the view's collation and then restores the session's (through the internal, hidden
-  session option `openivm_internal_refresh_collation`, which rejects any other use). The switch
+  under the view's collation and then restores the session's. The switch
   happens when those statements execute, so a hook earlier in the program that sets the
   session's collation affects neither them nor later nodes; it is also restored if the
   transaction ends early. Views without recorded creation collation generally follow the

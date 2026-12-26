@@ -1,0 +1,55 @@
+# name: test/sql/watermark_clock_set_back_restart.test
+# description: a database reopened with an earlier clock still captures every change
+# group: [sql]
+
+require openivm
+
+load {TEST_DIR}/clock_set_back_restart.db
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+CREATE TABLE t(k INTEGER, v INTEGER);
+
+statement ok
+CREATE MATERIALIZED VIEW totals AS SELECT k, SUM(v) AS total FROM t GROUP BY k;
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20);
+
+statement ok
+PRAGMA refresh('totals');
+
+query II
+(SELECT * FROM totals EXCEPT ALL SELECT k, SUM(v) FROM t GROUP BY k)
+UNION ALL
+(SELECT k, SUM(v) FROM t GROUP BY k EXCEPT ALL SELECT * FROM totals);
+----
+
+restart
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+SET openivm_test_clock_offset = -3600;
+
+statement ok
+INSERT INTO t VALUES (1, 5), (3, 30);
+
+statement ok
+PRAGMA refresh('totals');
+
+query II
+(SELECT * FROM totals EXCEPT ALL SELECT k, SUM(v) FROM t GROUP BY k)
+UNION ALL
+(SELECT k, SUM(v) FROM t GROUP BY k EXCEPT ALL SELECT * FROM totals);
+----
+
+query II
+SELECT * FROM totals ORDER BY k;
+----
+1	15
+2	20
+3	30

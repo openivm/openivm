@@ -259,7 +259,7 @@ SELECT COUNT(*) FROM hook_log;
 0
 
 # ============================================================
-# A failing before-hook on a cascaded child aborts that child
+# A failing before-hook on a cascaded child aborts the whole cascade
 # ============================================================
 
 statement ok
@@ -282,10 +282,10 @@ PRAGMA refresh('p');
 ----
 issue 33 c before failure
 
-# The parent committed before its child failed.
+# The parent's refresh and its hook roll back with the child's.
 query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM p EXCEPT ALL SELECT * FROM p_expected)),
-       (SELECT COUNT(*) FROM (SELECT * FROM p_expected EXCEPT ALL SELECT * FROM p));
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM p EXCEPT ALL SELECT * FROM p_snapshot)),
+       (SELECT COUNT(*) FROM (SELECT * FROM p_snapshot EXCEPT ALL SELECT * FROM p));
 ----
 0	0
 
@@ -302,12 +302,12 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM g EXCEPT ALL SELECT * FROM g_snapsho
 0	0
 
 query I
-SELECT msg FROM hook_log;
+SELECT COUNT(*) FROM hook_log;
 ----
-p before
+0
 
 # ============================================================
-# A failing after-hook on a cascaded child rolls that child back
+# A failing after-hook on a cascaded child rolls the whole cascade back
 # ============================================================
 
 statement ok
@@ -323,6 +323,17 @@ statement error
 PRAGMA refresh('p');
 ----
 issue 33 c after failure
+
+query II
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM p EXCEPT ALL SELECT * FROM p_snapshot)),
+       (SELECT COUNT(*) FROM (SELECT * FROM p_snapshot EXCEPT ALL SELECT * FROM p));
+----
+0	0
+
+query I
+SELECT COUNT(*) FROM hook_log;
+----
+0
 
 query II
 SELECT (SELECT COUNT(*) FROM (SELECT * FROM c EXCEPT ALL SELECT * FROM c_snapshot)),
@@ -443,7 +454,7 @@ statement ok
 CREATE VIEW dc_expected AS SELECT k, SUM(v) AS t FROM dl.ds GROUP BY k HAVING SUM(v) > 0;
 
 statement ok
-INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO hook_log VALUES (''dc after'')', 'after' FROM openivm_views WHERE view_sql_name = 'dc';
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO hook_log VALUES (''dc after'')', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'dc';
 
 statement ok
 INSERT INTO dl.ds VALUES (1, 5), (4, 40);
@@ -476,9 +487,10 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.dc EXCEPT ALL SELECT * FROM dc_ex
 
 statement ok
 CREATE TABLE dc_snapshot AS SELECT * FROM dl.dc;
+CREATE TABLE dp_snapshot AS SELECT * FROM dl.dp;
 
 statement ok
-UPDATE openivm_refresh_hooks SET hook_sql = 'SELECT error(''issue 33 dc before failure'')', mode = 'before' WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'dc');
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELECT error(''issue 33 dc before failure'')', mode = 'before' WHERE view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'dc');
 
 statement ok
 INSERT INTO dl.ds VALUES (5, 50), (1, -100);
@@ -500,11 +512,17 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.dc EXCEPT ALL SELECT * FROM dc_sn
 ----
 0	0
 
-statement ok
-DELETE FROM openivm_refresh_hooks WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'dc');
+query II
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.dp EXCEPT ALL SELECT * FROM dp_snapshot)),
+       (SELECT COUNT(*) FROM (SELECT * FROM dp_snapshot EXCEPT ALL SELECT * FROM dl.dp));
+----
+0	0
 
 statement ok
-PRAGMA refresh('dl.dc');
+DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_hooks WHERE view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'dc');
+
+statement ok
+PRAGMA refresh('dl.dp');
 
 query II
 SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.dp EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM dl.ds GROUP BY k)),

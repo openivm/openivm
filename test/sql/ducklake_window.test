@@ -42,12 +42,12 @@ WHERE H_AMOUNT > 0;
 # The partition source column is the fifth source column, but it is the first MV
 # output column. Refresh must filter affected partitions on H_W_ID, not H_D_ID.
 query I
-SELECT group_columns FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f686973746f72795f77696e646f77_';
+SELECT group_columns FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f686973746f72795f77696e646f77_';
 ----
 json:{"window_columns":["H_W_ID=H_W_ID"],"requires_result_diff":"false","creation_collation":""}
 
 query I
-SELECT (lineage_json LIKE '{"v":1,"items":[{"k":"window_partition"%')::INT FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f686973746f72795f77696e646f77_';
+SELECT (lineage_json LIKE '{"v":1,"items":[{"k":"window_partition"%')::INT FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f686973746f72795f77696e646f77_';
 ----
 1
 
@@ -115,7 +115,7 @@ SELECT
 FROM dl.window_multi_scope;
 
 query I
-SELECT group_columns FROM openivm_views
+SELECT group_columns FROM __ducklake_metadata_dl.openivm.openivm_views
 WHERE view_sql_name = 'mv_window_multi_scope' AND view_catalog = 'dl';
 ----
 json:{"window_columns":["w=w"],"requires_result_diff":"false","creation_collation":""}
@@ -214,7 +214,7 @@ LEFT JOIN dl.window_join_codes c
     ON e.code = c.code;
 
 query I
-SELECT group_columns FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f77696e646f775f6a6f696e_';
+SELECT group_columns FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f77696e646f775f6a6f696e_';
 ----
 json:{"window_columns":["acct_id=acct_id"],"requires_result_diff":"false","creation_collation":""}
 
@@ -334,7 +334,7 @@ SELECT
 FROM flagged;
 
 query T
-SELECT window_order_columns FROM openivm_views WHERE view_sql_name = 'mv_window_compact_{source_schema}';
+SELECT window_order_columns FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'mv_window_compact_{source_schema}';
 ----
 event_day=event_day
 
@@ -418,12 +418,12 @@ PRAGMA refresh('dl.mv_window_compact_{source_schema}');
 
 query I
 SELECT count(*)
-FROM openivm_compiled_statements JOIN openivm_views USING (view_name)
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements JOIN __ducklake_metadata_dl.openivm.openivm_views USING (view_name)
 WHERE view_sql_name = 'mv_window_compact_{source_schema}' AND operation = 'refresh'
   AND starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_window_recompute_')
   AND contains(sql, 'openivm_window_source_keys') AND version = (
-      SELECT max(p.version) FROM openivm_compiled_programs p
-      WHERE p.view_name = openivm_views.view_name AND p.operation = 'refresh'
+      SELECT max(p.version) FROM __ducklake_metadata_dl.openivm.openivm_compiled_programs p
+      WHERE p.view_name = __ducklake_metadata_dl.openivm.openivm_views.view_name AND p.operation = 'refresh'
   );
 ----
 1
@@ -442,7 +442,7 @@ endloop
 statement ok
 CREATE TEMP TABLE compact_previous_snapshots AS
 SELECT view_name, last_snapshot_id
-FROM openivm_delta_tables JOIN openivm_views USING (view_name)
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables JOIN __ducklake_metadata_dl.openivm.openivm_views USING (view_name)
 WHERE starts_with(view_sql_name, 'mv_window_compact_');
 
 # A second mixed batch verifies that the compact physical layout remains valid
@@ -481,23 +481,23 @@ PRAGMA refresh('dl.mv_window_compact_{source_schema}');
 # so an earlier large batch cannot inflate the current recompute scope.
 query I
 SELECT len(regexp_extract_all(s.sql, ', ' || (prev.last_snapshot_id + 1) || ', [0-9]+[)]'))
-FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements s JOIN __ducklake_metadata_dl.openivm.openivm_views v USING (view_name)
 JOIN compact_previous_snapshots prev ON prev.view_name = v.view_name
 WHERE v.view_sql_name = 'mv_window_compact_{source_schema}' AND s.operation = 'refresh'
   AND starts_with(s.sql, 'CREATE OR REPLACE TEMP TABLE openivm_old_affected_')
-  AND s.version = (SELECT max(p.version) FROM openivm_compiled_programs p
+  AND s.version = (SELECT max(p.version) FROM __ducklake_metadata_dl.openivm.openivm_compiled_programs p
                    WHERE p.view_name = v.view_name AND p.operation = 'refresh');
 ----
 2
 
 query I
 SELECT count(*)
-FROM openivm_compiled_statements JOIN openivm_views USING (view_name)
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements JOIN __ducklake_metadata_dl.openivm.openivm_views USING (view_name)
 WHERE view_sql_name = 'mv_window_compact_{source_schema}' AND operation = 'refresh'
   AND starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_window_recompute_')
   AND contains(sql, 'openivm_window_source_keys') AND version = (
-      SELECT max(p.version) FROM openivm_compiled_programs p
-      WHERE p.view_name = openivm_views.view_name AND p.operation = 'refresh'
+      SELECT max(p.version) FROM __ducklake_metadata_dl.openivm.openivm_compiled_programs p
+      WHERE p.view_name = __ducklake_metadata_dl.openivm.openivm_views.view_name AND p.operation = 'refresh'
   );
 ----
 1
@@ -549,7 +549,7 @@ SELECT count(*) FROM (
 0
 
 query I
-SELECT count(*) FROM openivm_compiled_statements JOIN openivm_views USING (view_name)
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements JOIN __ducklake_metadata_dl.openivm.openivm_views USING (view_name)
 WHERE view_sql_name = 'window_alias_mv' AND operation = 'refresh'
   AND starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_window_recompute_')
   AND contains(sql, 'openivm_window_source_keys');
@@ -557,9 +557,18 @@ WHERE view_sql_name = 'window_alias_mv' AND operation = 'refresh'
 1
 
 # Force a refresh at the consumed watermark without any intervening write.
+statement ok
+PRAGMA refresh('dl.window_alias_mv');
+
+query IIII
+(SELECT * FROM dl.window_alias_mv EXCEPT ALL FROM window_alias_expected)
+UNION ALL
+(FROM window_alias_expected EXCEPT ALL SELECT * FROM dl.window_alias_mv);
+----
+
 query I
 SELECT (last_snapshot_id = (SELECT id FROM dl.current_snapshot()))::INTEGER
-FROM openivm_delta_tables JOIN openivm_views USING (view_name)
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables JOIN __ducklake_metadata_dl.openivm.openivm_views USING (view_name)
 WHERE view_sql_name = 'window_alias_mv';
 ----
 1
@@ -576,7 +585,7 @@ RESET openivm_skip_empty_deltas;
 statement ok
 SET VARIABLE window_equal_scope = (
     SELECT split_part(s.sql, ' AS' || chr(10), 2)
-    FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+    FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements s JOIN __ducklake_metadata_dl.openivm.openivm_views v USING (view_name)
     WHERE v.view_sql_name = 'window_alias_mv' AND s.operation = 'refresh'
       AND starts_with(s.sql, 'CREATE OR REPLACE TEMP TABLE openivm_old_affected_')
     ORDER BY s.version DESC LIMIT 1
@@ -625,7 +634,7 @@ SELECT
 FROM dl.window_composite_src;
 
 query I
-SELECT group_columns FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f636f6d706f736974655f77696e646f77_';
+SELECT group_columns FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f636f6d706f736974655f77696e646f77_';
 ----
 json:{"window_columns":["w_id=w_id","d_id=d_id"],"requires_result_diff":"false","creation_collation":""}
 
@@ -1151,7 +1160,7 @@ LEFT JOIN "dl"."main"."accounts_tax" ltx
 WHERE c.ca_id IS NOT NULL;
 
 query I
-SELECT group_columns FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f6163636f756e74735f6c696b65_';
+SELECT group_columns FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f6163636f756e74735f6c696b65_';
 ----
 json:{"window_columns":["account_id=ca_id"],"requires_result_diff":"false","creation_collation":""}
 
@@ -1243,9 +1252,6 @@ SELECT count(*) FROM (
 ----
 0
 
-# A failed/retried DuckLake CREATE MV can leave metadata behind before the
-# physical DuckLake view/data tables are created. Retrying should clean that
-# stale metadata row, not fail with a duplicate materialized-view error.
 statement ok
 CREATE TABLE dl.retry_window_src (
     acct_id INT,
@@ -1254,26 +1260,12 @@ CREATE TABLE dl.retry_window_src (
 );
 
 statement ok
-INSERT INTO openivm_views (view_name, sql_string, type, last_update)
-VALUES ('mv_retry_window', 'stale interrupted create', 5, now());
-
-query I
-SELECT count(*) FROM openivm_views WHERE view_name = 'mv_retry_window';
-----
-1
-
-statement ok
 CREATE MATERIALIZED VIEW dl.mv_retry_window AS
 SELECT
     acct_id,
     event_ts,
     SUM(amount) OVER (PARTITION BY acct_id ORDER BY event_ts) AS running_amount
 FROM dl.retry_window_src;
-
-query I
-SELECT count(*) FROM openivm_views WHERE view_name = 'mv_retry_window';
-----
-1
 
 statement error
 CREATE MATERIALIZED VIEW dl.mv_retry_window AS
@@ -1514,7 +1506,7 @@ SELECT
 FROM dl.window_upstream_base;
 
 query I
-SELECT group_columns FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f77696e646f775f757073747265616d_';
+SELECT group_columns FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f77696e646f775f757073747265616d_';
 ----
 json:{"window_columns":["acct_id=acct_id"],"requires_result_diff":"false","creation_collation":""}
 
@@ -1627,7 +1619,7 @@ CREATE VIEW legacy_window_expected AS
 CREATE MATERIALIZED VIEW dl.legacy_window_mv AS
     SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY "json:sort") AS rn
     FROM dl.legacy_window_order;
-UPDATE openivm_views SET window_order_columns = 'json:["json:sort"]'
+UPDATE __ducklake_metadata_dl.openivm.openivm_views SET window_order_columns = 'json:["json:sort"]'
 WHERE view_sql_name = 'legacy_window_mv';
 
 statement ok
@@ -1714,15 +1706,15 @@ SELECT count(*) FROM (
 query I
 SELECT count(*) FILTER (WHERE contains(sql, 'ducklake_table_insertions')) > 0
        AND count(*) FILTER (WHERE contains(sql, 'openivm_window_current')) = 0
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'same_key_window_mv');
+  AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'same_key_window_mv');
 ----
 true
 
 # Simulate a definition created before the persisted key proof was added.
 statement ok
-UPDATE openivm_views SET lineage_json = regexp_replace(lineage_json, ',"proven_columns":\[[^]]*\]', '')
+UPDATE __ducklake_metadata_dl.openivm.openivm_views SET lineage_json = regexp_replace(lineage_json, ',"proven_columns":\[[^]]*\]', '')
 WHERE view_sql_name = 'same_key_window_mv';
 INSERT INTO dl.same_key_window_source VALUES (8,2,80),(9,2,90);
 UPDATE dl.same_key_window_source SET v=31 WHERE id=3;
@@ -1743,9 +1735,9 @@ SELECT count(*) FROM (
 query I
 SELECT count(*) FILTER (WHERE contains(sql, 'ducklake_table_insertions')) >= 2
        AND count(*) FILTER (WHERE contains(sql, 'openivm_window_current')) = 0
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'same_key_window_mv');
+  AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'same_key_window_mv');
 ----
 true
 
@@ -1779,9 +1771,9 @@ SELECT count(*) FROM (
 
 query I
 SELECT count(*) FILTER (WHERE contains(sql, 'ducklake_table_insertions')) > 0
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'quoted_composite_mv');
+  AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'quoted_composite_mv');
 ----
 true
 
@@ -1813,9 +1805,9 @@ SELECT count(*) FROM (
 
 query I
 SELECT count(*) FILTER (WHERE contains(sql, 'ducklake_table_insertions')) > 0
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'quoted_alias_mv');
+  AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'quoted_alias_mv');
 ----
 true
 
@@ -1851,9 +1843,9 @@ query I
 SELECT count(*) FILTER (WHERE contains(sql, 'openivm_window_current')) > 0
        AND count(*) FILTER (WHERE contains(sql, 'ducklake_table_insertions')) = 0
        AND count(*) FILTER (WHERE contains(sql, 'row_number()')) = 1
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'window_scope_namesake_mv');
+  AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'window_scope_namesake_mv');
 ----
 true
 
@@ -1880,16 +1872,16 @@ statement ok
 CREATE MATERIALIZED VIEW quoted_limit_native_mv AS SELECT * FROM quoted_limit_single_expected;
 
 query I
-SELECT count(*) FROM openivm_views WHERE view_sql_name IN
-    ('quoted_limit_single_mv','quoted_limit_composite_mv','quoted_limit_native_mv') AND type = 5;
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name IN
+    ('quoted_limit_single_mv','quoted_limit_composite_mv') AND type = 5;
 ----
-3
+2
 
 foreach version fresh legacy
 
 # These DIRECT records model the metadata before window input deltas were available.
 statement ok
-UPDATE openivm_views
+UPDATE __ducklake_metadata_dl.openivm.openivm_views
 SET group_columns = CASE view_sql_name
     WHEN 'quoted_limit_single_mv' THEN 'json_q=json:q' ELSE 'k=k,json_q=json:q' END,
     lineage_json = CASE view_sql_name WHEN 'quoted_limit_single_mv' THEN
@@ -1926,9 +1918,9 @@ SELECT CASE WHEN '{version}' = 'legacy' THEN
                AND contains(sql, '"json:q"'))
        AND NOT bool_or(contains(sql, 'openivm_window_current'))
    END
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'quoted_limit_{scope}_mv')
+AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'quoted_limit_{scope}_mv')
 GROUP BY version ORDER BY version DESC LIMIT 1;
 ----
 true
@@ -1979,9 +1971,9 @@ SELECT count(*) FROM (
 
 query I
 SELECT count(*) FILTER (WHERE contains(sql, 'openivm_window_current')) > 0
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'window_winner_mv');
+  AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'window_winner_mv');
 ----
 true
 
@@ -1995,7 +1987,7 @@ CREATE VIEW lake_legacy_limit_expected AS
 CREATE MATERIALIZED VIEW dl.lake_legacy_limit_mv AS
     SELECT k,id,v,row_number() OVER (PARTITION BY k ORDER BY id) AS rn
     FROM (SELECT * FROM dl.window_legacy_limit ORDER BY id LIMIT 3) limited;
-UPDATE openivm_views SET group_columns = 'k=k',
+UPDATE __ducklake_metadata_dl.openivm.openivm_views SET group_columns = 'k=k',
     lineage_json = '{"v":1,"items":[{"k":"window_partition","ops":[{"k":"direct","out":"k","source":"window_legacy_limit","source_col":"k"}]}]}'
 WHERE view_sql_name = 'lake_legacy_limit_mv';
 INSERT INTO dl.window_legacy_limit VALUES (5,9,500),(31,8,310);
@@ -2016,9 +2008,9 @@ SELECT count(*) FROM (
 
 query I
 SELECT count(*) FILTER (WHERE contains(sql, 'openivm_window_current')) > 0
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'lake_legacy_limit_mv');
+  AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'lake_legacy_limit_mv');
 ----
 true
 
@@ -2071,9 +2063,9 @@ SELECT count(*) FROM (
 query I
 SELECT count(*) FILTER (WHERE contains(sql, 'ducklake_table_insertions')) > 0
        AND count(*) FILTER (WHERE contains(sql, 'openivm_window_current')) = 0
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'partition_winner_mv');
+  AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'partition_winner_mv');
 ----
 true
 
@@ -2092,9 +2084,9 @@ SELECT count(*) FROM (
 query I
 SELECT count(*) FILTER (WHERE contains(sql, 'ducklake_table_insertions')) > 0
        AND count(*) FILTER (WHERE contains(sql, 'openivm_window_current')) = 0
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'composite_winner_mv');
+  AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'composite_winner_mv');
 ----
 true
 
@@ -2112,9 +2104,9 @@ SELECT count(*) FROM (
 
 query I
 SELECT count(*) FILTER (WHERE contains(sql, 'openivm_window_current')) > 0
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'secondary_winner_mv');
+  AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'secondary_winner_mv');
 ----
 true
 
@@ -2149,9 +2141,9 @@ SELECT count(*) FROM (
 query I
 SELECT count(*) FILTER (WHERE contains(sql, 'ducklake_table_insertions')) > 0
        AND count(*) FILTER (WHERE contains(sql, 'openivm_window_changed')) = 0
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'quoted_rowid_mv');
+  AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'quoted_rowid_mv');
 ----
 true
 
@@ -2176,7 +2168,7 @@ CREATE MATERIALIZED VIEW dl.window_zero_topk_mv AS
     FROM (SELECT * FROM dl.window_zero_source ORDER BY id LIMIT 10) input;
 
 query I
-SELECT count(*) FROM openivm_views WHERE view_sql_name IN
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name IN
      ('window_zero_row_mv','window_zero_diff_mv','window_zero_topk_mv') AND type = 5;
 ----
 3
@@ -2209,7 +2201,7 @@ SELECT view_sql_name,
            AND NOT bool_or(contains(sql, 'openivm_window_current'))
        ELSE bool_or(contains(sql, CASE view_sql_name
                WHEN 'window_zero_row_mv' THEN 'openivm_window_changed' ELSE 'openivm_window_current' END)) END
-FROM openivm_views v JOIN openivm_compiled_statements s USING (view_name)
+FROM __ducklake_metadata_dl.openivm.openivm_views v JOIN __ducklake_metadata_dl.openivm.openivm_compiled_statements s USING (view_name)
 WHERE operation = 'refresh' AND view_sql_name IN ('window_zero_row_mv', 'window_zero_diff_mv', 'window_zero_topk_mv')
 GROUP BY view_sql_name ORDER BY view_sql_name;
 ----
@@ -2256,7 +2248,7 @@ SELECT count(*) FILTER (WHERE view_sql_name IN
            ('window_identity_compact_{snapshot}','window_identity_result_{snapshot}','window_identity_topk_{snapshot}') AND type = 5),
        count(*) FILTER (WHERE view_sql_name IN
            ('window_identity_compact_child_{snapshot}','window_identity_result_child_{snapshot}','window_identity_topk_child_{snapshot}') AND type = 2)
-FROM openivm_views;
+FROM __ducklake_metadata_dl.openivm.openivm_views;
 ----
 3	3
 
@@ -2304,9 +2296,9 @@ SELECT CASE WHEN '{path}' = 'topk' THEN
        AND NOT bool_or(contains(sql, 'openivm_window_current'))
    ELSE count(*) FILTER (WHERE contains(sql,'signbit(openivm_element)') AND regexp_matches(sql, 'CAST\([a-z_."]*duration"? AS VARCHAR\)') AND contains(sql,
     CASE '{path}' WHEN 'compact' THEN 'openivm_window_changed' ELSE 'openivm_window_current' END)) > 0 END
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'window_identity_{path}_{snapshot}');
+AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'window_identity_{path}_{snapshot}');
 ----
 true
 
@@ -2347,7 +2339,7 @@ SELECT count(*) FILTER (WHERE view_sql_name IN
            ('window_collated_compact','window_collated_result','window_collated_topk') AND type = 5),
        count(*) FILTER (WHERE view_sql_name IN
            ('window_collated_compact_child','window_collated_result_child','window_collated_topk_child') AND type = 2)
-FROM openivm_views;
+FROM __ducklake_metadata_dl.openivm.openivm_views;
 ----
 3	3
 
@@ -2386,9 +2378,9 @@ SELECT CASE WHEN '{path}' = 'topk' THEN
        AND NOT bool_or(contains(sql, 'openivm_window_current'))
    ELSE count(*) FILTER (WHERE contains(sql, '"label") COLLATE "binary"') AND contains(sql,
     CASE '{path}' WHEN 'compact' THEN 'openivm_window_changed' ELSE 'openivm_window_current' END)) > 0 END
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'window_collated_{path}');
+AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'window_collated_{path}');
 ----
 true
 
@@ -2510,9 +2502,9 @@ SELECT count(*) FROM (
 
 query I
 SELECT bool_or(contains(sql, 'ducklake_table_insertions')) AND NOT bool_or(contains(sql, 'openivm_window_current'))
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'quoted_scope_mv');
+  AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'quoted_scope_mv');
 ----
 true
 
@@ -2545,9 +2537,9 @@ SELECT count(*) FROM (
 
 query I
 SELECT bool_or(contains(sql, 'ducklake_table_insertions')) AND NOT bool_or(contains(sql, 'openivm_window_current'))
-FROM openivm_compiled_statements
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements
 WHERE operation = 'refresh'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'quoted_collision_composite_mv');
+  AND view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'quoted_collision_composite_mv');
 ----
 true
 
@@ -2689,7 +2681,7 @@ CREATE MATERIALIZED VIEW dl.outer_limit_mv AS
     FROM dl.outer_limit_src ORDER BY id LIMIT 1;
 
 query I
-SELECT type FROM openivm_views WHERE view_sql_name = 'outer_limit_mv';
+SELECT type FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'outer_limit_mv';
 ----
 5
 
@@ -2736,10 +2728,10 @@ CREATE MATERIALIZED VIEW quoted_order_mv AS
     SELECT id, k AS "k,c", sum(v) OVER (PARTITION BY k ORDER BY id ASC) AS total
     FROM dl.hidden_order_src ORDER BY "k,c" DESC, id ASC LIMIT 2;
 
-foreach mv dl.hidden_order dl.hidden_order_bound quoted_order
+foreach mv,registry dl.hidden_order,__ducklake_metadata_dl.openivm dl.hidden_order_bound,__ducklake_metadata_dl.openivm quoted_order,memory.main
 
 query I
-SELECT type FROM openivm_views WHERE view_sql_name = regexp_extract('{mv}_mv', '[^.]+$');
+SELECT type FROM {registry}.openivm_views WHERE view_sql_name = regexp_extract('{mv}_mv', '[^.]+$');
 ----
 5
 

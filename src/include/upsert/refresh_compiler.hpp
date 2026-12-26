@@ -67,6 +67,8 @@ struct WindowPartitionDeltaSpec {
 	string delta_table_sql;
 	string output_column;
 	string source_column;
+	// The view's watermark on this source. Only later change rows belong to the refresh.
+	string last_update;
 };
 
 enum class NonFiniteRepairGuard { NONE, RETURNING, PROBE };
@@ -138,8 +140,8 @@ vector<string> PartitionOutputColumns(const vector<string> &partition_columns);
 
 /// The view query with source scans narrowed to the keys in the given affected-partitions table.
 using AffectedScopedQuery = std::function<string(const string &affected_table)>;
-string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &delta_ts_filter = "",
-                              const string &catalog_prefix = "", const vector<string> &partition_columns = {},
+string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &catalog_prefix = "",
+                              const vector<string> &partition_columns = {},
                               const vector<WindowPartitionDeltaSpec> &partition_delta_specs = {},
                               bool emit_cascade_delta = false, const string &affected_keys_sql = "",
                               const vector<string> &column_names = {}, bool running_window_incremental = false,
@@ -222,6 +224,8 @@ string BuildCountDistinctAuxStateCreateSQL(const string &target_table,
                                            const RefreshMetadata::CountDistinctAuxMeta &meta,
                                            const string &source_relation, bool replace);
 
+// The names and types of the columns of a query, as the transaction of `context` sees them.
+pair<vector<string>, vector<LogicalType>> BindQueryColumns(ClientContext &context, const string &query);
 RowIdentity BindRefreshRowIdentity(ClientContext &context, SqlDialect dialect, const string &relation,
                                    const string &alias, const vector<string> &columns,
                                    const vector<string> &expressions = {});

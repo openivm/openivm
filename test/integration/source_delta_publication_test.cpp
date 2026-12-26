@@ -127,6 +127,15 @@ static void TestInternalSchemaReopen(const string &path) {
 	}
 }
 
+// Runs a planned CREATE in a transaction of its own, under the planner's ownership of the mutation gate.
+static void RunPlannedCreate(ClientContext &planner, ParserExtensionPlanResult &planned) {
+	auto &info = planned.function.function_info->Cast<TransactionalDDLInfo>();
+	HelperConnection con(planner);
+	Execute(con, "BEGIN;" +
+	                 RenderTransactionalDDL(planner, planned.parameters, info.metadata_catalog, info.metadata_schema) +
+	                 ";COMMIT;");
+}
+
 static void TestPublication(bool explicit_transaction) {
 	std::cerr << "CASE publication explicit_transaction=" << explicit_transaction << std::endl;
 	DuckDB db(nullptr);
@@ -169,7 +178,7 @@ static void TestPublication(bool explicit_transaction) {
 	});
 	ready.get();
 	try {
-		ExecuteStagedDDL(*first.context, planned.parameters);
+		RunPlannedCreate(*first.context, planned);
 		first.context->transaction.Commit();
 	} catch (const std::exception &) {
 		if (first.context->transaction.HasActiveTransaction()) {
@@ -241,7 +250,7 @@ static void TestDMLDuringPublication(bool dedicated_schema, const string &first_
 	try {
 		MutationGateTestAccess::WaitForBlockedOwner(*gate, SqlUtils::FullName("memory", "Source.Space", "Items;Table"));
 		if (publish) {
-			ExecuteStagedDDL(*creator.context, planned.parameters);
+			RunPlannedCreate(*creator.context, planned);
 			creator.context->transaction.Commit();
 		} else {
 			creator.context->transaction.Rollback(nullptr);
@@ -324,7 +333,7 @@ static void TestDropDuringPublication(bool explicit_transaction, bool staged_dro
 		// Old DROP reaches this wait only AFTER deciding to delete the delta;
 		// corrected DROP waits BEFORE reading any ownership metadata.
 		MutationGateTestAccess::WaitForBlockedOwner(*gate);
-		ExecuteStagedDDL(*creator.context, planned.parameters);
+		RunPlannedCreate(*creator.context, planned);
 		creator.context->transaction.Commit();
 	} catch (const std::exception &) {
 		if (creator.context->transaction.HasActiveTransaction()) {

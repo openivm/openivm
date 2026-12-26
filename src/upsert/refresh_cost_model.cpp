@@ -1,4 +1,5 @@
 #include "upsert/refresh_cost_model.hpp"
+#include "core/refresh_locks.hpp"
 #include "core/scoped_optimizer_settings.hpp"
 #include <cmath>
 #include "core/ivm_delta_model.hpp"
@@ -247,11 +248,10 @@ static void CollectPlanStatsRecursive(ClientContext &context, Connection &con, L
 			ts.delta_table_name = ducklake_source ? ts.table_name : SqlUtils::DeltaName(ts.table_name);
 			// Repeated source names have qualified metadata keys. Resolve the key by
 			// physical identity before looking up its watermark or cached activity.
-			auto key = con.Query("SELECT table_name FROM " + string(openivm::DELTA_TABLES_TABLE) +
-			                     " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' AND " +
-			                     RefreshMetadata::SourcePredicate(ts.delta_table_name, catalog_name, schema_name));
-			if (!key->HasError() && key->RowCount() == 1) {
-				ts.delta_table_name = key->Collection().GetValue(0, 0).ToString();
+			auto key = RefreshMetadata(con).ReadSource(view_name, ts.delta_table_name, catalog_name, schema_name,
+			                                           {"table_name"});
+			if (key.rows.size() == 1) {
+				ts.delta_table_name = key.rows[0][0].ToString();
 			}
 			stats.all_ducklake = stats.all_ducklake && ducklake_source;
 			auto source =
@@ -436,7 +436,7 @@ static RegressionWeights FitRegression(const vector<RefreshMetadata::RefreshHist
 static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator &plan, const string &view_name,
                                                const DeltaActivityResult &delta_activity) {
 	// Single connection for all cardinality queries, reading the caller's metadata schema
-	Connection con(*context.db);
+	HelperConnection con(context);
 	RefreshMetadata::UseSameLocation(context, con);
 
 	// Read operational flags — cost model reflects what actually happens at refresh time.
@@ -780,7 +780,7 @@ string RefreshCostQuery(ClientContext &context, const FunctionParameters &parame
 string RefreshCostHistoryQuery(ClientContext &context, const FunctionParameters &parameters) {
 	SqlUtils::RequireNonNullArguments(parameters.values, "refresh_history");
 	auto view_name = StringValue::Get(parameters.values[0]);
-	Connection con(*context.db);
+	HelperConnection con(context);
 	view_name = ResolveViewCatalogFromContext(context, con, view_name).view_name;
 	return "SELECT " + parameters.values[0].ToSQLString() +
 	       " AS view_name, refresh_timestamp, method, incremental_compute_est, incremental_upsert_est,"

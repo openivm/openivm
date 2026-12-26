@@ -86,36 +86,6 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, C
 	return activity;
 }
 
-DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeSourceLocation &loc, int64_t table_id,
-                                                int64_t after_snapshot_id, int64_t through_snapshot_id) {
-	DuckLakeTableActivity activity;
-	if (after_snapshot_id < 0 || through_snapshot_id < after_snapshot_id) {
-		return activity;
-	}
-	if (after_snapshot_id == through_snapshot_id) {
-		activity.ok = true;
-		return activity;
-	}
-	if (table_id >= 0) {
-		// The manifest also reports ALTER and DROP, and a recreated table drops the old id.
-		auto sql = BuildDuckLakeSnapshotActivitySQL(loc.catalog_name, table_id, after_snapshot_id, through_snapshot_id);
-		auto result = con.Query(sql);
-		if (!result->HasError() && result->RowCount() == 1) {
-			activity.ok = result->Collection().GetValue(3, 0).GetValue<bool>();
-			for (idx_t col = 0; col < 3; col++) {
-				auto changed = result->Collection().GetValue(col, 0);
-				activity.has_changes = activity.has_changes || (!changed.IsNull() && changed.GetValue<bool>());
-			}
-			return activity;
-		}
-	}
-	RefreshMetadata metadata(con);
-	auto stats = GetDuckLakeDeltaChangeStats(metadata, loc, after_snapshot_id, through_snapshot_id);
-	activity.ok = stats.ok;
-	activity.has_changes = stats.total > 0;
-	return activity;
-}
-
 // Records a source. One whose changes could not be verified (`!ok`) counts as changed with deletes.
 static void AddDeltaSource(DeltaActivityResult &summary, DeltaActivityResult::Source source) {
 	if (!source.ok) {
@@ -205,7 +175,8 @@ static bool IsInsertOnlyDeltaSummary(const DeltaActivityResult &summary, const v
 }
 
 DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
-                                             const vector<string> &delta_table_names) {
+                                             const vector<string> &delta_table_names,
+                                             optional_ptr<const DeltaStatsBySource> known_stats) {
 	const auto &view_name = target.view_name;
 	DeltaActivityResult summary;
 	summary.has_join = metadata.HasJoin(view_name);
@@ -222,7 +193,15 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 			                             last_update.IsNull() ? "" : last_update.ToString());
 		}
 	}
-	auto standard_stats = metadata.GetStandardDeltaChangeStats(standard_deltas);
+	vector<RefreshMetadata::DeltaChangeStats> standard_stats;
+	if (known_stats) {
+		for (auto &source : standard_sources) {
+			auto entry = known_stats->find(source.delta_table_name);
+			standard_stats.push_back(entry == known_stats->end() ? RefreshMetadata::DeltaChangeStats() : entry->second);
+		}
+	} else {
+		standard_stats = metadata.GetStandardDeltaChangeStats(standard_deltas);
+	}
 	idx_t standard_index = 0;
 	for (auto &dt : delta_table_names) {
 		if (metadata.IsDuckLakeTable(view_name, dt)) {

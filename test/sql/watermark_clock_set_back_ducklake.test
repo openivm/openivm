@@ -1,0 +1,87 @@
+# name: test/sql/watermark_clock_set_back_ducklake.test
+# description: staged refreshes neither skip nor repeat changes after the clock is set back
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/clock_set_back.ducklake' AS dl (DATA_PATH '{TEST_DIR}/clock_set_back_files');
+
+statement ok
+SET openivm_cascade_refresh = 'off';
+
+statement ok
+CREATE TABLE native_source(k INTEGER, v INTEGER);
+
+statement ok
+CREATE TABLE dl.lake_source(k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO native_source VALUES (1, 1), (2, 2);
+
+statement ok
+INSERT INTO dl.lake_source VALUES (1, 1), (2, 2);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.sums AS
+SELECT n.k, SUM(n.v) AS native_total, SUM(l.v) AS lake_total, COUNT(*) AS n
+FROM native_source n JOIN dl.lake_source l USING (k) GROUP BY n.k;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.outer_rows AS
+SELECT l.k, l.v, n.v AS native_v FROM dl.lake_source l LEFT JOIN native_source n USING (k);
+
+loop round 0 5
+
+statement ok
+SET openivm_test_clock_offset = -({round} * 3600);
+
+statement ok
+INSERT INTO native_source VALUES (1, {round}), (3 + {round}, {round});
+
+statement ok
+INSERT INTO dl.lake_source VALUES (2, {round}), (3 + {round}, {round});
+
+statement ok
+DELETE FROM native_source WHERE v = {round} - 1;
+
+foreach mode incremental full incremental
+
+statement ok
+SET openivm_refresh_mode = '{mode}';
+
+statement ok
+INSERT INTO native_source VALUES (2, 50 + {round});
+
+statement ok
+PRAGMA refresh('dl.sums');
+
+query IIII
+(SELECT * FROM dl.sums EXCEPT ALL SELECT n.k, SUM(n.v), SUM(l.v), COUNT(*) FROM native_source n JOIN dl.lake_source l USING (k) GROUP BY n.k)
+UNION ALL
+(SELECT n.k, SUM(n.v), SUM(l.v), COUNT(*) FROM native_source n JOIN dl.lake_source l USING (k) GROUP BY n.k EXCEPT ALL SELECT * FROM dl.sums);
+----
+
+statement ok
+PRAGMA refresh('dl.outer_rows');
+
+query III
+(SELECT * FROM dl.outer_rows EXCEPT ALL SELECT l.k, l.v, n.v FROM dl.lake_source l LEFT JOIN native_source n USING (k))
+UNION ALL
+(SELECT l.k, l.v, n.v FROM dl.lake_source l LEFT JOIN native_source n USING (k) EXCEPT ALL SELECT * FROM dl.outer_rows);
+----
+
+endloop
+
+endloop

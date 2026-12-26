@@ -3,6 +3,8 @@
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "core/lake_transaction.hpp"
+#include "core/transaction_program.hpp"
 #include "core/parser_create_mv_helpers.hpp"
 #include "core/refresh_metadata.hpp"
 
@@ -37,14 +39,12 @@ bool CanCreateGroupIndex(const vector<string> &groups, const vector<string> &nam
 	return true;
 }
 
-string ViewListSqlLiteralOrNull(const vector<string> &values, bool window_columns,
-                                optional<bool> requires_result_diff) {
+Value ViewListValue(const vector<string> &values, bool window_columns, optional<bool> requires_result_diff) {
 	if (values.empty() && !requires_result_diff) {
-		return "null";
+		return Value();
 	}
 	return Value(window_columns ? RefreshMetadata::SerializeWindowColumns(values, requires_result_diff)
-	                            : RefreshMetadata::SerializeViewList(values))
-	    .ToSQLString();
+	                            : RefreshMetadata::SerializeViewList(values));
 }
 
 // Read the caller's snapshot, including metadata inserted earlier in this
@@ -70,11 +70,6 @@ static bool HasViewMetadata(ClientContext &context, TableCatalogEntry &table, co
 			}
 		}
 	}
-}
-
-string BuildUpdateViewJsonSQL(const string &column_name, const string &json, const string &view_name) {
-	return "UPDATE " + string(openivm::VIEWS_TABLE) + " SET " + column_name + " = '" +
-	       SqlUtils::EscapeSingleQuotes(json) + "' WHERE view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'";
 }
 
 namespace {
@@ -258,8 +253,8 @@ vector<string> HasJoinBackfillSQL() {
 	        "UPDATE " + string(openivm::VIEWS_TABLE) + " SET has_join = false WHERE has_join IS NULL"};
 }
 
-static void AppendMetadataSchemaDDL(ClientContext &context, const string &catalog, const string &schema,
-                                    vector<string> &ddl, bool remote) {
+void AppendMetadataSchemaDDL(ClientContext &context, const string &catalog, const string &schema, vector<string> &ddl,
+                             bool remote) {
 	OPENIVM_DEBUG_PRINT("[CREATE] Checking metadata schema in %s.%s\n", catalog.c_str(), schema.c_str());
 	vector<string> tables = {openivm::MV_DEPS_TABLE,      openivm::VIEWS_TABLE,   openivm::REFRESH_HOOKS_TABLE,
 	                         openivm::DELTA_TABLES_TABLE, openivm::HISTORY_TABLE, openivm::PROFILE_TABLE};
@@ -278,7 +273,7 @@ static void AppendMetadataSchemaDDL(ClientContext &context, const string &catalo
 		// Inspect this transaction's catalog, not a process-wide initialization flag: older
 		// databases and other attached catalogs must still receive missing columns. A missing
 		// table is created above with every column.
-		auto existing = SqlUtils::TryGetTable(context, catalog, schema, table);
+		auto existing = SqlUtils::TryGetTable(LakeTransaction::For(context, catalog), catalog, schema, table);
 		if (existing) {
 			AppendMetadataMigrationSQL(ddl, table, existing, remote);
 		}
@@ -295,7 +290,7 @@ template <class BUILD_DDL>
 static bool InitializeSharedDDL(ClientContext &context, Connection &con, const string &probe, BUILD_DDL build_ddl,
                                 vector<MVProfileStep> *profile_steps = nullptr) {
 	// Explicit transactions retain their atomic, rollbackable initialization.
-	if (!context.transaction.IsAutoCommit()) {
+	if (!OwnsTransaction(context)) {
 		return false;
 	}
 	auto initialized = [&]() {
@@ -366,9 +361,33 @@ void InitializeMVMetadata(ClientContext &context, Connection &con, const string 
 	    profile_steps);
 }
 
+void UpgradeExistingMetadata(DatabaseInstance &db) {
+	Connection con(db);
+	auto &context = *con.context;
+	MetadataLocation location;
+	try {
+		location = RefreshMetadata::UseCatalog(context, con);
+	} catch (std::exception &ex) {
+		// The location can name a database that is attached after LOAD. Statements that need the metadata resolve it
+		// again and report what is wrong with it.
+		OPENIVM_DEBUG_PRINT("[METADATA] No metadata to upgrade at load: %s\n", ex.what());
+		return;
+	}
+	if (location.read_only ||
+	    !con.TableInfo(Identifier(location.catalog), Identifier(location.schema), Identifier(openivm::VIEWS_TABLE))) {
+		return;
+	}
+	try {
+		InitializeMVMetadata(context, con, location.catalog, location.schema, !location.IsNative());
+	} catch (std::exception &ex) {
+		throw CatalogException("OpenIVM could not upgrade its metadata in %s, which is unchanged: %s",
+		                       location.DisplayName(), ErrorData(ex).RawMessage());
+	}
+}
+
 bool InitializeSourceDelta(ClientContext &context, Connection &con, const string &delta_table, const string &ddl,
                            const string &mapping_probe) {
-	if (!context.transaction.IsAutoCommit()) {
+	if (!OwnsTransaction(context)) {
 		return false;
 	}
 	auto probe = "SELECT * FROM " + delta_table + " LIMIT 0";
@@ -419,7 +438,10 @@ void AppendCreateMVSystemTablesDDL(ClientContext &context, const string &catalog
 		// a DuckDB file lock after writing metadata but before creating the physical
 		// DuckLake/default-catalog objects, a retry should clean that stale row rather
 		// than report a misleading duplicate MV.
-		auto views = SqlUtils::TryGetTable(context, catalog, schema, openivm::VIEWS_TABLE);
+		// A lake commits its views with their metadata, which is never stale.
+		auto views = LakeTransaction::IsMetadataCatalog(*context.db, catalog)
+		                 ? nullptr
+		                 : SqlUtils::TryGetTable(context, catalog, schema, openivm::VIEWS_TABLE);
 		// Remote catalogs have no DuckDB storage to scan; the guarded DELETE is harmless.
 		if (views && (remote || HasViewMetadata(context, *views, view_name))) {
 			ddl.push_back("DELETE FROM " + string(openivm::VIEWS_TABLE) + " WHERE " + stale_mv_condition);

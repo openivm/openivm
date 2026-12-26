@@ -1,0 +1,114 @@
+# name: test/sql/transactional_late_consumer.test
+# description: Views another session commits after a transaction's snapshot count as consumers, or are reported as a conflict
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon=true;
+
+statement ok
+CREATE TABLE t(k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO t VALUES (1, 1), (2, 2);
+
+statement ok
+CREATE MATERIALIZED VIEW parent AS SELECT k, sum(v) AS s FROM t GROUP BY k HAVING sum(v) > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW plain AS SELECT k, v FROM t;
+
+statement ok con1
+BEGIN;
+
+query I con1
+SELECT count(*) FROM parent;
+----
+2
+
+statement ok con2
+CREATE MATERIALIZED VIEW child AS SELECT s FROM parent;
+
+statement ok con2
+CREATE MATERIALIZED VIEW late AS SELECT v FROM t;
+
+# The child loaded a newer state than this transaction can see, so a refresh here cannot maintain it.
+statement ok con1
+INSERT INTO t VALUES (3, 3);
+
+statement error con1
+PRAGMA refresh('parent');
+----
+was created after this transaction started
+
+statement ok con1
+ROLLBACK;
+
+statement ok con1
+BEGIN;
+
+query I con1
+SELECT count(*) FROM parent;
+----
+2
+
+statement ok con2
+CREATE MATERIALIZED VIEW later AS SELECT v + 1 AS w FROM t;
+
+statement error con1
+ALTER TABLE t RENAME COLUMN v TO w;
+----
+was created after this transaction started
+
+statement ok con1
+ROLLBACK;
+
+statement ok con2
+DROP MATERIALIZED VIEW late;
+
+statement ok con2
+DROP MATERIALIZED VIEW later;
+
+# Dropping the last visible reader of t keeps the changes a later view reads.
+statement ok con2
+DROP MATERIALIZED VIEW child;
+
+statement ok con2
+DROP MATERIALIZED VIEW parent;
+
+statement ok con1
+BEGIN;
+
+query I con1
+SELECT count(*) FROM plain;
+----
+2
+
+statement ok con2
+CREATE MATERIALIZED VIEW late AS SELECT v FROM t;
+
+statement ok con1
+DROP MATERIALIZED VIEW plain;
+
+statement ok con1
+COMMIT;
+
+statement ok
+INSERT INTO t VALUES (3, 3);
+
+statement ok
+PRAGMA refresh('late');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM late EXCEPT ALL SELECT * FROM (SELECT v FROM t) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT v FROM t) q EXCEPT ALL SELECT * FROM late));
+----
+0	0
+
+query I
+SELECT v FROM late ORDER BY v;
+----
+1
+2
+3

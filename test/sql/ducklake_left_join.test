@@ -192,8 +192,7 @@ SELECT count(*) FROM (
 0
 
 # With the nullable side quiet, mixed changes on the preserved side already
-# produce exact tuple deltas. The refresh skips cardinality-transition checks
-# and the exhaustive tuple delete succeeds without a ranked-delete retry.
+# produce exact tuple deltas. The refresh skips cardinality-transition checks.
 statement ok
 SET openivm_profile_refresh = true;
 
@@ -209,35 +208,15 @@ DELETE FROM dl.runtime_left WHERE id = 2;
 statement ok
 PRAGMA refresh('mv_runtime_left_join');
 
-query IIIIII
+query IIIII
 SELECT contains(content, 'openivm_lj_safe_net_'),
-       contains(content, 'openivm_expected_delete_rows'),
-       contains(content, 'DELETE FROM dl.main.openivm_data___openivm_mv_646c_6d61696e_6d765f72756e74696d655f6c6566745f6a6f696e_ openivm_target USING'),
+       contains(content, 'openivm_ranked_deletes'),
        NOT contains(content, 'openivm_lj_key_stats_'),
        contains(content, 'openivm_inline_delta'),
        NOT contains(content, 'openivm_refresh_delta___openivm_mv_646c_6d61696e_6d765f72756e74696d655f6c6566745f6a6f696e_')
 FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d765f72756e74696d655f6c6566745f6a6f696e_.sql');
 ----
-true	true	true	true	true	true
-
-query I
-SELECT count(*)
-FROM openivm_refresh_profile
-WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f72756e74696d655f6c6566745f6a6f696e_' AND step_name = 'projection_delete_retry';
-----
-0
-
-# Without a retry, the archive stores the committed exhaustive-delete program.
-query IIII
-SELECT any_value(p.last_outcome),
-       count(*) FILTER (WHERE starts_with(s.sql, 'SELECT COALESCE(SUM(-openivm_net), 0)::BIGINT AS openivm_expected_delete_rows')),
-       count(*) FILTER (WHERE starts_with(s.sql, 'DELETE FROM dl.main.openivm_data___openivm_mv_646c_6d61696e_6d765f72756e74696d655f6c6566745f6a6f696e_ openivm_target USING')),
-       count(*) FILTER (WHERE contains(s.sql, 'openivm_ranked_deletes'))
-FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
-WHERE p.view_sql_name = 'mv_runtime_left_join' AND p.operation = 'refresh'
-  AND p.version = (SELECT max(version) FROM openivm_compiled_programs WHERE view_sql_name = 'mv_runtime_left_join' AND operation = 'refresh');
-----
-committed	1	1	0
+true	true	true	true	true
 
 query I
 SELECT count(*) FROM (
@@ -262,8 +241,7 @@ SELECT id, value, label FROM dl.mv_runtime_left_join
 0
 
 # Identical target rows make a one-copy retraction partial. Batch conflicting
-# INSERT, DELETE, and UPDATE operations before one refresh. The exhaustive
-# delete over-removes, is rolled back, and the ranked bag-safe program retries.
+# INSERT, DELETE, and UPDATE operations before one refresh.
 statement ok
 INSERT INTO dl.runtime_left VALUES (7, 'seven');
 
@@ -276,28 +254,6 @@ WHERE rowid = (SELECT min(rowid) FROM dl.runtime_left WHERE id = 6 AND value = '
 
 statement ok
 PRAGMA refresh('mv_runtime_left_join');
-
-query I
-SELECT count(*)
-FROM openivm_refresh_profile
-WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f72756e74696d655f6c6566745f6a6f696e_' AND step_name = 'projection_delete_retry';
-----
-1
-
-# The archive stores the ranked fallback that committed, not the rolled-back
-# exhaustive attempt, still between the in-progress marker and the watermark.
-query IIIIII
-SELECT any_value(p.last_outcome),
-       count(*) FILTER (WHERE contains(s.sql, 'openivm_expected_delete_rows')),
-       count(*) FILTER (WHERE contains(s.sql, 'openivm_target USING')),
-       count(*) FILTER (WHERE starts_with(s.sql, 'WITH openivm_ranked_deletes AS')) = 1,
-       min(s.stmt_order) FILTER (WHERE s.sql ILIKE '%refresh_in_progress = true%') = 0,
-       max(s.stmt_order) FILTER (WHERE s.sql ILIKE '%refresh_in_progress = false%') = max(s.stmt_order)
-FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
-WHERE p.view_sql_name = 'mv_runtime_left_join' AND p.operation = 'refresh'
-  AND p.version = (SELECT max(version) FROM openivm_compiled_programs WHERE view_sql_name = 'mv_runtime_left_join' AND operation = 'refresh');
-----
-committed	0	0	true	true	true
 
 query I
 SELECT count(*) FROM (
@@ -585,7 +541,7 @@ CREATE MATERIALIZED VIEW dl.mv_star_projection AS
   LEFT JOIN dl.star_dim10 d10 ON b.event_id = d10.event_id;
 
 query I
-SELECT lineage_json LIKE '%"k":"left_join_key_source"%' FROM openivm_views
+SELECT lineage_json LIKE '%"k":"left_join_key_source"%' FROM __ducklake_metadata_dl.openivm.openivm_views
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f737461725f70726f6a656374696f6e_';
 ----
 true

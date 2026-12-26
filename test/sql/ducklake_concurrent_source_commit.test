@@ -61,7 +61,7 @@ statement ok
 SET openivm_test_fail_point = 'concurrent_commit_before_data';
 
 statement ok
-DELETE FROM openivm_refresh_profile;
+DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile;
 
 statement ok
 PRAGMA refresh('dl.main.totals');
@@ -69,16 +69,30 @@ PRAGMA refresh('dl.main.totals');
 statement ok
 SET openivm_test_fail_point = '';
 
-# The first attempt saw the source change after its pin and left the view marked;
-# the second recomputed it.
+# The refresh reads one snapshot, so it neither retries nor includes the change.
 query I
-SELECT count(DISTINCT refresh_id) FROM openivm_refresh_profile
-WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'totals');
+SELECT count(DISTINCT refresh_id) FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile
+WHERE view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'totals');
 ----
-2
+1
+
+statement ok
+SET openivm_test_concurrent_sql = '';
+
+statement ok
+CREATE TEMP TABLE expected_3 AS SELECT k, SUM(v), COUNT(*) FROM dl.main.facts GROUP BY k;
+
+statement ok
+PRAGMA refresh('dl.main.totals');
+
+query III
+(SELECT * FROM dl.main.totals EXCEPT ALL SELECT * FROM expected_3)
+UNION ALL
+(SELECT * FROM expected_3 EXCEPT ALL SELECT * FROM dl.main.totals);
+----
 
 query I
-SELECT bool_or(refresh_in_progress) FROM openivm_views;
+SELECT bool_or(refresh_in_progress) FROM __ducklake_metadata_dl.openivm.openivm_views;
 ----
 false
 
@@ -132,7 +146,7 @@ statement ok
 SET openivm_test_fail_point = 'concurrent_commit_after_data';
 
 statement ok
-DELETE FROM openivm_refresh_profile;
+DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile;
 
 statement ok
 PRAGMA refresh('dl.main.totals');
@@ -140,14 +154,30 @@ PRAGMA refresh('dl.main.totals');
 statement ok
 SET openivm_test_fail_point = '';
 
+# The refresh reads one snapshot, so it neither retries nor includes the change.
 query I
-SELECT count(DISTINCT refresh_id) FROM openivm_refresh_profile
-WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'totals');
+SELECT count(DISTINCT refresh_id) FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile
+WHERE view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'totals');
 ----
-2
+1
+
+statement ok
+SET openivm_test_concurrent_sql = '';
+
+statement ok
+CREATE TEMP TABLE expected_2 AS SELECT k, SUM(v), COUNT(*) FROM dl.main.facts GROUP BY k;
+
+statement ok
+PRAGMA refresh('dl.main.totals');
+
+query III
+(SELECT * FROM dl.main.totals EXCEPT ALL SELECT * FROM expected_2)
+UNION ALL
+(SELECT * FROM expected_2 EXCEPT ALL SELECT * FROM dl.main.totals);
+----
 
 query I
-SELECT bool_or(refresh_in_progress) FROM openivm_views;
+SELECT bool_or(refresh_in_progress) FROM __ducklake_metadata_dl.openivm.openivm_views;
 ----
 false
 
@@ -196,7 +226,7 @@ statement ok
 SET openivm_test_fail_point = 'concurrent_commit_before_data';
 
 statement ok
-DELETE FROM openivm_refresh_profile;
+DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile;
 
 statement ok
 PRAGMA refresh('dl.main.weighted');
@@ -204,11 +234,27 @@ PRAGMA refresh('dl.main.weighted');
 statement ok
 SET openivm_test_fail_point = '';
 
+# The refresh reads one snapshot, so it neither retries nor includes the change.
 query I
-SELECT count(DISTINCT refresh_id) FROM openivm_refresh_profile
-WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'weighted');
+SELECT count(DISTINCT refresh_id) FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile
+WHERE view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'weighted');
 ----
-2
+1
+
+statement ok
+SET openivm_test_concurrent_sql = '';
+
+statement ok
+CREATE TEMP TABLE expected_1 AS SELECT f.k, SUM(f.v * d.w), COUNT(*) FROM dl.main.facts f JOIN dl.main.dims d ON f.k = d.k GROUP BY f.k;
+
+statement ok
+PRAGMA refresh('dl.main.weighted');
+
+query III
+(SELECT * FROM dl.main.weighted EXCEPT ALL SELECT * FROM expected_1)
+UNION ALL
+(SELECT * FROM expected_1 EXCEPT ALL SELECT * FROM dl.main.weighted);
+----
 
 query I
 SELECT (SELECT count(*) FROM (SELECT * FROM dl.main.weighted
@@ -272,7 +318,7 @@ statement ok
 SET openivm_test_fail_point = 'concurrent_commit_before_data';
 
 statement ok
-DELETE FROM openivm_refresh_profile;
+DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile;
 
 statement ok
 PRAGMA refresh('dl.main.totals');
@@ -285,13 +331,13 @@ SET openivm_test_concurrent_sql = '';
 
 # The first attempt stored its watermarks; no retry was needed.
 query I
-SELECT count(DISTINCT refresh_id) FROM openivm_refresh_profile
-WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'totals');
+SELECT count(DISTINCT refresh_id) FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile
+WHERE view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'totals');
 ----
 1
 
 query I
-SELECT bool_or(refresh_in_progress) FROM openivm_views;
+SELECT bool_or(refresh_in_progress) FROM __ducklake_metadata_dl.openivm.openivm_views;
 ----
 false
 

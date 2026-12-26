@@ -23,20 +23,6 @@ MVProfiler::MVProfiler(ClientContext &context, string total_step, string view_na
 	}
 }
 
-void MVProfiler::SetViewName(const string &view_name_p, Connection &con) {
-	if (!enabled || !view_name.empty()) {
-		return;
-	}
-	view_name = view_name_p;
-	refresh_id = view_name + "_" + refresh_id;
-	// The executor has selected CREATE's metadata location before its first marker.
-	// Keep that owner: a fresh connection cannot discover a data catalog's marker.
-	if (profile_table.empty()) {
-		auto session = SqlUtils::SessionDefaultLocation(*con.context);
-		profile_table = SqlUtils::FullName(session.catalog, session.schema, openivm::PROFILE_TABLE);
-	}
-}
-
 void MVProfiler::AddStep(const string &name, std::chrono::steady_clock::time_point start, const string &detail) {
 	if (enabled) {
 		AddMeasuredStep(
@@ -61,8 +47,7 @@ void MVProfiler::Flush() {
 		return;
 	}
 	flushed = true;
-	Connection profile_con(*context.db);
-	TransactionalMVLockState::ShareMutationOwner(context, *profile_con.context);
+	HelperConnection profile_con(context);
 	if (profile_table.empty()) {
 		RefreshMetadata::UseCatalog(context, profile_con, view_catalog);
 		profile_table = RefreshMetadata::MetadataTable(profile_con, openivm::PROFILE_TABLE);
@@ -72,13 +57,22 @@ void MVProfiler::Flush() {
 	WriteProfiles(profile_con, profile_table, retention_days, values);
 }
 
+string MVProfiler::TakeStatements(const string &table) {
+	if (!enabled || flushed || view_name.empty() || steps.empty()) {
+		return string();
+	}
+	flushed = true;
+	string values;
+	AppendValues(values);
+	return RetentionSQL(table, retention_days) + ";\n" + InsertSQL(table, values) + ";\n";
+}
+
 void MVProfiler::FlushBatch(vector<MVProfiler> &profiles, const string &profile_table) {
 	if (profiles.empty()) {
 		return;
 	}
 	auto &first = profiles.front();
-	Connection con(*first.context.db);
-	TransactionalMVLockState::ShareMutationOwner(first.context, *con.context);
+	HelperConnection con(first.context);
 	string values;
 	for (auto &profile : profiles) {
 		profile.AppendValues(values);
@@ -100,19 +94,25 @@ void MVProfiler::AppendValues(string &values) const {
 	}
 }
 
+string MVProfiler::RetentionSQL(const string &profile_table, int64_t retention_days) {
+	return "DELETE FROM " + profile_table + " WHERE profile_timestamp < current_timestamp::TIMESTAMP - INTERVAL '" +
+	       to_string(retention_days) + " days'";
+}
+
+string MVProfiler::InsertSQL(const string &profile_table, const string &values) {
+	// refresh_id is unique per statement; remote catalogs support neither INSERT OR
+	// REPLACE nor DuckDB column defaults.
+	return "INSERT INTO " + profile_table +
+	       " (refresh_id, view_name, profile_timestamp, step_order, step_name, duration_ms, detail) VALUES " + values;
+}
+
 void MVProfiler::WriteProfiles(Connection &profile_con, const string &profile_table, int64_t retention_days,
                                const string &values) {
 	OPENIVM_DEBUG_PRINT("[PROFILE] Recording MV profile in %s\n", profile_table.c_str());
 	// Retention and the new profiles share one durable metadata commit.
 	profile_con.BeginTransaction();
-	profile_con.Query("DELETE FROM " + profile_table +
-	                  " WHERE profile_timestamp < current_timestamp::TIMESTAMP - INTERVAL '" +
-	                  to_string(retention_days) + " days'");
-	// refresh_id is unique per statement; remote catalogs support neither INSERT OR
-	// REPLACE nor DuckDB column defaults.
-	auto result = profile_con.Query(
-	    "INSERT INTO " + profile_table +
-	    " (refresh_id, view_name, profile_timestamp, step_order, step_name, duration_ms, detail) VALUES " + values);
+	profile_con.Query(RetentionSQL(profile_table, retention_days));
+	auto result = profile_con.Query(InsertSQL(profile_table, values));
 	if (result->HasError()) {
 		OPENIVM_DEBUG_PRINT("[PROFILE] Failed to record MV profile: %s\n", result->GetError().c_str());
 		return;

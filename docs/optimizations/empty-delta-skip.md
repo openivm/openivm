@@ -16,7 +16,7 @@ The check runs **after** upstream cascade refreshes, so upstream views have a ch
 populate delta tables before the check. Skipping a view does not stop the cascade:
 downstream views are still visited and each skips itself when its own deltas are empty.
 
-An autocommit `refresh_pipeline` reads native candidates together and checks
+A staged `refresh_pipeline` (see [pipelines](../refresh/pipelines.md)) reads native candidates together and checks
 each input after its upstream views run. A view can skip when every delta has
 zero stored rows or native storage statistics put all retained rows below that
 view's watermark. If storage cannot prove the delta is empty, the normal
@@ -106,8 +106,9 @@ SET openivm_skip_empty_deltas = false;  -- disable: always run the refresh pipel
 - A `FULL_REFRESH` view has a refresh hook or needs interrupted-refresh recovery
 - `openivm_refresh_mode` is set to `'full'`
 - The view's auxiliary state needs repair
-- The refresh runs inside an explicit transaction (`BEGIN ... COMMIT`): the refresh program is
-  compiled conservatively over all registered sources
+- Inside an explicit transaction (`BEGIN ... COMMIT`), a `FULL_REFRESH` view or a view with a DuckLake
+  source. Other views are skipped when that transaction, including its own uncommitted writes, sees no
+  pending change
 - Compile-only callers such as `openivm_compile_with_facts`
 - `openivm_skip_empty_deltas` is set to `false`
 

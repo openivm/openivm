@@ -1,0 +1,228 @@
+# name: test/sql/ducklake_undeclared_writes.test
+# description: A refresh sees what an earlier statement of its transaction wrote to a lake without declaring it to DuckDB
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_skip_empty_deltas = true;
+ATTACH 'ducklake:{TEST_DIR}/undeclared_writes.db' AS dl (DATA_PATH '{TEST_DIR}/undeclared_writes');
+CREATE TABLE dl.t(i INT);
+CREATE TABLE dl.audit(n BIGINT);
+INSERT INTO dl.t VALUES (1);
+CREATE MATERIALIZED VIEW dl.a AS SELECT count(*) AS n FROM dl.t;
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO dl.audit SELECT n FROM dl.a', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+
+foreach file 1 2 3 4 5
+
+statement ok
+COPY (SELECT 10 + {file} AS i) TO '{TEST_DIR}/undeclared_{file}.parquet' (FORMAT parquet);
+
+endloop
+
+# Reading does not count as writing: the refresh finds no change, runs no hook and makes no snapshot.
+statement ok
+CREATE TABLE before AS SELECT max(snapshot_id) AS id FROM dl.snapshots();
+PREPARE read AS SELECT count(*) FROM dl.t WHERE i > $1;
+BEGIN;
+SELECT count(*) FROM dl.t;
+EXECUTE read(0);
+SELECT count(*) FROM range(3), '{TEST_DIR}/undeclared_1.parquet';
+CREATE TEMP TABLE copied AS SELECT * FROM dl.t;
+PRAGMA refresh('dl.a');
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM dl.audit), (SELECT max(snapshot_id) FROM dl.snapshots()) = (SELECT id FROM before);
+----
+0	true
+
+# A file that a function adds is in the view, although the view had no pending changes.
+statement ok
+BEGIN;
+CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/undeclared_1.parquet');
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT n FROM dl.a), (SELECT list(n ORDER BY n) FROM dl.audit);
+----
+2	[2]
+
+# The next refresh does not count it twice, and the one after that has nothing to do.
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query II
+SELECT (SELECT n FROM dl.a), (SELECT list(n ORDER BY n) FROM dl.audit);
+----
+2	[2, 2]
+
+# The same when an earlier commit left changes, so that the refresh is not skipped.
+statement ok
+INSERT INTO dl.t VALUES (3);
+BEGIN;
+CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/undeclared_2.parquet');
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT n FROM dl.a), (SELECT list(n ORDER BY n) FROM dl.audit);
+----
+4	[2, 2, 4]
+
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+# A rollback takes back the file, the view and the hook, and the next transaction starts without a possible write.
+statement ok
+BEGIN;
+CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/undeclared_3.parquet');
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query I
+SELECT n FROM dl.a;
+----
+5
+
+statement ok
+ROLLBACK;
+BEGIN;
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT n FROM dl.a), (SELECT list(n ORDER BY n) FROM dl.audit);
+----
+4	[2, 2, 4, 4]
+
+# A statement that was prepared in an earlier transaction.
+statement ok
+PREPARE add_file AS FROM ducklake_add_data_files('dl', 't', '{TEST_DIR}/undeclared_4.parquet');
+BEGIN;
+EXECUTE add_file;
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query I
+SELECT n FROM dl.a;
+----
+5
+
+# A file that is added after a refresh of the same transaction.
+statement ok
+INSERT INTO dl.t VALUES (4);
+BEGIN;
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/undeclared_5.parquet');
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query I
+SELECT n FROM dl.a;
+----
+7
+
+query I
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE refresh_in_progress;
+----
+1
+
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0

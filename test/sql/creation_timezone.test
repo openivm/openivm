@@ -476,7 +476,7 @@ SELECT n FROM tz_case_mv;
 ----
 1
 
-# Replacing a DuckLake view is not atomic, so it is refused. Dropping and creating the view works.
+# Replacing a DuckLake view keeps its rows and its metadata together.
 statement ok
 INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
 
@@ -490,13 +490,7 @@ INSERT INTO tz_dl.t VALUES ('2024-01-01 00:00:00');
 SET TimeZone = 'America/Los_Angeles';
 CREATE MATERIALIZED VIEW tz_dl.mv_lake_zone AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
 
-statement error
-CREATE OR REPLACE MATERIALIZED VIEW tz_dl.mv_lake_zone AS SELECT ts::TIMESTAMPTZ AS z, 1 AS one FROM tz_dl.t;
-----
-would not be atomic. Drop it first: DROP MATERIALIZED VIEW
-
 statement ok
-DROP MATERIALIZED VIEW tz_dl.mv_lake_zone;
 CREATE OR REPLACE MATERIALIZED VIEW tz_dl.mv_lake_zone AS SELECT ts::TIMESTAMPTZ AS z, 1 AS one FROM tz_dl.t;
 INSERT INTO tz_dl.t VALUES ('2024-01-02 00:00:00');
 PRAGMA refresh('tz_dl.mv_lake_zone');
@@ -507,14 +501,13 @@ SELECT (SELECT count(*) FROM (SELECT * FROM tz_dl.mv_lake_zone EXCEPT ALL SELECT
 ----
 0	0
 
-# A DuckLake rebuild records its watermarks after its load commits. A view from before the TimeZone was recorded
-# stays on full refresh there, instead of becoming incremental through the zone it would record.
+# A lake view from before the TimeZone was recorded becomes incremental with the rebuild that records the zone.
 statement ok
 SET TimeZone = 'UTC';
 SET Calendar = 'buddhist';
 CREATE MATERIALIZED VIEW tz_dl.mv_lake_legacy AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
 SET Calendar = 'gregorian';
-UPDATE openivm_views SET reclassification_query = sql_string, classification_version = 'previous'
+UPDATE __ducklake_metadata_tz_dl.openivm.openivm_views SET reclassification_query = sql_string, classification_version = 'previous'
 WHERE view_sql_name = 'mv_lake_legacy';
 INSERT INTO tz_dl.t VALUES ('2024-01-03 00:00:00');
 PRAGMA refresh('tz_dl.mv_lake_legacy');
@@ -526,10 +519,10 @@ SELECT (SELECT count(*) FROM (SELECT * FROM tz_dl.mv_lake_legacy EXCEPT ALL SELE
 0	0
 
 query IIT
-SELECT type, classification_version = 'previous', creation_timezone FROM openivm_views
+SELECT type, classification_version = 'previous', creation_timezone FROM __ducklake_metadata_tz_dl.openivm.openivm_views
 WHERE view_sql_name = 'mv_lake_legacy';
 ----
-3	false	NULL
+2	NULL	UTC
 
 # Reclassification reads the recorded TimeZone from the view's registry, here another schema than the caller's.
 statement ok
@@ -537,7 +530,7 @@ SET openivm_metadata_schema = 'ivm';
 SET TimeZone = 'America/Los_Angeles';
 CREATE MATERIALIZED VIEW tz_dl.mv_lake_ivm AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
 SET TimeZone = 'UTC';
-UPDATE ivm.openivm_views SET type = 3, reclassification_query = sql_string, classification_version = 'previous'
+UPDATE __ducklake_metadata_tz_dl.ivm.openivm_views SET type = 3, reclassification_query = sql_string, classification_version = 'previous'
 WHERE view_sql_name = 'mv_lake_ivm';
 PRAGMA refresh('tz_dl.mv_lake_ivm');
 
@@ -548,6 +541,6 @@ SELECT (SELECT count(*) FROM (SELECT * FROM tz_dl.mv_lake_ivm EXCEPT ALL SELECT 
 0	0
 
 query ITT
-SELECT type, full_refresh_reason, creation_timezone FROM ivm.openivm_views WHERE view_sql_name = 'mv_lake_ivm';
+SELECT type, full_refresh_reason, creation_timezone FROM __ducklake_metadata_tz_dl.ivm.openivm_views WHERE view_sql_name = 'mv_lake_ivm';
 ----
 2	NULL	America/Los_Angeles

@@ -1,0 +1,382 @@
+# name: test/sql/ducklake_write_evidence.test
+# description: What counts as a write to a lake: metadata does, a dry run or an EXPLAIN does not, and a view query cannot
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+# state() has the rows of the view, how many hooks ran, the schedule, the watermark, and whether the next refresh
+# repeats the hook or the refresh.
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_skip_empty_deltas = true;
+SET openivm_cascade_refresh = 'off';
+ATTACH 'ducklake:{TEST_DIR}/write_evidence.db' AS dl (DATA_PATH '{TEST_DIR}/write_evidence');
+ATTACH 'ducklake:{TEST_DIR}/write_evidence_other.db' AS lb (DATA_PATH '{TEST_DIR}/write_evidence_other');
+CREATE TABLE dl.t(i INT);
+INSERT INTO dl.t VALUES (1);
+CREATE TABLE dl.audit(i INT);
+CREATE TABLE lb.t(i INT);
+COPY (SELECT 2 AS i) TO '{TEST_DIR}/write_evidence.parquet' (FORMAT parquet);
+CREATE MATERIALIZED VIEW dl.a AS SELECT count(*) AS n FROM dl.t;
+CREATE MACRO state() AS TABLE
+SELECT (SELECT n FROM dl.a), (SELECT count(*) FROM dl.audit), (SELECT count(*) FROM lb.t), refresh_interval,
+       coalesce(pending_after_hook, false) OR refresh_in_progress
+FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+CREATE MACRO watermark() AS (SELECT last_snapshot_id FROM __ducklake_metadata_dl.openivm.openivm_delta_tables);
+
+# The transaction first writes only metadata of a view, then another lake. DuckDB commits first what the transaction
+# used last, so without a refusal the metadata would survive a failed commit of the other lake.
+statement ok
+CREATE TABLE dl.unrelated(i INT);
+CREATE TABLE before AS SELECT watermark() AS mark;
+
+foreach metadata alter refresh
+
+foreach write insert import
+
+foreach finish COMMIT ROLLBACK
+
+statement ok
+BEGIN;
+SELECT count(*) FROM lb.t;
+
+onlyif metadata=alter
+statement ok
+ALTER MATERIALIZED VIEW dl.a SET REFRESH EVERY '10 minutes';
+
+onlyif metadata=refresh
+statement ok
+PRAGMA refresh('dl.a');
+
+onlyif write=insert
+statement error
+INSERT INTO lb.t VALUES (2);
+----
+in a transaction that has already modified database "dl"
+
+onlyif write=import
+statement error
+CALL ducklake_add_data_files('lb', 't', '{TEST_DIR}/write_evidence.parquet');
+----
+in a transaction that has already modified database "dl"
+
+statement maybe
+{finish};
+----
+
+query IIIIII
+SELECT *, watermark() = (SELECT mark FROM before) FROM state();
+----
+1	0	0	NULL	false	true
+
+statement ok
+BEGIN;
+SELECT count(*) FROM lb.t;
+
+onlyif write=insert
+statement ok
+INSERT INTO lb.t VALUES (2);
+
+onlyif write=import
+statement ok
+CALL ducklake_add_data_files('lb', 't', '{TEST_DIR}/write_evidence.parquet');
+
+onlyif metadata=alter
+statement error
+ALTER MATERIALIZED VIEW dl.a SET REFRESH EVERY '10 minutes';
+----
+in a transaction that has already modified database "lb"
+
+onlyif metadata=refresh
+statement error
+PRAGMA refresh('dl.a');
+----
+in a transaction that has already modified database "lb"
+
+statement maybe
+{finish};
+----
+
+query IIIIII
+SELECT *, watermark() = (SELECT mark FROM before) FROM state();
+----
+1	0	0	NULL	false	true
+
+endloop
+
+endloop
+
+endloop
+
+statement ok
+DETACH lb;
+DETACH dl;
+ATTACH 'ducklake:{TEST_DIR}/write_evidence.db' AS dl;
+ATTACH 'ducklake:{TEST_DIR}/write_evidence_other.db' AS lb;
+
+query IIIIII
+SELECT *, watermark() = (SELECT mark FROM before) FROM state();
+----
+1	0	0	NULL	false	true
+
+# By itself, or with a write to its own lake, such metadata commits.
+statement ok
+BEGIN;
+ALTER MATERIALIZED VIEW dl.a SET REFRESH EVERY '10 minutes';
+INSERT INTO dl.unrelated VALUES (1);
+COMMIT;
+
+query IIIII
+SELECT * FROM state();
+----
+1	0	0	600	false
+
+statement ok
+ALTER MATERIALIZED VIEW dl.a SET REFRESH MANUAL;
+
+# A statement that only explains a write changes no source, so the refresh finds nothing to do and runs no hook. Nor
+# does metadata that the transaction wrote before.
+statement ok
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO dl.audit VALUES (1)', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+PREPARE inserted AS INSERT INTO dl.t VALUES (2);
+
+foreach harmless explain explain_execute prepare dry_run alter
+
+statement ok
+BEGIN;
+
+onlyif harmless=explain
+statement ok
+EXPLAIN INSERT INTO dl.t VALUES (2);
+
+onlyif harmless=explain_execute
+statement ok
+EXPLAIN EXECUTE inserted;
+
+onlyif harmless=prepare
+statement ok
+PREPARE again AS INSERT INTO dl.t VALUES (2);
+
+onlyif harmless=dry_run
+statement ok
+CALL ducklake_expire_snapshots('dl', dry_run => true, older_than => now());
+
+onlyif harmless=alter
+statement ok
+ALTER MATERIALIZED VIEW dl.a SET REFRESH MANUAL;
+
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query IIIII
+SELECT * FROM state();
+----
+1	0	0	NULL	false
+
+endloop
+
+# DuckDB still counts what a statement explains as written.
+statement ok
+BEGIN;
+EXPLAIN INSERT INTO lb.t VALUES (2);
+
+statement error
+ALTER MATERIALIZED VIEW dl.a SET REFRESH MANUAL;
+----
+in a transaction that has already modified database "lb"
+
+statement ok
+ROLLBACK;
+
+# A real write counts, also when an EXPLAIN comes after it.
+foreach change analyze execute insert import
+
+statement ok
+BEGIN;
+
+onlyif change=analyze
+statement ok
+EXPLAIN ANALYZE INSERT INTO dl.t VALUES (2);
+
+onlyif change=execute
+statement ok
+EXECUTE inserted;
+
+onlyif change=insert
+statement ok
+INSERT INTO dl.t VALUES (2);
+
+onlyif change=import
+statement ok
+CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_evidence.parquet');
+
+statement ok
+EXPLAIN INSERT INTO dl.t VALUES (3);
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query IIIII
+SELECT * FROM state();
+----
+2	1	0	NULL	false
+
+statement ok
+ROLLBACK;
+
+endloop
+
+# A hook that reads another lake, or only plans to write it, is part of the refresh: its error undoes the refresh. A
+# call that the plan can leave out proves nothing. DuckDB refuses it when its turn comes.
+statement ok
+CREATE TABLE hooks AS FROM (VALUES
+    ('cleanup', 'CALL ducklake_cleanup_old_files(''lb'', dry_run => true)'),
+    ('expire', 'CALL ducklake_expire_snapshots(''lb'', dry_run => true, older_than => now())'),
+    ('read', 'SELECT count(*) FROM lb.snapshots()'),
+    ('explain', 'EXPLAIN INSERT INTO lb.t VALUES (2)'),
+    ('prepare', 'PREPARE later AS INSERT INTO lb.t VALUES (2)'),
+    ('left_out', 'FROM ducklake_add_data_files(''lb'', ''t'', ''{TEST_DIR}/write_evidence.parquet'') WHERE false')) hooks(name, sql);
+
+foreach hook cleanup expire read explain prepare left_out
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql || '; SELECT error(''stop'')' FROM hooks WHERE name = '{hook}');
+INSERT INTO dl.t VALUES (2);
+
+statement error
+PRAGMA refresh('dl.a');
+----
+<REGEX>:.*after-hook for 'main.a' failed.*(stop|already modified database "dl").*
+
+query IIIIII
+SELECT *, watermark() = (SELECT mark FROM before) FROM state();
+----
+1	0	0	NULL	false	false
+
+statement ok
+DELETE FROM dl.t WHERE i = 2;
+
+endloop
+
+# A call without a dry run commits after the refresh, which therefore stays when the hook fails.
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'CALL ducklake_cleanup_old_files(''lb'', dry_run => false, cleanup_all => true); SELECT error(''stop'')';
+INSERT INTO dl.t VALUES (2);
+
+statement error
+PRAGMA refresh('dl.a');
+----
+stop
+
+query IIIII
+SELECT * FROM state();
+----
+2	0	0	NULL	true
+
+# A dry run in the lake of the view is no change that a next refresh would have to deliver.
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'CALL ducklake_cleanup_old_files(''dl'', dry_run => true); INSERT INTO dl.audit VALUES (1)';
+INSERT INTO dl.t VALUES (3);
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query IIIII
+SELECT * FROM state();
+----
+3	1	0	NULL	false
+
+# A view query cannot write a lake, by itself or through a plain view.
+statement ok
+CREATE VIEW imports AS FROM ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_evidence.parquet');
+CREATE MACRO direct_import() AS TABLE FROM ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_evidence.parquet');
+CREATE VIEW joined_imports AS FROM dl.t, imports;
+
+foreach source direct_import() imports joined_imports
+
+foreach target lb.w dl.w w
+
+statement error
+CREATE MATERIALIZED VIEW {target} AS SELECT count(*) AS n FROM {source};
+----
+cannot call a function that writes to a lake, here 'dl'
+
+statement ok
+BEGIN;
+SELECT count(*) FROM dl.t;
+
+statement error
+CREATE MATERIALIZED VIEW {target} AS SELECT count(*) AS n FROM {source};
+----
+cannot call a function that writes to a lake, here 'dl'
+
+statement maybe
+COMMIT;
+----
+
+statement error
+SELECT * FROM {target};
+----
+does not exist
+
+endloop
+
+endloop
+
+# A definition that an older version accepted.
+statement ok
+CREATE MATERIALIZED VIEW lb.late AS SELECT count(*) AS n FROM lb.t;
+INSERT INTO lb.t VALUES (1);
+UPDATE __ducklake_metadata_lb.openivm.openivm_views SET sql_string = 'SELECT count(*) AS n FROM memory.main.imports' WHERE view_sql_name = 'late';
+SET openivm_refresh_mode = 'full';
+
+statement error
+PRAGMA refresh('lb.late');
+----
+cannot call a function that writes to a lake, here 'dl'
+
+statement ok
+RESET openivm_refresh_mode;
+DETACH lb;
+DETACH dl;
+ATTACH 'ducklake:{TEST_DIR}/write_evidence.db' AS dl;
+ATTACH 'ducklake:{TEST_DIR}/write_evidence_other.db' AS lb;
+
+query III
+SELECT (SELECT count(*) FROM dl.t), (SELECT count(*) FROM lb.t), (SELECT n FROM lb.late);
+----
+3	1	0

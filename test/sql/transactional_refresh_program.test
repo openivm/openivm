@@ -1,0 +1,492 @@
+# name: test/sql/transactional_refresh_program.test
+# description: A refresh in an explicit transaction runs as one statement whose steps see each other and fail together
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_cascade_refresh = 'off';
+
+# A maintenance statement can scan one CTE several times. DuckDB streams such scans from the CTE's producer, which the
+# program operator has to connect itself; unconnected, they read nothing and rows go missing.
+statement ok
+CREATE TABLE c(id INT NOT NULL, grp INT);
+CREATE TABLE o(oid INT NOT NULL, cid INT, v INT);
+CREATE TABLE l(lid INT, oid INT, v INT);
+INSERT INTO c VALUES (1,10),(1,20),(2,10),(4,1);
+INSERT INTO o VALUES (1,1,8),(2,2,6),(3,2,7),(1,4,1);
+INSERT INTO l VALUES (1,1,8),(2,2,6);
+CREATE MATERIALIZED VIEW mv AS
+ SELECT c.grp, COUNT(l.lid) n, COUNT(*) AS rows, SUM(l.v) total
+ FROM c JOIN o ON c.id = o.cid LEFT JOIN l ON o.oid = l.oid GROUP BY c.grp;
+CREATE VIEW expected AS
+ SELECT c.grp, COUNT(l.lid) n, COUNT(*) AS rows, SUM(l.v) total
+ FROM c JOIN o ON c.id = o.cid LEFT JOIN l ON o.oid = l.oid GROUP BY c.grp;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO o VALUES (1,1,2),(4,1,1);
+INSERT INTO c VALUES (2,1),(1,1);
+DELETE FROM l WHERE oid = 1;
+UPDATE c SET id = 3 WHERE id = 1 AND grp = 20;
+DELETE FROM l WHERE oid = 2;
+INSERT INTO l VALUES (2,2,3),(5,3,2);
+
+statement ok
+UPDATE c SET grp = grp + 1 WHERE id = 2;
+
+query I
+PRAGMA refresh('mv');
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT * FROM mv EXCEPT ALL SELECT * FROM expected)
+ UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT * FROM mv));
+----
+0
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM mv EXCEPT ALL SELECT * FROM expected)
+ UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT * FROM mv));
+----
+0
+
+# A failure before any statement of the program ends the whole transaction and leaves the view, its deltas and its
+# metadata as they were, so the next refresh applies the same change.
+statement ok
+CREATE TABLE before_failure AS SELECT * FROM mv;
+INSERT INTO l VALUES (7,3,9),(8,NULL,1);
+DELETE FROM o WHERE oid = 2;
+
+loop i 1 19
+
+statement ok
+SET openivm_test_fail_point = 'program_statement_{i}';
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO c VALUES (99, 99);
+
+statement error
+PRAGMA refresh('mv');
+----
+openivm_test_fail_point
+
+# DuckDB rolls back when an aborted transaction commits.
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM c WHERE id = 99;
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM mv EXCEPT ALL SELECT * FROM before_failure)
+ UNION ALL (SELECT * FROM before_failure EXCEPT ALL SELECT * FROM mv));
+----
+0
+
+query I
+SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'mv';
+----
+false
+
+endloop
+
+statement ok
+SET openivm_test_fail_point = '';
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM (SELECT c.grp, COUNT(l.lid) n, COUNT(*) AS rows, SUM(l.v) total FROM c JOIN o ON c.id = o.cid LEFT JOIN l ON o.oid = l.oid GROUP BY c.grp) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT c.grp, COUNT(l.lid) n, COUNT(*) AS rows, SUM(l.v) total FROM c JOIN o ON c.id = o.cid LEFT JOIN l ON o.oid = l.oid GROUP BY c.grp) q EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM mv EXCEPT ALL SELECT * FROM expected)
+ UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT * FROM mv));
+----
+0
+
+# A hook is a step of the program: its pragmas and materialized-view statements run in the same transaction.
+statement ok
+CREATE MATERIALIZED VIEW hooked AS SELECT v, COUNT(*) AS n FROM l GROUP BY v;
+CREATE MATERIALIZED VIEW other AS SELECT lid, v FROM l WHERE v > 1;
+INSERT INTO openivm_refresh_hooks
+SELECT view_name, 'PRAGMA refresh(''other''); CREATE MATERIALIZED VIEW made_by_hook AS SELECT COUNT(*) AS n FROM l', 'after'
+FROM openivm_views WHERE view_sql_name = 'hooked';
+INSERT INTO l VALUES (20, 1, 20), (21, 1, 20);
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('hooked');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM hooked EXCEPT ALL SELECT * FROM (SELECT v, COUNT(*) AS n FROM l GROUP BY v) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT v, COUNT(*) AS n FROM l GROUP BY v) q EXCEPT ALL SELECT * FROM hooked));
+----
+0	0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM other EXCEPT ALL SELECT lid, v FROM l WHERE v > 1)
+ UNION ALL (SELECT lid, v FROM l WHERE v > 1 EXCEPT ALL SELECT * FROM other));
+----
+0
+
+query I
+SELECT n = (SELECT COUNT(*) FROM l) FROM made_by_hook;
+----
+true
+
+statement ok
+ROLLBACK;
+
+statement error
+SELECT * FROM made_by_hook;
+----
+does not exist
+
+query I
+SELECT count(*) FROM other WHERE v = 20;
+----
+0
+
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql = 'COMMIT', mode = 'before';
+
+statement ok
+BEGIN;
+
+statement error
+PRAGMA refresh('hooked');
+----
+cannot start or end a transaction
+
+statement ok
+ROLLBACK;
+
+statement ok
+DELETE FROM openivm_refresh_hooks;
+
+# Explaining the statement a refresh expands to neither compiles nor runs the refresh.
+statement ok
+EXPLAIN SELECT * FROM openivm_execute_refresh(false, 'hooked');
+
+query I
+SELECT count(*) FROM hooked WHERE v = 20;
+----
+0
+
+statement error
+SELECT * FROM openivm_execute_refresh(false, NULL);
+----
+does not accept NULL arguments
+
+# Each view is compiled when its turn comes: here an after-hook of the parent already refreshes the child, and the
+# program's own refresh of the child then starts from the watermark and the deltas the hook left.
+statement ok
+CREATE TABLE turn_src(k INT, v INT);
+
+statement ok
+INSERT INTO turn_src SELECT i % 3, i FROM range(9) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW turn_parent AS SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW turn_child AS SELECT SUM(s) AS total, COUNT(*) AS groups FROM turn_parent;
+
+statement ok
+INSERT INTO openivm_refresh_hooks
+SELECT view_name, 'PRAGMA refresh(''turn_child'')', 'after' FROM openivm_views WHERE view_sql_name = 'turn_parent';
+
+statement ok
+SET openivm_cascade_refresh = 'downstream';
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO turn_src VALUES (0, 100), (7, 1000);
+
+statement ok
+DELETE FROM turn_src WHERE k = 1;
+
+statement ok
+PRAGMA refresh('turn_parent');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM turn_parent EXCEPT ALL SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q EXCEPT ALL SELECT * FROM turn_parent));
+----
+0	0
+
+query II
+SELECT * FROM turn_child;
+----
+1124	3
+
+statement ok
+COMMIT;
+
+query II
+SELECT * FROM turn_child;
+----
+1124	3
+
+# Without a pending change in the caller's transaction, a view and its hook are skipped, as in autocommit.
+statement ok
+CREATE TABLE skip_log(i INT);
+
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql = 'INSERT INTO skip_log VALUES (1)';
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('turn_parent');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM turn_parent EXCEPT ALL SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q EXCEPT ALL SELECT * FROM turn_parent));
+----
+0	0
+
+query I
+SELECT count(*) FROM skip_log;
+----
+0
+
+statement ok
+INSERT INTO turn_src VALUES (0, 1);
+
+statement ok
+PRAGMA refresh('turn_parent');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM turn_parent EXCEPT ALL SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q EXCEPT ALL SELECT * FROM turn_parent));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM skip_log), (SELECT total FROM turn_child);
+----
+1	1125
+
+statement ok
+PRAGMA refresh('turn_parent');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM turn_parent EXCEPT ALL SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q EXCEPT ALL SELECT * FROM turn_parent));
+----
+0	0
+
+query I
+SELECT count(*) FROM skip_log;
+----
+1
+
+statement ok
+SET openivm_skip_empty_deltas = false;
+
+statement ok
+PRAGMA refresh('turn_parent');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM turn_parent EXCEPT ALL SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT k, SUM(v) AS s, COUNT(*) AS n FROM turn_src GROUP BY k) q EXCEPT ALL SELECT * FROM turn_parent));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM skip_log), (SELECT total FROM turn_child);
+----
+2	1125
+
+statement ok
+COMMIT;
+
+statement ok
+RESET openivm_skip_empty_deltas;
+
+# The upsert is chosen from the deltas the transaction sees, its own uncommitted rows included: an insert-only
+# change skips the step that deletes rows from the view, a change with a delete runs it.
+statement ok
+SET openivm_archive_compiled_sql = true;
+
+statement ok
+CREATE TABLE facts_src(id INT, v INT);
+
+statement ok
+INSERT INTO facts_src SELECT i, i FROM range(5) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW facts_mv AS SELECT id, v FROM facts_src WHERE v > 1;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO facts_src VALUES (10, 10), (11, 11);
+
+statement ok
+PRAGMA refresh('facts_mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM facts_mv EXCEPT ALL SELECT * FROM (SELECT id, v FROM facts_src WHERE v > 1) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT id, v FROM facts_src WHERE v > 1) q EXCEPT ALL SELECT * FROM facts_mv));
+----
+0	0
+
+statement ok
+DELETE FROM facts_src WHERE id IN (3, 10);
+
+statement ok
+PRAGMA refresh('facts_mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM facts_mv EXCEPT ALL SELECT * FROM (SELECT id, v FROM facts_src WHERE v > 1) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT id, v FROM facts_src WHERE v > 1) q EXCEPT ALL SELECT * FROM facts_mv));
+----
+0	0
+
+query II
+SELECT * FROM facts_mv ORDER BY id;
+----
+2	2
+4	4
+11	11
+
+# One row per refresh: the insert-only one, then the one with a delete.
+query I
+SELECT bool_or(contains(sql, 'openivm_delete_net'))
+FROM openivm_compiled_statements JOIN openivm_views USING (view_name)
+WHERE view_sql_name = 'facts_mv' AND operation = 'refresh' GROUP BY version ORDER BY version;
+----
+0
+1
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM facts_mv;
+----
+3
+
+# The current database has materialized views too, but the refreshed one and its child live in another database:
+# the refresh reads the metadata of theirs.
+statement ok
+ATTACH ':memory:' AS txn_peer;
+
+statement ok
+CREATE TABLE txn_peer.peer_src(id INT);
+
+statement ok
+INSERT INTO txn_peer.peer_src VALUES (1);
+
+statement ok
+CREATE MATERIALIZED VIEW txn_peer.peer_mv AS SELECT id FROM txn_peer.peer_src;
+
+statement ok
+CREATE MATERIALIZED VIEW txn_peer.peer_child AS SELECT COUNT(*) AS n FROM txn_peer.peer_mv;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO txn_peer.peer_src VALUES (2);
+
+statement ok
+PRAGMA refresh('txn_peer.peer_mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM txn_peer.peer_mv EXCEPT ALL SELECT * FROM (SELECT id FROM txn_peer.peer_src) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT id FROM txn_peer.peer_src) q EXCEPT ALL SELECT * FROM txn_peer.peer_mv));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM txn_peer.peer_mv), (SELECT n FROM txn_peer.peer_child);
+----
+2	2
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT (SELECT count(*) FROM txn_peer.peer_mv), (SELECT n FROM txn_peer.peer_child);
+----
+1	1
+
+# Metadata that an older version did not write yet is recovered with the refresh.
+statement ok
+CREATE TABLE legacy_src(i INT);
+
+statement ok
+INSERT INTO legacy_src VALUES (1), (2);
+
+statement ok
+CREATE MATERIALIZED VIEW legacy_avg AS SELECT AVG(i) AS avg_i, AVG(i) + 1 AS renamed FROM legacy_src;
+
+statement ok
+UPDATE openivm_views SET derived_aggregate_outputs_json =
+    '{"complete":true,"outputs":[],"inputs":[{"column":"avg_i","aggregate":"sum"},{"column":"openivm_sum_avg_i","aggregate":"sum"},{"column":"openivm_count_avg_i","aggregate":"count"}]}'
+WHERE view_sql_name = 'legacy_avg';
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM legacy_src WHERE i = 1;
+
+statement ok
+PRAGMA refresh('legacy_avg');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM legacy_avg EXCEPT ALL SELECT * FROM (SELECT AVG(i) AS avg_i, AVG(i) + 1 AS renamed FROM legacy_src) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT AVG(i) AS avg_i, AVG(i) + 1 AS renamed FROM legacy_src) q EXCEPT ALL SELECT * FROM legacy_avg));
+----
+0	0
+
+query RR
+FROM legacy_avg;
+----
+2.0	3.0
+
+query I
+SELECT contains(derived_aggregate_outputs_json, '"column":"renamed"') FROM openivm_views WHERE view_sql_name = 'legacy_avg';
+----
+true
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT contains(derived_aggregate_outputs_json, '"column":"renamed"') FROM openivm_views WHERE view_sql_name = 'legacy_avg';
+----
+false
