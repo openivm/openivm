@@ -312,12 +312,22 @@ void MetadataLocator::ValidateExclusive(Connection &con, const MetadataLocation 
 }
 
 void MetadataLocator::RequireWritable(const MetadataLocation &location, const string &operation) {
-	if (location.explicit_placement && location.read_only) {
+	if (location.read_only) {
 		throw InvalidInputException("Cannot %s: OpenIVM metadata catalog '%s' is attached read-only. Reading "
 		                            "materialized views does not need write access; reattach it read-write to change "
 		                            "them.",
 		                            operation, location.catalog);
 	}
+}
+
+string MetadataLocator::ReadOnlyDatabase(ClientContext &context, const vector<string> &catalogs) {
+	for (auto &catalog : catalogs) {
+		auto database = catalog.empty() ? nullptr : DatabaseManager::Get(context).GetDatabase(Identifier(catalog));
+		if (database && database->IsReadOnly()) {
+			return catalog;
+		}
+	}
+	return "";
 }
 
 bool MetadataLocator::SpansDatabases(const MetadataLocation &location, const string &data_catalog) {

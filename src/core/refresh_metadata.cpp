@@ -281,7 +281,7 @@ string RefreshMetadata::MetadataTable(Connection &con, const string &table) {
 static void MoveMetadataIntoLake(ClientContext &context, Connection &con, const string &lake) {
 	MetadataLocation from;
 	auto to = MetadataLocator::Resolve(context, con, lake, &from);
-	if (from.catalog.empty() || from.read_only) {
+	if (from.catalog.empty() || from.read_only || to.read_only) {
 		return;
 	}
 	// Repeating a move that another connection finished meanwhile copies and deletes nothing.
@@ -1753,6 +1753,8 @@ vector<RefreshMetadata::RegisteredView> RefreshMetadata::RefreshOrder(const vect
 		std::set<Key> parents;
 		std::set<Key> children;
 		bool registered = false;
+		//! Its database is not attached, so that a refresh leaves it out.
+		bool detached = false;
 		//! Why it is unknown which registry owns the view.
 		ErrorData error;
 		idx_t pending = 0;
@@ -1803,6 +1805,7 @@ vector<RefreshMetadata::RegisteredView> RefreshMetadata::RefreshOrder(const vect
 	// A child reads the parent's internal tables, which may live in the parent's internal schema.
 	unordered_map<string, vector<Relation>> owners;
 	vector<pair<string, Relation>> sources;
+	auto &databases = DatabaseManager::Get(*con.context);
 	const auto registries = locations.size();
 	for (idx_t i = 0; i < registries; i++) {
 		auto location = locations[i];
@@ -1832,8 +1835,10 @@ vector<RefreshMetadata::RegisteredView> RefreshMetadata::RefreshOrder(const vect
 				continue;
 			}
 			Relation owner {{view[0].ToString(), i}, view[1], view[2].IsNull() || view[3].IsNull() ? view[2] : view[3]};
-			graph[owner.view].registered = true;
-			graph[owner.view].error = std::move(error);
+			auto &node = graph[owner.view];
+			node.registered = true;
+			node.detached = !view[1].IsNull() && !databases.GetDatabase(Identifier(view[1].ToString()));
+			node.error = std::move(error);
 			auto visible = PublishedViewName(owner.view.first);
 			for (auto &table :
 			     {SqlUtils::DeltaName(owner.view.first), IncrementalTableNames::DataTableName(owner.view.first),
@@ -1873,7 +1878,7 @@ vector<RefreshMetadata::RegisteredView> RefreshMetadata::RefreshOrder(const vect
 		for (idx_t i = 0; i < queue.size(); i++) {
 			auto &node = graph[queue[i]];
 			for (auto &next : upstream ? node.parents : node.children) {
-				if (!reached.insert(next).second) {
+				if (graph[next].detached || !reached.insert(next).second) {
 					continue;
 				}
 				if (!graph[next].registered) {
@@ -2208,6 +2213,10 @@ vector<RefreshMetadata::ScheduledView> RefreshMetadata::GetScheduledViews() {
 	// read locks while a foreground refresh may be committing its writes.
 	string query;
 	for (auto &location : MetadataLocator::All(con, openivm::VIEWS_TABLE)) {
+		if (location.read_only) {
+			// Its views cannot be refreshed.
+			continue;
+		}
 		auto catalog_literal = "'" + SqlUtils::EscapeValue(location.catalog) + "'";
 		auto schema_literal = "'" + SqlUtils::EscapeValue(location.schema) + "'";
 		if (!query.empty()) {

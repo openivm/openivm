@@ -132,7 +132,7 @@ PRAGMA refresh_pipeline('sales_report', 'inventory_report');
 
 OpenIVM discovers the graph from current source metadata on each call. No pipeline registration is needed. Arguments are MV names resolved as with `refresh`: `view`, `schema.view`, `catalog.view`, or `catalog.schema.view`; unqualified names resolve first in the current catalog and schema, with an unambiguous metadata lookup as fallback. Qualify ambiguous names, and use `USE` to select an attached native metadata database. DuckLake views use their native controller's metadata.
 
-Both `refresh` and `refresh_pipeline` follow dependencies between views in different databases, each with its own metadata: a refresh of `lake_a.parent` also refreshes `lake_b.child`. DuckDB cannot commit two databases together, so such a refresh is staged, and an explicit transaction rejects it before any view changes. There, set `openivm_cascade_refresh = 'off'` and refresh the views one database at a time. A dependent view whose database is not attached is not refreshed.
+Both `refresh` and `refresh_pipeline` follow dependencies between views in different databases, each with its own metadata: a refresh of `lake_a.parent` also refreshes `lake_b.child`. DuckDB cannot commit two databases together, so such a refresh is staged, and an explicit transaction rejects it before any view changes. There, set `openivm_cascade_refresh = 'off'` and refresh the views one database at a time. A dependent view whose database is not attached is not refreshed. When a selected view or its metadata is in a database that is attached read-only, the whole refresh is refused before any view changes.
 
 | Cascade mode | Selected views |
 |---|---|

@@ -92,6 +92,8 @@ public:
 	// in another location; existing databases must be migrated explicitly.
 	static void ValidateExclusive(Connection &con, const MetadataLocation &location);
 	static void RequireWritable(const MetadataLocation &location, const string &operation);
+	// The first of these catalogs that is attached read-only; empty when all can be written.
+	static string ReadOnlyDatabase(ClientContext &context, const vector<string> &catalogs);
 	// DuckDB commits writes to only one attached database per transaction.
 	static bool SpansDatabases(const MetadataLocation &location, const string &data_catalog);
 	static void RejectExplicitTransaction(ClientContext &context, const MetadataLocation &location,

@@ -130,9 +130,7 @@ string LakeTransaction::MetadataCatalog(DatabaseInstance &db, const string &lake
 		return "";
 	}
 	auto metadata = databases.GetDatabase(Identifier(METADATA_PREFIX + database->GetName().GetIdentifierName()));
-	return metadata && metadata->GetCatalog().IsDuckCatalog() && !metadata->IsReadOnly() && !database->IsReadOnly()
-	           ? metadata->GetName().GetIdentifierName()
-	           : "";
+	return metadata && metadata->GetCatalog().IsDuckCatalog() ? metadata->GetName().GetIdentifierName() : "";
 }
 
 bool LakeTransaction::IsMetadataCatalog(DatabaseInstance &db, const string &catalog) {
@@ -149,6 +147,10 @@ ClientContext &LakeTransaction::For(ClientContext &caller, const string &catalog
 		return caller;
 	}
 	auto lake = catalog.substr(strlen(METADATA_PREFIX));
+	if (!MetadataLocator::ReadOnlyDatabase(caller, {catalog, lake}).empty()) {
+		// Nothing in it changes, so there is no transaction to share.
+		return caller;
+	}
 	auto &connections = LakeConnections::Get(caller);
 	auto connection = connections.Find(caller.GetConnectionId(), catalog);
 	if (!connection && !join) {

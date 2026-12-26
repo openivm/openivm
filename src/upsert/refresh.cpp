@@ -1530,7 +1530,6 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 		auto location = MetadataLocator::Resolve(context, location_con, target.view_catalog_name);
 		MetadataLocator::RejectExplicitTransaction(context, location, target.view_catalog_name,
 		                                           pipeline ? "PRAGMA refresh_pipeline" : "PRAGMA refresh");
-		MetadataLocator::RequireWritable(location, "refresh materialized view '" + requested_view_name + "'");
 	}
 	ScopedDisabledOptimizers refresh_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
 	RefreshMetadata metadata(metadata_con);
@@ -1551,9 +1550,13 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 			RefreshMetadata::UseLocation(metadata_con, target.location);
 			return result;
 		};
-		if (node.location.read_only) {
-			// Before the first view changes, because a staged refresh commits each view when it is done.
-			MetadataLocator::RequireWritable(node.location, "refresh " + name(node));
+		// Before the first view changes, because a staged refresh commits each view when it is done.
+		auto read_only = MetadataLocator::ReadOnlyDatabase(context, {node.view_catalog_name, node.location.catalog});
+		if (!read_only.empty()) {
+			throw InvalidInputException("Cannot refresh %s: database '%s' is attached read-only. Reattach it "
+			                            "read-write. With openivm_cascade_refresh = 'off', a refresh includes only the "
+			                            "views it names",
+			                            name(node), read_only);
 		}
 		if (!node.location.Matches(target.location)) {
 			// openivm_metadata_catalog says that one location has all metadata, and the refresh of a view looks there.
