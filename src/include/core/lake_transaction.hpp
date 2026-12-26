@@ -46,6 +46,8 @@ public:
 	using Evaluate = std::function<Value(const string &query)>;
 	static bool TryExecute(ClientContext &caller, SQLStatement &statement, const Evaluate &evaluate,
 	                       unique_ptr<QueryResult> &result);
+	// OpenIVM is about to write `table` on `lake`, which For() returned to `caller`.
+	static void RecordWrite(ClientContext &caller, ClientContext &lake, const QualifiedName &table);
 	// The transaction of `caller` creates or refreshes a view with its metadata at `location`.
 	static void RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name);
 	// A statement of the user is planned in the transaction of `caller`, by itself or in a hook. DuckDB does not tell
@@ -62,27 +64,36 @@ public:
 	static bool MayCommitUnnoticed(ClientContext &caller, const string &lake, const MetadataLocation &location);
 
 	void QueryBegin(ClientContext &context) override;
+	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override;
 	void TransactionBegin(MetaTransaction &transaction, ClientContext &context) override;
 
 private:
-	// A table as this transaction leaves it; without `info` the transaction dropped it.
+	// A metadata table that OpenIVM wrote, as the last finished statement of the caller left it: when that dropped it,
+	// without `info`. Not `complete` until that statement finishes.
 	struct TableImage {
 		QualifiedName name;
 		unique_ptr<CreateInfo> info;
 		unique_ptr<ColumnDataCollection> rows;
+		bool complete = false;
 	};
-	void Capture(ClientContext &context);
+	static LakeTransaction &Get(ClientContext &context);
+	void CompleteImages(ClientContext &context);
 	void Restore(ClientContext &context);
-	void RecordOwnChanges(ClientContext &context, const string &commit);
+	void ReadOwnCommit(ClientContext &context);
+	void RecordOwnChanges(ClientContext &context, const Value &snapshot, const string &changes);
 
-	// The tables that OpenIVM wrote in this transaction, and the views it refreshed, in order.
-	vector<QualifiedName> written;
-	vector<pair<MetadataLocation, string>> refreshed;
+	// About the transaction of a connection that DuckLake opened: the tables that OpenIVM wrote in it and the views it
+	// refreshed, in order. Both outlive a failed commit attempt.
 	vector<TableImage> images;
+	vector<pair<MetadataLocation, string>> refreshed;
+	// About one attempt to commit it: whether the images must be put back first, and whether the metadata has the
+	// changes that the attempt commits.
 	bool retried = false;
+	bool recorded = false;
 
-	// About the transaction of a connection that uses lakes. Whether something other than a refresh wrote to the
-	// database that the transaction modifies.
+	// About the transaction of a connection that uses lakes: the connections whose images its statement outdated.
+	vector<weak_ptr<ClientContext>> written_lakes;
+	// Whether something other than a refresh wrote to the database that the transaction modifies.
 	bool other_writes = false;
 	// Whether something may have changed a lake without declaring it. Unknown for a transaction that was already open
 	// when OpenIVM was loaded.

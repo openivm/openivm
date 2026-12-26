@@ -1,0 +1,581 @@
+# name: test/sql/ducklake_commit_metadata.test
+# description: OpenIVM records what a DuckLake commit changed in the transaction of that commit, and again when it is retried
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+# The hook of view a has a visible effect. The columns of state(): whether the next refresh recomputes the view, how
+# many commits later than its source watermark the last one is, and the rows that the view, its source and the hook have.
+statement ok
+SET GLOBAL openivm_disable_daemon = true;
+SET GLOBAL openivm_cascade_refresh = 'off';
+ATTACH 'ducklake:{TEST_DIR}/commit_metadata.db' AS dl (DATA_PATH '{TEST_DIR}/commit_metadata');
+CREATE TABLE dl.t(i INT);
+CREATE TABLE dl.audit(n BIGINT);
+CREATE TABLE dl.other(i INT);
+INSERT INTO dl.t VALUES (1);
+CREATE MATERIALIZED VIEW dl.a AS SELECT count(*) AS n FROM dl.t;
+CREATE MATERIALIZED VIEW dl.c AS SELECT 10 * n AS n FROM dl.a;
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO dl.audit SELECT n FROM dl.a', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+CREATE MACRO state() AS TABLE
+SELECT v.view_sql_name, v.refresh_in_progress::INT, (SELECT max(snapshot_id) FROM dl.snapshots()) - s.last_snapshot_id,
+       CASE v.view_sql_name WHEN 'a' THEN (SELECT n FROM dl.a) ELSE (SELECT n FROM dl.c) END,
+       (SELECT count(*) FROM dl.t), (SELECT count(*) FROM dl.audit)
+FROM __ducklake_metadata_dl.openivm.openivm_views v JOIN __ducklake_metadata_dl.openivm.openivm_delta_tables s USING (view_name)
+WHERE v.view_sql_name IN ('a', 'c') ORDER BY 1;
+
+# Text of the user that looks like a statement of DuckLake stays text.
+foreach table ducklake_snapshot_changes ducklake_snapshot
+
+foreach values VALUES values
+
+statement ok
+TRUNCATE dl.audit;
+INSERT INTO dl.t VALUES (2);
+BEGIN;
+COMMENT ON TABLE dl.audit IS '{table} {values} (example)';
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query TI
+SELECT (SELECT comment FROM duckdb_tables() WHERE database_name = 'dl' AND table_name = 'audit') = '{table} {values} (example)',
+       (SELECT count(*) FROM dl.audit);
+----
+true	1
+
+# Nothing changed since, so the hook does not run again.
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query I
+SELECT count(*) FROM dl.audit;
+----
+1
+
+endloop
+
+endloop
+
+# When OpenIVM cannot record the changes, nothing is committed: no rows, no hook effect, no snapshot and no metadata.
+statement ok
+PRAGMA refresh('dl.c');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+----
+0	0
+
+statement ok
+TRUNCATE dl.audit;
+INSERT INTO dl.t VALUES (3);
+CREATE TABLE before AS FROM state();
+SET openivm_test_fail_point = 'after_own_changes';
+
+statement error
+PRAGMA refresh_pipeline('dl.a', 'dl.c');
+----
+after_own_changes
+
+query I
+SELECT count(*) FROM (FROM state() EXCEPT ALL FROM before);
+----
+0
+
+statement ok
+BEGIN;
+INSERT INTO dl.t VALUES (4);
+PRAGMA refresh_pipeline('dl.a', 'dl.c');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+----
+0	0
+
+statement error
+COMMIT;
+----
+after_own_changes
+
+query I
+SELECT count(*) FROM (FROM state() EXCEPT ALL FROM before);
+----
+0
+
+statement ok
+SET openivm_test_fail_point = '';
+PRAGMA refresh_pipeline('dl.a', 'dl.c');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+----
+0	0
+
+query TIIIII
+FROM state();
+----
+a	0	1	6	6	1
+c	0	0	60	6	1
+
+# Another commit comes after OpenIVM recorded the changes of the first attempt, for the snapshot that the other commit
+# then took. The second attempt records its own snapshot, and starts from what the refresh left.
+statement ok
+SET openivm_test_fail_point = 'concurrent_commit_after_own_changes';
+SET openivm_test_concurrent_sql = 'INSERT INTO dl.other SELECT 1 WHERE NOT EXISTS (FROM dl.other)';
+INSERT INTO dl.t VALUES (5);
+PRAGMA refresh_pipeline('dl.a', 'dl.c');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+----
+0	0
+
+query I
+SELECT count(*) FROM dl.other;
+----
+1
+
+query TIIIII
+FROM state();
+----
+a	0	2	7	7	2
+c	0	0	70	7	2
+
+statement ok
+TRUNCATE dl.other;
+BEGIN;
+INSERT INTO dl.t VALUES (6);
+PRAGMA refresh_pipeline('dl.a', 'dl.c');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+----
+0	0
+
+statement ok
+COMMIT;
+SET openivm_test_fail_point = '';
+
+query I
+SELECT count(*) FROM dl.other;
+----
+1
+
+query TIIIII
+FROM state();
+----
+a	1	2	8	8	3
+c	0	0	80	8	3
+
+statement ok
+PRAGMA refresh_pipeline('dl.a', 'dl.c');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+----
+0	0
+
+query TIIIII
+FROM state();
+----
+a	0	1	8	8	4
+c	0	1	80	8	4
+
+# Another commit comes first, so the first attempt fails before DuckLake lists its changes. The transaction refreshed the
+# parent again after its child, created a view and dropped another one, each in a statement of its own.
+statement ok con1
+CREATE MATERIALIZED VIEW dl.dropped AS SELECT max(i) AS m FROM dl.t;
+BEGIN;
+INSERT INTO dl.t VALUES (7);
+PRAGMA refresh_pipeline('dl.a', 'dl.c');
+
+query II con1
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query II con1
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+----
+0	0
+
+statement ok con1
+INSERT INTO dl.t VALUES (8);
+PRAGMA refresh('dl.a');
+
+query II con1
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok con1
+CREATE MATERIALIZED VIEW dl.created AS SELECT min(i) AS m FROM dl.t;
+DROP MATERIALIZED VIEW dl.dropped;
+
+statement ok con2
+INSERT INTO dl.t VALUES (9);
+
+statement ok con1
+COMMIT;
+
+query TIIIII
+FROM state();
+----
+a	1	2	10	11	6
+c	1	2	90	11	6
+
+query TI
+SELECT view_sql_name, refresh_in_progress::INT FROM __ducklake_metadata_dl.openivm.openivm_views ORDER BY 1;
+----
+a	1
+c	1
+created	1
+
+query I
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_delta_tables WHERE view_name LIKE '%64726f70706564%';
+----
+0
+
+statement ok
+PRAGMA refresh_pipeline('dl.a', 'dl.c');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+----
+0	0
+
+statement ok
+PRAGMA refresh('dl.created');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.created EXCEPT ALL SELECT min(i) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT min(i) FROM dl.t EXCEPT ALL SELECT * FROM dl.created));
+----
+0	0
+
+query I
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE refresh_in_progress;
+----
+0
+
+# A rollback leaves nothing of it.
+statement ok
+CREATE OR REPLACE TABLE before AS FROM state();
+BEGIN;
+INSERT INTO dl.t VALUES (10);
+PRAGMA refresh_pipeline('dl.a', 'dl.c');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+----
+0	0
+
+statement ok
+DROP MATERIALIZED VIEW dl.created;
+ROLLBACK;
+
+query II
+SELECT (SELECT count(*) FROM (FROM state() EXCEPT ALL FROM before)), (SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views);
+----
+0	3
+
+# Every way to change the source in the same transaction makes the next refresh recompute the view, in data files and in
+# rows that DuckLake keeps in its metadata.
+statement ok
+BEGIN;
+INSERT INTO dl.t SELECT range FROM range(5000);
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query I
+SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+----
+true
+
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query I
+SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+----
+false
+
+statement ok
+BEGIN;
+INSERT INTO dl.t VALUES (-1);
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query I
+SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+----
+true
+
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query I
+SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+----
+false
+
+statement ok
+BEGIN;
+DELETE FROM dl.t WHERE i = 4000;
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query I
+SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+----
+true
+
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query I
+SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+----
+false
+
+statement ok
+BEGIN;
+DELETE FROM dl.t WHERE i = -1;
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query I
+SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+----
+true
+
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query I
+SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+----
+false
+
+statement ok
+BEGIN;
+UPDATE dl.t SET i = 0 WHERE i = 3000;
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query I
+SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+----
+true
+
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query I
+SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+----
+false
+
+statement ok
+BEGIN;
+TRUNCATE dl.t;
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query I
+SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+----
+true
+
+statement ok
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query I
+SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+----
+false
+
+# A change of another table does not, neither when its id begins like the one of the source nor when its name looks like a
+# change of the source.
+query II
+SELECT (SELECT table_id FROM __ducklake_metadata_dl.ducklake_table WHERE table_name = 't'),
+       (SELECT count(*) > 0 FROM __ducklake_metadata_dl.ducklake_table WHERE table_id BETWEEN 10 AND 19 AND table_name LIKE 'openivm_data%');
+----
+1	true
+
+statement ok
+BEGIN;
+CREATE TABLE dl."x"",inserted_into_table:1,"(i INT);
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query I
+SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+----
+false

@@ -76,6 +76,8 @@ void MetadataUpdate::Apply(ClientContext &caller, const MetadataLocation &locati
 	auto &context = LakeTransaction::For(caller, location.catalog);
 	D_ASSERT(location.IsNative());
 	auto &entry = SqlUtils::GetTable(context, location.catalog, location.schema, table);
+	LakeTransaction::RecordWrite(caller, context,
+	                             QualifiedName(entry.catalog.GetName(), entry.schema.name, entry.name));
 	auto &storage = entry.GetStorage();
 	auto &transaction = DuckTransaction::Get(context, entry.catalog);
 	vector<StorageIndex> scanned;
