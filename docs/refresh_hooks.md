@@ -42,7 +42,8 @@ The examples below register hooks by selecting the key this way. A hook row whos
   One exception: when a transaction both changes a lake table and refreshes a view over it, the next
   refresh recomputes that view and runs its hook, even without further changes. Within one refresh or
   transaction, a view over a lake is also refreshed, with its hook, after an earlier hook or statement
-  that may have written to that lake. A hook that only selects from tables does not count.
+  that may have written to that lake. A query that only reads does not count, unless it calls a function of
+  DuckLake: some of them, such as `ducklake_add_data_files`, write without DuckDB knowing it.
 - **Cascades:** every view a refresh reaches through `openivm_cascade_refresh` (ancestors and
   descendants) runs its own hook exactly as if it had been refreshed by name, including the
   empty-delta skip above.

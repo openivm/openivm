@@ -88,8 +88,6 @@ struct RefreshTarget {
 	bool cross_system = false;
 	string attached_db_catalog_name;
 	string attached_db_schema_name;
-	//! Whether anything but a refresh may have written in the transaction so far. The views of a program share it.
-	shared_ptr<bool> other_writes;
 
 	const string &SourceCatalog() const {
 		return attached_db_catalog_name.empty() ? view_catalog_name : attached_db_catalog_name;

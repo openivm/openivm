@@ -33,8 +33,7 @@ struct ProgramStep {
 	// Called after each statement of generated SQL with its text and the time it started.
 	std::function<void(const string &sql, std::chrono::steady_clock::time_point start)> statement_finished;
 	// When a statement of the step returns a single boolean column named flag_column, flag records whether any of its
-	// rows is true. A later step can decide on it in `expand`. For user_sql, flag becomes true when one of its
-	// statements may write.
+	// rows is true. A later step can decide on it in `expand`.
 	string flag_column;
 	shared_ptr<bool> flag;
 	// When set, builds the steps to run in place of this one once the previous steps finished, so they can depend on
@@ -58,6 +57,9 @@ using ProgramCompiler = std::function<TransactionProgram(ClientContext &context)
 // planned and executed on the active executor: no second connection, no second transaction. A failing
 // statement ends that transaction once an earlier one wrote.
 unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex table_index, ProgramCompiler compile);
+
+// Whether BindTransactionProgram made this operator. A program accounts for what its statements write.
+bool IsTransactionProgram(const LogicalOperator &op);
 
 // Throws for a statement of a hook that starts or ends a transaction: the hook runs in one of the refresh.
 void RejectTransactionControl(const SQLStatement &statement);

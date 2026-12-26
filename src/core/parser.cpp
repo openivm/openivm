@@ -1786,8 +1786,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	     {"creation_timezone", MetadataValue::OptionalText(creation_timezone)}});
 	metadata_ddl = view_row.ReplaceSQL(metadata_location, {{"view_name", view_name}});
 
-	auto set_view_column = [&](const string &column, const string &text) {
-		return MetadataUpdate::View(view_name).Set(column, Value(text)).ToSQL(openivm::VIEWS_TABLE);
+	auto set_view_column = [&](const string &column, const Value &value) {
+		return MetadataUpdate::View(view_name).Set(column, value).ToSQL(openivm::VIEWS_TABLE);
 	};
 	if (!group_recompute_affected_query.empty()) {
 		aux_metadata_ddl.push_back(set_view_column("group_recompute_affected_query", group_recompute_affected_query));
@@ -2420,6 +2420,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// made AFTER the MV was created (not the initial data load).
 	add_profile_marker("create_mv_snapshot_metadata");
 	for (auto &entry : snapshot_update_tables_by_catalog) {
+		if (LakeTransaction::MayCommitUnnoticed(context, entry.first, metadata_location)) {
+			aux_metadata_ddl.push_back(set_view_column("refresh_in_progress", Value::BOOLEAN(true)));
+		}
 		unordered_set<string> seen_tables;
 		// Use the DuckLake catalog for current_snapshot() — NOT view_catalog_prefix
 		// or current_catalog. For cross-system MVs (native MV reading from dl.*),
@@ -3152,7 +3155,7 @@ static void RejectPlainViewDDLOnMaterializedView(ClientContext &context, Logical
 
 // The post-bind hook renders lifecycle SQL after earlier client statements have
 // executed. Each generated statement binds after the preceding step finishes.
-void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement &statement) {
+static void BindLifecycle(PlannerExtensionInput &input, BoundStatement &statement) {
 	if (statement.plan && statement.plan->type == LogicalOperatorType::LOGICAL_GET) {
 		auto &get = statement.plan->Cast<LogicalGet>();
 		if (get.function.GetName().GetIdentifierName() == OPENIVM_TRANSACTIONAL_DDL_FUNCTION) {
@@ -3187,6 +3190,13 @@ void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement 
 	// An explicit transaction keeps its own writes and DuckDB's error for a second database.
 	statement.plan = BindLifecycleProgram(input.binder, std::move(program.programs),
 	                                      program.staged && OwnsTransaction(input.context));
+}
+
+void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement &statement) {
+	BindLifecycle(input, statement);
+	if (statement.plan && !RunsTransactionProgram(input.context)) {
+		LakeTransaction::RecordStatement(input.context, *statement.plan, input.binder.GetStatementProperties());
+	}
 }
 
 } // namespace duckdb

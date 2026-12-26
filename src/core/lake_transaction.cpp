@@ -8,9 +8,13 @@
 #include "core/refresh_locks.hpp"
 #include "core/separate_metadata.hpp"
 #include "core/sql_utils.hpp"
+#include "core/transaction_program.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/connection_manager.hpp"
@@ -35,6 +39,8 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/bound_constraint.hpp"
 #include "duckdb/planner/extension_callback.hpp"
+#include "duckdb/planner/operator/logical_execute.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/database_size.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
@@ -287,13 +293,88 @@ void LakeTransaction::RecordRefresh(ClientContext &caller, const MetadataLocatio
 	}
 }
 
-bool LakeTransaction::Refreshed(ClientContext &caller, const MetadataLocation &location, const string &view_name) {
-	auto state = For(caller, location.catalog).registered_state->Get<LakeTransaction>(STATE);
-	return state && std::any_of(state->refreshed.begin(), state->refreshed.end(),
-	                            [&](const auto &view) { return view.second == view_name; });
+// Whether a function may write to a lake without declaring it, as ducklake_add_data_files does. Within the caller's
+// transaction only DuckLake's own functions can.
+static bool MayWriteLake(ClientContext &context, const BoundTableFunction &function,
+                         optional_ptr<const FunctionData> bind_data) {
+	if (function.get_table_entry && function.get_table_entry(bind_data)) {
+		return false;
+	}
+	auto entry = Catalog::GetSystemCatalog(context).GetEntry<TableFunctionCatalogEntry>(
+	    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), function.GetName()),
+	    OnEntryNotFound::RETURN_NULL);
+	return !entry || entry->extension_name == Identifier("ducklake");
+}
+
+static bool MayWriteLake(ClientContext &context, const PhysicalOperator &op) {
+	if (op.type == PhysicalOperatorType::EXTENSION) {
+		return true;
+	}
+	if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+		auto &scan = op.Cast<PhysicalTableScan>();
+		return MayWriteLake(context, scan.function, scan.bind_data.get());
+	}
+	auto children = op.GetChildren();
+	return std::any_of(children.begin(), children.end(),
+	                   [&](const PhysicalOperator &child) { return MayWriteLake(context, child); });
+}
+
+static bool MayWriteLake(ClientContext &context, LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR && !IsTransactionProgram(op)) {
+		return true;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = op.Cast<LogicalGet>();
+		if (MayWriteLake(context, get.function, get.bind_data.get())) {
+			return true;
+		}
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_EXECUTE && op.children.empty()) {
+		// A prepared statement that is not planned again.
+		return MayWriteLake(context, op.Cast<LogicalExecute>().prepared->physical_plan->Root());
+	}
+	return std::any_of(op.children.begin(), op.children.end(),
+	                   [&](const unique_ptr<LogicalOperator> &child) { return MayWriteLake(context, *child); });
+}
+
+void LakeTransaction::RecordStatement(ClientContext &caller, LogicalOperator &plan,
+                                      const StatementProperties &properties) {
+	auto &state = *caller.registered_state->GetOrCreate<LakeTransaction>(STATE);
+	for (auto &modified : properties.modified_databases) {
+		// Temporary tables are no sources.
+		state.other_writes |= modified.first != Identifier(TEMP_CATALOG);
+	}
+	state.undeclared_writes = state.undeclared_writes || MayWriteLake(caller, plan);
+}
+
+void LakeTransaction::RecordEarlierWrites(ClientContext &caller) {
+	if (MetaTransaction::Get(caller).ModifiedDatabase()) {
+		caller.registered_state->GetOrCreate<LakeTransaction>(STATE)->other_writes = true;
+	}
+}
+
+bool LakeTransaction::MayHaveChanged(ClientContext &caller, const string &lake, const MetadataLocation &location,
+                                     const string &source_view) {
+	auto &state = *caller.registered_state->GetOrCreate<LakeTransaction>(STATE);
+	if (state.undeclared_writes) {
+		return true;
+	}
+	auto written = MetaTransaction::Get(caller).ModifiedDatabase();
+	if (!written || !StringUtil::CIEquals(written->GetName().GetIdentifierName(), lake)) {
+		return false;
+	}
+	auto &refreshed = For(caller, location.catalog).registered_state->GetOrCreate<LakeTransaction>(STATE)->refreshed;
+	return state.other_writes || std::any_of(refreshed.begin(), refreshed.end(),
+	                                         [&](const auto &view) { return view.second == source_view; });
+}
+
+bool LakeTransaction::MayCommitUnnoticed(ClientContext &caller, const string &lake, const MetadataLocation &location) {
+	return caller.registered_state->GetOrCreate<LakeTransaction>(STATE)->undeclared_writes &&
+	       !KeepsMetadataOf(location.catalog, lake);
 }
 
 void LakeTransaction::TransactionBegin(MetaTransaction &transaction, ClientContext &context) {
+	other_writes = undeclared_writes = false;
 	if (!IsLakeConnection(context) || context.transaction.IsAutoCommit()) {
 		return;
 	}

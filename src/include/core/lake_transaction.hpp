@@ -10,7 +10,9 @@
 
 namespace duckdb {
 
+class LogicalOperator;
 class SQLStatement;
+struct StatementProperties;
 
 // OpenIVM metadata that lives in the DuckDB database in which a DuckLake keeps its own metadata.
 //
@@ -46,8 +48,18 @@ public:
 	                       unique_ptr<QueryResult> &result);
 	// The transaction of `caller` creates or refreshes a view with its metadata at `location`.
 	static void RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name);
-	// Whether the transaction of `caller` did that already.
-	static bool Refreshed(ClientContext &caller, const MetadataLocation &location, const string &view_name);
+	// A statement of the user is planned in the transaction of `caller`, by itself or in a hook. DuckDB does not tell
+	// whether it will run, so one that is only prepared or explained counts too.
+	static void RecordStatement(ClientContext &caller, LogicalOperator &plan, const StatementProperties &properties);
+	// What the transaction of `caller` wrote so far may be more than refreshes.
+	static void RecordEarlierWrites(ClientContext &caller);
+	// Whether the transaction of `caller` may have changed a source in `lake`, which DuckLake's change feed lacks. When
+	// it only refreshed views there, that is a source `source_view` that is one of them, with metadata at `location`.
+	static bool MayHaveChanged(ClientContext &caller, const string &lake, const MetadataLocation &location,
+	                           const string &source_view);
+	// Whether the commit of `caller` may change `lake` without the metadata at `location`, in another database, getting
+	// to know its snapshot. The next refresh must recompute a view that reads the lake now: no snapshot fits it.
+	static bool MayCommitUnnoticed(ClientContext &caller, const string &lake, const MetadataLocation &location);
 
 	void QueryBegin(ClientContext &context) override;
 	void TransactionBegin(MetaTransaction &transaction, ClientContext &context) override;
@@ -68,6 +80,13 @@ private:
 	vector<pair<MetadataLocation, string>> refreshed;
 	vector<TableImage> images;
 	bool retried = false;
+
+	// About the transaction of a connection that uses lakes. Whether something other than a refresh wrote to the
+	// database that the transaction modifies.
+	bool other_writes = false;
+	// Whether something may have changed a lake without declaring it. Unknown for a transaction that was already open
+	// when OpenIVM was loaded.
+	bool undeclared_writes = true;
 };
 
 } // namespace duckdb

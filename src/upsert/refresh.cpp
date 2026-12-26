@@ -963,13 +963,11 @@ static DeltaStatsBySource CallerTransactionDeltaStats(ClientContext &context,
 }
 
 // The pending changes of a view's sources as the caller's transaction sees them. A lake's change feed lacks what the
-// transaction itself wrote, so a source that it may have written requires a full refresh: any in a lake that it wrote
-// to, or only the views it refreshed while nothing else wrote in it.
+// transaction itself wrote, so a source that it may have written requires a full refresh.
 static DeltaActivityResult CallerTransactionActivity(ClientContext &context, RefreshMetadata &metadata, Connection &con,
                                                      const RefreshTarget &target, const DeltaStatsBySource &stats) {
 	const auto &view_name = target.view_name;
 	auto activity = BuildDeltaActivityResult(metadata, con, target, metadata.GetDeltaTables(view_name), &stats);
-	auto written = MetaTransaction::Get(context).ModifiedDatabase();
 	for (auto &source : activity.sources) {
 		if (!source.ducklake) {
 			continue;
@@ -979,14 +977,9 @@ static DeltaActivityResult CallerTransactionActivity(ClientContext &context, Ref
 			                           source.delta_table_name,
 			                           DisplayViewName(metadata, target.view_schema_name, view_name));
 		}
-		// Without a modified database, a hook called a function that may have changed any lake.
-		const bool lake_written =
-		    written ? StringUtil::CIEquals(written->GetName().GetIdentifierName(), source.catalog_name)
-		            : *target.other_writes;
 		activity.requires_full_refresh |=
-		    lake_written &&
-		    (*target.other_writes || LakeTransaction::Refreshed(context, RefreshMetadata::CurrentLocation(con),
-		                                                        PublishedSourceViewName(source.delta_table_name)));
+		    LakeTransaction::MayHaveChanged(context, source.catalog_name, RefreshMetadata::CurrentLocation(con),
+		                                    PublishedSourceViewName(source.delta_table_name));
 	}
 	return activity;
 }
@@ -1090,7 +1083,8 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 			    BaseTableNameFromDeltaKey(RefreshMetadata::SourceTableName(source.table_name, catalog, schema)));
 		}
 	}
-	LakeTransaction::RecordRefresh(context, RefreshMetadata::CurrentLocation(metadata_con), view_name);
+	const auto metadata_location = RefreshMetadata::CurrentLocation(metadata_con);
+	LakeTransaction::RecordRefresh(context, metadata_location, view_name);
 
 	// Every earlier step has finished and this one runs right away, so the pending changes the caller's transaction
 	// sees now are exact, and the plan may depend on them. The planning connection does not see them: when a source
@@ -1181,11 +1175,18 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 		auto proof = signature.empty() ? "" : to_string(refresh_time.value) + "/" + signature;
 		if (proof != StringValue::Get(metadata.GetFullRefreshPlan(view_name))) {
 			program += "\n" +
-			           MetadataUpdate::View(view_name)
-			               .Set("full_refresh_plan", Value(proof))
-			               .ToSQL(RefreshMetadata::CurrentLocation(metadata_con)) +
+			           MetadataUpdate::View(view_name).Set("full_refresh_plan", Value(proof)).ToSQL(metadata_location) +
 			           ";\n";
 		}
+	}
+	if (std::any_of(sources.begin(), sources.end(), [&](const RefreshMetadata::DeltaSource &source) {
+		    return StringUtil::CIEquals(source.catalog_type, "ducklake") &&
+		           LakeTransaction::MayCommitUnnoticed(context, source.catalog_name, metadata_location);
+	    })) {
+		program +=
+		    "\n" +
+		    MetadataUpdate::View(view_name).Set("refresh_in_progress", Value::BOOLEAN(true)).ToSQL(metadata_location) +
+		    ";\n";
 	}
 	ParserOptions options = SqlUtils::BuiltinParserOptions(context);
 	options.extensions = nullptr;
@@ -1257,9 +1258,8 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	}
 	// The archive write joins the caller's transaction: it commits with the refresh,
 	// a failure aborts it, and a rollback leaves no archive row.
-	auto archive_location = RefreshMetadata::CurrentLocation(metadata_con);
 	ProgramStep archive;
-	archive.expand = [archived, archived_repair, needs_repair, archive_location,
+	archive.expand = [archived, archived_repair, needs_repair, metadata_location,
 	                  describe = steps.back().describe_error](ClientContext &client) {
 		auto executed = *archived;
 		if (archived_repair.IsValid() && !*needs_repair) {
@@ -1267,7 +1267,7 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 		}
 		ProgramStep write;
 		for (auto &statement : BuildCompiledSQLArchiveStatements(client, executed, CompiledProgramOutcome::COMMITTED,
-		                                                         archive_location.catalog, archive_location.schema)) {
+		                                                         metadata_location.catalog, metadata_location.schema)) {
 			write.sql += statement + ";\n";
 		}
 		write.describe_error = [describe](const string &error) {
@@ -1325,7 +1325,6 @@ static ProgramStep HookStep(const RefreshHook &hook, const RefreshTarget &target
 	step.describe_error = [mode = hook.mode, display_name](const string &error) {
 		return mode + "-hook for '" + display_name + "' failed: " + error;
 	};
-	step.flag = target.other_writes;
 	return step;
 }
 
@@ -1533,9 +1532,7 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 	}
 	ScopedDisabledOptimizers refresh_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
 	RefreshMetadata metadata(metadata_con);
-	// What the enclosing transaction wrote so far may be more than refreshes.
-	target.other_writes =
-	    make_shared_ptr<bool>(!OwnsTransaction(context) && MetaTransaction::Get(context).ModifiedDatabase());
+	LakeTransaction::RecordEarlierWrites(context);
 	auto nodes =
 	    cascade ? RefreshOrder(context, metadata_con, arguments, pipeline, target) : vector<RefreshTarget> {target};
 	auto separate = SeparateMetadata::TryGet(context);
