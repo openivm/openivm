@@ -224,13 +224,20 @@ string RefreshMetadata::ResolveMetadataSchema(Connection &con, const string &cat
 	return SelectMetadataSchema(FindMetadataSchemas(con, catalog, openivm::VIEWS_TABLE), catalog, preferred);
 }
 
-MetadataLocation RefreshMetadata::ResolveLocation(ClientContext &context, Connection &con, const string &view_catalog) {
-	auto location = MetadataLocator::Resolve(context, con, view_catalog);
+static MetadataLocation InTransactionSchema(ClientContext &context, MetadataLocation location) {
 	auto transaction_schemas = TransactionMetadataSchemas(context, location.catalog);
 	if (!transaction_schemas.empty()) {
 		location.schema = SelectMetadataSchema(transaction_schemas, location.catalog, location.schema);
 	}
 	return location;
+}
+
+MetadataLocation RefreshMetadata::ResolveLocation(ClientContext &context, Connection &con, const string &view_catalog) {
+	return InTransactionSchema(context, MetadataLocator::Resolve(context, con, view_catalog));
+}
+
+MetadataLocation RefreshMetadata::OwnerLocation(ClientContext &context, Connection &con, const string &view_catalog) {
+	return InTransactionSchema(context, MetadataLocator::Owner(context, con, view_catalog));
 }
 
 MetadataLocation RefreshMetadata::UseCatalog(ClientContext &context, Connection &con, const string &view_catalog) {
@@ -1746,6 +1753,8 @@ vector<RefreshMetadata::RegisteredView> RefreshMetadata::RefreshOrder(const vect
 		std::set<Key> parents;
 		std::set<Key> children;
 		bool registered = false;
+		//! Why it is unknown which registry owns the view.
+		ErrorData error;
 		idx_t pending = 0;
 	};
 	std::map<Key, Node> graph;
@@ -1761,24 +1770,30 @@ vector<RefreshMetadata::RegisteredView> RefreshMetadata::RefreshOrder(const vect
 	}
 	auto transaction = TransactionRead(con);
 	// A copy of a database, or metadata that has moved, still lists views that another registry owns by now.
-	unordered_map<string, optional_idx> owning_locations;
-	auto owns = [&](idx_t location, const Value &view_catalog) {
+	struct Owner {
+		optional_idx location;
+		ErrorData error;
+	};
+	unordered_map<string, Owner> owners_by_catalog;
+	auto owns = [&](idx_t location, const Value &view_catalog, ErrorData &error) {
 		if (location < target_locations) {
 			return true;
 		}
 		if (view_catalog.IsNull()) {
 			return false;
 		}
-		auto owner = owning_locations.emplace(view_catalog.ToString(), optional_idx());
-		if (owner.second) {
+		auto entry = owners_by_catalog.emplace(view_catalog.ToString(), Owner());
+		auto &owner = entry.first->second;
+		if (entry.second) {
 			try {
-				owner.first->second =
-				    number(ResolveLocation(transaction ? *transaction : *con.context, con, owner.first->first));
-			} catch (const std::exception &) {
-				OPENIVM_DEBUG_PRINT("[CASCADE] No registry for catalog '%s'\n", owner.first->first.c_str());
+				owner.location =
+				    number(OwnerLocation(transaction ? *transaction : *con.context, con, entry.first->first));
+			} catch (const std::exception &ex) {
+				owner.error = ErrorData(ex);
 			}
 		}
-		return owner.first->second == optional_idx(location);
+		error = owner.error;
+		return owner.error.HasError() || owner.location == optional_idx(location);
 	};
 	struct Relation {
 		Key view;
@@ -1812,11 +1827,13 @@ vector<RefreshMetadata::RegisteredView> RefreshMetadata::RefreshOrder(const vect
 			                       location.DisplayName(), error.Message());
 		}
 		for (auto &view : metadata[0].rows) {
-			if (!owns(i, view[1])) {
+			ErrorData error;
+			if (!owns(i, view[1], error)) {
 				continue;
 			}
 			Relation owner {{view[0].ToString(), i}, view[1], view[2].IsNull() || view[3].IsNull() ? view[2] : view[3]};
 			graph[owner.view].registered = true;
+			graph[owner.view].error = std::move(error);
 			auto visible = PublishedViewName(owner.view.first);
 			for (auto &table :
 			     {SqlUtils::DeltaName(owner.view.first), IncrementalTableNames::DataTableName(owner.view.first),
@@ -1862,6 +1879,10 @@ vector<RefreshMetadata::RegisteredView> RefreshMetadata::RefreshOrder(const vect
 				if (!graph[next].registered) {
 					throw CatalogException("A dependency refers to the missing materialized view '%s'",
 					                       KeyDisplayName(next.first));
+				}
+				if (graph[next].error.HasError()) {
+					throw CatalogException("The metadata of materialized view '%s' cannot be located: %s",
+					                       KeyDisplayName(next.first), graph[next].error.RawMessage());
 				}
 				queue.push_back(next);
 			}

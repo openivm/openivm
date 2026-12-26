@@ -178,18 +178,17 @@ MetadataLocation MetadataLocator::At(Connection &con, const string &catalog, con
 	return FromCatalog(info, schema, true, false);
 }
 
-MetadataLocation MetadataLocator::Resolve(ClientContext &context, Connection &con, const string &view_catalog,
-                                          optional_ptr<MetadataLocation> old_location) {
+static MetadataLocation Locate(ClientContext &context, Connection &con, const string &view_catalog,
+                               const string &configured_catalog, optional_ptr<MetadataLocation> old_location) {
 	auto catalog = view_catalog.empty()
 	                   ? ClientData::Get(context).catalog_search_path->GetDefault().GetCatalog().GetIdentifierName()
 	                   : view_catalog;
 	auto info = DescribeCatalog(con, catalog);
 	if (!info.found || !StringUtil::CIEquals(info.type, NATIVE_CATALOG_TYPE)) {
-		info = DescribeCatalog(con, PhysicalDefaultCatalog(DatabaseInstance::GetDatabase(context)));
+		info = DescribeCatalog(con, MetadataLocator::PhysicalDefaultCatalog(DatabaseInstance::GetDatabase(context)));
 	}
 	MetadataLocation marked;
 	bool has_marker = info.found && ReadMarker(con, info.name, marked);
-	auto configured_catalog = SqlUtils::GetStringSetting(context, openivm::METADATA_CATALOG_SETTING);
 	auto configured_schema = SqlUtils::GetStringSetting(context, openivm::METADATA_SCHEMA_SETTING);
 	if (!configured_catalog.empty()) {
 		if (has_marker && !StringUtil::CIEquals(marked.catalog, configured_catalog)) {
@@ -234,6 +233,16 @@ MetadataLocation MetadataLocator::Resolve(ClientContext &context, Connection &co
 		}
 	}
 	return inside;
+}
+
+MetadataLocation MetadataLocator::Resolve(ClientContext &context, Connection &con, const string &view_catalog,
+                                          optional_ptr<MetadataLocation> old_location) {
+	return Locate(context, con, view_catalog, SqlUtils::GetStringSetting(context, openivm::METADATA_CATALOG_SETTING),
+	              old_location);
+}
+
+MetadataLocation MetadataLocator::Owner(ClientContext &context, Connection &con, const string &view_catalog) {
+	return Locate(context, con, view_catalog, "", nullptr);
 }
 
 vector<MetadataLocation> MetadataLocator::All(Connection &con, const string &table, bool only_attached) {

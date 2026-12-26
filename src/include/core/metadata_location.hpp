@@ -80,6 +80,8 @@ public:
 	// `old_location` receives that place, and the result is then the one in the lake.
 	static MetadataLocation Resolve(ClientContext &context, Connection &con, const string &view_catalog,
 	                                optional_ptr<MetadataLocation> old_location = nullptr);
+	// The location that already has the views of `view_catalog`, whatever openivm_metadata_catalog selects.
+	static MetadataLocation Owner(ClientContext &context, Connection &con, const string &view_catalog);
 	// Every location that holds OpenIVM delta-table metadata: the configured location,
 	// marker targets and legacy native catalogs. Delta cleanup must consult all of them.
 	// Throws when a location is not attached, unless `only_attached` asks for the ones that can be read now.

@@ -190,3 +190,63 @@ PRAGMA refresh('nat.p');
 query I
 (FROM nat2.c EXCEPT ALL SELECT i FROM nat.t) UNION ALL (SELECT i FROM nat.t EXCEPT ALL FROM nat2.c);
 ----
+
+# openivm_metadata_catalog selects one place for all metadata. When a view that depends on the target is registered
+# elsewhere, the refresh is refused before anything changes, like a pipeline that names both views.
+statement ok
+CREATE VIEW nat_state AS SELECT 'rows' AS what, count(*)::VARCHAR AS v FROM nat.p UNION ALL SELECT 'dependent', count(*)::VARCHAR FROM nat2.c UNION ALL SELECT table_name, last_update::VARCHAR FROM nat.openivm_delta_tables UNION ALL SELECT table_name, last_update::VARCHAR FROM nat2.openivm_delta_tables;
+INSERT INTO nat.t VALUES (4);
+CREATE TABLE before AS FROM nat_state;
+SET openivm_metadata_catalog = 'nat';
+
+foreach refresh refresh('nat.p') refresh_pipeline('nat.p','nat2.c') refresh_pipeline('nat2.c','nat.p')
+
+statement error
+PRAGMA {refresh};
+----
+already registered in
+
+query II
+(FROM nat_state EXCEPT ALL FROM before) UNION ALL (FROM before EXCEPT ALL FROM nat_state);
+----
+
+statement ok
+BEGIN;
+
+statement error
+PRAGMA {refresh};
+----
+already registered in
+
+statement ok
+ROLLBACK;
+
+query II
+(FROM nat_state EXCEPT ALL FROM before) UNION ALL (FROM before EXCEPT ALL FROM nat_state);
+----
+
+endloop
+
+# A dependent whose registry cannot be determined is an error too, but only for a refresh that reaches it.
+statement ok
+RESET openivm_metadata_catalog;
+CREATE TABLE nat2.openivm_metadata_location AS SELECT 'gone' AS metadata_catalog, 'main' AS metadata_schema;
+
+statement error
+PRAGMA refresh('nat.p');
+----
+The metadata of materialized view 'main.c' cannot be located: OpenIVM metadata for materialized views in catalog 'nat2' is stored in gone.main, which is not attached
+
+query II
+(FROM nat_state EXCEPT ALL FROM before) UNION ALL (FROM before EXCEPT ALL FROM nat_state);
+----
+
+statement ok
+DROP TABLE nat2.openivm_metadata_location;
+
+statement ok
+PRAGMA refresh('nat.p');
+
+query I
+(FROM nat2.c EXCEPT ALL SELECT i FROM nat.t) UNION ALL (SELECT i FROM nat.t EXCEPT ALL FROM nat2.c);
+----

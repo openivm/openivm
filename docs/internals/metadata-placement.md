@@ -127,6 +127,8 @@ empty; existing metadata is discovered in its current schema.
 
 Changing the metadata **catalog** still requires an explicit migration. Select the
 catalog before creating views; OpenIVM rejects a conflicting catalog ownership marker.
+A refresh that includes a view registered outside the selected catalog is refused before
+any view changes.
 
 ## Why metadata and MV data cannot commit together
 

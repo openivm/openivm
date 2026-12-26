@@ -1555,6 +1555,10 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 			// Before the first view changes, because a staged refresh commits each view when it is done.
 			MetadataLocator::RequireWritable(node.location, "refresh " + name(node));
 		}
+		if (!node.location.Matches(target.location)) {
+			// openivm_metadata_catalog says that one location has all metadata, and the refresh of a view looks there.
+			MetadataLocator::ValidateExclusive(metadata_con, target.location);
+		}
 		if (!staged.empty() || separate) {
 			continue;
 		}
