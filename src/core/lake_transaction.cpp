@@ -30,6 +30,7 @@
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/delete_statement.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
@@ -37,6 +38,7 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/bound_constraint.hpp"
 #include "duckdb/planner/extension_callback.hpp"
+#include "duckdb/planner/operator/logical_execute.hpp"
 #include "duckdb/planner/operator/logical_explain.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/data_table.hpp"
@@ -304,12 +306,10 @@ void LakeTransaction::RecordWrite(ClientContext &caller, ClientContext &lake, co
 	}
 	image->complete = false;
 	Get(caller).written_lakes[&lake] = lake.shared_from_this();
-	auto &transaction = MetaTransaction::Get(caller);
-	if (transaction.ModifiedDatabase()) {
-		// DuckLake commits this with the lake, so it is a write to the lake. DuckDB refuses it after one elsewhere.
-		auto name = table.Catalog().GetIdentifierName().substr(strlen(METADATA_PREFIX));
-		transaction.ModifyDatabase(Catalog::GetCatalog(caller, Identifier(name)).GetAttached(), LAKE_WRITE);
-	}
+	// DuckLake commits this with the lake, so it is a write to the lake. DuckDB refuses one elsewhere, before or after.
+	auto name = table.Catalog().GetIdentifierName().substr(strlen(METADATA_PREFIX));
+	MetaTransaction::Get(caller).ModifyDatabase(Catalog::GetCatalog(caller, Identifier(name)).GetAttached(),
+	                                            LAKE_WRITE);
 }
 
 void LakeTransaction::RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name) {
@@ -347,57 +347,134 @@ static void FindTableCatalogs(LogicalOperator &op, set<string> &catalogs) {
 	}
 }
 
-// The lakes that a plan writes when it runs, without declaring it, as ducklake_add_data_files does. Within the caller's
-// transaction only DuckLake's own functions can. DuckDB plans them again for each EXECUTE.
-static void FindUndeclaredWrites(ClientContext &context, LogicalOperator &op, set<string> &lakes) {
-	if (op.type == LogicalOperatorType::LOGICAL_PREPARE ||
-	    (op.type == LogicalOperatorType::LOGICAL_EXPLAIN &&
-	     op.Cast<LogicalExplain>().explain_type != ExplainType::EXPLAIN_ANALYZE)) {
-		return; // Only plans its child.
+// Whether a statement only plans another one.
+static bool OnlyPlans(LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_PREPARE:
+		return true;
+	case LogicalOperatorType::LOGICAL_EXPLAIN:
+		return op.Cast<LogicalExplain>().explain_type != ExplainType::EXPLAIN_ANALYZE;
+	case LogicalOperatorType::LOGICAL_EXECUTE: {
+		auto &statement = op.Cast<LogicalExecute>().prepared->unbound_statement;
+		return statement && statement->type == StatementType::EXPLAIN_STATEMENT &&
+		       statement->Cast<ExplainStatement>().explain_type != ExplainType::EXPLAIN_ANALYZE;
+	}
+	default:
+		return false;
+	}
+}
+
+// Whether an operator always runs its children.
+static bool RunsChildren(LogicalOperatorType type) {
+	switch (type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+	case LogicalOperatorType::LOGICAL_UNION:
+	case LogicalOperatorType::LOGICAL_CREATE_TABLE:
+	case LogicalOperatorType::LOGICAL_INSERT:
+	case LogicalOperatorType::LOGICAL_EXPLAIN:
+	case LogicalOperatorType::LOGICAL_EXECUTE:
+		return true;
+	default:
+		return false;
+	}
+}
+
+// The lakes that a plan writes without declaring it, as ducklake_add_data_files does, and whether it does so whenever
+// it runs: a filter, a limit or a join above such a function can keep it from running. Within the caller's transaction
+// only DuckLake's own functions write like this. DuckDB plans them again for each EXECUTE.
+static void FindUndeclaredWrites(ClientContext &context, LogicalOperator &op, map<string, bool> &lakes,
+                                 bool certain = true) {
+	if (OnlyPlans(op)) {
+		return;
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR &&
 	    StringUtil::StartsWith(op.GetName(), "DUCKLAKE_")) {
 		// Rewrites the files of the tables it reads.
-		FindTableCatalogs(op, lakes);
+		set<string> catalogs;
+		FindTableCatalogs(op, catalogs);
+		for (auto &catalog : catalogs) {
+			lakes[catalog] |= certain;
+		}
 		return;
 	}
-	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET && !op.Cast<LogicalGet>().parameters.empty()) {
 		auto &get = op.Cast<LogicalGet>();
 		auto &name = get.function.GetName();
 		auto entry = Catalog::GetSystemCatalog(context).GetEntry<TableFunctionCatalogEntry>(
 		    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), name),
 		    OnEntryNotFound::RETURN_NULL);
-		if (entry && entry->extension_name == Identifier("ducklake") &&
-		    !OnlyReadsLake(StringUtil::Lower(name.GetIdentifierName())) && !get.parameters.empty()) {
+		auto option = get.named_parameters.find(Identifier("dry_run"));
+		const bool dry_run = option != get.named_parameters.end() && !option->second.IsNull() &&
+		                     option->second.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
+		if (entry && entry->extension_name == Identifier("ducklake") && !dry_run &&
+		    !OnlyReadsLake(StringUtil::Lower(name.GetIdentifierName()))) {
 			// Their first argument is the lake.
 			auto lake = DatabaseManager::Get(context).GetDatabase(context, Identifier(get.parameters[0].ToString()));
 			if (lake) {
-				lakes.insert(lake->GetName().GetIdentifierName());
+				lakes[lake->GetName().GetIdentifierName()] |= certain;
 			}
 		}
 	}
 	for (auto &child : op.children) {
-		FindUndeclaredWrites(context, *child, lakes);
+		FindUndeclaredWrites(context, *child, lakes, certain && RunsChildren(op.type));
 	}
 }
 
 void LakeTransaction::RecordStatement(ClientContext &caller, LogicalOperator &plan, StatementProperties &properties) {
 	auto &state = Get(caller);
-	set<string> lakes;
+	const bool in_program = RunsTransactionProgram(caller);
+	if (in_program && OnlyPlans(plan)) {
+		// DuckDB would count what it explains as written.
+		properties.modified_databases.clear();
+	}
+	map<string, bool> lakes;
 	FindUndeclaredWrites(caller, plan, lakes);
-	if (!state.declares_writes) {
+	set<string> certain;
+	if (!OnlyPlans(plan)) {
+		for (auto &modified : properties.modified_databases) {
+			// Temporary tables are no sources, and can join any transaction.
+			if (modified.first != Identifier(TEMP_CATALOG)) {
+				certain.insert(modified.first.GetIdentifierName());
+			}
+		}
+	}
+	const bool changes = !certain.empty() || !lakes.empty();
+	if (in_program) {
+		state.other_writes |= changes;
+	} else {
 		// DuckDB plans the statement inside a PREPARE or EXECUTE first, and the statement itself last.
-		state.planned_writes = std::move(lakes);
-		return;
+		state.plans_change = changes;
+		state.planned_writes.clear();
 	}
 	for (auto &lake : lakes) {
-		properties.RegisterDBModify(Catalog::GetCatalog(caller, Identifier(lake)), caller, LAKE_WRITE);
-	}
-	if (RunsTransactionProgram(caller)) {
-		for (auto &modified : properties.modified_databases) {
-			// Temporary tables are no sources.
-			state.other_writes |= modified.first != Identifier(TEMP_CATALOG);
+		if (lake.second) {
+			certain.insert(lake.first);
 		}
+		if (state.declares_writes) {
+			properties.RegisterDBModify(Catalog::GetCatalog(caller, Identifier(lake.first)), caller, LAKE_WRITE);
+		} else {
+			state.planned_writes.insert(lake.first);
+		}
+	}
+	if (plan.type != LogicalOperatorType::LOGICAL_PREPARE) {
+		state.certain_writes = std::move(certain);
+	}
+}
+
+const set<string> &LakeTransaction::CertainWrites(ClientContext &caller) {
+	return Get(caller).certain_writes;
+}
+
+void LakeTransaction::RejectWrites(ClientContext &context, LogicalOperator &plan) {
+	map<string, bool> lakes;
+	FindUndeclaredWrites(context, plan, lakes);
+	if (!lakes.empty()) {
+		throw NotImplementedException("The query of a materialized view cannot call a function that writes to a lake, "
+		                              "here '%s'",
+		                              lakes.begin()->first);
 	}
 }
 
@@ -410,6 +487,7 @@ void LakeTransaction::DeclareWrites(ClientContext &caller) {
 				state.undeclared_writes.insert(database.get().GetName().GetIdentifierName());
 			}
 		}
+		state.other_writes = true;
 		state.seen_from_start = true;
 	}
 	state.declares_writes = true;
@@ -417,7 +495,6 @@ void LakeTransaction::DeclareWrites(ClientContext &caller) {
 		transaction.ModifyDatabase(Catalog::GetCatalog(caller, Identifier(lake)).GetAttached(), LAKE_WRITE);
 	}
 	state.undeclared_writes.clear();
-	state.other_writes |= bool(transaction.ModifiedDatabase());
 }
 
 bool LakeTransaction::MayHaveChanged(ClientContext &caller, const string &lake, const MetadataLocation &location,
@@ -434,6 +511,7 @@ bool LakeTransaction::MayHaveChanged(ClientContext &caller, const string &lake, 
 void LakeTransaction::TransactionBegin(MetaTransaction &transaction, ClientContext &context) {
 	other_writes = declares_writes = false;
 	undeclared_writes.clear();
+	certain_writes.clear();
 	seen_from_start = true;
 	if (!IsLakeConnection(context) || context.transaction.IsAutoCommit()) {
 		return;
@@ -458,12 +536,15 @@ void LakeTransaction::QueryBegin(ClientContext &context) {
 void LakeTransaction::StatementBegin(ClientContext &context) {
 	// Also what the client only planned since the last statement.
 	planned_writes.clear();
+	plans_change = false;
 }
 
 void LakeTransaction::StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) {
 	// Also after an error: the transaction can go on, with what the statement wrote until then.
 	undeclared_writes.insert(planned_writes.begin(), planned_writes.end());
 	planned_writes.clear();
+	other_writes |= plans_change;
+	plans_change = false;
 	// An autocommit statement commits right after this, and an explicit COMMIT is a later statement. So DuckLake starts
 	// to commit when all images are complete.
 	for (auto &written : written_lakes) {

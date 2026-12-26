@@ -586,6 +586,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	PlanWithSourceColumns(planner, statement->Copy());
 	auto plan = std::move(planner.plan);
 	RejectRowIdReferences(*plan);
+	LakeTransaction::RejectWrites(context, *plan);
 	add_create_profile_step("create_compile_full_plan", full_plan_start);
 
 	// Inline CTEs so create-MV facts see the folded structure.

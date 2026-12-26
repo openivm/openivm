@@ -54,6 +54,11 @@ public:
 	// write to a lake without telling DuckDB. Once OpenIVM takes part in the transaction, this adds such a lake to the
 	// databases that the statement modifies, so that DuckDB refuses a second one before the statement runs.
 	static void RecordStatement(ClientContext &caller, LogicalOperator &plan, StatementProperties &properties);
+	// The databases that the statement `caller` planned or prepared last writes whenever it runs. It may write others
+	// too.
+	static const set<string> &CertainWrites(ClientContext &caller);
+	// Throws when the query of a view, or a statement that contains it, calls a function that writes to a lake.
+	static void RejectWrites(ClientContext &context, LogicalOperator &plan);
 	// OpenIVM takes part in the transaction of `caller` from here on. Tells DuckDB which lakes it wrote before.
 	static void DeclareWrites(ClientContext &caller);
 	// Whether the transaction of `caller` may have changed a source in `lake`, which DuckLake's change feed lacks. When
@@ -92,8 +97,12 @@ private:
 
 	// About the transaction of a connection that uses lakes: the connections whose images its statement outdated.
 	unordered_map<ClientContext *, weak_ptr<ClientContext>> written_lakes;
-	// Whether something other than a refresh wrote to the database that the transaction modifies.
+	// Whether a statement of the user may have changed the database that the transaction modifies. DuckDB also counts a
+	// database as modified by an EXPLAIN of a write, or by the metadata of a refresh.
 	bool other_writes = false;
+	// About the statement that is planned: whether it changes a database, and the result of CertainWrites().
+	bool plans_change = false;
+	set<string> certain_writes;
 	// Lakes, without DuckDB knowing: those the active statement writes if it runs, and those that finished ones wrote.
 	set<string> planned_writes;
 	set<string> undeclared_writes;

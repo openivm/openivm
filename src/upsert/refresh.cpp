@@ -511,9 +511,9 @@ struct HookConnection : public HelperConnection {
 };
 
 // Whether a hook writes to another database than the view, so that it must commit apart from the refresh. Only a
-// statement that binds before the refresh proves that. Any other one, for example over a table an earlier statement
-// creates or a temporary table of the caller, binds when its turn comes; if it then writes to another database, DuckDB
-// refuses and the refresh rolls back.
+// statement that binds before the refresh and certainly writes there proves that. Any other one, for example over a
+// table an earlier statement creates or a temporary table of the caller, runs when its turn comes; if it then may write
+// to another database, DuckDB refuses and the refresh rolls back.
 static bool HookNeedsStaging(ClientContext &context, const string &hook_sql, const string &view_catalog) {
 	HookConnection con(context);
 	auto catalog = view_catalog;
@@ -521,19 +521,18 @@ static bool HookNeedsStaging(ClientContext &context, const string &hook_sql, con
 		catalog = SqlUtils::RequireCurrentDatabase(con, "Cannot resolve after-hook catalog: %s");
 	}
 	for (auto &statement : con.ExtractStatements(hook_sql)) {
+		if (statement->type == StatementType::PREPARE_STATEMENT) {
+			continue; // Writes nothing itself.
+		}
 		// Planning a CREATE MATERIALIZED VIEW in autocommit commits its source delta. A transaction of its own for each
 		// statement leaves nothing behind, and an error in one does not affect the next.
-		con.Begin();
-		auto prepared = con.Prepare(std::move(statement));
+		con.BeginTransaction();
 		bool other_database = false;
-		if (!prepared->HasError()) {
-			for (const auto &modified : prepared->GetStatementProperties().modified_databases) {
-				// Temporary tables can join any transaction.
-				const auto &name = modified.first.GetIdentifierName();
-				other_database |= !StringUtil::CIEquals(name, catalog) && !StringUtil::CIEquals(name, TEMP_CATALOG);
-			}
+		if (!con.Prepare(std::move(statement))->HasError()) {
+			auto &written = LakeTransaction::CertainWrites(*con.context);
+			other_database = std::any_of(written.begin(), written.end(),
+			                             [&](const string &name) { return !StringUtil::CIEquals(name, catalog); });
 		}
-		prepared.reset();
 		con.Rollback();
 		if (other_database) {
 			return true;

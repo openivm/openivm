@@ -412,6 +412,8 @@ public:
 		planner.CreatePlan(std::move(statement));
 		if (user_sql) {
 			LakeTransaction::RecordStatement(client, *planner.plan, planner.properties);
+		} else {
+			LakeTransaction::RejectWrites(client, *planner.plan);
 		}
 		if (parameters.unbound_statement) {
 			parameters.value_map = planner.value_map;
