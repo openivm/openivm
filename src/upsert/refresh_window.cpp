@@ -822,16 +822,33 @@ static bool HasDirectDuckLakeWindowPartitionOps(const RefreshMetadata::WindowPar
 // Scopes a refresh by outputs that are functions of the partition columns of one linear source: the
 // affected values are those functions over the delta rows, and only source rows that map to an affected
 // value of every key are read. Those are whole partitions, including untouched ones that share a value.
-static bool BuildDerivedKeyScope(RefreshMetadata &metadata, const RefreshTarget &target, const string &view_query_sql,
-                                 const vector<string> &delta_table_names,
+static bool BuildDerivedKeyScope(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+                                 const string &view_query_sql, const vector<string> &delta_table_names,
                                  const vector<RefreshMetadata::WindowPartitionLineageOp> &keys,
                                  const WindowOutput &output, const string &delta_ts_filter,
                                  vector<string> &partition_cols, string &affected_keys_sql,
                                  AffectedScopedQuery &scoped_query) {
-	TrackedSources sources {metadata, target.view_name, delta_table_names, target.SourceCatalog(),
-	                        target.SourceSchema()};
-	auto delta_table = sources.Resolve(keys.front().source, /*delta_table=*/true);
-	auto base_table = sources.Resolve(keys.front().source, /*delta_table=*/false);
+	string base_table, delta_table;
+	auto &source_name = keys.front().source;
+	if (metadata.IsDuckLakeTable(target.view_name, delta_table_names.front())) {
+		vector<DuckLakeSourceSpec> specs;
+		if (!BuildDuckLakeSourceSpecs(metadata, con, target, delta_table_names, specs) ||
+		    !FindDuckLakeSourceSpec(specs, source_name)) {
+			return false;
+		}
+		auto &spec = specs.front();
+		auto &loc = spec.loc;
+		base_table = SqlUtils::FullName(loc.catalog_name, loc.schema_name, loc.table_name);
+		delta_table = BuildDuckLakeSignedDeltaRelation(loc, spec.old_snap, spec.current_snap);
+	} else {
+		TrackedSources sources {metadata, target.view_name, delta_table_names, target.SourceCatalog(),
+		                        target.SourceSchema()};
+		delta_table = sources.Resolve(source_name, /*delta_table=*/true);
+		base_table = sources.Resolve(source_name, /*delta_table=*/false);
+		if (!delta_table.empty() && !delta_ts_filter.empty()) {
+			delta_table += " WHERE " + delta_ts_filter;
+		}
+	}
 	vector<string> changed, key_aliases;
 	// Per key: its function over a source alias, and its collation.
 	vector<std::pair<std::function<string(const string &)>, string>> functions;
@@ -873,8 +890,7 @@ static bool BuildDerivedKeyScope(RefreshMetadata &metadata, const RefreshTarget 
 	for (auto &key : keys) {
 		partition_cols.push_back(RefreshMetadata::SerializeWindowColumn(key.output_col, key.output_col));
 	}
-	affected_keys_sql = "SELECT DISTINCT " + StringUtil::Join(changed, ", ") + " FROM " + delta_table +
-	                    (delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter);
+	affected_keys_sql = "SELECT DISTINCT " + StringUtil::Join(changed, ", ") + " FROM " + delta_table;
 	scoped_query = [=](const string &affected_table) {
 		return *restrict_source(affected_table);
 	};
@@ -959,8 +975,8 @@ static string BuildSingleSourceDuckLakeWindowRefresh(RefreshMetadata &metadata, 
 	                                            old_snap, current_snap);
 	string affected_keys = ChangedPartitionKeysSQL(affected_cols, {"(" + changes + ")"});
 	// The compact row diff applies changes without a view delta, so cascading uses the partition snapshot.
+	optional<string> filtered_query;
 	if (!order_cols.empty() && output.cascade_delta.empty()) {
-		optional<string> filtered_query;
 		if (direct_key && output.dialect == SqlDialect::DUCKDB && partition_cols.size() == 1) {
 			auto key = RefreshMetadata::ParseWindowColumn(partition_cols.front());
 			auto source =
@@ -984,8 +1000,9 @@ static string BuildSingleSourceDuckLakeWindowRefresh(RefreshMetadata &metadata, 
 			return compact_diff;
 		}
 	}
-	string upsert_query = BuildAffectedPartitionRefreshSQL(view_name, data_table, view_query_sql, affected_keys,
-	                                                       partition_cols, output, publication_scope);
+	string upsert_query =
+	    BuildAffectedPartitionRefreshSQL(view_name, data_table, filtered_query ? *filtered_query : view_query_sql,
+	                                     affected_keys, partition_cols, output, publication_scope);
 	OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: WINDOW_PARTITION (DuckLake change-feed, %zu "
 	                    "partition cols, old_snap=%ld, current_snap=%ld)\n",
 	                    partition_cols.size(), (long)old_snap, (long)current_snap);
@@ -1439,11 +1456,6 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 				}
 			}
 		}
-		if (any_ducklake) {
-			OPENIVM_DEBUG_PRINT(
-			    "[UPSERT] Compiling upsert for type: WINDOW_PARTITION (DuckLake, full recompute fallback)\n");
-			return CompileFullRecompute(view_name, view_query_sql, internal_catalog_prefix, emit_cascade_delta);
-		}
 		string affected_keys_sql;
 		AffectedScopedQuery scoped_query;
 		// A refresh that writes single rows addresses them in the table that stores them.
@@ -1453,12 +1465,12 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		};
 		vector<string> derived_cols;
 		if (!stored_lineage.derived_keys.empty() && delta_table_names.size() == 1 && !has_join &&
-		    dialect == SqlDialect::DUCKDB && !target.cross_system && !running_window_incremental &&
+		    dialect == SqlDialect::DUCKDB && (any_ducklake || !target.cross_system) && !running_window_incremental &&
 		    top_k_scope == WindowLineageKind::DIRECT && saved_result_diff && !*saved_result_diff &&
-		    BuildDerivedKeyScope(metadata, target, view_query_sql, delta_table_names, stored_lineage.derived_keys,
+		    BuildDerivedKeyScope(metadata, con, target, view_query_sql, delta_table_names, stored_lineage.derived_keys,
 		                         output, delta_ts_filter, derived_cols, affected_keys_sql, scoped_query)) {
 			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION scoped by derived keys of '%s'\n", view_name.c_str());
-			if (emit_cascade_delta) {
+			if (emit_cascade_delta && !any_ducklake) {
 				return CompileWindowRecompute(view_name, view_query_sql, delta_ts_filter, internal_catalog_prefix,
 				                              derived_cols, {}, true, affected_keys_sql, column_names, false,
 				                              uses_running_suffix, use_data_modifying_ctes(), caller_transaction,
@@ -1468,6 +1480,11 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			return BuildAffectedPartitionRefreshSQL(view_name, data_table,
 			                                        scoped_query("temp.main." + AffectedPartitionsTempTable(view_name)),
 			                                        affected_keys_sql, derived_cols, output, publication_scope);
+		}
+		if (any_ducklake) {
+			OPENIVM_DEBUG_PRINT(
+			    "[UPSERT] Compiling upsert for type: WINDOW_PARTITION (DuckLake, full recompute fallback)\n");
+			return CompileFullRecompute(view_name, view_query_sql, internal_catalog_prefix, emit_cascade_delta);
 		}
 		const bool changed_rows_refresh =
 		    !emit_cascade_delta && !running_window_incremental && dialect == SqlDialect::DUCKDB && !target.cross_system;

@@ -5434,9 +5434,8 @@ bool BuildDerivedWindowKeys(ClientContext &context, const CreateMVPlanFacts &fac
 		return false;
 	};
 	keys.clear();
-	if (!facts.root || !facts.first_projection || facts.source_occurrences.size() != 1 ||
-	    !facts.ducklake_table_info.empty()) {
-		return decline("not one native source under a top projection");
+	if (!facts.root || !facts.first_projection || facts.source_occurrences.size() != 1) {
+		return decline("not one source under a top projection");
 	}
 	LogicalOperator *node = facts.root;
 	if (node->type == LogicalOperatorType::LOGICAL_CREATE_TABLE && node->children.size() == 1) {

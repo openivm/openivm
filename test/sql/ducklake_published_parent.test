@@ -344,6 +344,48 @@ SELECT count(*) FROM (SELECT * FROM expected_positions EXCEPT ALL SELECT * FROM 
 ----
 0
 
+# Distinct source partitions can share a normalized key. An update of one
+# must keep the winner of the other, including when a key disappears.
+statement ok
+CREATE TABLE dl.history(path VARCHAR, v INT);
+
+statement ok
+INSERT INTO dl.history VALUES (' A ', 1), ('a', 2), (NULL, 3), ('b', 4);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.norm AS
+WITH latest AS (
+    SELECT path, v, ROW_NUMBER() OVER (PARTITION BY path ORDER BY v DESC) AS rn
+    FROM dl.history
+)
+SELECT lower(trim(path)) AS k, v FROM latest WHERE rn = 1;
+
+statement ok
+UPDATE dl.history SET path = 'C' WHERE v = 1;
+
+statement ok
+INSERT INTO dl.history VALUES (NULL, 5), ('B', 6);
+
+statement ok
+PRAGMA refresh('norm');
+
+query II
+WITH expected AS (WITH latest AS (
+    SELECT path, v, ROW_NUMBER() OVER (PARTITION BY path ORDER BY v DESC) AS rn
+    FROM dl.history
+)
+SELECT lower(trim(path)) AS k, v FROM latest WHERE rn = 1)
+SELECT (SELECT count(*) FROM (FROM dl.norm EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.norm));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_derived_keys') AND contains(content, 'ducklake_table_deletions')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6e6f726d_.sql');
+----
+true
+
 # ==========================================
 # A join over DuckLake tables only gets one term per table, so it may exceed 16
 # ==========================================
