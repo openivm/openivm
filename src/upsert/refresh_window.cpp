@@ -774,7 +774,7 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 	return sql;
 }
 
-static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const RefreshTarget &target,
                                                 const vector<string> &delta_table_names, const string &proof_col,
                                                 const string &output_col, const string &key_collation,
                                                 const RefreshMetadata::WindowPartitionLineage &lineage,
@@ -784,7 +784,7 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, Conne
 	}
 
 	vector<DuckLakeSourceSpec> specs;
-	if (!BuildDuckLakeSourceSpecs(metadata, con, target, delta_table_names, specs)) {
+	if (!BuildDuckLakeSourceSpecs(metadata, target, delta_table_names, specs)) {
 		return false;
 	}
 	vector<string> required_sources;
@@ -843,8 +843,8 @@ static bool HasDirectDuckLakeWindowPartitionOps(const RefreshMetadata::WindowPar
 // Scopes a refresh by outputs that are functions of the partition columns of one linear source: the
 // affected values are those functions over the delta rows, and only source rows that map to an affected
 // value of every key are read. Those are whole partitions, including untouched ones that share a value.
-static bool BuildDerivedKeyScope(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
-                                 const string &view_query_sql, const vector<string> &delta_table_names,
+static bool BuildDerivedKeyScope(RefreshMetadata &metadata, const RefreshTarget &target, const string &view_query_sql,
+                                 const vector<string> &delta_table_names,
                                  const vector<RefreshMetadata::WindowPartitionLineageOp> &keys,
                                  const WindowOutput &output, const string &delta_ts_filter,
                                  vector<string> &partition_cols, string &affected_keys_sql,
@@ -853,7 +853,7 @@ static bool BuildDerivedKeyScope(RefreshMetadata &metadata, Connection &con, con
 	auto &source_name = keys.front().source;
 	if (metadata.IsDuckLakeTable(target.view_name, delta_table_names.front())) {
 		vector<DuckLakeSourceSpec> specs;
-		if (!BuildDuckLakeSourceSpecs(metadata, con, target, delta_table_names, specs) ||
+		if (!BuildDuckLakeSourceSpecs(metadata, target, delta_table_names, specs) ||
 		    !FindDuckLakeSourceSpec(specs, source_name)) {
 			return false;
 		}
@@ -974,15 +974,14 @@ static ReboundWindowPartition RebindWindowPartitionLineage(Connection &con, cons
 	return rebound;
 }
 
-static string BuildSingleSourceDuckLakeWindowRefresh(RefreshMetadata &metadata, Connection &con,
-                                                     const RefreshTarget &target, const string &view_query_sql,
-                                                     const vector<string> &partition_cols,
+static string BuildSingleSourceDuckLakeWindowRefresh(RefreshMetadata &metadata, const RefreshTarget &target,
+                                                     const string &view_query_sql, const vector<string> &partition_cols,
                                                      const vector<string> &order_cols, const string &data_table,
                                                      const string &base_name, const WindowOutput &output,
                                                      bool direct_key, RefreshPublicationScope *publication_scope) {
 	const auto &view_name = target.view_name;
 	int64_t old_snap = metadata.GetLastSnapshotId(view_name, base_name);
-	auto loc = ResolveDuckLakeSourceLocation(con, target, base_name);
+	auto loc = ResolveDuckLakeSourceLocation(metadata, target, base_name);
 	auto snapshot_id = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
 	int64_t current_snap = snapshot_id >= 0 ? snapshot_id : old_snap;
 
@@ -1128,7 +1127,7 @@ static string BuildResultDiffPartitionRefreshSQL(const string &view_name, const 
 }
 
 static string
-BuildDuckLakeWindowRefreshWithLineage(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+BuildDuckLakeWindowRefreshWithLineage(RefreshMetadata &metadata, const RefreshTarget &target,
                                       const string &view_query_sql, const vector<string> &delta_table_names,
                                       const vector<string> &partition_cols, const string &proof_col,
                                       const string &data_table, const RefreshMetadata::WindowPartitionLineage &lineage,
@@ -1138,7 +1137,7 @@ BuildDuckLakeWindowRefreshWithLineage(RefreshMetadata &metadata, Connection &con
 	D_ASSERT(partition_cols.size() == 1);
 	auto output_col = RefreshMetadata::ParseWindowColumn(partition_cols[0]).first;
 	if (!lineage.ops.empty() &&
-	    BuildLineageDuckLakeAffectedKeysSQL(metadata, con, target, delta_table_names, proof_col, output_col,
+	    BuildLineageDuckLakeAffectedKeysSQL(metadata, target, delta_table_names, proof_col, output_col,
 	                                        output.KeyCollation(output_col), lineage, affected_keys)) {
 		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: WINDOW_PARTITION (DuckLake lineage change-feed, %zu "
 		                    "sources)\n",
@@ -1464,11 +1463,11 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			bool direct_key =
 			    lineage.IsProven(proof_col) && HasDirectDuckLakeWindowPartitionOps(lineage, ducklake_proof_spec);
 			if (delta_table_names.size() == 1 && (direct_key || (!require_proof && !lineage.proven_columns))) {
-				return BuildSingleSourceDuckLakeWindowRefresh(metadata, con, target, view_query_sql, ducklake_scope,
+				return BuildSingleSourceDuckLakeWindowRefresh(metadata, target, view_query_sql, ducklake_scope,
 				                                              order_cols, data_table, delta_table_names[0], output,
 				                                              direct_key, publication_scope);
 			}
-			return BuildDuckLakeWindowRefreshWithLineage(metadata, con, target, view_query_sql, delta_table_names,
+			return BuildDuckLakeWindowRefreshWithLineage(metadata, target, view_query_sql, delta_table_names,
 			                                             ducklake_scope, proof_col, data_table, lineage, output,
 			                                             publication_scope);
 		}
@@ -1482,8 +1481,8 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			string keys;
 			auto collation = output.KeyCollation(rank.key_col);
 			if (stored_lineage.ops.front().kind == WindowLineageKind::LINEAR &&
-			    BuildLineageDuckLakeAffectedKeysSQL(metadata, con, target, delta_table_names, rank.key_col,
-			                                        rank.key_col, collation, stored_lineage, keys)) {
+			    BuildLineageDuckLakeAffectedKeysSQL(metadata, target, delta_table_names, rank.key_col, rank.key_col,
+			                                        collation, stored_lineage, keys)) {
 				TrackedSources sources {metadata, view_name, delta_table_names, target.SourceCatalog(),
 				                        target.SourceSchema()};
 				auto scoped = sources.KeyedWindowSourceQuery(view_query_sql, collation, stored_lineage.ops);
@@ -1507,7 +1506,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		if (!stored_lineage.derived_keys.empty() && delta_table_names.size() == 1 && !has_join &&
 		    dialect == SqlDialect::DUCKDB && (any_ducklake || !target.cross_system) && !running_window_incremental &&
 		    top_k_scope == WindowLineageKind::DIRECT && saved_result_diff && !*saved_result_diff &&
-		    BuildDerivedKeyScope(metadata, con, target, view_query_sql, delta_table_names, stored_lineage.derived_keys,
+		    BuildDerivedKeyScope(metadata, target, view_query_sql, delta_table_names, stored_lineage.derived_keys,
 		                         output, delta_ts_filter, derived_cols, affected_keys_sql, scoped_query)) {
 			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION scoped by derived keys of '%s'\n", view_name.c_str());
 			if (emit_cascade_delta && !any_ducklake) {

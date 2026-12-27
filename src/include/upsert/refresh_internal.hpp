@@ -123,7 +123,7 @@ struct DuckLakeSourceSpec {
 
 string StripOpenIVMDataPrefix(const string &name);
 const DuckLakeSourceSpec *FindDuckLakeSourceSpec(const vector<DuckLakeSourceSpec> &specs, const string &table_name);
-bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, const RefreshTarget &target,
                               const vector<string> &delta_table_names, vector<DuckLakeSourceSpec> &specs);
 string BuildDuckLakeChangedValuesSQL(const DuckLakeSourceSpec &spec, const string &source_col,
                                      const string &source_cast, const string &output_col);
@@ -313,12 +313,12 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
                                 bool can_use_runtime_delta_shape, ProjectionDeleteRetryPlan *delete_retry_plan,
                                 string *appended_rows, const RowIdentity &identity,
                                 RefreshPublicationScope *left_join_signed_scope, bool *scratch_keys_only);
-bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, const RefreshTarget &target,
                                           const vector<string> &delta_table_names, const string &data_table,
                                           const string &view_query_sql, string &upsert_query,
                                           RefreshPublicationScope *publication_scope = nullptr);
 
-DuckLakeSourceLocation ResolveDuckLakeSourceLocation(Connection &con, const RefreshTarget &target,
+DuckLakeSourceLocation ResolveDuckLakeSourceLocation(RefreshMetadata &metadata, const RefreshTarget &target,
                                                      const string &table_name);
 // Resolves each active source's delta rows; DuckLake sources read their snapshot range.
 vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &metadata, const RefreshTarget &target,

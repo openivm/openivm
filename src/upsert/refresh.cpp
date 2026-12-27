@@ -68,9 +68,10 @@ static string DisplayViewName(RefreshMetadata &metadata, const string &view_sche
 // history runs past its pin, and consuming it would skip changes the parent's recovery does not repeat. The state is
 // read as committed, so an explicit-transaction caller program, whose snapshot may predate it, is refused.
 // `views_table` is the child's registry; a source view registers with its own catalog, possibly another registry.
-static void RequireRecoveredSnapshotSources(ClientContext &context, Connection &con, const RefreshTarget &target,
-                                            const RefreshMetadata::ViewRecord &record, const string &views_table,
-                                            const string &display_name, bool caller_program = false) {
+static void RequireRecoveredSnapshotSources(ClientContext &context, Connection &con, RefreshMetadata &metadata,
+                                            const RefreshTarget &target, const RefreshMetadata::ViewRecord &record,
+                                            const string &views_table, const string &display_name,
+                                            bool caller_program = false) {
 	for (auto &source : record.deltas) {
 		auto table = source.find("table_name");
 		if (table == source.end() || table->second.IsNull() ||
@@ -78,14 +79,14 @@ static void RequireRecoveredSnapshotSources(ClientContext &context, Connection &
 			continue;
 		}
 		auto parent = table->second.ToString().substr(strlen(openivm::DATA_TABLE_PREFIX));
-		auto location = ResolveDuckLakeSourceLocation(con, target, table->second.ToString());
+		auto location = ResolveDuckLakeSourceLocation(metadata, target, table->second.ToString());
 		if (!IsSnapshotPublication(*con.context, location.catalog_name, location.schema_name, parent)) {
 			continue;
 		}
 		auto parent_name = RefreshMetadata::KeyDisplayName(parent);
 		// A native child refreshed on a helper connection would commit its hooks outside the caller's transaction.
 		if (!context.transaction.IsAutoCommit() &&
-		    (caller_program || !RefreshMetadata(con).IsDuckLakeCatalog(target.view_catalog_name))) {
+		    (caller_program || !metadata.IsDuckLakeCatalog(target.view_catalog_name))) {
 			throw NotImplementedException("Refreshing materialized view '%s' over the snapshot-published materialized "
 			                              "view '%s' is not supported inside an explicit transaction",
 			                              display_name, parent_name);
@@ -145,7 +146,7 @@ static DuckLakeSourcePins PinDuckLakeSources(Connection &con, RefreshMetadata &m
 			continue;
 		}
 		DuckLakeSourcePins::Source source;
-		source.loc = ResolveDuckLakeSourceLocation(con, target, delta_table);
+		source.loc = ResolveDuckLakeSourceLocation(metadata, target, delta_table);
 		pins.sources.push_back(std::move(source));
 	}
 	if (pins.sources.empty()) {
@@ -646,7 +647,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	// After the pin: a source view marks its refresh before it commits maintenance changes, so every such commit
 	// the pin includes is visible here. One made after the pin fails the source check, and the retry reads the marker.
 	if (view_record) {
-		RequireRecoveredSnapshotSources(context, probe_con, target, *view_record,
+		RequireRecoveredSnapshotSources(context, probe_con, probe_meta, target, *view_record,
 		                                metadata_location.Table(openivm::VIEWS_TABLE), display_name);
 	}
 	bool was_interrupted = false;
@@ -1260,17 +1261,14 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		if (cross_system && IsSnapshotPublication(*exec_con.context, view_catalog_name, internal_schema_name, vn)) {
 			lease.Require(display_name);
 			auto publication_start = std::chrono::steady_clock::now();
-			auto publication = probe_con.Query("SELECT published_query FROM openivm_views WHERE " +
-			                                   RefreshMetadata::ViewKeyPredicate(vn));
-			if (publication->HasError() || publication->RowCount() != 1 ||
-			    publication->Collection().GetValue(0, 0).IsNull()) {
+			auto publication = probe_meta.GetPublishedQuery(vn);
+			if (publication.IsNull()) {
 				throw CatalogException("Could not read snapshot publication query for '%s'", vn);
 			}
 			auto prefix = SqlUtils::QualifiedPrefix(view_catalog_name, internal_schema_name);
 			publish_sql = BuildSnapshotPublicationSQL(
 			    exec_con, view_catalog_name, prefix + SqlUtils::QuoteIdentifier(PublishedViewName(vn)),
-			    prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(vn)),
-			    publication->Collection().GetValue(0, 0).ToString());
+			    prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(vn)), publication.ToString());
 			set_archived_program();
 			data_may_be_committed = true;
 			SqlUtils::QueryOrThrow(exec_con, publish_sql, "Could not advance snapshot publication for '%s': %s", vn);
@@ -1737,7 +1735,8 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 		// Before any hook runs or is staged. RefreshViewAttempt repeats the check after it pins the sources.
 		auto view_record = RefreshMetadata(con).LoadView(view_name);
 		if (view_record) {
-			RequireRecoveredSnapshotSources(context, con, target, *view_record, openivm::VIEWS_TABLE, display_name());
+			RequireRecoveredSnapshotSources(context, con, metadata, target, *view_record, openivm::VIEWS_TABLE,
+			                                display_name());
 		}
 	}
 
@@ -2152,7 +2151,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	// The same single read GenerateRefreshSQL would make, shared with it and serving the collation.
 	auto view_record = metadata.LoadView(view_name);
 	if (view_record) {
-		RequireRecoveredSnapshotSources(context, metadata_con, target, *view_record, openivm::VIEWS_TABLE,
+		RequireRecoveredSnapshotSources(context, metadata_con, metadata, target, *view_record, openivm::VIEWS_TABLE,
 		                                DisplayViewName(metadata, view_schema_name, view_name), true);
 	}
 	creation_collation = metadata.GetRefreshCollation(view_name, context);
@@ -2176,7 +2175,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 			lock_state.VerifyRefreshSourceSnapshot(catalog, schema, table, !shapes_are_exact);
 			continue;
 		}
-		auto loc = ResolveDuckLakeSourceLocation(metadata_con, target, source.table_name);
+		auto loc = ResolveDuckLakeSourceLocation(metadata, target, source.table_name);
 		auto last_snapshot = metadata.GetLastSnapshotId(view_name, source.table_name);
 		auto snapshot = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
 		if (snapshot < last_snapshot) {
@@ -2435,7 +2434,7 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		auto view_record = hook_mode == "replace" ? RefreshMetadata(metadata_con).LoadView(node) : nullptr;
 		if (view_record) {
 			// A replaced refresh is not compiled, so check its sources here.
-			RequireRecoveredSnapshotSources(context, metadata_con, entry, *view_record, openivm::VIEWS_TABLE,
+			RequireRecoveredSnapshotSources(context, metadata_con, metadata, entry, *view_record, openivm::VIEWS_TABLE,
 			                                DisplayViewName(metadata, entry.view_schema_name, node), true);
 		}
 		if (!hook_sql.empty() && hook_mode == "before") {

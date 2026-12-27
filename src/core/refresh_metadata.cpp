@@ -2235,13 +2235,23 @@ RefreshMetadata::ResolveDuckLakeSourceIdentity(const string &view_name, const st
                                                const string &catalog_name, const string &schema_name,
                                                int64_t last_snapshot_id, int64_t current_snapshot_id) {
 	DuckLakeSourceIdentity identity;
-	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
-	    con,
-	    "SELECT source_table_id FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " + ViewKeyPredicate(view_name) +
-	        " AND " + SourcePredicate(table_name, catalog_name, schema_name),
-	    "Could not read source_table_id for '%s' of materialized view '%s': %s", table_name, view_name);
-	if (result->RowCount() > 0 && !result->Collection().GetValue(0, 0).IsNull()) {
-		identity.stored_table_id = result->Collection().GetValue(0, 0).GetValue<int64_t>();
+	// The leased refresh has already loaded this row. Only an exact source
+	// match may reuse it: older metadata also permits bare table names.
+	auto stored_id = CachedValue(view_name, "source_table_id", &table_name);
+	auto catalog = CachedValue(view_name, "source_catalog", &table_name);
+	auto schema = CachedValue(view_name, "source_schema", &table_name);
+	if (stored_id && catalog && schema && !catalog->IsNull() && !schema->IsNull() &&
+	    catalog->ToString() == catalog_name && schema->ToString() == schema_name) {
+		identity.stored_table_id = stored_id->IsNull() ? -1 : stored_id->GetValue<int64_t>();
+	} else {
+		auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
+		    con,
+		    "SELECT source_table_id FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
+		        ViewKeyPredicate(view_name) + " AND " + SourcePredicate(table_name, catalog_name, schema_name),
+		    "Could not read source_table_id for '%s' of materialized view '%s': %s", table_name, view_name);
+		if (result->RowCount() > 0 && !result->Collection().GetValue(0, 0).IsNull()) {
+			identity.stored_table_id = result->Collection().GetValue(0, 0).GetValue<int64_t>();
+		}
 	}
 	auto source_name = SourceTableName(table_name, catalog_name, schema_name);
 	auto current = ReadDuckLakeTableAt(con, catalog_name, schema_name, source_name, current_snapshot_id);

@@ -584,7 +584,7 @@ const DuckLakeSourceSpec *FindDuckLakeSourceSpec(const vector<DuckLakeSourceSpec
 	return nullptr;
 }
 
-bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, const RefreshTarget &target,
                               const vector<string> &delta_table_names, vector<DuckLakeSourceSpec> &specs) {
 	const auto &view_name = target.view_name;
 	for (auto &dt : delta_table_names) {
@@ -593,7 +593,7 @@ bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, Connection &con, const 
 		}
 		DuckLakeSourceSpec spec;
 		spec.metadata_key = dt;
-		spec.loc = ResolveDuckLakeSourceLocation(con, target, dt);
+		spec.loc = ResolveDuckLakeSourceLocation(metadata, target, dt);
 		spec.old_snap = metadata.GetLastSnapshotId(view_name, dt);
 		spec.current_snap = metadata.GetCurrentDuckLakeSnapshot(spec.loc.catalog_name);
 		if (spec.loc.catalog_name.empty() || spec.loc.schema_name.empty() || spec.loc.table_name.empty() ||
@@ -638,7 +638,7 @@ static string BuildProjectionLineageArmSQL(const RefreshMetadata::ProjectionKeyL
 	return "SELECT openivm_lineage_key AS " + SqlUtils::QuoteIdentifier(output_col) + " FROM (" + sql + ") openivm_k";
 }
 
-bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, const RefreshTarget &target,
                                           const vector<string> &delta_table_names, const string &data_table,
                                           const string &view_query_sql, string &upsert_query,
                                           RefreshPublicationScope *publication_scope) {
@@ -649,7 +649,7 @@ bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection 
 	}
 
 	vector<DuckLakeSourceSpec> specs;
-	if (!BuildDuckLakeSourceSpecs(metadata, con, target, delta_table_names, specs)) {
+	if (!BuildDuckLakeSourceSpecs(metadata, target, delta_table_names, specs)) {
 		return false;
 	}
 	auto *key_spec = FindDuckLakeSourceSpec(specs, lineage.key_source);
@@ -1883,9 +1883,8 @@ RefreshTarget RefreshTarget::ForView(Connection &con, const string &node) const 
 	return result;
 }
 
-DuckLakeSourceLocation ResolveDuckLakeSourceLocation(Connection &con, const RefreshTarget &target,
+DuckLakeSourceLocation ResolveDuckLakeSourceLocation(RefreshMetadata &metadata, const RefreshTarget &target,
                                                      const string &table_name) {
-	RefreshMetadata metadata(con);
 	auto source_location =
 	    metadata.GetSourceLocation(target.view_name, table_name, target.SourceCatalog(), target.SourceSchema());
 	DuckLakeSourceLocation loc {source_location.catalog_name, source_location.schema_name, source_location.table_name};
@@ -1926,7 +1925,7 @@ vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &m
 				ducklake_catalog =
 				    ResolveDuckLakeCatalogName(con, target.view_catalog_name, target.attached_db_catalog_name);
 			}
-			auto loc = ResolveDuckLakeSourceLocation(con, {view_name, ducklake_catalog, ducklake_schema}, dt);
+			auto loc = ResolveDuckLakeSourceLocation(metadata, {view_name, ducklake_catalog, ducklake_schema}, dt);
 			spec.ducklake_catalog = loc.catalog_name;
 			spec.ducklake_schema = loc.schema_name;
 			spec.last_snapshot_id = metadata.GetLastSnapshotId(view_name, dt);
@@ -2003,7 +2002,7 @@ openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const RefreshTa
 			string catalog_name = source.catalog_name;
 			string schema_name = source.schema_name;
 			if (catalog_name.empty() || schema_name.empty()) {
-				auto loc = ResolveDuckLakeSourceLocation(con, target, source.table_name);
+				auto loc = ResolveDuckLakeSourceLocation(metadata, target, source.table_name);
 				catalog_name = loc.catalog_name;
 				schema_name = loc.schema_name;
 			}

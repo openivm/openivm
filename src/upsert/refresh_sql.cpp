@@ -615,14 +615,13 @@ static void IgnoreAmbiguousDeltaShapes(openivm::CompileFacts &facts,
 	}
 }
 
-static TrackedSourceInput ResolveTrackedSourceInput(RefreshMetadata &metadata, Connection &con,
-                                                    const RefreshTarget &target, const string &table_name,
-                                                    const vector<string> &delta_table_names) {
+static TrackedSourceInput ResolveTrackedSourceInput(RefreshMetadata &metadata, const RefreshTarget &target,
+                                                    const string &table_name, const vector<string> &delta_table_names) {
 	const auto &view_name = target.view_name;
 	TrackedSourceInput input;
 	string metadata_key = ResolveDeltaMetadataKey(metadata, view_name, table_name, delta_table_names);
 	if (metadata.IsDuckLakeTable(view_name, metadata_key)) {
-		auto loc = ResolveDuckLakeSourceLocation(con, target, metadata_key);
+		auto loc = ResolveDuckLakeSourceLocation(metadata, target, metadata_key);
 		int64_t last_snapshot_id = metadata.GetLastSnapshotId(view_name, metadata_key);
 		int64_t current_snapshot_id = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
 		if (last_snapshot_id < 0 || current_snapshot_id < last_snapshot_id) {
@@ -658,11 +657,11 @@ static void RequireMaintainableSemiAntiLeft(RefreshMetadata &metadata, const Ref
 	}
 }
 
-static bool HasPendingDeltaRows(RefreshMetadata &metadata, Connection &con, const string &view_name,
-                                const string &delta_table, const string &view_catalog_name,
-                                const string &view_schema_name) {
+static bool HasPendingDeltaRows(RefreshMetadata &metadata, const string &view_name, const string &delta_table,
+                                const string &view_catalog_name, const string &view_schema_name) {
 	if (metadata.IsDuckLakeTable(view_name, delta_table)) {
-		auto loc = ResolveDuckLakeSourceLocation(con, {view_name, view_catalog_name, view_schema_name}, delta_table);
+		auto loc =
+		    ResolveDuckLakeSourceLocation(metadata, {view_name, view_catalog_name, view_schema_name}, delta_table);
 		auto last_snapshot = metadata.GetLastSnapshotId(view_name, delta_table);
 		auto current_snapshot = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
 		if (last_snapshot < 0 || current_snapshot < last_snapshot) {
@@ -681,11 +680,11 @@ static bool HasPendingDeltaRows(RefreshMetadata &metadata, Connection &con, cons
 	return !stats.ok || stats.total > 0;
 }
 
-static void RequireNoPendingAuxRepairDeltas(RefreshMetadata &metadata, Connection &con, const string &view_name,
+static void RequireNoPendingAuxRepairDeltas(RefreshMetadata &metadata, const string &view_name,
                                             const vector<string> &delta_tables, const string &aux_table,
                                             const string &view_catalog_name, const string &view_schema_name) {
 	for (auto &delta_table : delta_tables) {
-		if (HasPendingDeltaRows(metadata, con, view_name, delta_table, view_catalog_name, view_schema_name)) {
+		if (HasPendingDeltaRows(metadata, view_name, delta_table, view_catalog_name, view_schema_name)) {
 			throw CatalogException("Cannot repair auxiliary state table '" + aux_table + "' for materialized view '" +
 			                       view_name +
 			                       "' while source deltas are pending. Recreate the "
@@ -702,7 +701,7 @@ static void EnsureAuxState(RefreshMetadata &metadata, Connection &con, const str
 	if (metadata.TableColumnsMatch(internal_catalog_name, internal_schema_name, aux_table, expected_columns)) {
 		return;
 	}
-	RequireNoPendingAuxRepairDeltas(metadata, con, view_name, pending_delta_tables, aux_table, view_catalog_name,
+	RequireNoPendingAuxRepairDeltas(metadata, view_name, pending_delta_tables, aux_table, view_catalog_name,
 	                                view_schema_name);
 	auto result = con.Query(build_sql());
 	if (result->HasError()) {
@@ -1219,7 +1218,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		DuckLakeSourceLocation loc;
 		loc.catalog_name = source.catalog_name;
 		if (update_identity || loc.catalog_name.empty()) {
-			loc = ResolveDuckLakeSourceLocation(con, target, source.table_name);
+			loc = ResolveDuckLakeSourceLocation(metadata, target, source.table_name);
 		}
 		string snapshot_expr =
 		    cross_system ? DuckLakeSnapshotPlaceholder(loc.catalog_name)
@@ -1819,7 +1818,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		        AstToCteList(*ast, dialect)->ToQuery(false, PartitionOutputColumns(group_cols))));
 	};
 	auto resolve_tracked_source = [&](const string &table) {
-		return ResolveTrackedSourceInput(metadata, con, target, table, delta_table_names);
+		return ResolveTrackedSourceInput(metadata, target, table, delta_table_names);
 	};
 	OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: %s\n", RefreshTypeName(dispatch_refresh_type));
 	auto dispatch_start = profile_now();
@@ -2025,8 +2024,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			upsert_query = compile_join_recompute(SqlUtils::WithoutMultiplicity(column_names),
 			                                      GroupRecomputeAffectedMode::SOURCE_DELTA);
 		} else if (!has_full_outer && !has_left_join &&
-		           TryBuildDuckLakeProjectionKeyRefresh(metadata, con, target, delta_table_names, data_table,
-		                                                view_query_sql, upsert_query, publication_scope)) {
+		           TryBuildDuckLakeProjectionKeyRefresh(metadata, target, delta_table_names, data_table, view_query_sql,
+		                                                upsert_query, publication_scope)) {
 			delta_skip_reason = "SIMPLE_PROJECTION_KEY";
 		} else {
 			auto compile_projection = [&](ProjectionDeleteRetryPlan *retry, string *appended_rows) {
@@ -2253,7 +2252,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 					auto &active = refresh_delta_activity->active_delta_table_names;
 					return refresh_delta_activity->requires_full_refresh || VectorContains(active, key);
 				}
-				return HasPendingDeltaRows(metadata, con, view_name, key, view_catalog_name, view_schema_name);
+				return HasPendingDeltaRows(metadata, view_name, key, view_catalog_name, view_schema_name);
 			};
 			// A derived input reads the deltas of its leaf relations; a leaf without pending rows
 			// contributes nothing. The aux state is known to be current (semi_anti_aux_stale).

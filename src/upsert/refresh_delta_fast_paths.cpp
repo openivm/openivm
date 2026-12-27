@@ -144,7 +144,7 @@ static void ApplyChangeStats(DeltaActivityResult::Source &source, const RefreshM
 static void AccumulateDuckLakeDeltaSummary(DeltaActivityResult &summary, RefreshMetadata &metadata, Connection &con,
                                            const RefreshTarget &target, const string &delta_table) {
 	const auto &view_name = target.view_name;
-	auto loc = ResolveDuckLakeSourceLocation(con, target, delta_table);
+	auto loc = ResolveDuckLakeSourceLocation(metadata, target, delta_table);
 	auto last_snap = metadata.GetLastSnapshotId(view_name, delta_table);
 	auto cur_snap = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
 	DeltaActivityResult::Source source;
