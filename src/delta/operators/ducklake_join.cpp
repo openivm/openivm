@@ -105,6 +105,10 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 			auto &get = *GetLeafScan(leaves[i]);
 			auto shape = FactDeltaShape(compile_facts, *get.GetTable());
 			empty_table_delta[i] = StringUtil::CIEquals(shape, "UNCHANGED");
+			if (compile_facts.left_join_scope_keys_only && !compile_facts.compile_only &&
+			    StringUtil::CIEquals(shape, "INSERT_ONLY")) {
+				source_cache[get.GetTable().get()].insert_only_through = current_snapshots[i];
+			}
 			// A published lookup can rewrite a row while the join keys and
 			// payload it exposes to this leaf stay identical. Only a net change
 			// on those columns can affect the set of keys to repair.

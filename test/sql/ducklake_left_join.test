@@ -656,6 +656,16 @@ FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d7
 ----
 true
 
+# A changed lookup with only additions needs no retractions for key discovery.
+# The same refresh must still read both images of a changed lookup.
+query I
+SELECT contains(content, $$ducklake_table_insertions('dl', 'main', 'star_dim10'$$)
+   AND NOT contains(content, $$ducklake_table_deletions('dl', 'main', 'star_dim10'$$)
+   AND contains(content, $$ducklake_table_deletions('dl', 'main', 'star_dim8'$$)
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d765f737461725f70726f6a656374696f6e_.sql');
+----
+true
+
 query I
 SELECT len(regexp_extract_all(content, 'ducklake_table_insertions')) <= 11
 FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d765f737461725f70726f6a656374696f6e_.sql');
