@@ -24,6 +24,11 @@ statements of every selected view one after the other, so a cascade commits or r
 as a whole. Planning scans the metadata tables in that same transaction (`ReadMetadata` in
 `src/core/metadata_rows.cpp`), and reads the catalog in it (`RefreshMetadata::ReadCatalog`), so
 transaction-local DML and MV lifecycle changes remain visible and atomic.
+
+DuckDB lets a transaction write temporary tables next to one database, and commits its databases in
+reverse order of their first use. A commit that a lake refuses must come before the others, so OpenIVM
+has every transaction use the system and temporary databases first (`LakeTransaction::TransactionBegin`).
+
 Staged refreshes, which write more than one database, execute on helper connections and
 read committed changes. They commit on their own, so they are allowed only when nothing uncommitted
 precedes them: `OwnsTransaction` in `src/core/transaction_program.cpp` is true for an autocommit

@@ -178,9 +178,10 @@ ClientContext &LakeTransaction::For(ClientContext &caller, const string &catalog
 		connection = connections.Find(caller.GetConnectionId(), catalog);
 	}
 	if (!connection) {
-		throw NotImplementedException("OpenIVM cannot join the transaction of DuckLake catalog '%s': this DuckLake "
-		                              "version does not identify its metadata connection",
-		                              lake);
+		throw NotImplementedException(
+		    "OpenIVM cannot join the transaction of DuckLake catalog '%s': either it used the lake before OpenIVM was "
+		    "loaded, or this DuckLake version does not identify its metadata connection",
+		    lake);
 	}
 	// It works for the caller, which holds the mutation gate.
 	TransactionalMVLockState::Get(*connection)
@@ -528,6 +529,10 @@ void LakeTransaction::TransactionBegin(MetaTransaction &transaction, ClientConte
 	undeclared_writes.clear();
 	certain_writes.clear();
 	seen_from_start = true;
+	// DuckDB lets a transaction write these two next to one database, and commits the databases in reverse order of
+	// their first use. As the first, they commit only after a lake, which can refuse, did.
+	transaction.GetTransaction(Catalog::GetSystemCatalog(context).GetAttached());
+	transaction.GetTransaction(*ClientData::Get(context).temporary_objects);
 	if (!IsLakeConnection(context) || context.transaction.IsAutoCommit()) {
 		return;
 	}

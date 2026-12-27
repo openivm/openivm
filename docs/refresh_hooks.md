@@ -60,6 +60,7 @@ The examples below register hooks by selecting the key this way. A hook row whos
   they created or dropped, and the caller's temporary tables. In autocommit, a `SET` or
   `SET VARIABLE` in a hook ends with that hook; inside an explicit transaction it changes the
   caller's session. A statement prepared in a hook (`PREPARE`) stays in the session.
+  If the commit fails, what the hooks wrote to temporary tables is undone too.
 - **Hooks that write to another database:** DuckDB cannot write two databases in one transaction.
   A function of DuckLake that writes, such as `ducklake_add_data_files`, counts as a write to its lake.
   If a hook statement binds before the refresh starts and certainly writes to another database than

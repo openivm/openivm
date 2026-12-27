@@ -1,0 +1,133 @@
+# name: test/sql/ducklake_rejected_commit.test
+# description: A lake that refuses the commit of a hook or a refresh also undoes the temporary tables written with it
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+# DuckLake refuses a commit without a message once a lake requires one. state() has the rows of the view, those that
+# the hook wrote to either lake and to the temporary table, the temporary tables that it created, and whether it is
+# still owed.
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_cascade_refresh = 'off';
+ATTACH 'ducklake:{TEST_DIR}/rejected_commit.db' AS dl (DATA_PATH '{TEST_DIR}/rejected_commit');
+ATTACH 'ducklake:{TEST_DIR}/rejected_commit_other.db' AS lb (DATA_PATH '{TEST_DIR}/rejected_commit_other');
+CREATE TABLE dl.t(i INT);
+INSERT INTO dl.t VALUES (1);
+CREATE TABLE dl.audit(i INT);
+CREATE TABLE lb.audit(i INT);
+CREATE TEMP TABLE tmp(i INT);
+CREATE MATERIALIZED VIEW dl.a AS SELECT count(*) AS n FROM dl.t;
+CREATE MACRO state() AS TABLE
+SELECT (SELECT n FROM dl.a), (SELECT count(*) FROM dl.audit) + (SELECT count(*) FROM lb.audit), (SELECT count(*) FROM tmp),
+       (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'made'), coalesce(pending_after_hook, false)
+FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+
+# The hook uses the lake or the temporary table first. In dl it is part of the refresh, in lb it commits apart from it.
+foreach lake dl lb
+
+foreach mode before after
+
+foreach first audit tmp
+
+statement ok
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'SELECT count(*) FROM ' ||
+    CASE '{first}' WHEN 'audit' THEN '{lake}.audit' ELSE 'tmp' END ||
+    '; INSERT INTO {lake}.audit VALUES (9); INSERT INTO tmp VALUES (9); CREATE TEMP TABLE made(i INT)', '{mode}'
+FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+INSERT INTO dl.t VALUES (2);
+CALL {lake}.set_option('require_commit_message', true);
+
+statement error
+PRAGMA refresh('dl.a');
+----
+commit message
+
+# Only an after-hook that commits apart from the refresh leaves the view refreshed, and stays owed.
+query IIIII
+SELECT n = CASE WHEN '{lake}' = 'lb' AND '{mode}' = 'after' THEN 2 ELSE 1 END, audit_rows, tmp_rows, made,
+       owed = ('{lake}' = 'lb' AND '{mode}' = 'after')
+FROM state() result(n, audit_rows, tmp_rows, made, owed);
+----
+true	0	0	0	true
+
+# The same in the caller's transaction, which has used the lake before. There a hook cannot write to the other lake.
+statement ok
+BEGIN;
+SELECT count(*) FROM dl.t;
+
+onlyif lake=dl
+statement ok
+PRAGMA refresh('dl.a');
+
+onlyif lake=dl
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+onlyif lake=dl
+statement error
+COMMIT;
+----
+commit message
+
+onlyif lake=lb
+statement error
+PRAGMA refresh('dl.a');
+----
+already modified database
+
+onlyif lake=lb
+statement ok
+ROLLBACK;
+
+query III
+SELECT audit_rows, tmp_rows, made FROM state() result(n, audit_rows, tmp_rows, made, owed);
+----
+0	0	0
+
+# The next refresh runs the hook once.
+statement ok
+CALL {lake}.set_option('require_commit_message', false);
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query IIIII
+SELECT * FROM state();
+----
+2	1	1	1	false
+
+statement ok
+DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_hooks;
+DELETE FROM {lake}.audit;
+DELETE FROM tmp;
+DROP TABLE temp.main.made;
+DELETE FROM dl.t WHERE i = 2;
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+endloop
+
+endloop
+
+endloop
