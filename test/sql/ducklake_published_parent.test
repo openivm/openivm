@@ -492,3 +492,47 @@ statement error
 CREATE MATERIALIZED VIEW dl.too_wide AS SELECT j0.k, s32.v FROM dl.j0 JOIN dl.j1 AS s1 ON s1.k = j0.k JOIN dl.j1 AS s2 ON s2.k = j0.k JOIN dl.j1 AS s3 ON s3.k = j0.k JOIN dl.j1 AS s4 ON s4.k = j0.k JOIN dl.j1 AS s5 ON s5.k = j0.k JOIN dl.j1 AS s6 ON s6.k = j0.k JOIN dl.j1 AS s7 ON s7.k = j0.k JOIN dl.j1 AS s8 ON s8.k = j0.k JOIN dl.j1 AS s9 ON s9.k = j0.k JOIN dl.j1 AS s10 ON s10.k = j0.k JOIN dl.j1 AS s11 ON s11.k = j0.k JOIN dl.j1 AS s12 ON s12.k = j0.k JOIN dl.j1 AS s13 ON s13.k = j0.k JOIN dl.j1 AS s14 ON s14.k = j0.k JOIN dl.j1 AS s15 ON s15.k = j0.k JOIN dl.j1 AS s16 ON s16.k = j0.k JOIN dl.j1 AS s17 ON s17.k = j0.k JOIN dl.j1 AS s18 ON s18.k = j0.k JOIN dl.j1 AS s19 ON s19.k = j0.k JOIN dl.j1 AS s20 ON s20.k = j0.k JOIN dl.j1 AS s21 ON s21.k = j0.k JOIN dl.j1 AS s22 ON s22.k = j0.k JOIN dl.j1 AS s23 ON s23.k = j0.k JOIN dl.j1 AS s24 ON s24.k = j0.k JOIN dl.j1 AS s25 ON s25.k = j0.k JOIN dl.j1 AS s26 ON s26.k = j0.k JOIN dl.j1 AS s27 ON s27.k = j0.k JOIN dl.j1 AS s28 ON s28.k = j0.k JOIN dl.j1 AS s29 ON s29.k = j0.k JOIN dl.j1 AS s30 ON s30.k = j0.k JOIN dl.j1 AS s31 ON s31.k = j0.k JOIN dl.j1 AS s32 ON s32.k = j0.k;
 ----
 it joins 33 tables, and incremental maintenance supports at most 32 tables per join
+
+# A key scoped LEFT JOIN must filter the published parent rather than
+# reading the unpinned maintenance table or filtering after both joins.
+statement ok
+CREATE MATERIALIZED VIEW dl.driver AS SELECT k, v FROM dl.j0;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.repair AS
+SELECT d.k, d.v, a.v AS av, b.v AS bv
+FROM dl.driver d LEFT JOIN dl.j1 a ON d.k=a.k LEFT JOIN dl.j2 b ON d.k=b.k;
+
+statement ok
+INSERT INTO dl.j0 VALUES (4, 42), (1, 21);
+
+statement ok
+PRAGMA refresh('driver');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.driver EXCEPT ALL FROM dl.j0)),
+       (SELECT count(*) FROM (FROM dl.j0 EXCEPT ALL FROM dl.driver));
+----
+0	0
+
+statement ok
+UPDATE dl.j2 SET v=43 WHERE k=1;
+
+statement ok
+PRAGMA refresh('repair');
+
+query II
+WITH expected AS (
+    SELECT d.k, d.v, a.v AS av, b.v AS bv
+    FROM dl.j0 d LEFT JOIN dl.j1 a ON d.k=a.k LEFT JOIN dl.j2 b ON d.k=b.k
+)
+SELECT (SELECT count(*) FROM (FROM dl.repair EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.repair));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_visible___openivm_mv_646c_6d61696e_647269766572_ openivm_lj_src INNER JOIN openivm_affected')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_726570616972_.sql');
+----
+true

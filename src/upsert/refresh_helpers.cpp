@@ -1225,6 +1225,22 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
 	auto source_parts = ParseLineageSourceName(key_source.table, BaseTableNameFromDeltaKey(source.table_name));
 	auto source_table = source_parts.size() == 1 ? SqlUtils::QuoteIdentifier(source_parts[0]) : key_source.table;
 	string source_ref = SqlUtils::FindTableReferenceOccurrence(view_query_sql, source_table, key_source.occurrence);
+	// A DuckLake parent records changes against its backing table, but the
+	// compiled SELECT reads the snapshot-pinned publication. Keep that pin
+	// and restrict the published rows before joining the other inputs.
+	if (source_ref.empty() && require_complete_scope && key_source.occurrence == 0 &&
+	    !key_source.identity_columns.empty() && StringUtil::StartsWith(source.table_name, openivm::DATA_TABLE_PREFIX)) {
+		auto parent = PublishedSourceViewName(source.table_name);
+		auto loc = metadata.GetInternalLocation(parent, source.catalog_name, source.schema_name);
+		auto published = SqlUtils::FullName(loc.catalog_name, loc.schema_name, PublishedViewName(parent));
+		if (!metadata.GetPublishedQuery(parent).IsNull() &&
+		    SqlUtils::FindTableReferenceOccurrence(view_query_sql, published, 1).empty() &&
+		    std::none_of(key_source.identity_columns.begin(), key_source.identity_columns.end(),
+		                 [](const string &column) { return IncrementalTableNames::IsInternalColumn(column); })) {
+			source_table = published;
+			source_ref = SqlUtils::FindTableReferenceOccurrence(view_query_sql, source_table, 0);
+		}
+	}
 	if (source_ref.empty()) {
 		return "";
 	}
