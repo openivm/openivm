@@ -32,6 +32,8 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/peg/matcher_token.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
@@ -47,6 +49,24 @@
 #include <map>
 
 namespace duckdb {
+
+// DuckLake stores uncollated columns. CREATE restores collations using
+// * REPLACE in the public view. A plain star over the internal publication
+// needs no type recovery, so don't load its historical catalog just to bind it.
+static bool PlainSnapshotProjection(ViewCatalogEntry &view, const string &published) {
+	auto &node = *view.GetQuery().node;
+	if (node.type != QueryNodeType::SELECT_NODE || !node.cte_map.map.empty()) {
+		return false;
+	}
+	auto &select = node.Cast<SelectNode>();
+	if (!select.from_table || select.from_table->type != TableReferenceType::BASE_TABLE ||
+	    select.from_table->Cast<BaseTableRef>().Table().GetIdentifierName() != published ||
+	    select.select_list.size() != 1 || select.select_list.front()->GetExpressionClass() != ExpressionClass::STAR) {
+		return false;
+	}
+	auto &star = select.select_list.front()->Cast<StarExpression>();
+	return star.ReplaceList().empty() && !star.IsColumns() && !star.Expression();
+}
 
 static bool RequiresNativeValueIdentity(const vector<string> &expressions) {
 	for (auto &sql : expressions) {
@@ -1495,6 +1515,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				auto &view = Catalog::GetEntry<ViewCatalogEntry>(
 				    *con.context, QualifiedName(Identifier(view_catalog_name), Identifier(view_schema_name),
 				                                Identifier(sql_name.empty() ? view_name : sql_name)));
+				if (snapshot_publication && PlainSnapshotProjection(view, PublishedViewName(view_name))) {
+					return;
+				}
 				view.BindView(*con.context);
 				auto columns = view.GetColumnInfo();
 				for (idx_t i = 0; i < columns->names.size(); i++) {
