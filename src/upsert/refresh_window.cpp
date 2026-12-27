@@ -499,8 +499,10 @@ static string BuildDuckLakeLookupChangedKeysSQL(const DuckLakeSourceSpec &source
 	string output_col = SqlUtils::QuoteIdentifier(output_name);
 	string join_operator = op.null_safe ? " IS NOT DISTINCT FROM " : " = ";
 	auto lookup_at = [&](int64_t snapshot) {
-		return "SELECT " + lookup_out + " AS " + output_col + " FROM " + changed + " c JOIN " + lookup_table +
-		       " AS l AT (VERSION => " + to_string(snapshot) + ") ON " + lookup_col + join_operator +
+		// Only the set of owner keys is consumed. A repeated peer (including NULL)
+		// must not multiply every owner by every changed row in its partition.
+		return "SELECT " + lookup_out + " AS " + output_col + " FROM " + lookup_table + " AS l AT (VERSION => " +
+		       to_string(snapshot) + ") SEMI JOIN " + changed + " c ON " + lookup_col + join_operator +
 		       "c.openivm_join_key";
 	};
 	// With no retractions all old matches are present in the new snapshot.
