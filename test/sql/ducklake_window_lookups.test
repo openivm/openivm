@@ -206,3 +206,118 @@ SELECT (SELECT count(*) FROM (FROM dl.ranks EXCEPT ALL FROM expected)),
        (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ranks));
 ----
 0	0
+
+# A NULL-padded owner cannot match the next lookup by equality. With a
+# null-safe condition the same shortcut would miss unmatched owners.
+statement ok
+INSERT INTO dl.owners VALUES (3,42);
+
+statement ok
+CREATE VIEW expected_chain AS
+SELECT o.k, r.score, t.label
+FROM dl.owners o
+LEFT JOIN (SELECT k, score FROM (
+  SELECT k, score, row_number() OVER (PARTITION BY k ORDER BY score DESC) AS rn FROM dl.recent
+) WHERE rn=1) r ON o.k=r.k
+LEFT JOIN dl.archive a ON o.k=a.k
+LEFT JOIN (SELECT v, label FROM (
+  SELECT v, label, row_number() OVER (PARTITION BY v ORDER BY label DESC) AS rn FROM dl.codes
+) WHERE rn=1) t ON a.v=t.v
+WHERE coalesce(t.label, '') <> 'excluded';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.chain AS
+SELECT o.k, r.score, t.label
+FROM dl.owners o
+LEFT JOIN (SELECT k, score FROM (
+  SELECT k, score, row_number() OVER (PARTITION BY k ORDER BY score DESC) AS rn FROM dl.recent
+) WHERE rn=1) r ON o.k=r.k
+LEFT JOIN dl.archive a ON o.k=a.k
+LEFT JOIN (SELECT v, label FROM (
+  SELECT v, label, row_number() OVER (PARTITION BY v ORDER BY label DESC) AS rn FROM dl.codes
+) WHERE rn=1) t ON a.v=t.v
+WHERE coalesce(t.label, '') <> 'excluded';
+
+statement ok
+CREATE VIEW expected_nullchain AS
+SELECT o.k, r.score, t.label
+FROM dl.owners o
+LEFT JOIN (SELECT k, score FROM (
+  SELECT k, score, row_number() OVER (PARTITION BY k ORDER BY score DESC) AS rn FROM dl.recent
+) WHERE rn=1) r ON o.k=r.k
+LEFT JOIN dl.archive a ON o.k=a.k
+LEFT JOIN (SELECT v, label FROM (
+  SELECT v, label, row_number() OVER (PARTITION BY v ORDER BY label DESC) AS rn FROM dl.codes
+) WHERE rn=1) t ON a.v IS NOT DISTINCT FROM t.v
+WHERE coalesce(t.label, '') <> 'excluded';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.nullchain AS
+SELECT o.k, r.score, t.label
+FROM dl.owners o
+LEFT JOIN (SELECT k, score FROM (
+  SELECT k, score, row_number() OVER (PARTITION BY k ORDER BY score DESC) AS rn FROM dl.recent
+) WHERE rn=1) r ON o.k=r.k
+LEFT JOIN dl.archive a ON o.k=a.k
+LEFT JOIN (SELECT v, label FROM (
+  SELECT v, label, row_number() OVER (PARTITION BY v ORDER BY label DESC) AS rn FROM dl.codes
+) WHERE rn=1) t ON a.v IS NOT DISTINCT FROM t.v
+WHERE coalesce(t.label, '') <> 'excluded';
+
+statement ok
+INSERT INTO dl.codes VALUES (NULL,'missing'),(8,'excluded');
+
+statement ok
+PRAGMA refresh('chain');
+
+query II
+WITH expected AS (SELECT * FROM expected_chain)
+SELECT (SELECT count(*) FROM (FROM dl.chain EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.chain));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_636861696e_.sql');
+----
+true
+
+statement ok
+PRAGMA refresh('nullchain');
+
+query II
+WITH expected AS (SELECT * FROM expected_nullchain)
+SELECT (SELECT count(*) FROM (FROM dl.nullchain EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.nullchain));
+----
+0	0
+
+statement ok
+DELETE FROM dl.archive WHERE k=1;
+
+statement ok
+PRAGMA refresh('chain');
+
+query II
+WITH expected AS (SELECT * FROM expected_chain)
+SELECT (SELECT count(*) FROM (FROM dl.chain EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.chain));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_636861696e_.sql');
+----
+true
+
+statement ok
+PRAGMA refresh('nullchain');
+
+query II
+WITH expected AS (SELECT * FROM expected_nullchain)
+SELECT (SELECT count(*) FROM (FROM dl.nullchain EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.nullchain));
+----
+0	0

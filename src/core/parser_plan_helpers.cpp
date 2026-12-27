@@ -4954,10 +4954,12 @@ struct LinearWindowLookups {
 		string source_col;
 		// The keyed input's column that the join equates with it.
 		ColumnBinding spine_column;
+		bool matches_null;
 	};
 	vector<Lookup> lookups;
 	// The scanned key column of every keyed scan that no join above pads with NULLs.
 	unordered_map<TableIndex, string> spine_scans;
+	unordered_set<TableIndex> nullable_scans;
 	bool preserved = true;
 };
 
@@ -5100,6 +5102,7 @@ static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &
 		// The first other conjunct that equates a column of each input.
 		optional<ColumnBinding> spine_column;
 		optional<ColumnBinding> lookup_key;
+		bool matches_null = false;
 		for (auto &condition : join.conditions) {
 			if (!condition.IsComparison() || !IsRowLocalDeterministicExpression(condition.GetLHS()) ||
 			    !IsRowLocalDeterministicExpression(condition.GetRHS())) {
@@ -5118,6 +5121,7 @@ static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &
 				if (!spine_column) {
 					spine_column = left->Binding();
 					lookup_key = right->Binding();
+					matches_null = condition.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
 				}
 				continue;
 			}
@@ -5169,7 +5173,7 @@ static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &
 			if (column.second.empty()) {
 				return false;
 			}
-			lookups->lookups.push_back({column.first, column.second, *spine_column});
+			lookups->lookups.push_back({column.first, column.second, *spine_column, matches_null});
 		}
 		return true;
 	}
@@ -5193,8 +5197,11 @@ static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &
 		if (!entry.second && !StringUtil::CIEquals(entry.first->second, column)) {
 			entry.first->second.clear();
 		}
-		if (lookups && lookups->preserved && !column.empty()) {
+		if (lookups && !column.empty()) {
 			lookups->spine_scans[get.table_index] = column;
+			if (!lookups->preserved) {
+				lookups->nullable_scans.insert(get.table_index);
+			}
 		}
 		return true;
 	}
@@ -5213,10 +5220,28 @@ static string TopWindowOutputKey(const CreateMVPlanFacts &facts, const vector<st
 	}
 	auto *row_number =
 	    top->type == LogicalOperatorType::LOGICAL_WINDOW ? GetLinearRowNumber(top->Cast<LogicalWindow>()) : nullptr;
-	if (!row_number) {
+	ColumnBinding partition;
+	if (row_number) {
+		partition = row_number->Partitions()[0]->Cast<BoundColumnRefExpression>().Binding();
+	} else if (!facts.ducklake_table_info.empty() && facts.windows.size() > 1 &&
+	           top->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		// When each ranking is a lookup, try the exposed key of the first
+		// LEFT JOIN. IsLinearWindowInput must still prove every input.
+		while (top->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+			top = top->children[0].get();
+		}
+		auto &join = top->Cast<LogicalComparisonJoin>();
+		if (join.join_type != JoinType::LEFT || join.conditions.size() != 1 || !join.conditions[0].IsComparison()) {
+			return "";
+		}
+		auto *key = GetLocalIdentityRef(join.conditions[0].GetLHS());
+		if (!key) {
+			return "";
+		}
+		partition = key->Binding();
+	} else {
 		return "";
 	}
-	auto partition = row_number->Partitions()[0]->Cast<BoundColumnRefExpression>().Binding();
 	if (!ChaseIdentityBinding(partition, facts, LINEAR_BINDING_DEPTH)) {
 		return "";
 	}
@@ -5234,7 +5259,7 @@ static string TopWindowOutputKey(const CreateMVPlanFacts &facts, const vector<st
 }
 
 // One LOOKUP op per lookup: the keys of the current rows of the scan that supplies the join value. The
-// scan must carry that value and the key unchanged, and no join above it may pad its rows with NULLs.
+// scan must carry that value and the key unchanged. A NULL-padded row can never match an ordinary equality.
 static bool AddLookupLineageOps(const CreateMVPlanFacts &facts, const LinearWindowLookups &lookups,
                                 const string &output_col, vector<RefreshMetadata::WindowPartitionLineageOp> &out) {
 	auto pending = lookups.lookups;
@@ -5288,6 +5313,8 @@ static bool AddLookupLineageOps(const CreateMVPlanFacts &facts, const LinearWind
 		auto occurrence = get ? facts.occurrence_by_index.find(get->table_index) : facts.occurrence_by_index.end();
 		RefreshMetadata::WindowPartitionLineageOp op;
 		if (spine == lookups.spine_scans.end() || occurrence == facts.occurrence_by_index.end() ||
+		    (lookups.nullable_scans.count(get->table_index) &&
+		     (lookup.matches_null || facts.ducklake_table_info.empty())) ||
 		    !GetLogicalGetColumnName(*get, binding.column_index, op.lookup_col)) {
 			return false;
 		}
