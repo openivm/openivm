@@ -4214,8 +4214,9 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 		for (idx_t i = 0; i < projection.expressions.size() && i < output_names.size(); i++) {
 			auto *output = &OutputKeyExpression(*projection.expressions[i], facts);
 			if (auto *key = RankedCorrelationKey(facts, *output)) {
-				if (partition_columns.size() == 1 && StringUtil::CIEquals(
-				        RefreshMetadata::ParseWindowColumn(partition_columns.front()).first, output_names[i])) {
+				if (partition_columns.size() == 1 &&
+				    StringUtil::CIEquals(RefreshMetadata::ParseWindowColumn(partition_columns.front()).first,
+				                         output_names[i])) {
 					correlated_key = output_names[i];
 				}
 				output = key;
@@ -5331,14 +5332,16 @@ static bool RankedFullJoinInputs(const CreateMVPlanFacts &facts, const Expressio
 			break;
 		}
 		if ((parent->type != LogicalOperatorType::LOGICAL_PROJECTION &&
-		     parent->type != LogicalOperatorType::LOGICAL_FILTER) || !AllRowLocalDeterministic(parent->expressions)) {
+		     parent->type != LogicalOperatorType::LOGICAL_FILTER) ||
+		    !AllRowLocalDeterministic(parent->expressions)) {
 			return false;
 		}
 	}
 	auto &condition = join.conditions.front();
 	auto &value = WindowKeyExpression(output, facts);
 	if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
-	    value.GetExpressionType() != ExpressionType::OPERATOR_COALESCE || !IsGroupScopeTieSafeType(value.GetReturnType())) {
+	    value.GetExpressionType() != ExpressionType::OPERATOR_COALESCE ||
+	    !IsGroupScopeTieSafeType(value.GetReturnType())) {
 		return false;
 	}
 	auto &keys = value.Cast<BoundOperatorExpression>().GetChildren();
@@ -5400,9 +5403,9 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		return decline("root does not expose the top projection");
 	}
 	if (keyed_joins) {
-		auto output_col = lookup_scope && partition_columns.empty()
-		                      ? TopWindowOutputKey(facts, output_names)
-		                      : global_rank ? string() : RefreshMetadata::ParseWindowColumn(partition_columns[0]).first;
+		auto output_col = lookup_scope && partition_columns.empty() ? TopWindowOutputKey(facts, output_names)
+		                  : global_rank ? string()
+		                                : RefreshMetadata::ParseWindowColumn(partition_columns[0]).first;
 		auto output = std::find_if(output_names.begin(), output_names.end(),
 		                           [&](const string &name) { return StringUtil::CIEquals(name, output_col); });
 		if (output == output_names.end() || IncrementalTableNames::IsInternalColumn(output_col) ||
@@ -5417,12 +5420,11 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		LinearWindowLookups lookups;
 		bool full_pair = !facts.ducklake_table_info.empty() && !lookup_scope && facts.comparison_joins.size() == 1 &&
 		                 facts.comparison_joins.front()->join_type == JoinType::OUTER;
-		bool linear = full_pair
-		                  ? output_key.column_index < top->expressions.size() &&
-		                        RankedFullJoinInputs(facts, *top->expressions[output_key.column_index], table_indexes,
-		                                             scans, key_columns)
-		                  : IsLinearWindowInput(*node, facts, table_indexes, scans, 0, output_key, key_columns,
-		                                        lookup_scope ? &lookups : nullptr);
+		bool linear = full_pair ? output_key.column_index < top->expressions.size() &&
+		                              RankedFullJoinInputs(facts, *top->expressions[output_key.column_index],
+		                                                   table_indexes, scans, key_columns)
+		                        : IsLinearWindowInput(*node, facts, table_indexes, scans, 0, output_key, key_columns,
+		                                              lookup_scope ? &lookups : nullptr);
 		if (!linear || scans != facts.source_occurrences.size()) {
 			return decline("rows of one output key read source rows of other keys");
 		}
@@ -5638,13 +5640,14 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 // A nullable business key can share its rank-one partition with a fallback row.
 // Only a direct pair from a single scan admits the bucket expansion at refresh.
 static optional<pair<ColumnBinding, ColumnBinding>> NullableLatestPartition(const CreateMVPlanFacts &facts,
-                                                                           const LogicalWindow &window) {
+                                                                            const LogicalWindow &window) {
 	auto *rank = GetSingleRowNumber(window);
 	if (facts.ducklake_table_info.empty() || facts.windows.size() != 1 || !rank || rank->Partitions().size() != 1) {
 		return {};
 	}
 	auto &part = WindowKeyExpression(*rank->Partitions().front(), facts);
-	if (part.GetExpressionType() != ExpressionType::OPERATOR_COALESCE || !IsGroupScopeTieSafeType(part.GetReturnType())) {
+	if (part.GetExpressionType() != ExpressionType::OPERATOR_COALESCE ||
+	    !IsGroupScopeTieSafeType(part.GetReturnType())) {
 		return {};
 	}
 	auto &args = part.Cast<BoundOperatorExpression>().GetChildren();

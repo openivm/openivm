@@ -747,7 +747,8 @@ void RefreshMetadata::InvalidateView() {
 }
 
 void RefreshMetadata::UseView(shared_ptr<const ViewRecord> record) {
-	pinned_tables.clear();	view_record = std::move(record);
+	pinned_tables.clear();
+	view_record = std::move(record);
 }
 
 void RefreshMetadata::RegisterPlanningView(ClientContext &context, shared_ptr<const ViewRecord> record) {
@@ -2223,9 +2224,9 @@ static string BuildDuckLakeTableAtSQL(const string &catalog_name, const string &
 }
 
 RefreshMetadata::DuckLakeTableVersion RefreshMetadata::ReadDuckLakeTableAt(const string &catalog_name,
-                                                                            const string &schema_name,
-                                                                            const string &table_name,
-                                                                            int64_t snapshot_id) {
+                                                                           const string &schema_name,
+                                                                           const string &table_name,
+                                                                           int64_t snapshot_id) {
 	if (catalog_name.empty() || table_name.empty() || snapshot_id < 0) {
 		return {};
 	}
