@@ -4842,8 +4842,9 @@ static bool DeduplicatesInput(const CreateMVPlanFacts &facts, LogicalOperator &n
 	                   [&](const auto &expr) { return IsRankEqualsOne(*expr, facts, window); });
 }
 
-// Compare the raw values used below a deduplication, before filters and normalization.
-string DistinctInputKey(ClientContext &context, const string &query, const string &source) {
+// Compare the values read by every occurrence of this input, before filters and normalization.
+string WindowInputKey(ClientContext &context, const string &query, const string &source, bool &distinct) {
+	distinct = true;
 	auto statement = SqlUtils::TryParseSelect(query);
 	if (!statement) {
 		return "";
@@ -4855,7 +4856,7 @@ string DistinctInputKey(ClientContext &context, const string &query, const strin
 	Optimizer optimizer(*planner.binder, context);
 	RemoveUnusedColumns(optimizer).VisitOperator(planner.plan);
 	auto facts = BuildCreateMVPlanFacts(planner.plan.get(), SqlUtils::SessionDefaultLocation(context).catalog);
-	string key;
+	vector<string> keys;
 	for (auto &entry : facts.gets_by_index) {
 		auto &scan = *entry.second;
 		auto table = scan.GetTable();
@@ -4867,7 +4868,7 @@ string DistinctInputKey(ClientContext &context, const string &query, const strin
 			continue;
 		}
 		auto &ids = scan.GetColumnIds();
-		if (!key.empty() || ids.empty() || !scan.children.empty() ||
+		if (ids.empty() || !scan.children.empty() ||
 		    std::any_of(scan.names.begin(), scan.names.end(), [](const auto &name) {
 			    return StringUtil::CIEquals(name.GetIdentifierName(), openivm::MULTIPLICITY_COL);
 		    })) {
@@ -4882,24 +4883,33 @@ string DistinctInputKey(ClientContext &context, const string &query, const strin
 			}
 			node = facts.positions.at(node).parent;
 		}
-		if (!node || !DeduplicatesInput(facts, *node)) {
-			return "";
-		}
-		vector<string> keys;
+		distinct = distinct && node && DeduplicatesInput(facts, *node);
 		for (auto &id : ids) {
 			if (id.IsVirtualColumn() || id.GetPrimaryIndex() >= scan.names.size()) {
 				return "";
 			}
 			auto type = scan.GetColumnType(id);
-			if (type.HasAlias() || !IsGroupScopeTieSafeType(type)) {
+			if (type.HasAlias() || (!type.IsFloating() && !IsGroupScopeTieSafeType(type))) {
 				return "";
 			}
 			auto name = SqlUtils::QuoteIdentifier(scan.names[id.GetPrimaryIndex()].GetIdentifierName());
-			keys.push_back(type.id() == LogicalTypeId::VARCHAR ? "system.main.encode(" + name + ")" : name);
+			if (type.id() == LogicalTypeId::VARCHAR) {
+				name = "system.main.encode(" + name + ")";
+			}
+			if (!VectorContains(keys, name)) {
+				keys.push_back(name);
+				if (type.IsFloating()) {
+					// Grouping alone loses the sign of a zero.
+					keys.push_back("system.main.signbit(" + name + ")");
+					distinct = false;
+				}
+			}
 		}
-		key = keys.size() == 1 ? keys.front() : "ROW(" + StringUtil::Join(keys, ", ") + ")";
 	}
-	return key;
+	if (keys.empty()) {
+		return "";
+	}
+	return keys.size() == 1 ? keys.front() : "ROW(" + StringUtil::Join(keys, ", ") + ")";
 }
 
 static bool ReadsWindow(const LogicalOperator &node) {
@@ -5436,9 +5446,11 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		return decline("root does not expose the top projection");
 	}
 	if (keyed_joins) {
-		auto output_col = lookup_scope && partition_columns.empty() ? TopWindowOutputKey(facts, output_names)
-		                  : global_rank ? string()
-		                                : RefreshMetadata::ParseWindowColumn(partition_columns[0]).first;
+		if (global_rank) {
+			return decline("a joined window needs a partition key");
+		}
+		auto output_col = partition_columns.empty() ? TopWindowOutputKey(facts, output_names)
+		                                            : RefreshMetadata::ParseWindowColumn(partition_columns[0]).first;
 		auto output = std::find_if(output_names.begin(), output_names.end(),
 		                           [&](const string &name) { return StringUtil::CIEquals(name, output_col); });
 		if (output == output_names.end() || IncrementalTableNames::IsInternalColumn(output_col) ||

@@ -57,7 +57,7 @@ namespace duckdb {
 
 static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadata, Connection &con,
                                 const RefreshTarget &target, DeltaActivityResult *active_activity,
-                                const optional<string> &full_refresh_plan = {});
+                                const optional<string> &full_refresh_plan = {}, string *reason = nullptr);
 
 // User-facing "schema.name" for error messages; view_key is the internal storage key.
 static string DisplayViewName(RefreshMetadata &metadata, const string &view_schema_name, const string &view_key) {
@@ -737,10 +737,9 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		auto delta_check_start = std::chrono::steady_clock::now();
 		// The shortcut advances DuckLake watermarks, which only the lease holder may do.
 		lease.Require(display_name);
-		if (TrySkipEmptyRefresh(context, probe_meta, probe_con, target, &delta_activity, skippable_plan)) {
-			profiler.AddStep("check_empty_delta", delta_check_start,
-			                 delta_activity.tables_with_changes ? "unchanged distinct input"
-			                                                    : "no pending source changes");
+		string reason = "no pending source changes";
+		if (TrySkipEmptyRefresh(context, probe_meta, probe_con, target, &delta_activity, skippable_plan, &reason)) {
+			profiler.AddStep("check_empty_delta", delta_check_start, reason);
 			profiler.AddTotal();
 			profiler.Flush();
 			return;
@@ -1562,11 +1561,10 @@ static AuxCatalogTarget ResolveAuxCatalogTarget(RefreshMetadata &metadata, Conne
 	return target;
 }
 
-// If a distinct input value had positive multiplicity on both sides, a
-// change of multiplicity alone cannot renumber a dimension. Only changed
-// values have to be checked against the pinned source.
-static bool UnchangedDuckLakeDistinctInput(ClientContext &context, RefreshMetadata &metadata, Connection &con,
-                                           const string &view, const DeltaActivityResult::Source &source) {
+// Check the projection as a bag unless every occurrence feeds a deduplication.
+static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata &metadata, Connection &con,
+                                         const string &view, const DeltaActivityResult::Source &source,
+                                         bool &distinct) {
 	if (!source.ok || source.backfill_source_table_id || source.last_snapshot_id < 0 ||
 	    source.current_snapshot_id <= source.last_snapshot_id) {
 		return false;
@@ -1582,7 +1580,7 @@ static bool UnchangedDuckLakeDistinctInput(ClientContext &context, RefreshMetada
 		ScopedDefaultCollation creation_collation(*con.context, collation);
 		ScopedTimeZone timezone(*con.context, metadata.GetCreationTimeZone(view));
 		ScopedViewSearchPath path(*con.context, metadata.GetCreationSearchPath(view));
-		con.context->RunFunctionInTransaction([&]() { key = DistinctInputKey(*con.context, query, table); });
+		con.context->RunFunctionInTransaction([&]() { key = WindowInputKey(*con.context, query, table, distinct); });
 	} catch (std::exception &) {
 		return false;
 	}
@@ -1592,6 +1590,14 @@ static bool UnchangedDuckLakeDistinctInput(ClientContext &context, RefreshMetada
 	auto delta = BuildDuckLakeSignedDeltaRelation({source.catalog_name, source.schema_name, source.source_table_name},
 	                                              source.last_snapshot_id, source.current_snapshot_id);
 	auto weight = string(openivm::MULTIPLICITY_COL);
+	if (!distinct) {
+		if (!source.has_deletes) {
+			return false;
+		}
+		auto result =
+		    con.Query("SELECT 1 FROM " + delta + " GROUP BY " + key + " HAVING sum(" + weight + ") <> 0 LIMIT 1");
+		return !result->HasError() && result->RowCount() == 0;
+	}
 	// A count of zero means the last copy left. A count equal to the net
 	// increase means the first copy arrived. Both change the distinct set.
 	auto sql = "WITH d AS (SELECT " + key + " AS k, sum(" + weight + ") AS n FROM " + delta +
@@ -1605,7 +1611,7 @@ static bool UnchangedDuckLakeDistinctInput(ClientContext &context, RefreshMetada
 
 static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadata, Connection &con,
                                 const RefreshTarget &target, DeltaActivityResult *active_activity,
-                                const optional<string> &full_refresh_plan) {
+                                const optional<string> &full_refresh_plan, string *reason) {
 	const auto &view_name = target.view_name;
 	// An explicit recompute is also a repair path when no source deltas were captured.
 	if (!SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) ||
@@ -1627,14 +1633,37 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 
 	auto delta_tables = metadata.GetDeltaTables(view_name);
 	auto activity = BuildDeltaActivityResult(metadata, con, target, delta_tables);
-	if (active_activity && activity.all_ducklake && !activity.requires_full_refresh &&
-	    activity.tables_with_changes == 1 && metadata.GetViewType(view_name) == RefreshType::WINDOW_PARTITION &&
-	    metadata.GetWindowPartitionColumns(view_name).empty()) {
+	if (active_activity && activity.all_ducklake && !activity.requires_full_refresh && activity.tables_with_changes &&
+	    metadata.GetViewType(view_name) == RefreshType::WINDOW_PARTITION) {
+		RefreshMetadata::WindowPartitionLineage lineage;
+		metadata.GetWindowPartitionLineage(view_name, lineage);
+		auto unscoped =
+		    activity.tables_with_changes == 1 && (metadata.GetWindowPartitionColumns(view_name).empty() ||
+		                                          !lineage.proven_columns || lineage.proven_columns->empty());
 		for (auto &source : activity.sources) {
-			if (source.has_changes && UnchangedDuckLakeDistinctInput(context, metadata, con, view_name, source)) {
+			if (!source.has_changes) {
+				continue;
+			}
+			// A changed lookup outside the keyed plan forces a whole-view comparison.
+			// Do not rescan deltas that already have a usable partition key.
+			if (!unscoped && (!lineage.keyed_sources || !source.has_deletes ||
+			                  std::any_of(lineage.ops.begin(), lineage.ops.end(), [&](const auto &op) {
+				                  return ResolveDeltaMetadataKey(metadata, view_name, op.source, delta_tables) ==
+				                         source.delta_table_name;
+			                  }))) {
+				continue;
+			}
+			bool distinct = false;
+			if (!UnchangedDuckLakeWindowInput(context, metadata, con, view_name, source, distinct)) {
+				continue;
+			}
+			source.unchanged_projection = !distinct;
+			if (activity.tables_with_changes == 1) {
 				activity.ducklake_snapshot_advances.emplace_back(source.delta_table_name, source.current_snapshot_id,
 				                                                 -1);
-				active_activity->tables_with_changes = activity.tables_with_changes;
+				if (reason) {
+					*reason = distinct ? "unchanged distinct input" : "unchanged window input";
+				}
 				activity.active_delta_table_names.clear();
 				break;
 			}

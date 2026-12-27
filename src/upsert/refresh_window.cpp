@@ -795,7 +795,7 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 		if (activity && lineage.keyed_sources && !activity->requires_full_refresh &&
 		    std::any_of(activity->sources.begin(), activity->sources.end(), [&](const auto &source) {
 			    return source.delta_table_name == spec.metadata_key && source.ducklake && source.ok &&
-			           !source.has_changes && !source.backfill_source_table_id &&
+			           (!source.has_changes || source.unchanged_projection) && !source.backfill_source_table_id &&
 			           source.last_snapshot_id == spec.old_snap && source.current_snapshot_id == spec.current_snap;
 		    })) {
 			continue;

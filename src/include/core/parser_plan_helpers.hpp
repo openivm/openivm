@@ -26,8 +26,8 @@ class Planner;
 
 // Compiler-only source boundary; generated columns retain their logical identity.
 void PlanWithSourceColumns(Planner &planner, unique_ptr<SQLStatement> statement);
-// Raw input columns whose set of values determines a duplicate-insensitive subquery.
-string DistinctInputKey(ClientContext &context, const string &query, const string &source);
+// Identity of the raw input columns read by the view, and whether every use discards duplicates.
+string WindowInputKey(ClientContext &context, const string &query, const string &source, bool &distinct);
 // Throws when a bound, unoptimized plan reads a source's virtual rowid (issue #136).
 void RejectRowIdReferences(LogicalOperator &op);
 TableFunction SourceColumnsFunction();

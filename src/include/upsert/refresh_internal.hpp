@@ -177,6 +177,8 @@ struct DeltaActivityResult {
 		int64_t last_snapshot_id = -1;
 		int64_t current_snapshot_id = -1;
 		bool backfill_source_table_id = false;
+		// Signed changes cancel on all columns read by the current window query.
+		bool unchanged_projection = false;
 	};
 	vector<Source> sources;
 };
