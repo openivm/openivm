@@ -606,6 +606,40 @@ FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6a6
 ----
 true
 
+# NULL keys on either side remain distinct unmatched rows. A lookup can
+# replace, lose and regain a match while the other side keeps the same key.
+statement ok
+CREATE MATERIALIZED VIEW dl.ranked_pair AS
+WITH l AS (SELECT k, g, row_number() OVER (PARTITION BY k ORDER BY g DESC) AS r FROM dl.members),
+     s AS (SELECT k, v FROM dl.scores QUALIFY row_number() OVER (PARTITION BY k ORDER BY v DESC) = 1)
+SELECT coalesce(s.k, l.k) AS k, coalesce(s.v, l.g) AS value_
+FROM l FULL JOIN s ON l.k = s.k WHERE l.r = 1 OR l.r IS NULL;
+
+statement ok
+INSERT INTO dl.scores VALUES (NULL, 10, 10), (1, 10, 20);
+
+statement ok
+DELETE FROM dl.members WHERE k = 2;
+
+statement ok
+PRAGMA refresh('ranked_pair');
+
+query II
+WITH expected AS (WITH l AS (SELECT k, g, row_number() OVER (PARTITION BY k ORDER BY g DESC) AS r FROM dl.members),
+     s AS (SELECT k, v FROM dl.scores QUALIFY row_number() OVER (PARTITION BY k ORDER BY v DESC) = 1)
+SELECT coalesce(s.k, l.k) AS k, coalesce(s.v, l.g) AS value_
+FROM l FULL JOIN s ON l.k = s.k WHERE l.r = 1 OR l.r IS NULL)
+SELECT (SELECT count(*) FROM (FROM dl.ranked_pair EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ranked_pair));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b65645f70616972_.sql');
+----
+true
+
 # A filtered insert cannot change a standalone snapshot. Publishing the
 # same rows again would still force every reader to reload the catalog.
 statement ok

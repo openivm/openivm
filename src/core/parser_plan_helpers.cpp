@@ -5282,6 +5282,61 @@ static bool PassRankThroughProjection(const LogicalProjection &projection, Table
 	return true;
 }
 
+// FULL JOIN pads either side with NULL on a miss. Only the coalesced pair of equal
+// join keys therefore identifies both unmatched rows and matches after ranking.
+static bool RankedFullJoinInputs(const CreateMVPlanFacts &facts, const Expression &output,
+                                 unordered_set<TableIndex> &indexes, idx_t &scans,
+                                 case_insensitive_map_t<string> &columns) {
+	auto &join = *facts.comparison_joins.front();
+	if (join.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || join.conditions.size() != 1 ||
+	    !join.expressions.empty() || join.children.size() != 2 || facts.windows.size() != 2 ||
+	    facts.source_occurrences.size() != 2) {
+		return false;
+	}
+	for (auto *parent = facts.positions.at(&join).parent; parent; parent = facts.positions.at(parent).parent) {
+		if (parent->type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
+			break;
+		}
+		if ((parent->type != LogicalOperatorType::LOGICAL_PROJECTION &&
+		     parent->type != LogicalOperatorType::LOGICAL_FILTER) || !AllRowLocalDeterministic(parent->expressions)) {
+			return false;
+		}
+	}
+	auto &condition = join.conditions.front();
+	auto &value = WindowKeyExpression(output, facts);
+	if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
+	    value.GetExpressionType() != ExpressionType::OPERATOR_COALESCE || !IsGroupScopeTieSafeType(value.GetReturnType())) {
+		return false;
+	}
+	auto &keys = value.Cast<BoundOperatorExpression>().GetChildren();
+	if (keys.size() != 2) {
+		return false;
+	}
+	column_binding_set_t pair;
+	for (auto &expr : keys) {
+		auto *ref = GetLocalIdentityRef(*expr);
+		if (!ref) {
+			return false;
+		}
+		auto binding = ref->Binding();
+		if (!ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH) || !pair.insert(binding).second) {
+			return false;
+		}
+	}
+	for (idx_t side = 0; side < 2; side++) {
+		auto *ref = GetLocalIdentityRef(side ? condition.GetRHS() : condition.GetLHS());
+		if (!ref || ref->GetReturnType() != value.GetReturnType()) {
+			return false;
+		}
+		auto binding = ref->Binding();
+		if (!ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH) || !pair.erase(binding) ||
+		    !IsLinearWindowInput(*join.children[side], facts, indexes, scans, 0, ref->Binding(), columns)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &partition_columns,
                                           const vector<string> &output_names,
                                           RefreshMetadata::WindowPartitionLineage &lineage, bool global_rank,
@@ -5327,9 +5382,15 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		idx_t scans = 0;
 		case_insensitive_map_t<string> key_columns;
 		LinearWindowLookups lookups;
-		if (!IsLinearWindowInput(*node, facts, table_indexes, scans, 0, output_key, key_columns,
-		                         lookup_scope ? &lookups : nullptr) ||
-		    scans != facts.source_occurrences.size()) {
+		bool full_pair = !facts.ducklake_table_info.empty() && !lookup_scope && facts.comparison_joins.size() == 1 &&
+		                 facts.comparison_joins.front()->join_type == JoinType::OUTER;
+		bool linear = full_pair
+		                  ? output_key.column_index < top->expressions.size() &&
+		                        RankedFullJoinInputs(facts, *top->expressions[output_key.column_index], table_indexes,
+		                                             scans, key_columns)
+		                  : IsLinearWindowInput(*node, facts, table_indexes, scans, 0, output_key, key_columns,
+		                                        lookup_scope ? &lookups : nullptr);
+		if (!linear || scans != facts.source_occurrences.size()) {
 			return decline("rows of one output key read source rows of other keys");
 		}
 		// A join of delta rows names only keys changed on both sides, so each source names its own.
