@@ -2214,19 +2214,51 @@ int64_t RefreshMetadata::GetLastSnapshotId(const string &view_name, const string
 	return value.IsNull() ? -1 : value.GetValue<int64_t>();
 }
 
-static string BuildDuckLakeTableAtSQL(const string &catalog_name, const string &schema_name, const string &table_name,
-                                      const string &snapshot_expr, const char *projection) {
+static string DuckLakeTablesAt(const string &catalog_name, const string &schema_name, const string &snapshot_expr) {
 	string catalog_prefix = SqlUtils::QuoteIdentifier("__ducklake_metadata_" + catalog_name) + ".";
 	string schema_filter = schema_name.empty() ? "main" : schema_name;
 	auto visible = [&](const string &alias) {
 		return alias + ".begin_snapshot <= " + snapshot_expr + " AND (" + alias + ".end_snapshot IS NULL OR " + alias +
 		       ".end_snapshot > " + snapshot_expr + ")";
 	};
-	return string("SELECT ") + projection + " FROM " + catalog_prefix + "ducklake_table t JOIN " + catalog_prefix +
+	return catalog_prefix + "ducklake_table t JOIN " + catalog_prefix +
 	       "ducklake_schema s ON t.schema_id = s.schema_id WHERE " + visible("t") + " AND " + visible("s") + " AND " +
-	       SqlUtils::IdentifierEqualsSQL("t.table_name", Value(table_name).ToSQLString()) + " AND " +
-	       SqlUtils::IdentifierEqualsSQL("s.schema_name", Value(schema_filter).ToSQLString()) +
+	       SqlUtils::IdentifierEqualsSQL("s.schema_name", Value(schema_filter).ToSQLString());
+}
+
+static string BuildDuckLakeTableAtSQL(const string &catalog_name, const string &schema_name, const string &table_name,
+                                      const string &snapshot_expr, const char *projection) {
+	return string("SELECT ") + projection + " FROM " + DuckLakeTablesAt(catalog_name, schema_name, snapshot_expr) +
+	       " AND " + SqlUtils::IdentifierEqualsSQL("t.table_name", Value(table_name).ToSQLString()) +
 	       " ORDER BY t.table_id DESC LIMIT 1";
+}
+
+void RefreshMetadata::PrefetchDuckLakeTableIds(const string &catalog_name, const string &schema_name,
+                                               const vector<string> &table_names, int64_t snapshot_id) {
+	if (table_names.size() < 2 || snapshot_id < 0 || !view_record || snapshot_context || view_record->invalidated) {
+		return;
+	}
+	vector<string> requested;
+	for (auto &table : table_names) {
+		requested.push_back("(" + Value(table).ToSQLString() + ")");
+	}
+	// Keep the spelling used by each source, including differently cased references to the same table.
+	auto result =
+	    con.Query("SELECT p.requested, t.table_id, t.begin_snapshot FROM (VALUES " + StringUtil::Join(requested, ", ") +
+	              ") p(requested), " + DuckLakeTablesAt(catalog_name, schema_name, to_string(snapshot_id)) + " AND " +
+	              SqlUtils::IdentifierEqualsSQL("t.table_name", "p.requested") + " ORDER BY t.table_id DESC");
+	if (result->HasError()) {
+		return;
+	}
+	for (auto &row : result->Collection().GetRows()) {
+		if (row.GetValue(1).IsNull() || row.GetValue(2).IsNull()) {
+			continue;
+		}
+		auto key = SqlUtils::FullName(catalog_name, schema_name, row.GetValue(0).ToString());
+		// First match wins, just like ORDER BY table_id DESC LIMIT 1 in the individual lookup.
+		pinned_tables.emplace(key, DuckLakeTableVersion {row.GetValue(1).GetValue<int64_t>(),
+		                                                 row.GetValue(2).GetValue<int64_t>(), snapshot_id});
+	}
 }
 
 RefreshMetadata::DuckLakeTableVersion RefreshMetadata::ReadDuckLakeTableAt(const string &catalog_name,

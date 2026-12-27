@@ -938,3 +938,31 @@ SELECT (SELECT count(*) FROM (FROM dl.mv_cust_orders EXCEPT ALL FROM expected)),
 
 statement ok
 RESET default_order;
+
+# Keep the driver's identity while a replacement lookup, stored under different casing,
+# acquires a new ID at the same pinned snapshot.
+statement ok
+DROP TABLE dl.orders;
+CREATE TABLE dl."Orders" (id INTEGER, cust_id INTEGER, amount DECIMAL(10,2));
+INSERT INTO dl."Orders" VALUES (21, 8, 77.00),(22, 8, 31.00);
+INSERT INTO dl.customers VALUES (9, 'Keith');
+
+statement ok
+PRAGMA refresh('mv_cust_orders');
+
+query II
+WITH expected AS (SELECT c.name, SUM(o.amount) AS total, COUNT(o.amount) AS cnt
+FROM dl.customers c LEFT JOIN dl.orders o ON c.id=o.cust_id GROUP BY c.name)
+SELECT (SELECT count(*) FROM (FROM dl.mv_cust_orders EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.mv_cust_orders));
+----
+0	0
+
+query I
+SELECT count(*)
+FROM openivm_delta_tables d JOIN openivm_views v USING (view_name)
+JOIN __ducklake_metadata_dl.ducklake_table t ON t.table_id = d.source_table_id
+WHERE v.view_sql_name = 'mv_cust_orders' AND t.end_snapshot IS NULL
+  AND lower(t.table_name) = lower(d.table_name);
+----
+2

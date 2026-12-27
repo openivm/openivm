@@ -192,6 +192,21 @@ static DuckLakeSourcePins PinDuckLakeSources(Connection &con, RefreshMetadata &m
 		pins.snapshots[catalog.name] = metadata.GetCurrentDuckLakeSnapshot(catalog.name);
 	}
 	// Resolved after the snapshots, so a drop or recreate after the pin shows up as a change.
+	if (pins.sources.size() > 1) {
+		std::map<std::pair<string, string>, vector<string>> tables;
+		for (auto &source : pins.sources) {
+			auto &loc = source.loc;
+			tables[{loc.catalog_name, loc.schema_name}].push_back(loc.table_name);
+		}
+		for (auto &entry : tables) {
+			const auto &catalog = entry.first.first;
+			const auto &schema = entry.first.second;
+			auto snapshot = pins.snapshots.find(catalog);
+			if (snapshot != pins.snapshots.end()) {
+				metadata.PrefetchDuckLakeTableIds(catalog, schema, entry.second, snapshot->second);
+			}
+		}
+	}
 	for (auto &source : pins.sources) {
 		auto snapshot = pins.snapshots.find(source.loc.catalog_name);
 		if (snapshot != pins.snapshots.end()) {

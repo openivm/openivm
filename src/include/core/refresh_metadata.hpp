@@ -403,6 +403,9 @@ public:
 	DuckLakeSourceIdentity ResolveDuckLakeSourceIdentity(const string &view_name, const string &table_name,
 	                                                     const string &catalog_name, const string &schema_name,
 	                                                     int64_t last_snapshot_id, int64_t current_snapshot_id);
+	// Prime the attempt's source identities together. Unknown names still use the individual lookup.
+	void PrefetchDuckLakeTableIds(const string &catalog_name, const string &schema_name,
+	                              const vector<string> &table_names, int64_t snapshot_id);
 	// The DuckLake table id that `catalog.schema.table` named at `snapshot_id`; -1 if unknown.
 	int64_t GetDuckLakeTableIdAt(const string &catalog_name, const string &schema_name, const string &table_name,
 	                             int64_t snapshot_id);
