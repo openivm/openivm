@@ -2237,9 +2237,11 @@ RefreshMetadata::DuckLakeTableVersion RefreshMetadata::ReadDuckLakeTableAt(const
 		return {};
 	}
 	auto name = SqlUtils::FullName(catalog_name, schema_name, table_name);
-	auto version = pinned_tables.find(name);
-	if (version != pinned_tables.end() && version->second.snapshot == snapshot_id) {
-		return version->second;
+	if (view_record && !snapshot_context && !view_record->invalidated) {
+		auto version = pinned_tables.find(name);
+		if (version != pinned_tables.end() && version->second.snapshot == snapshot_id) {
+			return version->second;
+		}
 	}
 	auto result = con.Query(BuildDuckLakeTableAtSQL(catalog_name, schema_name, table_name, to_string(snapshot_id),
 	                                                "t.table_id, t.begin_snapshot"));
