@@ -4768,6 +4768,106 @@ static const BoundWindowExpression *GetLinearRowNumber(const LogicalWindow &wind
 	return row_number;
 }
 
+// A rank-one filter also ignores duplicate copies when its partition and
+// ordering identify the complete input row. Never rely on arbitrary tie order.
+static bool DeduplicatesInput(const CreateMVPlanFacts &facts, LogicalOperator &node) {
+	if (node.type == LogicalOperatorType::LOGICAL_DISTINCT) {
+		return node.Cast<LogicalDistinct>().distinct_type != DistinctType::DISTINCT_ON;
+	}
+	if (node.type != LogicalOperatorType::LOGICAL_WINDOW || node.children.size() != 1) {
+		return false;
+	}
+	auto &window = node.Cast<LogicalWindow>();
+	auto *rank = GetLinearRowNumber(window);
+	if (!rank || rank->OrderBy().empty()) {
+		return false;
+	}
+	column_binding_set_t ordering;
+	auto include = [&](Expression &value) {
+		if (auto *ref = GetLocalIdentityRef(value)) {
+			if (IsGroupScopeTieSafeType(ref->GetReturnType())) {
+				ordering.insert(ref->Binding());
+			}
+		}
+	};
+	include(*rank->Partitions().front());
+	for (auto &order : rank->OrderBy()) {
+		include(*order.expression);
+	}
+	for (auto binding : node.children[0]->GetColumnBindings()) {
+		if (!ordering.count(binding)) {
+			return false;
+		}
+	}
+	auto *filter = facts.positions.at(&node).parent;
+	while (filter && filter->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		filter = facts.positions.at(filter).parent;
+	}
+	return filter && filter->type == LogicalOperatorType::LOGICAL_FILTER &&
+	       std::any_of(filter->expressions.begin(), filter->expressions.end(),
+	                   [&](const auto &expr) { return IsRankEqualsOne(*expr, facts, window); });
+}
+
+// Compare the raw values used below a deduplication, before filters and normalization.
+string DistinctInputKey(ClientContext &context, const string &query, const string &source) {
+	auto statement = SqlUtils::TryParseSelect(query);
+	if (!statement) {
+		return "";
+	}
+	Planner planner(context);
+	PlanWithSourceColumns(planner, std::move(statement));
+	InlineCtesIfPresent(context, *planner.binder, planner.plan);
+	// A published parent projects all its columns. Keep only the ones read above it.
+	Optimizer optimizer(*planner.binder, context);
+	RemoveUnusedColumns(optimizer).VisitOperator(planner.plan);
+	auto facts = BuildCreateMVPlanFacts(planner.plan.get(), SqlUtils::SessionDefaultLocation(context).catalog);
+	string key;
+	for (auto &entry : facts.gets_by_index) {
+		auto &scan = *entry.second;
+		auto table = scan.GetTable();
+		if (!table || scan.extra_info.sample_options) {
+			return "";
+		}
+		if (!StringUtil::CIEquals(source, SqlUtils::FullName(table->ParentCatalog().GetName(),
+		                                                     table->ParentSchema().name, table->name))) {
+			continue;
+		}
+		auto &ids = scan.GetColumnIds();
+		if (!key.empty() || ids.empty() || !scan.children.empty() ||
+		    std::any_of(scan.names.begin(), scan.names.end(), [](const auto &name) {
+			    return StringUtil::CIEquals(name.GetIdentifierName(), openivm::MULTIPLICITY_COL);
+		    })) {
+			return "";
+		}
+		auto *node = facts.positions.at(&scan).parent;
+		while (node && (node->type == LogicalOperatorType::LOGICAL_FILTER ||
+		                node->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+		                node->type == LogicalOperatorType::LOGICAL_UNION)) {
+			if (!AllRowLocalDeterministic(node->expressions)) {
+				return "";
+			}
+			node = facts.positions.at(node).parent;
+		}
+		if (!node || !DeduplicatesInput(facts, *node)) {
+			return "";
+		}
+		vector<string> keys;
+		for (auto &id : ids) {
+			if (id.IsVirtualColumn() || id.GetPrimaryIndex() >= scan.names.size()) {
+				return "";
+			}
+			auto type = scan.GetColumnType(id);
+			if (type.HasAlias() || !IsGroupScopeTieSafeType(type)) {
+				return "";
+			}
+			auto name = SqlUtils::QuoteIdentifier(scan.names[id.GetPrimaryIndex()].GetIdentifierName());
+			keys.push_back(type.id() == LogicalTypeId::VARCHAR ? "system.main.encode(" + name + ")" : name);
+		}
+		key = keys.size() == 1 ? keys.front() : "ROW(" + StringUtil::Join(keys, ", ") + ")";
+	}
+	return key;
+}
+
 static bool ReadsWindow(const LogicalOperator &node) {
 	return node.type == LogicalOperatorType::LOGICAL_WINDOW ||
 	       std::any_of(node.children.begin(), node.children.end(), [](auto &child) { return ReadsWindow(*child); });

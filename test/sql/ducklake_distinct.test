@@ -391,3 +391,120 @@ SELECT (SELECT count(*) FROM (FROM {db}.distinct_left_mv EXCEPT ALL FROM distinc
 0	0
 
 endloop
+
+# The ranked set does not change until the first or the last copy of
+# a value changes. The value read below DISTINCT may itself be nullable.
+statement ok
+CREATE TABLE dl.value_history(id INT, label VARCHAR);
+
+statement ok
+INSERT INTO dl.value_history VALUES (1, 'a'), (2, NULL), (3, 'b'), (4, 'b');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ranked_set AS
+SELECT row_number() OVER (ORDER BY label NULLS FIRST) AS pos, label
+FROM (SELECT DISTINCT label FROM dl.value_history);
+
+statement ok
+CREATE VIEW expected_ranked_set AS
+SELECT row_number() OVER (ORDER BY label NULLS FIRST) AS pos, label
+FROM (SELECT DISTINCT label FROM dl.value_history);
+
+statement ok
+SET openivm_profile_refresh = true;
+
+statement ok
+DELETE FROM dl.value_history WHERE id = 4;
+
+statement ok
+INSERT INTO dl.value_history VALUES (5, NULL), (6, 'a');
+
+statement ok
+PRAGMA refresh('ranked_set');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_set EXCEPT ALL FROM expected_ranked_set)),
+       (SELECT count(*) FROM (FROM expected_ranked_set EXCEPT ALL FROM dl.ranked_set));
+----
+0	0
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE step_name = 'check_empty_delta' AND detail = 'unchanged distinct input';
+----
+1
+
+statement ok
+DELETE FROM dl.value_history WHERE label IS NULL;
+
+statement ok
+INSERT INTO dl.value_history VALUES (7, 'A');
+
+statement ok
+PRAGMA refresh('ranked_set');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_set EXCEPT ALL FROM expected_ranked_set)),
+       (SELECT count(*) FROM (FROM expected_ranked_set EXCEPT ALL FROM dl.ranked_set));
+----
+0	0
+
+# A fully ordered rank-one picks one row per key. A rank without the
+# rank-one filter must still publish duplicates.
+statement ok
+CREATE MATERIALIZED VIEW dl.ranked_pair AS
+SELECT row_number() OVER (ORDER BY id) AS pos, id, label FROM (
+    SELECT id, label, row_number() OVER (PARTITION BY id ORDER BY label DESC) AS r
+    FROM dl.value_history
+) WHERE r = 1;
+
+statement ok
+CREATE VIEW expected_ranked_pair AS
+SELECT row_number() OVER (ORDER BY id) AS pos, id, label FROM (
+    SELECT id, label, row_number() OVER (PARTITION BY id ORDER BY label DESC) AS r
+    FROM dl.value_history
+) WHERE r = 1;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.all_copies AS
+SELECT row_number() OVER (ORDER BY id, label) AS pos, id, label FROM dl.value_history;
+
+statement ok
+INSERT INTO dl.value_history VALUES (1, 'a');
+
+statement ok
+PRAGMA refresh('ranked_pair');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_pair EXCEPT ALL FROM expected_ranked_pair)),
+       (SELECT count(*) FROM (FROM expected_ranked_pair EXCEPT ALL FROM dl.ranked_pair));
+----
+0	0
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE step_name = 'check_empty_delta' AND detail = 'unchanged distinct input';
+----
+2
+
+statement ok
+PRAGMA refresh('all_copies');
+
+query II
+WITH expected AS (SELECT row_number() OVER (ORDER BY id, label) AS pos, id, label FROM dl.value_history)
+SELECT (SELECT count(*) FROM (FROM dl.all_copies EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.all_copies));
+----
+0	0
+
+statement ok
+INSERT INTO dl.value_history VALUES (1, 'z');
+
+statement ok
+PRAGMA refresh('ranked_pair');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_pair EXCEPT ALL FROM expected_ranked_pair)),
+       (SELECT count(*) FROM (FROM expected_ranked_pair EXCEPT ALL FROM dl.ranked_pair));
+----
+0	0
