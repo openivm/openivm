@@ -7,19 +7,22 @@
 
 namespace duckdb {
 
-static string DuckLakeChangeContains(const string &key, const string &table_id) {
-	return "COALESCE(list_contains(changes['" + key + "'], '" + table_id + "'), false)";
-}
-
-static string BuildDuckLakeSnapshotActivitySQL(const string &catalog_name, int64_t table_id, int64_t last_snapshot_id,
-                                               int64_t current_snapshot_id) {
-	string id = to_string(table_id);
-	string insert_expr =
-	    DuckLakeChangeContains("tables_inserted_into", id) + " OR " + DuckLakeChangeContains("inlined_insert", id);
-	string delete_expr =
-	    DuckLakeChangeContains("tables_deleted_from", id) + " OR " + DuckLakeChangeContains("inlined_delete", id);
-	string structural_expr =
-	    DuckLakeChangeContains("tables_altered", id) + " OR " + DuckLakeChangeContains("tables_dropped", id);
+static string BuildDuckLakeSnapshotActivitySQL(const string &catalog_name, const vector<int64_t> &table_ids,
+                                               int64_t last_snapshot_id, int64_t current_snapshot_id) {
+	D_ASSERT(!table_ids.empty());
+	vector<string> ids;
+	for (auto id : table_ids) {
+		ids.push_back("'" + to_string(id) + "'");
+	}
+	const bool single = ids.size() == 1;
+	auto values = single ? ids.front() : "[" + StringUtil::Join(ids, ",") + "]";
+	auto contains = [&](const string &key) {
+		auto function = single ? "list_contains" : "list_has_any";
+		return "COALESCE(system.main." + string(function) + "(changes['" + key + "'], " + values + "), false)";
+	};
+	auto insert_expr = contains("tables_inserted_into") + " OR " + contains("inlined_insert");
+	auto delete_expr = contains("tables_deleted_from") + " OR " + contains("inlined_delete");
+	auto structural_expr = contains("tables_altered") + " OR " + contains("tables_dropped");
 	// Expiring a snapshot removes its activity record. Joins can also need the watermark as their old input.
 	auto watermark = to_string(last_snapshot_id);
 	auto pending = " FILTER (WHERE snapshot_id > " + watermark + "), false)";
@@ -64,8 +67,8 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, C
 	// `ducklake_snapshots().changes` is a cheap catalog-level manifest keyed by DuckLake table id.
 	// It lets us skip unrelated catalog snapshots without opening table_insertions/deletions.
 	// Structural changes invalidate row-level deltas, so they force a full recompute.
-	auto result = con.Query(BuildDuckLakeSnapshotActivitySQL(catalog_name, identity.current_table_id, last_snapshot_id,
-	                                                         current_snapshot_id));
+	auto result = con.Query(BuildDuckLakeSnapshotActivitySQL(catalog_name, {identity.current_table_id},
+	                                                         last_snapshot_id, current_snapshot_id));
 	if (result->HasError() || result->RowCount() == 0) {
 		return activity;
 	}
@@ -86,8 +89,9 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, C
 	return activity;
 }
 
-DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeSourceLocation &loc, int64_t table_id,
-                                                int64_t after_snapshot_id, int64_t through_snapshot_id) {
+DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeSourceLocation &loc,
+                                                const vector<int64_t> &table_ids, int64_t after_snapshot_id,
+                                                int64_t through_snapshot_id) {
 	DuckLakeTableActivity activity;
 	if (after_snapshot_id < 0 || through_snapshot_id < after_snapshot_id) {
 		return activity;
@@ -96,9 +100,10 @@ DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeS
 		activity.ok = true;
 		return activity;
 	}
-	if (table_id >= 0) {
+	if (!table_ids.empty() && std::all_of(table_ids.begin(), table_ids.end(), [](int64_t id) { return id >= 0; })) {
 		// The manifest also reports ALTER and DROP, and a recreated table drops the old id.
-		auto sql = BuildDuckLakeSnapshotActivitySQL(loc.catalog_name, table_id, after_snapshot_id, through_snapshot_id);
+		auto sql =
+		    BuildDuckLakeSnapshotActivitySQL(loc.catalog_name, table_ids, after_snapshot_id, through_snapshot_id);
 		auto result = con.Query(sql);
 		if (!result->HasError() && result->RowCount() == 1) {
 			activity.ok = result->Collection().GetValue(3, 0).GetValue<bool>();
@@ -108,6 +113,11 @@ DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeS
 			}
 			return activity;
 		}
+	}
+	// A batch probe can only certify an unchanged catalog. Fall back to the
+	// individual checks for diagnostics or a missing manifest.
+	if (table_ids.size() != 1) {
+		return activity;
 	}
 	RefreshMetadata metadata(con);
 	auto stats = GetDuckLakeDeltaChangeStats(metadata, loc, after_snapshot_id, through_snapshot_id);

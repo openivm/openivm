@@ -169,6 +169,27 @@ static DuckLakeSourcePins PinDuckLakeSources(Connection &con, RefreshMetadata &m
 	return pins;
 }
 
+// A refresh normally advances the catalog without changing any input.
+// Verify all its source IDs together, falling back to individual checks
+// when a source changed or the catalog could not be verified.
+static bool UnchangedCatalogInputs(Connection &con, const DuckLakeSourcePins &pins, const DuckLakeSourceLocation &loc,
+                                   int64_t pinned, int64_t current) {
+	if (pins.sources.size() <= 1 || current <= pinned) {
+		return false;
+	}
+	vector<int64_t> ids;
+	for (auto &candidate : pins.sources) {
+		if (candidate.loc.catalog_name == loc.catalog_name) {
+			ids.push_back(candidate.table_id);
+		}
+	}
+	if (ids.size() <= 1) {
+		return false;
+	}
+	auto batch = ProbeDuckLakeTableChanges(con, loc, ids, pinned, current);
+	return batch.ok && !batch.has_changes;
+}
+
 // Throws ConcurrentSourceChangeException unless every DuckLake source is unchanged since
 // its pinned snapshot. A source that cannot be verified counts as changed. Returns, per
 // source catalog, the snapshot through which the sources were checked: no source changed
@@ -179,8 +200,12 @@ static unordered_map<string, int64_t> RequireUnchangedSources(ClientContext &con
 	Connection con(*context.db.get());
 	RefreshMetadata metadata(con);
 	unordered_map<string, int64_t> current;
+	unordered_set<string> unchanged;
 	for (auto &source : pins.sources) {
 		auto &loc = source.loc;
+		if (unchanged.count(loc.catalog_name)) {
+			continue;
+		}
 		auto pinned = pins.snapshots.find(loc.catalog_name);
 		bool verified = pinned != pins.snapshots.end() && pinned->second >= 0;
 		bool changed = false;
@@ -188,8 +213,12 @@ static unordered_map<string, int64_t> RequireUnchangedSources(ClientContext &con
 			auto now = current.find(loc.catalog_name);
 			if (now == current.end()) {
 				now = current.emplace(loc.catalog_name, metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name)).first;
+				if (UnchangedCatalogInputs(con, pins, loc, pinned->second, now->second)) {
+					unchanged.insert(loc.catalog_name);
+					continue;
+				}
 			}
-			auto activity = ProbeDuckLakeTableChanges(con, loc, source.table_id, pinned->second, now->second);
+			auto activity = ProbeDuckLakeTableChanges(con, loc, {source.table_id}, pinned->second, now->second);
 			verified = activity.ok;
 			changed = activity.has_changes;
 		}
