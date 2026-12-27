@@ -640,6 +640,37 @@ FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_726
 ----
 true
 
+# A change to the anti-join input admits or hides the existing winner.
+statement ok
+CREATE MATERIALIZED VIEW dl.anti_latest AS
+SELECT a.k, a.v FROM (
+    SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v DESC) AS rn FROM dl.scores
+) a WHERE rn = 1 AND NOT EXISTS (SELECT 1 FROM dl.members b WHERE a.k = b.k);
+
+statement ok
+DELETE FROM dl.members WHERE k = 1;
+
+statement ok
+INSERT INTO dl.members VALUES (5, 11);
+
+statement ok
+PRAGMA refresh('anti_latest');
+
+query II
+WITH expected AS (SELECT a.k, a.v FROM (
+    SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v DESC) AS rn FROM dl.scores
+) a WHERE rn = 1 AND NOT EXISTS (SELECT 1 FROM dl.members b WHERE a.k = b.k))
+SELECT (SELECT count(*) FROM (FROM dl.anti_latest EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.anti_latest));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_616e74695f6c6174657374_.sql');
+----
+true
+
 # A filtered insert cannot change a standalone snapshot. Publishing the
 # same rows again would still force every reader to reload the catalog.
 statement ok

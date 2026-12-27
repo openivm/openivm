@@ -4153,6 +4153,25 @@ static bool BuildWindowOrderTrim(const CreateMVPlanFacts &facts, const vector<st
 	return decline("leading ORDER BY key is not exposed by the output");
 }
 
+// DuckDB decorrelates EXISTS through a CTE containing the ranked input. Its output
+// still denotes the same key. An IN mark can depend on NULLs of unrelated keys.
+static const Expression *RankedCorrelationKey(const CreateMVPlanFacts &facts, const Expression &output) {
+	if (facts.ducklake_table_info.empty() || facts.windows.size() != 1 || facts.source_occurrences.size() != 2 ||
+	    facts.comparison_joins.size() != 1 || facts.cte_defs_by_index.size() != 1 ||
+	    output.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+		return nullptr;
+	}
+	auto &join = *facts.comparison_joins.front();
+	auto binding = output.Cast<BoundColumnRefExpression>().Binding();
+	if (join.join_type != JoinType::MARK || join.conditions.size() != 1 || !join.conditions.front().IsComparison() ||
+	    join.conditions.front().GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM ||
+	    !ResolveCTEOutput(facts, binding)) {
+		return nullptr;
+	}
+	auto *column = ProjectionExpression(facts, binding);
+	return column ? &WindowKeyExpression(*column, facts) : nullptr;
+}
+
 bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &partition_columns,
                                     const vector<string> &output_names, RefreshMetadata::WindowPartitionLineage &out,
                                     vector<RefreshMetadata::WindowPartitionLineageOp> *direct_out) {
@@ -4189,11 +4208,19 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 	const WindowKeyEquality equal_keys {facts, edges, nullable_sources};
 	vector<WindowLineageOp> direct_ops;
 	unordered_map<string, const Expression *> window_keys;
+	string correlated_key;
 	if (facts.output_projection) {
 		const auto &projection = *facts.output_projection;
 		for (idx_t i = 0; i < projection.expressions.size() && i < output_names.size(); i++) {
-			window_keys.emplace(StringUtil::Lower(output_names[i]),
-			                    &OutputKeyExpression(*projection.expressions[i], facts));
+			auto *output = &OutputKeyExpression(*projection.expressions[i], facts);
+			if (auto *key = RankedCorrelationKey(facts, *output)) {
+				if (partition_columns.size() == 1 && StringUtil::CIEquals(
+				        RefreshMetadata::ParseWindowColumn(partition_columns.front()).first, output_names[i])) {
+					correlated_key = output_names[i];
+				}
+				output = key;
+			}
+			window_keys.emplace(StringUtil::Lower(output_names[i]), output);
 		}
 	}
 	unordered_set<string> coalesce_candidates;
@@ -4405,6 +4432,12 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 			op.order_out = order_out;
 		}
 		out.ops.push_back(std::move(op));
+	}
+	if (!correlated_key.empty() && out.IsProven(correlated_key) && out.ops.size() == 2 &&
+	    std::all_of(out.ops.begin(), out.ops.end(), [&](const auto &op) {
+		    return op.kind == WindowLineageKind::DIRECT && out.IsProven(op.output_col) && op.source_cast.empty();
+	    })) {
+		out.keyed_sources = true;
 	}
 	// Ops without a proven key still identify every source a partition reads.
 	return !out.ops.empty();
