@@ -22,17 +22,12 @@ string PublishedViewName(const string &view_name) {
 // The query of a view, empty when there is no such view.
 static string ViewQuery(ClientContext &context, const string &catalog, const string &schema, const string &name) {
 	string query;
-	auto lookup = [&]() {
+	SqlUtils::RunInTransaction(context, [&](ClientContext &context) {
 		auto entry = SqlUtils::TryGetEntry(context, CatalogType::VIEW_ENTRY, catalog, schema, name);
 		if (entry && entry->type == CatalogType::VIEW_ENTRY) {
 			query = entry->Cast<ViewCatalogEntry>().GetQuery().ToString();
 		}
-	};
-	if (context.transaction.HasActiveTransaction()) {
-		lookup();
-	} else {
-		context.RunFunctionInTransaction(lookup);
-	}
+	});
 	return query;
 }
 

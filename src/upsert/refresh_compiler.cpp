@@ -154,7 +154,7 @@ static bool AreConsistentScalarFunctions(ClientContext &context,
 		return true;
 	}
 	bool scalar = false;
-	context.RunFunctionInTransaction([&] {
+	SqlUtils::RunInTransaction(context, [&](ClientContext &context) {
 		scalar = std::all_of(functions.begin(), functions.end(), [&](const FunctionExpression &function) {
 			EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, function.GetQualifiedName());
 			auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
@@ -983,7 +983,8 @@ static bool GuardExpression(ClientContext &context, unique_ptr<ParsedExpression>
 	}
 	if (may_fail) {
 		unordered_set<const MacroFunction *> expanding;
-		context.RunFunctionInTransaction([&] { may_fail = CanGuardExpression(context, *expression, expanding); });
+		SqlUtils::RunInTransaction(
+		    context, [&](ClientContext &context) { may_fail = CanGuardExpression(context, *expression, expanding); });
 	}
 	if (!may_fail) {
 		ParsedExpressionIterator::EnumerateChildren(*expression, guard_child);
@@ -1026,7 +1027,7 @@ static bool DeduplicationMayChangeIdentity(const LogicalOperator &node, const st
 
 static bool DeduplicationMayChangeIdentity(ClientContext &context, SelectStatement &query) {
 	bool result = false;
-	context.RunFunctionInTransaction([&] {
+	SqlUtils::RunInTransaction(context, [&](ClientContext &context) {
 		Planner planner(context);
 		planner.CreatePlan(query.Copy());
 		planner.plan->ResolveOperatorTypes();
@@ -1279,7 +1280,7 @@ static string RepresentationWitnesses(ClientContext &context, const string &data
 	if (!table || table->type != TableReferenceType::BASE_TABLE) {
 		return witnesses;
 	}
-	context.RunFunctionInTransaction([&] {
+	SqlUtils::RunInTransaction(context, [&](ClientContext &context) {
 		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, table->Cast<BaseTableRef>().GetQualifiedName());
 		auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
 		if (!entry || entry->type != CatalogType::TABLE_ENTRY) {

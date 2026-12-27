@@ -506,6 +506,15 @@ optional_ptr<ClientContext> RefreshMetadata::TransactionRead(Connection &con) {
 	return state ? state->transaction : nullptr;
 }
 
+ClientContext &RefreshMetadata::CatalogContext(Connection &con) {
+	auto transaction = TransactionRead(con);
+	return transaction ? *transaction : *con.context;
+}
+
+void RefreshMetadata::ReadCatalog(Connection &con, const std::function<void(ClientContext &context)> &read) {
+	SqlUtils::RunInTransaction(CatalogContext(con), read);
+}
+
 string RefreshMetadata::GetViewSQLName(const string &view_key) {
 	auto name = ReadViewString(view_key, "view_sql_name");
 	return name.empty() ? view_key : name;
@@ -1695,8 +1704,8 @@ vector<string> RefreshMetadata::GetTableColumns(const string &catalog_name, cons
 	// The catalog answers directly; information_schema.columns lists every column of every table first.
 	bool resolved = false;
 	try {
-		con.context->RunFunctionInTransaction([&]() {
-			auto entry = SqlUtils::TryGetEntry(*con.context, CatalogType::TABLE_ENTRY,
+		ReadCatalog(con, [&](ClientContext &context) {
+			auto entry = SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY,
 			                                   catalog_name.empty() ? INVALID_CATALOG : catalog_name,
 			                                   schema_name.empty() ? INVALID_SCHEMA : schema_name, table_name);
 			if (entry && entry->type == CatalogType::TABLE_ENTRY) {

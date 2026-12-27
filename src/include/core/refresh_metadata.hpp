@@ -129,6 +129,10 @@ public:
 	// From here on, `con` reads native metadata in the transaction of `context`, including its own changes.
 	static void ReadThroughTransaction(ClientContext &context, Connection &con);
 	static optional_ptr<ClientContext> TransactionRead(Connection &con);
+	// The catalog as `con` reads the metadata about it: as the transaction that ReadThroughTransaction named sees it,
+	// else as `con` does.
+	static ClientContext &CatalogContext(Connection &con);
+	static void ReadCatalog(Connection &con, const std::function<void(ClientContext &context)> &read);
 	string ResolveViewName(const string &view_name, const string &catalog = "", const string &schema = "");
 	// The key of the materialized view named catalog.schema.name, or "" when none. A failed lookup also yields ""
 	// unless strict, which then throws unless the selected metadata location has no views table.

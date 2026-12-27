@@ -1809,25 +1809,30 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 		}
 	}
 	if (key.empty() && parts.size() == 1) {
-		auto candidates = con.Query("SELECT table_catalog, table_schema FROM information_schema.tables "
-		                            "WHERE table_type = 'VIEW' AND " +
-		                            SqlUtils::IdentifierEqualsSQL("table_name", Value(name).ToSQLString()));
-		if (!candidates->HasError()) {
-			for (idx_t row = 0; row < candidates->RowCount(); row++) {
-				auto catalog = candidates->Collection().GetValue(0, row).ToString();
-				auto schema = candidates->Collection().GetValue(1, row).ToString();
-				RefreshMetadata::UseCatalog(context, con, catalog);
-				auto candidate = metadata.FindViewKey(catalog, schema, name);
-				if (candidate.empty()) {
-					continue;
+		vector<pair<string, string>> candidates;
+		RefreshMetadata::ReadCatalog(con, [&](ClientContext &reader) {
+			for (auto &schema : Catalog::GetAllSchemas(reader)) {
+				auto entry =
+				    schema.get().LookupEntry(schema.get().GetCatalogTransaction(reader),
+				                             EntryLookupInfo(CatalogType::VIEW_ENTRY, QualifiedName(Identifier(name))));
+				if (entry && entry->type == CatalogType::VIEW_ENTRY) {
+					candidates.emplace_back(schema.get().catalog.GetName().GetIdentifierName(),
+					                        schema.get().name.GetIdentifierName());
 				}
-				if (!key.empty()) {
-					throw CatalogException("Ambiguous materialized view '%s'; use catalog.schema.view", view_name);
-				}
-				key = candidate;
-				resolved.view_catalog_name = catalog;
-				resolved.view_schema_name = schema;
 			}
+		});
+		for (auto &location : candidates) {
+			RefreshMetadata::UseCatalog(context, con, location.first);
+			auto candidate = metadata.FindViewKey(location.first, location.second, name);
+			if (candidate.empty()) {
+				continue;
+			}
+			if (!key.empty()) {
+				throw CatalogException("Ambiguous materialized view '%s'; use catalog.schema.view", view_name);
+			}
+			key = candidate;
+			resolved.view_catalog_name = location.first;
+			resolved.view_schema_name = location.second;
 		}
 		RefreshMetadata::UseCatalog(context, con, resolved.view_catalog_name);
 	}
@@ -1919,7 +1924,8 @@ vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &m
 			auto parent = PublishedSourceViewName(spec.base_table);
 			auto publication = SqlUtils::FullName(source.catalog_name, source.schema_name, PublishedViewName(parent));
 			if (StringUtil::StartsWith(spec.base_table, openivm::DATA_TABLE_PREFIX) &&
-			    IsSnapshotPublication(*con.context, loc.catalog_name, loc.schema_name, parent) &&
+			    IsSnapshotPublication(RefreshMetadata::CatalogContext(con), loc.catalog_name, loc.schema_name,
+			                          parent) &&
 			    !SqlUtils::ReplaceEachTableReference(metadata.GetViewQuery(view_name), publication, publication)
 			         .empty()) {
 				auto published_query = metadata.GetPublishedQuery(parent);
@@ -2021,8 +2027,8 @@ openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const RefreshTa
 	}
 	bool qualified = false;
 	openivm::TimeTravelPins pins;
-	con.context->RunFunctionInTransaction([&]() {
-		pins = openivm::TimeTravelPins::Peel(*con.context, statement, [&](BaseTableRef &ref) {
+	RefreshMetadata::ReadCatalog(con, [&](ClientContext &context) {
+		pins = openivm::TimeTravelPins::Peel(context, statement, [&](BaseTableRef &ref) {
 			auto location = locations.find(ref.Table().GetIdentifierName());
 			if (location != locations.end() && unqualified(ref)) {
 				if (ambiguous_names.find(ref.Table().GetIdentifierName()) != ambiguous_names.end()) {

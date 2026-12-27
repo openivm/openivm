@@ -315,6 +315,14 @@ bool SqlUtils::EqualityCanHideValueIdentity(const LogicalType &type) {
 	});
 }
 
+void SqlUtils::RunInTransaction(ClientContext &context, const std::function<void(ClientContext &context)> &function) {
+	if (context.transaction.HasActiveTransaction()) {
+		function(context);
+	} else {
+		context.RunFunctionInTransaction([&]() { function(context); });
+	}
+}
+
 void SqlUtils::CopyExpressionDepth(ClientContext &from, ClientContext &to) {
 	auto depth = Settings::Get<MaxExpressionDepthSetting>(from);
 	if (depth != Settings::Get<MaxExpressionDepthSetting>(to)) {

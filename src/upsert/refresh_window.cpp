@@ -30,16 +30,14 @@ static string AffectedPartitionsTempTable(const string &view_name) {
 	return SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + "affected_" + view_name);
 }
 
-static bool DeltaHasColumn(Connection &con, const RefreshMetadata::SourceLocation &source, const string &column_name) {
-	auto col_result = con.Query("SELECT 1 FROM information_schema.columns WHERE table_name = '" +
-	                            SqlUtils::EscapeValue(source.delta_table_name) + "' AND table_catalog = '" +
-	                            SqlUtils::EscapeValue(source.catalog_name) + "' AND table_schema = '" +
-	                            SqlUtils::EscapeValue(source.delta_schema_name) + "' AND lower(column_name) = lower('" +
-	                            SqlUtils::EscapeValue(column_name) + "') LIMIT 1");
-	return !col_result->HasError() && col_result->RowCount() > 0;
+static bool DeltaHasColumn(RefreshMetadata &metadata, const RefreshMetadata::SourceLocation &source,
+                           const string &column_name) {
+	auto columns = metadata.GetTableColumns(source.catalog_name, source.delta_schema_name, source.delta_table_name);
+	return std::any_of(columns.begin(), columns.end(),
+	                   [&](const string &column) { return StringUtil::CIEquals(column, column_name); });
 }
 
-static vector<WindowPartitionDeltaSpec> BuildWindowPartitionDeltaSpecs(RefreshMetadata &metadata, Connection &con,
+static vector<WindowPartitionDeltaSpec> BuildWindowPartitionDeltaSpecs(RefreshMetadata &metadata,
                                                                        const string &view_name,
                                                                        const vector<string> &delta_table_names,
                                                                        const vector<string> &partition_cols) {
@@ -47,7 +45,7 @@ static vector<WindowPartitionDeltaSpec> BuildWindowPartitionDeltaSpecs(RefreshMe
 	for (auto &raw_partition_col : partition_cols) {
 		auto parsed = RefreshMetadata::ParseWindowColumn(raw_partition_col);
 		for (auto &dt : delta_table_names) {
-			if (DeltaHasColumn(con, metadata.GetSourceLocation(view_name, dt), parsed.second)) {
+			if (DeltaHasColumn(metadata, metadata.GetSourceLocation(view_name, dt), parsed.second)) {
 				string delta_table_sql = metadata.ResolveDeltaQualifiedName(view_name, dt);
 				partition_delta_specs.push_back(
 				    {dt, delta_table_sql, parsed.first, parsed.second, metadata.GetLastUpdate(view_name, dt)});
@@ -121,11 +119,19 @@ static string ProjectWindowKey(const string &expression, const string &output_co
 }
 
 static string DescribeColumnType(Connection &con, const string &table_sql, const string &column_name) {
-	auto result = con.Query("DESCRIBE SELECT " + SqlUtils::QuoteIdentifier(column_name) + " FROM " + table_sql);
-	if (result->HasError() || result->RowCount() == 0) {
-		return "";
+	auto statement =
+	    SqlUtils::TryParseSelect("SELECT " + SqlUtils::QuoteIdentifier(column_name) + " FROM " + table_sql);
+	string type;
+	try {
+		RefreshMetadata::ReadCatalog(con, [&](ClientContext &context) {
+			Planner planner(context);
+			planner.CreatePlan(std::move(statement));
+			type = planner.types[0].ToString();
+		});
+	} catch (const std::exception &ex) {
+		OPENIVM_DEBUG_PRINT("[UPSERT] No type for window column %s: %s\n", column_name.c_str(), ex.what());
 	}
-	return StringUtil::Upper(result->Collection().GetValue(1, 0).ToString());
+	return type;
 }
 
 static bool LookupCastMetadataIsSafe(Connection &con, const string &delta_table, const string &source_col,
@@ -521,10 +527,10 @@ static bool HasLegacyWindowTopK(Connection &con, const string &query) {
 		return false;
 	}
 	bool has_top_k = false;
-	con.context->RunFunctionInTransaction([&] {
-		Planner planner(*con.context);
+	RefreshMetadata::ReadCatalog(con, [&](ClientContext &context) {
+		Planner planner(context);
 		planner.CreatePlan(std::move(statement));
-		InlineMaterializedCteRefs(*con.context, *planner.binder, planner.plan);
+		InlineMaterializedCteRefs(context, *planner.binder, planner.plan);
 		has_top_k = WindowNeedsTopKScope(*planner.plan);
 	});
 	return has_top_k;
@@ -900,26 +906,26 @@ static ReboundWindowPartition RebindWindowPartitionLineage(Connection &con, cons
                                                            const RefreshMetadata::WindowPartitionLineage *old_delta) {
 	ReboundWindowPartition rebound;
 	try {
-		con.context->RunFunctionInTransaction([&] {
-			Parser parser(SqlUtils::BuiltinParserOptions(*con.context));
+		RefreshMetadata::ReadCatalog(con, [&](ClientContext &context) {
+			Parser parser(SqlUtils::BuiltinParserOptions(context));
 			parser.ParseQuery(view_query_sql);
 			if (parser.statements.size() != 1) {
 				OPENIVM_DEBUG_PRINT("[UPSERT] Legacy window query is not one statement; using the result diff\n");
 				return;
 			}
-			Planner planner(*con.context);
+			Planner planner(context);
 			PlanWithSourceColumns(planner, std::move(parser.statements[0]));
 			if (!planner.plan) {
 				OPENIVM_DEBUG_PRINT("[UPSERT] Legacy window query has no plan; using the result diff\n");
 				return;
 			}
-			InlineCtesIfPresent(*con.context, *planner.binder, planner.plan);
+			InlineCtesIfPresent(context, *planner.binder, planner.plan);
 			auto facts =
 			    BuildCreateMVPlanFacts(planner.plan.get(), SqlUtils::SessionDefaultLocation(*con.context).catalog);
 			if (old_delta) {
 				auto proven = TopKWindowPartitionColumns(*planner.plan, column_names);
 				if (proven == PartitionOutputColumns(partitions) &&
-				    HasObservableTopKOrder(*con.context, *planner.binder, *planner.plan)) {
+				    HasObservableTopKOrder(context, *planner.binder, *planner.plan)) {
 					rebound.lineage = *old_delta;
 					rebound.lineage.input_delta_proven = true;
 					rebound.requires_result_diff = false;
@@ -1512,7 +1518,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			partition_cols = {std::move(composite_scope)};
 		} else if (!use_result_diff) {
 			partition_delta_specs =
-			    BuildWindowPartitionDeltaSpecs(metadata, con, view_name, delta_table_names, partition_cols);
+			    BuildWindowPartitionDeltaSpecs(metadata, view_name, delta_table_names, partition_cols);
 		}
 		OPENIVM_DEBUG_PRINT(
 		    "[UPSERT] Compiling upsert for type: WINDOW_PARTITION (%zu partition cols, lineage keys: %s)\n",

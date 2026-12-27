@@ -684,12 +684,6 @@ static bool HasPendingDeltaRows(RefreshMetadata &metadata, Connection &con, cons
 	return !stats.ok || stats.total > 0;
 }
 
-static bool SameColumnNames(const vector<string> &left, const vector<string> &right) {
-	return left.size() == right.size() &&
-	       std::equal(left.begin(), left.end(), right.begin(),
-	                  [](const string &a, const string &b) { return StringUtil::CIEquals(a, b); });
-}
-
 } // namespace
 
 string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, RefreshCompileProfile *compile_profile,
@@ -933,7 +927,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 	auto published_query = metadata.GetPublishedQuery(view_name);
 	bool pinned_publication = false;
 	bool snapshot_publication =
-	    target_is_ducklake && IsSnapshotPublication(*con.context, internal_catalog_name, internal_schema_name,
+	    target_is_ducklake && IsSnapshotPublication(planning_context, internal_catalog_name, internal_schema_name,
 	                                                view_name, &pinned_publication);
 	if (snapshot_publication && !duckdb_target) {
 		throw NotImplementedException("Snapshot publication is only supported by "
@@ -949,26 +943,17 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 		publication_consumers_absent =
 		    direct_native_refresh &&
 		    !PublishedDeltaHasConsumers(con, view_name, internal_catalog_name, internal_schema_name);
-		auto record_column = [&](const ColumnDefinition &column) {
-			publication_columns.push_back(column.Name().GetIdentifierName());
-			publication_types.push_back(column.Type());
-		};
-		if (target_is_ducklake) {
-			auto table = con.TableInfo(Identifier(internal_catalog_name), Identifier(internal_schema_name),
-			                           Identifier(PublishedViewName(view_name)));
+		RefreshMetadata::ReadCatalog(con, [&](ClientContext &context) {
+			auto table = SqlUtils::TryGetTable(context, internal_catalog_name, internal_schema_name,
+			                                   PublishedViewName(view_name));
 			if (!table) {
 				throw CatalogException("Missing publication table for materialized view '%s'", view_name);
 			}
-			for (auto &column : table->columns) {
-				record_column(column);
+			for (auto &column : table->GetColumns().Logical()) {
+				publication_columns.push_back(column.Name().GetIdentifierName());
+				publication_types.push_back(column.Type());
 			}
-		} else {
-			auto &published_entry =
-			    SqlUtils::GetTable(context, internal_catalog_name, internal_schema_name, PublishedViewName(view_name));
-			for (auto &column : published_entry.GetColumns().Logical()) {
-				record_column(column);
-			}
-		}
+		});
 		if (!shared_storage) {
 			publication_query = published_query.ToString();
 			publication_source_query = publication_query;
@@ -1064,11 +1049,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 	// In a caller's transaction the rebuild is part of the program, so that it commits or rolls back with the refresh.
 	string aux_repair_sql;
 	auto aux_columns_match = [&](const string &aux_table, const vector<string> &expected_columns) {
-		if (!caller_transaction) {
-			return metadata.TableColumnsMatch(internal_catalog_name, internal_schema_name, aux_table, expected_columns);
-		}
-		auto entry = SqlUtils::TryGetTable(context, internal_catalog_name, internal_schema_name, aux_table);
-		return entry && SameColumnNames(entry->GetColumns().GetColumnNames(), expected_columns);
+		return metadata.TableColumnsMatch(internal_catalog_name, internal_schema_name, aux_table, expected_columns);
 	};
 	auto ensure_aux_state = [&](const string &aux_table, const vector<string> &expected_columns, const string &source,
 	                            const std::function<string()> &build_sql) {
@@ -1151,9 +1132,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 		auto left_source = SemiAntiInputRelation(meta.left_table, meta.derived_left, aux_source_table);
 		RowIdentity identity;
 		if (duckdb_target) {
-			con.context->RunFunctionInTransaction([&] {
-				identity = BindRefreshRowIdentity(planning_context, target_dialect, left_source, meta.left_alias,
-				                                  meta.left_cols, meta.left_exprs);
+			RefreshMetadata::ReadCatalog(con, [&](ClientContext &context) {
+				identity = BindRefreshRowIdentity(context, target_dialect, left_source, meta.left_alias, meta.left_cols,
+				                                  meta.left_exprs);
 			});
 		}
 		auto right_source = SemiAntiInputRelation(meta.right_table, meta.derived_right, aux_source_table);
@@ -1253,9 +1234,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 		if (!index_delta_view_catalog_entry || !duckdb_target || !upsert_columns.empty()) {
 			return;
 		}
-		con.context->RunFunctionInTransaction([&]() {
-			auto &entry =
-			    SqlUtils::GetTable(*con.context, internal_catalog_name, internal_schema_name, data_table_bare);
+		RefreshMetadata::ReadCatalog(con, [&](ClientContext &context) {
+			auto &entry = SqlUtils::GetTable(context, internal_catalog_name, internal_schema_name, data_table_bare);
 			upsert_columns = entry.GetColumns().GetColumnNames();
 			for (auto &column : entry.GetColumns().Logical()) {
 				upsert_types.push_back(column.GetType());
@@ -1482,8 +1462,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 		// Metadata is read first: a read the view's record cannot serve queries `con`, whose context the
 		// transaction function holds locked.
 		const auto sql_name = metadata.GetViewSQLName(view_name);
-		con.context->RunFunctionInTransaction([&]() {
-			auto &entry = SqlUtils::GetTable(*con.context, internal_catalog_name, internal_schema_name,
+		RefreshMetadata::ReadCatalog(con, [&](ClientContext &context) {
+			auto &entry = SqlUtils::GetTable(context, internal_catalog_name, internal_schema_name,
 			                                 SqlUtils::DeltaName(view_name));
 			read_delta_columns(entry);
 			if (target_is_ducklake && duckdb_target &&
@@ -1493,9 +1473,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 			                  [](const LogicalType &type) { return type.id() == LogicalTypeId::VARCHAR; })))) {
 				// DuckLake strips collations from storage. The public view preserves the bound output types.
 				auto &view = Catalog::GetEntry<ViewCatalogEntry>(
-				    *con.context, QualifiedName(Identifier(view_catalog_name), Identifier(view_schema_name),
-				                                Identifier(sql_name.empty() ? view_name : sql_name)));
-				view.BindView(*con.context);
+				    context, QualifiedName(Identifier(view_catalog_name), Identifier(view_schema_name),
+				                           Identifier(sql_name.empty() ? view_name : sql_name)));
+				view.BindView(context);
 				auto columns = view.GetColumnInfo();
 				for (idx_t i = 0; i < columns->names.size(); i++) {
 					if (SqlUtils::IsCollatedString(columns->types[i], "")) {
@@ -1672,7 +1652,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 		                               : !refresh_delta_activity || refresh_delta_activity->any_has_deletes);
 		OPENIVM_DEBUG_PRINT("[UPSERT] GROUP_RECOMPUTE (%zu group cols, %zu sources, affected_mode=%s)\n", keys.size(),
 		                    delta_specs.size(), GroupRecomputeAffectedModeName(affected_mode));
-		return CompileGroupRecompute(*con.context, view_name, view_query_sql, keys, delta_specs,
+		ScopedViewSearchPath binding_path(planning_context, creation_search_path);
+		return CompileGroupRecompute(planning_context, view_name, view_query_sql, keys, delta_specs,
 		                             internal_catalog_prefix, emit_cascade, affected_mode, affected_query,
 		                             has_source_deletes, row_identity, output);
 	};
@@ -1982,7 +1963,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 			auto options = aggregate_options(has_minmax, aggregate_insert_only);
 			if (!aggregate_recompute_delta_specs.empty()) {
 				options.cascade_delta_specs = &aggregate_recompute_delta_specs;
-				options.cascade_context = con.context.get();
+				options.cascade_context = &planning_context;
 			}
 			options.inline_cascade_delta = inline_merge_cascade;
 			options.preserved_side_cols = std::move(ljsec.preserved_cols);
@@ -2216,9 +2197,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 			RequireMaintainableSemiAntiLeft(metadata, aux_meta, view_name);
 			RowIdentity aux_identity {Settings::Get<DefaultCollationSetting>(planning_context), target_dialect};
 			if (duckdb_target) {
-				con.context->RunFunctionInTransaction([&] {
-					auto &table = SqlUtils::GetTable(planning_context, internal_catalog_name, internal_schema_name,
-					                                 aux_meta.aux_table);
+				RefreshMetadata::ReadCatalog(con, [&](ClientContext &context) {
+					auto &table =
+					    SqlUtils::GetTable(context, internal_catalog_name, internal_schema_name, aux_meta.aux_table);
 					aux_identity.columns = aux_meta.left_cols;
 					for (auto &column : aux_meta.left_cols) {
 						aux_identity.types.push_back(table.GetColumn(Identifier(column)).GetType());
@@ -2303,18 +2284,18 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 				if (nonlinear && old_rows.empty() && !result.last_update.empty() && duckdb_target) {
 					// Consolidate the old bag by physical identity where a changed leaf's collation
 					// could erase a case-only update before the derived query observes it.
-					con.context->RunFunctionInTransaction([&]() {
+					RefreshMetadata::ReadCatalog(con, [&](ClientContext &context) {
 						bool collated = SqlUtils::ContainsCollatedString(LogicalType::VARCHAR, aux_identity.collation);
 						for (auto &leaf : leaves) {
 							if (leaf.last_update.empty()) {
 								continue;
 							}
-							leaf.identity = ReadSemiAntiLeafIdentity(planning_context, leaf.table_sql);
+							leaf.identity = ReadSemiAntiLeafIdentity(context, leaf.table_sql);
 							collated |= leaf.identity.KeyList(leaf.identity.columns, leaf.identity.types) !=
 							            SqlUtils::JoinQuotedColumns(leaf.identity.columns);
 						}
 						if (collated || StringUtil::Contains(StringUtil::Upper(input), " COLLATE ")) {
-							right_identity = BindRefreshRowIdentity(planning_context, target_dialect, result.table_sql,
+							right_identity = BindRefreshRowIdentity(context, target_dialect, result.table_sql,
 							                                        "openivm_saj_right", cols);
 						}
 					});

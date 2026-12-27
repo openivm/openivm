@@ -1,0 +1,154 @@
+# name: test/sql/ducklake_created_in_transaction.test
+# description: A transaction can refresh a view that it created, replaced or gave a dependent view itself
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_cascade_refresh = 'off';
+ATTACH 'ducklake:{TEST_DIR}/created_in_transaction.db' AS dl (DATA_PATH '{TEST_DIR}/created_in_transaction');
+CREATE SCHEMA memory.other;
+
+foreach catalog memory dl
+
+statement ok
+CREATE TABLE {catalog}.t(k VARCHAR, v INT);
+INSERT INTO {catalog}.t VALUES ('a', 1), ('a', 2), ('b', 9);
+
+# An earlier view of the same name has other columns.
+foreach mode new recreated replaced
+
+skipif mode=new
+statement ok
+CREATE MATERIALIZED VIEW {catalog}.a AS SELECT max(v) AS top, 1 AS one FROM {catalog}.t;
+
+statement ok
+BEGIN;
+
+onlyif mode=recreated
+statement ok
+DROP MATERIALIZED VIEW {catalog}.a;
+
+skipif mode=replaced
+statement ok
+CREATE MATERIALIZED VIEW {catalog}.a AS SELECT k, sum(v) AS s FROM {catalog}.t GROUP BY k;
+
+onlyif mode=replaced
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW {catalog}.a AS SELECT k, sum(v) AS s FROM {catalog}.t GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW {catalog}.w AS SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v) AS r FROM {catalog}.t;
+CREATE MATERIALIZED VIEW {catalog}.b AS SELECT s % 2 AS odd, count(*) AS n FROM {catalog}.a GROUP BY s % 2;
+INSERT INTO {catalog}.t VALUES ('b', 4), ('c', 5);
+DELETE FROM {catalog}.t WHERE v = 2;
+PRAGMA refresh('{catalog}.a');
+
+query IT
+(SELECT * FROM {catalog}.a EXCEPT ALL SELECT k, sum(v) FROM {catalog}.t GROUP BY k)
+UNION ALL
+(SELECT k, sum(v) FROM {catalog}.t GROUP BY k EXCEPT ALL SELECT * FROM {catalog}.a);
+----
+
+statement ok
+PRAGMA refresh('{catalog}.w');
+
+query ITI
+(SELECT * FROM {catalog}.w EXCEPT ALL SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v) FROM {catalog}.t)
+UNION ALL
+(SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v) FROM {catalog}.t EXCEPT ALL SELECT * FROM {catalog}.w);
+----
+
+# From another current schema, the name alone finds the view that only this transaction sees.
+statement ok
+USE memory.other;
+SET openivm_cascade_refresh = 'upstream';
+INSERT INTO {catalog}.main.t VALUES ('d', 7);
+PRAGMA refresh('b');
+USE {catalog}.main;
+
+query II
+(SELECT * FROM {catalog}.b EXCEPT ALL SELECT s % 2, count(*) FROM (SELECT sum(v) AS s FROM {catalog}.t GROUP BY k) GROUP BY s % 2)
+UNION ALL
+(SELECT s % 2, count(*) FROM (SELECT sum(v) AS s FROM {catalog}.t GROUP BY k) GROUP BY s % 2 EXCEPT ALL SELECT * FROM {catalog}.b);
+----
+
+statement ok
+COMMIT;
+USE memory;
+SET openivm_cascade_refresh = 'off';
+
+query IT
+(SELECT * FROM {catalog}.a EXCEPT ALL SELECT k, sum(v) FROM {catalog}.t GROUP BY k)
+UNION ALL
+(SELECT k, sum(v) FROM {catalog}.t GROUP BY k EXCEPT ALL SELECT * FROM {catalog}.a);
+----
+
+statement ok
+DROP MATERIALIZED VIEW {catalog}.b;
+DROP MATERIALIZED VIEW {catalog}.w;
+DROP MATERIALIZED VIEW {catalog}.a;
+
+endloop
+
+# A hook creates a view, changes its source and refreshes it. All of it is part of the refresh of the first view.
+statement ok
+CREATE MATERIALIZED VIEW {catalog}.a AS SELECT count(*) AS n FROM {catalog}.t;
+CREATE TABLE {catalog}.u(i INT);
+INSERT INTO {catalog}.u VALUES (1);
+CREATE MACRO memory.hook() AS 'CREATE MATERIALIZED VIEW {catalog}.x AS SELECT count(*) AS n FROM {catalog}.u; INSERT INTO {catalog}.u VALUES (2); PRAGMA refresh(''{catalog}.x'')';
+INSERT INTO {catalog}.t VALUES ('e', 1);
+
+onlyif catalog=memory
+statement ok
+INSERT INTO openivm_refresh_hooks SELECT view_name, hook() || '; SELECT error(''stop'')', 'after' FROM openivm_views WHERE view_sql_name = 'a';
+
+onlyif catalog=dl
+statement ok
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, hook() || '; SELECT error(''stop'')', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+
+statement error
+PRAGMA refresh('{catalog}.a');
+----
+stop
+
+query II
+SELECT (SELECT count(*) FROM {catalog}.t) - (SELECT n FROM {catalog}.a), (SELECT count(*) FROM {catalog}.u);
+----
+1	1
+
+onlyif catalog=memory
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql = hook();
+
+onlyif catalog=dl
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = hook();
+
+statement ok
+PRAGMA refresh('{catalog}.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM {catalog}.a EXCEPT ALL SELECT count(*) FROM {catalog}.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM {catalog}.t EXCEPT ALL SELECT * FROM {catalog}.a));
+----
+0	0
+
+query I
+SELECT n FROM {catalog}.x;
+----
+2
+
+statement ok
+DROP MACRO memory.hook;
+
+endloop

@@ -170,6 +170,8 @@ public:
 		}
 		return default_value;
 	}
+	// Runs `function` in the open transaction of `context`, or in one of its own.
+	static void RunInTransaction(ClientContext &context, const std::function<void(ClientContext &context)> &function);
 	// Copy a registered extension setting to a helper connection without changing the database default.
 	static void CopySessionSetting(ClientContext &from, ClientContext &to, const string &name);
 	// Copies TimeZone and Calendar, the two settings ICU binds timestamp casts with.
