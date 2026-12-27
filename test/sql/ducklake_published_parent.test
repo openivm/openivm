@@ -537,6 +537,75 @@ FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_726
 ----
 true
 
+# A ranked lookup can appear on the left of an inner join, or under a
+# filtered join whose other lookup uses a different key.
+statement ok
+CREATE MATERIALIZED VIEW dl.rank_lookup AS
+SELECT k, v FROM (
+    SELECT m.k, s.v, row_number() OVER (PARTITION BY m.k ORDER BY s.v DESC) AS r
+    FROM (SELECT g, v, row_number() OVER (PARTITION BY g ORDER BY v DESC) AS rn FROM dl.scores) s
+    JOIN dl.members m ON s.g = m.g WHERE s.rn = 1 AND m.k IS NOT NULL
+) ranked WHERE r = 1;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.joined_lookup AS
+SELECT m.k, m.g, best.v, other.v AS ov
+FROM dl.members m LEFT JOIN (
+    SELECT k, v FROM (SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v DESC) rn FROM dl.scores)
+    WHERE rn = 1
+) best ON m.k = best.k
+JOIN dl.scores other ON m.g = other.g WHERE m.k IS NOT NULL;
+
+statement ok
+UPDATE dl.members SET g = 12 WHERE k = 1;
+
+statement ok
+DELETE FROM dl.scores WHERE k = 6;
+
+statement ok
+INSERT INTO dl.scores VALUES (2, 10, 15), (3, 10, 16);
+
+statement ok
+PRAGMA refresh('rank_lookup');
+
+query II
+WITH expected AS (SELECT k, v FROM (
+    SELECT m.k, s.v, row_number() OVER (PARTITION BY m.k ORDER BY s.v DESC) AS r
+    FROM (SELECT g, v, row_number() OVER (PARTITION BY g ORDER BY v DESC) AS rn FROM dl.scores) s
+    JOIN dl.members m ON s.g = m.g WHERE s.rn = 1 AND m.k IS NOT NULL
+) ranked WHERE r = 1)
+SELECT (SELECT count(*) FROM (FROM dl.rank_lookup EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.rank_lookup));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_old_affected_')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b5f6c6f6f6b7570_.sql');
+----
+true
+
+statement ok
+PRAGMA refresh('joined_lookup');
+
+query II
+WITH expected AS (SELECT m.k, m.g, best.v, other.v AS ov
+FROM dl.members m LEFT JOIN (
+    SELECT k, v FROM (SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v DESC) rn FROM dl.scores)
+    WHERE rn = 1
+) best ON m.k = best.k
+JOIN dl.scores other ON m.g = other.g WHERE m.k IS NOT NULL)
+SELECT (SELECT count(*) FROM (FROM dl.joined_lookup EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.joined_lookup));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_old_affected_')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6a6f696e65645f6c6f6f6b7570_.sql');
+----
+true
+
 # A filtered insert cannot change a standalone snapshot. Publishing the
 # same rows again would still force every reader to reload the catalog.
 statement ok

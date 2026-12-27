@@ -4982,7 +4982,9 @@ static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &
 			ranked = ranked->children[0].get();
 		}
 		if (ranked->type != LogicalOperatorType::LOGICAL_WINDOW) {
-			if (ReadsWindow(node) || !AllRowLocalDeterministic(node.expressions)) {
+			// Filtering the output of a proven keyed join cannot mix its keys.
+			if ((ReadsWindow(node) && (!lookups || facts.ducklake_table_info.empty())) ||
+			    !AllRowLocalDeterministic(node.expressions)) {
 				return false;
 			}
 			break;
@@ -5095,15 +5097,18 @@ static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &
 			}
 			return linear;
 		}
-		// The key stays with the left input, whose rows each read the lookup rows of their own join value.
-		auto left_columns = node.children[0]->GetColumnBindings();
+		// The key must stay on the preserved input. Either input of an inner join can carry it.
+		auto *spine = node.children[0].get();
+		auto *lookup = node.children[1].get();
+		if (keeps_right && !facts.ducklake_table_info.empty() && VectorContains(lookup->GetColumnBindings(), *key)) {
+			std::swap(spine, lookup);
+			std::swap(spine_column, lookup_key);
+		}
 		case_insensitive_map_t<string> lookup_columns;
 		if (!lookups || !spine_column || (!keeps_right && join.join_type != JoinType::LEFT) ||
-		    std::find(left_columns.begin(), left_columns.end(), *key) == left_columns.end() ||
-		    !IsLinearWindowInput(*node.children[0], facts, table_indexes, scans, depth + 1, key, key_columns,
-		                         lookups) ||
-		    !IsLinearWindowInput(*node.children[1], facts, table_indexes, scans, depth + 1, lookup_key,
-		                         lookup_columns)) {
+		    !VectorContains(spine->GetColumnBindings(), *key) ||
+		    !IsLinearWindowInput(*spine, facts, table_indexes, scans, depth + 1, key, key_columns, lookups) ||
+		    !IsLinearWindowInput(*lookup, facts, table_indexes, scans, depth + 1, lookup_key, lookup_columns)) {
 			return false;
 		}
 		for (auto &column : lookup_columns) {
@@ -5307,9 +5312,9 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		return decline("root does not expose the top projection");
 	}
 	if (keyed_joins) {
-		auto output_col = lookup_scope  ? TopWindowOutputKey(facts, output_names)
-		                  : global_rank ? string()
-		                                : RefreshMetadata::ParseWindowColumn(partition_columns[0]).first;
+		auto output_col = lookup_scope && partition_columns.empty()
+		                      ? TopWindowOutputKey(facts, output_names)
+		                      : global_rank ? string() : RefreshMetadata::ParseWindowColumn(partition_columns[0]).first;
 		auto output = std::find_if(output_names.begin(), output_names.end(),
 		                           [&](const string &name) { return StringUtil::CIEquals(name, output_col); });
 		if (output == output_names.end() || IncrementalTableNames::IsInternalColumn(output_col) ||
