@@ -536,3 +536,40 @@ SELECT contains(content, 'openivm_visible___openivm_mv_646c_6d61696e_64726976657
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_726570616972_.sql');
 ----
 true
+
+# A filtered insert cannot change a standalone snapshot. Publishing the
+# same rows again would still force every reader to reload the catalog.
+statement ok
+CREATE MATERIALIZED VIEW dl.positive AS SELECT k, v FROM dl.j0 WHERE v > 0;
+
+statement ok
+INSERT INTO dl.j0 VALUES (9, -1);
+
+statement ok
+CREATE TEMP TABLE before_empty AS SELECT id FROM dl.current_snapshot();
+
+statement ok
+PRAGMA refresh('positive');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.positive EXCEPT ALL FROM dl.j0 WHERE v > 0)),
+       (SELECT count(*) FROM (FROM dl.j0 WHERE v > 0 EXCEPT ALL FROM dl.positive));
+----
+0	0
+
+query I
+SELECT a.id = b.id FROM dl.current_snapshot() a, before_empty b;
+----
+true
+
+statement ok
+INSERT INTO dl.j0 VALUES (10, 11);
+
+statement ok
+PRAGMA refresh('positive');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.positive EXCEPT ALL FROM dl.j0 WHERE v > 0)),
+       (SELECT count(*) FROM (FROM dl.j0 WHERE v > 0 EXCEPT ALL FROM dl.positive));
+----
+0	0

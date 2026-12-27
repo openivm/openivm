@@ -1271,11 +1271,20 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			MetadataLocator::FailPoint(context, "after_data_commit");
 		}
 		InjectConcurrentCommit(context, "concurrent_commit_after_data", attempt);
+		bool catalog_unchanged = false;
 		if (standalone_ducklake && !source_pins.sources.empty()) {
 			// The transaction may have committed an MV snapshot after the pre-commit source
 			// check. Verify sources again before advancing their watermarks past that snapshot.
 			auto verify_start = std::chrono::steady_clock::now();
-			advance_watermarks(RequireUnchangedSources(context, source_pins, display_name));
+			auto verified = RequireUnchangedSources(context, source_pins, display_name);
+			advance_watermarks(verified);
+			// A zero-row write may leave the entire catalog at the pinned
+			// version. Replacing the publication in that case would needlessly
+			// change the schema version for every subsequent reader.
+			auto current = verified.find(view_catalog_name);
+			auto pinned = source_pins.snapshots.find(view_catalog_name);
+			catalog_unchanged =
+			    current != verified.end() && pinned != source_pins.snapshots.end() && current->second == pinned->second;
 			profiler.AddStep("verify_post_commit_sources", verify_start);
 		}
 		if (!sources_verified && !source_pins.sources.empty()) {
@@ -1287,7 +1296,13 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		// Publication tables live in the MV's internal location.
 		auto internal_schema = probe_meta.GetInternalSchema(vn);
 		auto internal_schema_name = internal_schema.empty() ? view_schema_name : internal_schema;
-		if (cross_system && IsSnapshotPublication(*exec_con.context, view_catalog_name, internal_schema_name, vn)) {
+		// Interrupted or explicit repair may need to publish an earlier data commit.
+		bool reuse_publication =
+		    catalog_unchanged && view_record && !was_interrupted && !reclassified && skip_empty_refresh &&
+		    after_hook.empty() &&
+		    !StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full");
+		if (cross_system && !reuse_publication &&
+		    IsSnapshotPublication(*exec_con.context, view_catalog_name, internal_schema_name, vn)) {
 			lease.Require(display_name);
 			auto publication_start = std::chrono::steady_clock::now();
 			auto publication = probe_meta.GetPublishedQuery(vn);
