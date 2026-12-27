@@ -55,6 +55,10 @@ vector<vector<DeltaJoinKeyProbe>> BuildJoinKeyProbes(LogicalOperator *root, cons
 // SELECT EXISTS over relation_sql. A failed or NULL probe answers true, so callers keep the term (fail open).
 bool DeltaJoinProbeExists(Connection &con, const string &relation_sql, const char *label);
 
+// The signed rows may cancel on exactly the columns this join leaf reads.
+bool DeltaNetsToNothing(Connection &con, LogicalGet &get, const string &pending_rows,
+                        unordered_map<string, bool> &known);
+
 unique_ptr<LogicalOperator> &GetNodeAtPath(unique_ptr<LogicalOperator> &root, const vector<size_t> &path);
 
 void DemoteOuterJoinsForMask(LogicalOperator *node, const vector<JoinLeafInfo> &leaves, uint64_t mask,

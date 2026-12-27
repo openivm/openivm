@@ -1231,8 +1231,8 @@ bool FactsProveSourceUnchanged(const openivm::CompileFacts &facts, TableCatalogE
 /// Also records each catalog leaf's watermark and physical delta in probe_sources for key-domain probes.
 // Whether the pending changes of a scan's source cancel out on the columns the scan reads, as when a change
 // only touches other columns.
-static bool DeltaNetsToNothing(Connection &con, LogicalGet &get, const JoinProbeSource &source,
-                               unordered_map<string, bool> &known) {
+bool DeltaNetsToNothing(Connection &con, LogicalGet &get, const string &pending_rows,
+                        unordered_map<string, bool> &known) {
 	vector<string> columns;
 	auto collation = Settings::Get<DefaultCollationSetting>(*con.context);
 	for (auto &id : get.GetColumnIds()) {
@@ -1246,8 +1246,7 @@ static bool DeltaNetsToNothing(Connection &con, LogicalGet &get, const JoinProbe
 		columns.push_back(exact.empty() ? column : column + ", " + exact);
 	}
 	auto mul = string(openivm::MULTIPLICITY_COL);
-	auto changes = "SELECT 1 FROM " + source.delta_table_sql + " WHERE " +
-	               SqlUtils::DeltaSinceWatermarkSQL(source.last_update) +
+	auto changes = "SELECT 1 FROM " + pending_rows +
 	               (columns.empty() ? "" : " GROUP BY " + StringUtil::Join(columns, ", ")) + " HAVING SUM(" + mul +
 	               ") <> 0 LIMIT 1";
 	auto entry = known.find(changes);
@@ -1359,7 +1358,10 @@ static DeltaStatus DetectDeltaStatus(Connection &con, const string &view_name, c
 				OPENIVM_DEBUG_PRINT("[DeltaJoin] Leaf %zu (%s) has insert-only delta\n", i,
 				                    table_ref.get()->name.c_str());
 			} else if (facts.left_join_scope_keys_only &&
-			           DeltaNetsToNothing(con, *get, probe_sources[i], empty_changes)) {
+			           DeltaNetsToNothing(con, *get,
+			                              probe_sources[i].delta_table_sql + " WHERE " +
+			                                  SqlUtils::DeltaSinceWatermarkSQL(probe_sources[i].last_update),
+			                              empty_changes)) {
 				// Every pending change cancels on the columns this scan reads: the leaf did not change. A
 				// scope-key delta would still match it against every current row.
 				status.empty_mask |= (1ULL << i);

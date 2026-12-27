@@ -621,6 +621,13 @@ DELETE FROM dl.star_accounts WHERE account_id = 40;
 statement ok
 INSERT INTO dl.star_accounts VALUES (40, 4001);
 
+# Rewriting a lookup with identical rows must not create another key probe.
+statement ok
+DELETE FROM dl.star_dim6 WHERE event_id = 1;
+
+statement ok
+INSERT INTO dl.star_dim6 VALUES (1, 61);
+
 statement ok
 UPDATE dl.star_dim8 SET dim8_key = 181 WHERE event_id = 1;
 

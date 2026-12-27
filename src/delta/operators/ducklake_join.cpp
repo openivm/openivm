@@ -99,10 +99,25 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 	vector<bool> activity_known(N, false);
 	if (skip_empty_enabled) {
 		auto compile_facts = openivm::CompileFactsContextSlot::Get(context);
+		unordered_map<string, bool> empty_changes;
 		// Compile facts are an optimization cache; skipping this scan falls back to authoritative metadata probes.
 		for (size_t i = 0; i < N; i++) { // mull-ignore: cxx_lt_to_ge
-			auto shape = FactDeltaShape(compile_facts, *GetLeafScan(leaves[i])->GetTable());
+			auto &get = *GetLeafScan(leaves[i]);
+			auto shape = FactDeltaShape(compile_facts, *get.GetTable());
 			empty_table_delta[i] = StringUtil::CIEquals(shape, "UNCHANGED");
+			// A published lookup can rewrite a row while the join keys and
+			// payload it exposes to this leaf stay identical. Only a net change
+			// on those columns can affect the set of keys to repair.
+			if (compile_facts.left_join_scope_keys_only && !compile_facts.compile_only &&
+			    StringUtil::CIEquals(shape, "MIXED") && old_snapshots[i] >= 0 &&
+			    current_snapshots[i] > old_snapshots[i] &&
+			    std::none_of(get.names.begin(), get.names.end(), [](const auto &name) {
+				    return StringUtil::CIEquals(name.GetIdentifierName(), openivm::MULTIPLICITY_COL);
+			    })) {
+				auto delta = BuildDuckLakeSignedDeltaRelation({table_catalogs[i], table_schemas[i], table_names[i]},
+				                                              old_snapshots[i], current_snapshots[i]);
+				empty_table_delta[i] = DeltaNetsToNothing(con, get, delta, empty_changes);
+			}
 			activity_known[i] = empty_table_delta[i] || StringUtil::CIEquals(shape, "INSERT_ONLY") ||
 			                    StringUtil::CIEquals(shape, "MIXED");
 		}
