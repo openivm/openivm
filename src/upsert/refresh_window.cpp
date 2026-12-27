@@ -790,26 +790,13 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 
 // A group contributes at most one row per input row. An INT cast must retain
 // the local position even when a wider lookup scope includes other winners.
-// A DOUBLE SUM is order independent only under a separate exactness proof:
-// integer terms with total absolute mass <= 2^53 have exact partial sums.
 static bool CanRepairWindowGroups(Connection &con, const DuckLakeSourceSpec &source,
                                   const RefreshMetadata::WindowPartitionLineage &lineage) {
-	auto table = SqlUtils::FullName(source.loc.catalog_name, source.loc.schema_name, source.loc.table_name);
 	// Two grouped arms of a self-join can emit at most N * N rows.
 	string check = !lineage.global_rank    ? "true"
 	               : lineage.keyed_sources ? "TRY_CAST(COUNT(*)::HUGEINT * COUNT(*) AS INTEGER) IS NOT NULL"
 	                                       : "TRY_CAST(COUNT(*) AS INTEGER) IS NOT NULL";
-	if (!lineage.exact_sum_input.empty()) {
-		auto value = SqlUtils::QuoteIdentifier(lineage.exact_sum_input);
-		check += " AND COUNT(*) FILTER (WHERE " + value + " IS NOT NULL AND (NOT isfinite(" + value + ") OR trunc(" +
-		         value + ") <> " + value + " OR abs(" + value +
-		         ") > 9007199254740992)) = 0"
-		         " AND COALESCE(SUM(ABS(TRY_CAST(" +
-		         value + " AS BIGINT)::HUGEINT)), 0) <= 9007199254740992";
-	}
-	auto result =
-	    con.Query("SELECT " + check + " FROM " + table + " AT (VERSION => " + to_string(source.current_snap) + ")");
-	return !result->HasError() && result->RowCount() == 1 && result->Collection().GetValue(0, 0).GetValue<bool>();
+	return CanRepairDuckLakeGroups(con, source, lineage.exact_sum_input, check);
 }
 
 static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const RefreshTarget &target,

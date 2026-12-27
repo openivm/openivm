@@ -5486,15 +5486,58 @@ static LogicalAggregate *WindowGroupBelow(LogicalOperator *node) {
 	                                                                         : nullptr;
 }
 
-static bool IsGroupedWindowJoin(const CreateMVPlanFacts &facts) {
-	if (facts.ducklake_table_info.empty() || facts.aggregates.size() != 2 || facts.windows.size() != 1 ||
-	    facts.comparison_joins.size() != 1 || !facts.setops_by_index.empty() || facts.source_occurrences.size() != 2 ||
+static bool IsJoinedGroupPair(const CreateMVPlanFacts &facts) {
+	if (facts.ducklake_table_info.empty() || facts.aggregates.size() != 2 || facts.comparison_joins.size() != 1 ||
+	    !facts.setops_by_index.empty() || facts.source_occurrences.size() != 2 ||
 	    !StringUtil::CIEquals(facts.source_occurrences.front().table, facts.source_occurrences.back().table)) {
 		return false;
 	}
 	auto &join = *facts.comparison_joins.front();
 	return join.join_type == JoinType::LEFT && join.children.size() == 2 && WindowGroupBelow(join.children[0].get()) &&
 	       WindowGroupBelow(join.children[1].get());
+}
+
+// The same two grouped arms occur without a rank. The preserved key must be
+// exposed unchanged, group both scans and be equated by the join. Keep
+// CURRENT_DIFF as the fallback when the DOUBLE sum cannot be proved exact.
+void SetJoinedGroupScope(const CreateMVPlanFacts &facts, const vector<string> &names,
+                         const vector<string> &group_columns, RefreshMetadata::GroupRecomputeSourceOccurrence &source) {
+	if (!facts.root || !facts.first_projection || !facts.windows.empty() || !IsJoinedGroupPair(facts)) {
+		return;
+	}
+	for (auto *group : facts.aggregates) {
+		if (!group->grouping_sets.empty() && group->grouping_sets.front().size() != group->groups.size()) {
+			return;
+		}
+		for (auto &expr : group->groups) {
+			if (!IsGroupScopeTieSafeType(expr->GetReturnType())) {
+				return;
+			}
+		}
+	}
+	auto *root = SelectRoot(facts.root);
+	if (root != facts.first_projection) {
+		return;
+	}
+	auto bindings = root->GetColumnBindings();
+	for (idx_t i = 0; i < bindings.size() && i < names.size(); i++) {
+		if (!VectorContains(group_columns, names[i]) || !root->expressions[i]->GetReturnType().IsIntegral()) {
+			continue;
+		}
+		LinearWindowLookups scope;
+		unordered_set<TableIndex> inputs;
+		idx_t scans = 0;
+		case_insensitive_map_t<string> columns;
+		string sum_input;
+		scope.exact_sum_input = &sum_input;
+		if (IsLinearWindowInput(*root, facts, inputs, scans, 0, bindings[i], columns, &scope) &&
+		    scans == source.count && scope.lookups.empty() && !sum_input.empty() &&
+		    StringUtil::CIEquals(columns[source.table_name], names[i])) {
+			source.source_key = names[i];
+			source.exact_sum_input = std::move(sum_input);
+			return;
+		}
+	}
 }
 
 // Monthly facts group one input, optionally after a per-entity winner.
@@ -5641,7 +5684,7 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 	const bool ranked_union = lookup_scope && !facts.ducklake_table_info.empty() && facts.comparison_joins.empty() &&
 	                          !facts.setops_by_index.empty() && facts.windows.size() == 3 && facts.aggregates.empty();
 	const bool keyed_joins = !facts.comparison_joins.empty() || ranked_union;
-	const bool joined_groups = IsGroupedWindowJoin(facts);
+	const bool joined_groups = facts.windows.size() == 1 && IsJoinedGroupPair(facts);
 	const bool grouped_rank =
 	    global_rank &&
 	    (joined_groups || (!facts.ducklake_table_info.empty() && facts.aggregates.size() == 1 &&

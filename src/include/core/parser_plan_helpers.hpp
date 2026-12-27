@@ -252,6 +252,8 @@ bool BuildProjectionKeyLineage(const CreateMVPlanFacts &facts, const vector<stri
 /// The output key and, when it is renamed, the source column it reads, for a single-source,
 /// key-local plan; empty if unproven. The source column is empty when both names match.
 pair<string, string> DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names);
+void SetJoinedGroupScope(const CreateMVPlanFacts &facts, const vector<string> &names,
+                         const vector<string> &group_columns, RefreshMetadata::GroupRecomputeSourceOccurrence &source);
 pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts, const vector<string> &output_names);
 bool BuildLeftJoinKeySource(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinKeySource &out);
 /// Records in `out` the lookups of an identity-scoped LEFT JOIN projection `plan` whose changes can rewrite the

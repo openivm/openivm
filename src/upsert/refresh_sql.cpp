@@ -1678,7 +1678,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	auto build_group_recompute_specs = [&]() {
 		return BuildGroupRecomputeDeltaSpecs(metadata, target, con, group_recompute_sources);
 	};
-	auto compile_group_recompute = [&](const vector<string> &keys, GroupRecomputeAffectedMode affected_mode,
+	auto compile_group_recompute = [&](vector<string> keys, GroupRecomputeAffectedMode affected_mode,
 	                                   const string &affected_query, bool emit_cascade,
 	                                   const GroupRecomputeOutputOptions &output = {}) -> string {
 		if (group_recompute_sources.empty() && !active_facts.compile_only) {
@@ -1692,7 +1692,21 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			group_recompute_sources = delta_table_names;
 		}
 		auto delta_specs = build_group_recompute_specs();
-		ApplyGroupRecomputeSourceOccurrences(delta_specs, metadata.GetGroupRecomputeSourceOccurrences(view_name));
+		auto occurrences = metadata.GetGroupRecomputeSourceOccurrences(view_name);
+		ApplyGroupRecomputeSourceOccurrences(delta_specs, occurrences);
+		// In a grouped self-join the same direct key restricts both arms. Never
+		// bake a run-time proof about the sum into a reusable compiled program.
+		if (affected_mode == GroupRecomputeAffectedMode::CURRENT_DIFF && duckdb_target && target_is_ducklake &&
+		    !active_facts.compile_only && delta_table_names.size() == 1 && delta_specs.size() == 1 &&
+		    !delta_specs.front().source_key.empty()) {
+			vector<DuckLakeSourceSpec> sources;
+			if (occurrences.size() == 1 && !occurrences.front().exact_sum_input.empty() &&
+			    BuildDuckLakeSourceSpecs(metadata, target, delta_table_names, sources) &&
+			    CanRepairDuckLakeGroups(con, sources.front(), occurrences.front().exact_sum_input)) {
+				affected_mode = GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS;
+				keys = {delta_specs.front().source_key};
+			}
+		}
 		bool has_source_deletes =
 		    fast_paths.retracts_on_insert ||
 		    (active_facts.compile_only ? !active_facts.assume_insert_only

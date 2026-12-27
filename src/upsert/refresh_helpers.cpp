@@ -605,6 +605,24 @@ bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, const RefreshTarget &ta
 	return !specs.empty();
 }
 
+// A DOUBLE SUM is order independent only under a separate exactness proof:
+// integer terms with total absolute mass <= 2^53 have exact partial sums.
+bool CanRepairDuckLakeGroups(Connection &con, const DuckLakeSourceSpec &source, const string &exact_sum_input,
+                             string check) {
+	auto table = SqlUtils::FullName(source.loc.catalog_name, source.loc.schema_name, source.loc.table_name);
+	if (!exact_sum_input.empty()) {
+		auto value = SqlUtils::QuoteIdentifier(exact_sum_input);
+		check += " AND COUNT(*) FILTER (WHERE " + value + " IS NOT NULL AND (NOT isfinite(" + value + ") OR trunc(" +
+		         value + ") <> " + value + " OR abs(" + value +
+		         ") > 9007199254740992)) = 0"
+		         " AND COALESCE(SUM(ABS(TRY_CAST(" +
+		         value + " AS BIGINT)::HUGEINT)), 0) <= 9007199254740992";
+	}
+	auto result =
+	    con.Query("SELECT " + check + " FROM " + table + " AT (VERSION => " + to_string(source.current_snap) + ")");
+	return !result->HasError() && result->RowCount() == 1 && result->Collection().GetValue(0, 0).GetValue<bool>();
+}
+
 string BuildDuckLakeChangedValuesSQL(const DuckLakeSourceSpec &spec, const string &source_col,
                                      const string &source_cast, const string &output_col) {
 	string source_expr = SqlUtils::ApplyCastSpec(SqlUtils::QuoteIdentifier(source_col), source_cast);

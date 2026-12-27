@@ -125,6 +125,8 @@ string StripOpenIVMDataPrefix(const string &name);
 const DuckLakeSourceSpec *FindDuckLakeSourceSpec(const vector<DuckLakeSourceSpec> &specs, const string &table_name);
 bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, const RefreshTarget &target,
                               const vector<string> &delta_table_names, vector<DuckLakeSourceSpec> &specs);
+bool CanRepairDuckLakeGroups(Connection &con, const DuckLakeSourceSpec &source, const string &exact_sum_input,
+                             string check = "true");
 string BuildDuckLakeChangedValuesSQL(const DuckLakeSourceSpec &spec, const string &source_col,
                                      const string &source_cast, const string &output_col);
 

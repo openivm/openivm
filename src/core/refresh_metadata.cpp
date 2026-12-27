@@ -2463,6 +2463,7 @@ static void Fields(IO &io, typename IO::template Field<RefreshMetadata::GroupRec
 	io.Str("table", m.table_name);
 	io.Index("count", m.count);
 	io.Str("source_key", m.source_key, Presence::OPTIONAL);
+	io.Str("exact_sum_input", m.exact_sum_input, Presence::OMIT_EMPTY);
 }
 
 template <class IO>

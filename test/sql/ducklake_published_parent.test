@@ -714,3 +714,104 @@ SELECT (SELECT count(*) FROM (FROM dl.positive EXCEPT ALL FROM dl.j0 WHERE v > 0
        (SELECT count(*) FROM (FROM dl.j0 WHERE v > 0 EXCEPT ALL FROM dl.positive));
 ----
 0	0
+
+# Two summaries of the same parent can both read only the moved keys.
+# Swapping the join columns destroys that proof.
+statement ok
+CREATE MATERIALIZED VIEW dl.summary AS
+SELECT a.household, a.day, a.total, COALESCE(b.n, 0) AS n
+FROM (SELECT household, day, SUM(units) AS total FROM dl.daily GROUP BY household, day) a
+LEFT JOIN (SELECT household, day, COUNT(DISTINCT units) FILTER (WHERE ready) AS n
+           FROM dl.daily GROUP BY household, day) b
+ON a.household IS NOT DISTINCT FROM b.household AND a.day = b.day;
+
+statement ok
+CREATE VIEW expected_summary AS
+SELECT a.household, a.day, a.total, COALESCE(b.n, 0) AS n
+FROM (SELECT household, day, SUM(units) AS total FROM dl.events GROUP BY household, day) a
+LEFT JOIN (SELECT household, day, COUNT(DISTINCT units) FILTER (WHERE ready) AS n
+           FROM dl.events GROUP BY household, day) b
+ON a.household IS NOT DISTINCT FROM b.household AND a.day = b.day;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.swapped AS
+SELECT a.household, a.day, a.total, COALESCE(b.n, 0) AS n
+FROM (SELECT household, day, SUM(units) AS total FROM dl.daily GROUP BY household, day) a
+LEFT JOIN (SELECT household, day, COUNT(DISTINCT units) FILTER (WHERE ready) AS n
+           FROM dl.daily GROUP BY household, day) b
+ON a.household IS NOT DISTINCT FROM b.day AND a.day = b.household;
+
+statement ok
+UPDATE dl.events SET household = NULL WHERE household = 2;
+
+statement ok
+PRAGMA refresh('daily');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.daily EXCEPT ALL FROM dl.events)),
+       (SELECT count(*) FROM (FROM dl.events EXCEPT ALL FROM dl.daily));
+----
+0	0
+
+statement ok
+PRAGMA refresh('summary');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.summary EXCEPT ALL FROM expected_summary)),
+       (SELECT count(*) FROM (FROM expected_summary EXCEPT ALL FROM dl.summary));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_source_keys')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_73756d6d617279_.sql');
+----
+true
+
+statement ok
+PRAGMA refresh('swapped');
+
+query II
+WITH expected AS (SELECT a.household, a.day, a.total, COALESCE(b.n, 0) AS n
+FROM (SELECT household, day, SUM(units) AS total FROM dl.events GROUP BY household, day) a
+LEFT JOIN (SELECT household, day, COUNT(DISTINCT units) FILTER (WHERE ready) AS n
+           FROM dl.events GROUP BY household, day) b
+ON a.household IS NOT DISTINCT FROM b.day AND a.day = b.household)
+SELECT (SELECT count(*) FROM (FROM dl.swapped EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.swapped));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_current_')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_73776170706564_.sql');
+----
+true
+
+# Recheck DOUBLE sum exactness on each refresh.
+statement ok
+INSERT INTO dl.events VALUES (2,3,0.5,true);
+
+statement ok
+PRAGMA refresh('daily');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.daily EXCEPT ALL FROM dl.events)),
+       (SELECT count(*) FROM (FROM dl.events EXCEPT ALL FROM dl.daily));
+----
+0	0
+
+statement ok
+PRAGMA refresh('summary');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.summary EXCEPT ALL FROM expected_summary)),
+       (SELECT count(*) FROM (FROM expected_summary EXCEPT ALL FROM dl.summary));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_current_')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_73756d6d617279_.sql');
+----
+true

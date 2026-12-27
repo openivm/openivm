@@ -367,6 +367,8 @@ public:
 		string table_name;
 		idx_t count = 0;
 		string source_key;
+		// With CURRENT_DIFF the source key is conditional on this sum being exact.
+		string exact_sum_input = {};
 	};
 
 	GroupRecomputeAffectedMode GetGroupRecomputeAffectedMode(const string &view_name);
