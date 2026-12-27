@@ -779,10 +779,6 @@ const RefreshMetadata::ViewRecord *RefreshMetadata::Record(const string &view_na
 }
 
 optional<Value> RefreshMetadata::CachedValue(const string &view_name, const string &column, const string *delta) const {
-	auto record = Record(view_name);
-	if (!record || (delta ? IsVolatileDeltaColumn(column) : IsVolatileViewColumn(column))) {
-		return {};
-	}
 	auto lookup = [&](const case_insensitive_map_t<Value> &row) -> optional<Value> {
 		auto entry = row.find(column);
 		if (entry == row.end()) {
@@ -790,6 +786,16 @@ optional<Value> RefreshMetadata::CachedValue(const string &view_name, const stri
 		}
 		return entry->second;
 	};
+	auto record = Record(view_name);
+	if (!record && !delta && view_record && !snapshot_context && !view_record->invalidated) {
+		auto parent = view_record->parent_locations.find(view_name);
+		if (parent != view_record->parent_locations.end()) {
+			return lookup(parent->second);
+		}
+	}
+	if (!record || (delta ? IsVolatileDeltaColumn(column) : IsVolatileViewColumn(column))) {
+		return {};
+	}
 	if (!delta) {
 		return lookup(record->view);
 	}

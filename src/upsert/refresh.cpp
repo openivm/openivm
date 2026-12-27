@@ -138,6 +138,40 @@ struct DuckLakeSourcePins {
 	vector<Source> sources;
 };
 
+// The parent locations are fixed for the duration of a refresh attempt,
+// but each may be requested during pinning, change detection and compilation.
+// Read them once in the same registry. Always read the publication markers after pinning.
+static void LoadDuckLakeParentLocations(Connection &con, RefreshMetadata::ViewRecord &record) {
+	vector<string> parents;
+	for (auto &row : record.deltas) {
+		auto table = row.find("table_name");
+		auto type = row.find("catalog_type");
+		if (type == row.end() || type->second.IsNull() || type->second.ToString() != "ducklake" || table == row.end() ||
+		    table->second.IsNull()) {
+			continue;
+		}
+		auto name = table->second.ToString();
+		if (StringUtil::StartsWith(name, openivm::DATA_TABLE_PREFIX)) {
+			parents.push_back(Value(name.substr(strlen(openivm::DATA_TABLE_PREFIX))).ToSQLString());
+		}
+	}
+	if (parents.empty() || !record.view.count("internal_schema")) {
+		return;
+	}
+	auto locations =
+	    con.Query("SELECT view_name, view_catalog, view_schema, internal_schema FROM " + string(openivm::VIEWS_TABLE) +
+	              " WHERE view_name COLLATE \"binary\" IN (" + StringUtil::Join(parents, ", ") + ")");
+	if (locations->HasError()) {
+		return;
+	}
+	for (auto &row : locations->Collection().GetRows()) {
+		auto &location = record.parent_locations[row.GetValue(0).ToString()];
+		for (idx_t col = 1; col < locations->ColumnCount(); ++col) {
+			location[locations->ColumnName(col).GetIdentifierName()] = row.GetValue(col);
+		}
+	}
+}
+
 static DuckLakeSourcePins PinDuckLakeSources(Connection &con, RefreshMetadata &metadata, const RefreshTarget &target) {
 	const auto &view_name = target.view_name;
 	DuckLakeSourcePins pins;
@@ -672,6 +706,9 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	// Served from the record rather than another metadata read.
 	const string display_name = DisplayViewName(probe_meta, view_schema_name, vn);
 	// Before anything reads source deltas, including the empty-delta shortcut below.
+	if (view_record) {
+		LoadDuckLakeParentLocations(probe_con, *view_record);
+	}
 	auto source_pins = PinDuckLakeSources(probe_con, probe_meta, target);
 	if (view_record) {
 		view_record->source_snapshots = source_pins.snapshots;
