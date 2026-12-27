@@ -50,16 +50,17 @@ public:
 	static void RecordWrite(ClientContext &caller, ClientContext &lake, const QualifiedName &table);
 	// The transaction of `caller` creates or refreshes a view with its metadata at `location`.
 	static void RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name);
-	// A statement of the user is planned in the transaction of `caller`, by itself or in a hook. DuckLake's functions
-	// write to a lake without telling DuckDB. Once OpenIVM takes part in the transaction, this adds such a lake to the
-	// databases that the statement modifies, so that DuckDB refuses a second one before the statement runs.
+	// A statement of the user is planned in the transaction of `caller`, by itself or in a hook. This finds what it
+	// writes. DuckLake's functions write to a lake without telling DuckDB.
 	static void RecordStatement(ClientContext &caller, LogicalOperator &plan, StatementProperties &properties);
 	// The plan of that statement after optimization, with the same `properties`. A call that DuckDB removed from it, as
-	// under WHERE false or LIMIT 0, does not run and is no change to a source. Without an optimizer the call does run.
+	// under WHERE false or LIMIT 0, does not run and writes nothing. Without an optimizer the call does run.
 	static void RecordOptimized(ClientContext &caller, LogicalOperator &plan, const StatementProperties &properties);
-	// The databases that the statement `caller` planned or prepared last writes whenever it runs. It may write others
-	// too.
-	static const set<string> &CertainWrites(ClientContext &caller);
+	// That statement is planned, and runs with these properties. Once OpenIVM takes part in the transaction, this adds
+	// the lakes that DuckLake's functions in it write, so that DuckDB refuses a second database before it runs.
+	static void RecordPlanned(ClientContext &caller, StatementProperties &properties);
+	// The databases that the statement `caller` planned last writes whenever it runs. It may write others too.
+	static set<string> CertainWrites(ClientContext &caller);
 	// The object that a statement creates, changes or writes rows to, as the statement names it.
 	static QualifiedName WrittenObject(const SQLStatement &statement);
 	// Throws when the query of a view, or a statement that contains it, calls a function that writes to a lake.
@@ -75,6 +76,9 @@ public:
 	void StatementBegin(ClientContext &context) override;
 	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override;
 	void TransactionBegin(MetaTransaction &transaction, ClientContext &context) override;
+	bool CanRequestRebind() override;
+	RebindQueryInfo OnFinalizePrepare(ClientContext &context, PreparedStatementData &prepared,
+	                                  PreparedStatementMode mode) override;
 
 private:
 	// A metadata table that OpenIVM wrote, as the last finished statement of the caller left it: when that dropped it,
@@ -105,14 +109,20 @@ private:
 	// Whether a statement of the user may have changed the database that the transaction modifies. DuckDB also counts a
 	// database as modified by an EXPLAIN of a write, or by the metadata of a refresh.
 	bool other_writes = false;
-	// About the statement that is planned: its properties, whether it changes a database, whether DuckDB knows of a
-	// change, and the result of CertainWrites().
+	// What the statement that is planned writes: the databases that DuckDB knows of, except the temporary one, and the
+	// lakes that it does not know of, each with whether the statement writes it whenever it runs.
+	struct Writes {
+		set<string> declared;
+		map<string, bool> undeclared;
+
+		bool Any() const {
+			return !declared.empty() || !undeclared.empty();
+		}
+	};
+	Writes planned_writes;
+	// The properties of that statement until it is optimized.
 	optional_ptr<const StatementProperties> planned;
-	bool plans_change = false;
-	bool plans_modification = false;
-	set<string> certain_writes;
-	// Lakes, without DuckDB knowing: those the active statement writes if it runs, and those that finished ones wrote.
-	set<string> planned_writes;
+	// The lakes that finished statements wrote without DuckDB knowing.
 	set<string> undeclared_writes;
 	// Whether OpenIVM takes part in the transaction, so that DuckDB is told of each write.
 	bool declares_writes = false;

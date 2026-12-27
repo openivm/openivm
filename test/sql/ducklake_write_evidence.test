@@ -205,6 +205,66 @@ SELECT * FROM state();
 
 endloop
 
+# Such a call to another lake writes nothing there, so the transaction can still write to the lake of the view.
+statement ok
+PREPARE eliminated_other AS FROM ducklake_add_data_files('lb', 't', '{TEST_DIR}/write_evidence.parquet') WHERE false;
+
+foreach call filter limit prepared
+
+foreach place first last
+
+statement ok
+BEGIN;
+SELECT count(*) FROM lb.t;
+
+onlyif place=last
+statement ok
+INSERT INTO dl.t VALUES (2);
+PRAGMA refresh('dl.a');
+
+onlyif place=last
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+onlyif call=filter
+statement ok
+FROM ducklake_add_data_files('lb', 't', '{TEST_DIR}/write_evidence.parquet') WHERE false;
+
+onlyif call=limit
+statement ok
+FROM ducklake_add_data_files('lb', 't', '{TEST_DIR}/write_evidence.parquet') LIMIT 0;
+
+onlyif call=prepared
+statement ok
+EXECUTE eliminated_other;
+
+onlyif place=first
+statement ok
+INSERT INTO dl.t VALUES (2);
+PRAGMA refresh('dl.a');
+
+onlyif place=first
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query IIIII
+SELECT * FROM state();
+----
+2	1	0	NULL	false
+
+statement ok
+ROLLBACK;
+
+endloop
+
+endloop
+
 # DuckDB still counts what a statement explains as written.
 statement ok
 BEGIN;
@@ -272,8 +332,8 @@ ROLLBACK;
 
 endloop
 
-# A hook that reads another lake, or only plans to write it, is part of the refresh: its error undoes the refresh. A
-# call that the plan can leave out proves nothing. DuckDB refuses it when its turn comes.
+# A hook that reads another lake, or only plans to write it, is part of the refresh: its error undoes the refresh. So is
+# one with a call that DuckDB removes from the plan.
 statement ok
 CREATE TABLE hooks AS FROM (VALUES
     ('cleanup', 'CALL ducklake_cleanup_old_files(''lb'', dry_run => true)'),
@@ -281,9 +341,11 @@ CREATE TABLE hooks AS FROM (VALUES
     ('read', 'SELECT count(*) FROM lb.snapshots()'),
     ('explain', 'EXPLAIN INSERT INTO lb.t VALUES (2)'),
     ('prepare', 'PREPARE later AS INSERT INTO lb.t VALUES (2)'),
-    ('left_out', 'FROM ducklake_add_data_files(''lb'', ''t'', ''{TEST_DIR}/write_evidence.parquet'') WHERE false')) hooks(name, sql);
+    ('left_out', 'FROM ducklake_add_data_files(''lb'', ''t'', ''{TEST_DIR}/write_evidence.parquet'') WHERE false'),
+    ('limited', 'FROM ducklake_add_data_files(''lb'', ''t'', ''{TEST_DIR}/write_evidence.parquet'') LIMIT 0'),
+    ('executed', 'EXECUTE eliminated_other')) hooks(name, sql);
 
-foreach hook cleanup expire read explain prepare left_out
+foreach hook cleanup expire read explain prepare left_out limited executed
 
 statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql || '; SELECT error(''stop'')' FROM hooks WHERE name = '{hook}');
@@ -292,7 +354,7 @@ INSERT INTO dl.t VALUES (2);
 statement error
 PRAGMA refresh('dl.a');
 ----
-<REGEX>:.*after-hook for 'main.a' failed.*(stop|already modified database "dl").*
+<REGEX>:.*after-hook for 'main.a' failed.*stop.*
 
 query IIIIII
 SELECT *, watermark() = (SELECT mark FROM before) FROM state();

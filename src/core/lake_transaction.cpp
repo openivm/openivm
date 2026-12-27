@@ -397,8 +397,7 @@ static bool RunsChildren(LogicalOperatorType type) {
 // The lakes that a plan writes without declaring it, as ducklake_add_data_files does, and whether it does so whenever
 // it runs: a filter, a limit or a join above such a function can keep it from running. Within the caller's transaction
 // only DuckLake's own functions write like this. DuckDB plans them again for each EXECUTE.
-static void FindUndeclaredWrites(ClientContext &context, LogicalOperator &op, map<string, bool> &lakes,
-                                 bool certain = true) {
+static void FindUndeclaredWrites(ClientContext &context, LogicalOperator &op, map<string, bool> &lakes, bool certain) {
 	if (OnlyPlans(op)) {
 		return;
 	}
@@ -435,42 +434,32 @@ static void FindUndeclaredWrites(ClientContext &context, LogicalOperator &op, ma
 	}
 }
 
+static map<string, bool> FindUndeclaredWrites(ClientContext &context, LogicalOperator &plan) {
+	map<string, bool> lakes;
+	FindUndeclaredWrites(context, plan, lakes, true);
+	return lakes;
+}
+
 void LakeTransaction::RecordStatement(ClientContext &caller, LogicalOperator &plan, StatementProperties &properties) {
-	auto &state = Get(caller);
-	const bool in_program = RunsTransactionProgram(caller);
-	if (in_program && OnlyPlans(plan)) {
+	const bool only_plans = OnlyPlans(plan);
+	if (only_plans && RunsTransactionProgram(caller)) {
 		// DuckDB would count what it explains as written.
 		properties.modified_databases.clear();
 	}
-	map<string, bool> lakes;
-	FindUndeclaredWrites(caller, plan, lakes);
-	set<string> certain;
-	if (!OnlyPlans(plan)) {
-		for (auto &modified : properties.modified_databases) {
-			// Temporary tables are no sources, and can join any transaction.
-			if (modified.first != Identifier(TEMP_CATALOG)) {
-				certain.insert(modified.first.GetIdentifierName());
-			}
-		}
-	}
 	// DuckDB plans the statement inside a PREPARE or EXECUTE first, and the statement itself last.
-	state.plans_modification = !certain.empty();
-	state.plans_change = state.plans_modification || !lakes.empty();
+	auto &state = Get(caller);
 	state.planned = properties;
-	if (!in_program) {
-		state.planned_writes.clear();
+	state.planned_writes = {};
+	if (only_plans) {
+		return;
 	}
-	for (auto &lake : lakes) {
-		if (lake.second) {
-			certain.insert(lake.first);
-		}
-		if (state.declares_writes) {
-			properties.RegisterDBModify(Catalog::GetCatalog(caller, Identifier(lake.first)), caller, LAKE_WRITE);
-		} else {
-			state.planned_writes.insert(lake.first);
+	for (auto &modified : properties.modified_databases) {
+		// Temporary tables are no sources, and can join any transaction.
+		if (modified.first != Identifier(TEMP_CATALOG)) {
+			state.planned_writes.declared.insert(modified.first.GetIdentifierName());
 		}
 	}
-	state.certain_writes = std::move(certain);
+	state.planned_writes.undeclared = FindUndeclaredWrites(caller, plan);
 }
 
 void LakeTransaction::RecordOptimized(ClientContext &caller, LogicalOperator &plan,
@@ -480,22 +469,54 @@ void LakeTransaction::RecordOptimized(ClientContext &caller, LogicalOperator &pl
 		return; // Another plan, which OpenIVM or DuckDB made for the statement.
 	}
 	state.planned = nullptr;
-	map<string, bool> lakes;
-	FindUndeclaredWrites(caller, plan, lakes);
-	state.plans_change = state.plans_modification || !lakes.empty();
-	if (RunsTransactionProgram(caller)) {
-		state.other_writes |= state.plans_change;
-		state.plans_change = false;
+	auto &lakes = state.planned_writes.undeclared;
+	if (lakes.empty()) {
+		return;
+	}
+	auto left = FindUndeclaredWrites(caller, plan);
+	for (auto lake = lakes.begin(); lake != lakes.end();) {
+		lake = left.count(lake->first) ? std::next(lake) : lakes.erase(lake);
 	}
 }
 
-const set<string> &LakeTransaction::CertainWrites(ClientContext &caller) {
-	return Get(caller).certain_writes;
+void LakeTransaction::RecordPlanned(ClientContext &caller, StatementProperties &properties) {
+	auto &state = Get(caller);
+	if (!state.declares_writes) {
+		return;
+	}
+	for (auto &lake : state.planned_writes.undeclared) {
+		properties.RegisterDBModify(Catalog::GetCatalog(caller, Identifier(lake.first)), caller, LAKE_WRITE);
+	}
+	if (RunsTransactionProgram(caller)) {
+		// It runs right away, and the next step of the program can depend on it.
+		state.other_writes |= state.planned_writes.Any();
+	}
+}
+
+bool LakeTransaction::CanRequestRebind() {
+	// Never does, but DuckDB calls OnFinalizePrepare only then.
+	return declares_writes;
+}
+
+RebindQueryInfo LakeTransaction::OnFinalizePrepare(ClientContext &context, PreparedStatementData &prepared,
+                                                   PreparedStatementMode mode) {
+	RecordPlanned(context, prepared.properties);
+	return RebindQueryInfo::DO_NOT_REBIND;
+}
+
+set<string> LakeTransaction::CertainWrites(ClientContext &caller) {
+	auto &writes = Get(caller).planned_writes;
+	auto certain = writes.declared;
+	for (auto &lake : writes.undeclared) {
+		if (lake.second) {
+			certain.insert(lake.first);
+		}
+	}
+	return certain;
 }
 
 void LakeTransaction::RejectWrites(ClientContext &context, LogicalOperator &plan) {
-	map<string, bool> lakes;
-	FindUndeclaredWrites(context, plan, lakes);
+	auto lakes = FindUndeclaredWrites(context, plan);
 	if (!lakes.empty()) {
 		throw NotImplementedException("The query of a materialized view cannot call a function that writes to a lake, "
 		                              "here '%s'",
@@ -536,7 +557,6 @@ bool LakeTransaction::MayHaveChanged(ClientContext &caller, const string &lake, 
 void LakeTransaction::TransactionBegin(MetaTransaction &transaction, ClientContext &context) {
 	other_writes = declares_writes = false;
 	undeclared_writes.clear();
-	certain_writes.clear();
 	seen_from_start = true;
 	// DuckDB lets a transaction write these two next to one database, and commits the databases in reverse order of
 	// their first use. As the first, they commit only after a lake, which can refuse, did.
@@ -564,17 +584,17 @@ void LakeTransaction::QueryBegin(ClientContext &context) {
 
 void LakeTransaction::StatementBegin(ClientContext &context) {
 	// Also what the client only planned since the last statement.
-	planned_writes.clear();
-	plans_change = false;
+	planned_writes = {};
 	planned = nullptr;
 }
 
 void LakeTransaction::StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) {
 	// Also after an error: the transaction can go on, with what the statement wrote until then.
-	undeclared_writes.insert(planned_writes.begin(), planned_writes.end());
-	planned_writes.clear();
-	other_writes |= plans_change;
-	plans_change = false;
+	for (auto &lake : planned_writes.undeclared) {
+		undeclared_writes.insert(lake.first);
+	}
+	other_writes |= planned_writes.Any();
+	planned_writes = {};
 	// An autocommit statement commits right after this, and an explicit COMMIT is a later statement. So DuckLake starts
 	// to commit when all images are complete.
 	for (auto &written : written_lakes) {

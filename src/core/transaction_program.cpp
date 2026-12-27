@@ -398,6 +398,9 @@ public:
 		// in the caller's transaction, without a second connection or executor.
 		PlannedStatement planned(client, std::move(statement), user_sql);
 		auto &planner = planned.planner;
+		if (user_sql) {
+			LakeTransaction::RecordPlanned(client, planner.properties);
+		}
 		shared_ptr<ColumnDataCollection> rows;
 		if (KeepsRows(result_column, planner.names)) {
 			rows = make_shared_ptr<ColumnDataCollection>(client, planner.types);
