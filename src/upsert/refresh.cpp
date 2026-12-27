@@ -73,11 +73,27 @@ static void RequireRecoveredSnapshotSources(ClientContext &context, Connection &
                                             const RefreshTarget &target, const RefreshMetadata::ViewRecord &record,
                                             const string &views_table, const string &display_name,
                                             bool caller_program = false) {
+	optional<bool> clean_registry;
 	for (auto &source : record.deltas) {
 		auto table = source.find("table_name");
 		if (table == source.end() || table->second.IsNull() ||
 		    !StringUtil::StartsWith(table->second.ToString(), openivm::DATA_TABLE_PREFIX)) {
 			continue;
+		}
+		auto catalog = source.find("source_catalog");
+		const bool same_registry = catalog == source.end() || catalog->second.IsNull() ||
+		                           StringUtil::CIEquals(catalog->second.ToString(), target.view_catalog_name);
+		// If no view in this registry needs recovery, we can skip looking up
+		// each parent's publication. Explicit transactions still need to
+		// identify and reject snapshot parents.
+		if (same_registry && !caller_program && context.transaction.IsAutoCommit() && target.cross_system) {
+			if (!clean_registry.has_value()) {
+				auto pending = con.Query("SELECT 1 FROM " + views_table + " WHERE refresh_in_progress LIMIT 1");
+				clean_registry = !pending->HasError() && pending->RowCount() == 0;
+			}
+			if (*clean_registry) {
+				continue;
+			}
 		}
 		auto parent = table->second.ToString().substr(strlen(openivm::DATA_TABLE_PREFIX));
 		auto location = ResolveDuckLakeSourceLocation(metadata, target, table->second.ToString());
@@ -92,9 +108,6 @@ static void RequireRecoveredSnapshotSources(ClientContext &context, Connection &
 			                              "view '%s' is not supported inside an explicit transaction",
 			                              display_name, parent_name);
 		}
-		auto catalog = source.find("source_catalog");
-		const bool same_registry = catalog == source.end() || catalog->second.IsNull() ||
-		                           StringUtil::CIEquals(catalog->second.ToString(), target.view_catalog_name);
 		auto parent_views_table =
 		    same_registry
 		        ? views_table
