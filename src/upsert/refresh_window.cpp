@@ -624,6 +624,22 @@ struct WindowOutput {
 		}
 		return identities;
 	}
+
+	// SQL equality alone loses changes such as a different sign of zero.
+	string DistinctRows(const vector<string> &visible_columns) const {
+		auto compared_columns = [&](const string &prefix) {
+			return StringUtil::Join(visible_columns, visible_columns.size(), ", ",
+			                        [&](const string &column) { return ComparedColumn(prefix, column); });
+		};
+		string distinct_rows =
+		    "(" + compared_columns("openivm_old.") + ") IS DISTINCT FROM (" + compared_columns("openivm_new.") + ")";
+		auto old_identities = Identities("openivm_old.", true);
+		auto new_identities = Identities("openivm_new.", true);
+		for (idx_t i = 0; i < old_identities.size(); i++) {
+			distinct_rows += " OR ((" + old_identities[i] + ") IS DISTINCT FROM (" + new_identities[i] + "))";
+		}
+		return distinct_rows;
+	}
 };
 
 static string BuildAffectedPartitionRefreshSQL(const string &view_name, const string &data_table,
@@ -690,17 +706,7 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 	string new_columns = SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_recompute");
 	string changed_new_columns = SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_new");
 	string insert_columns = SqlUtils::JoinQuotedColumns(visible_columns);
-	auto compared_columns = [&](const string &prefix) {
-		return StringUtil::Join(visible_columns, visible_columns.size(), ", ",
-		                        [&](const string &column) { return output.ComparedColumn(prefix, column); });
-	};
-	string distinct_rows =
-	    "(" + compared_columns("openivm_old.") + ") IS DISTINCT FROM (" + compared_columns("openivm_new.") + ")";
-	auto old_identities = output.Identities("openivm_old.", true);
-	auto new_identities = output.Identities("openivm_new.", true);
-	for (idx_t i = 0; i < old_identities.size(); i++) {
-		distinct_rows += " OR ((" + old_identities[i] + ") IS DISTINCT FROM (" + new_identities[i] + "))";
-	}
+	auto distinct_rows = output.DistinctRows(visible_columns);
 
 	// Retain both row images from the diff already required for maintenance.
 	// Publication can then apply the exact signed bag without comparing again.
@@ -1146,10 +1152,18 @@ BuildDuckLakeWindowRefreshWithLineage(RefreshMetadata &metadata, Connection &con
 			                        target.SourceSchema()};
 			scoped = sources.KeyedWindowSourceQuery(view_query_sql, output.KeyCollation(output_col), lineage.ops);
 		}
-		return BuildAffectedPartitionRefreshSQL(view_name, data_table,
-		                                        scoped ? scoped("temp.main." + AffectedPartitionsTempTable(view_name))
-		                                               : view_query_sql,
-		                                        affected_keys, partition_cols, output, publication_scope);
+		auto query = scoped ? scoped("temp.main." + AffectedPartitionsTempTable(view_name)) : view_query_sql;
+		// Lookup changes can name many keys without changing any winners.
+		// Avoid propagating these replacements to the next join.
+		if (scoped && output.cascade_delta.empty() && output.dialect == SqlDialect::DUCKDB) {
+			auto diff = BuildDuckLakeWindowRowDiffRefreshSQL(view_name, data_table, query, affected_keys,
+			                                                 partition_cols, {}, output, false, publication_scope);
+			if (!diff.empty()) {
+				return diff;
+			}
+		}
+		return BuildAffectedPartitionRefreshSQL(view_name, data_table, query, affected_keys, partition_cols, output,
+		                                        publication_scope);
 	}
 
 	OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: WINDOW_PARTITION (DuckLake view-diff, %zu "
@@ -1232,7 +1246,8 @@ static string BuildGlobalRankRefresh(const string &id, const string &data_table,
                                      const RefreshMetadata::WindowGlobalRank &rank, const string &affected_keys_sql,
                                      const AffectedScopedQuery &scoped_query, const vector<string> &column_names,
                                      const vector<LogicalType> &column_types, const RowIdentity &identity,
-                                     RefreshPublicationScope *publication_scope) {
+                                     RefreshPublicationScope *publication_scope,
+                                     const WindowOutput *lake_output = nullptr) {
 	auto visible = SqlUtils::WithoutMultiplicity(column_names);
 	string rank_type;
 	bool has_key = false;
@@ -1272,12 +1287,25 @@ static string BuildGlobalRankRefresh(const string &id, const string &data_table,
 	       " FROM (SELECT " + key + " AS openivm_rank_key, 1 AS openivm_new, 0 AS openivm_old FROM " + scoped +
 	       " UNION ALL SELECT " + key + ", 0, 1 FROM " + stored_affected +
 	       ") GROUP BY openivm_rank_key HAVING SUM(openivm_new) <> 1 OR SUM(openivm_old) <> 1);\n";
-	// Every affected row is replaced: SQL equality cannot tell a changed row from a stored one ('n1' and 'N1'
-	// under NOCASE, 0.0 and -0.0).
-	sql += "CREATE TEMP TABLE " + replaced + " AS SELECT openivm_new.* REPLACE (openivm_old.openivm_rank_value AS " +
-	       rank_col + ") FROM " + scoped + " openivm_new JOIN (SELECT " + key + " AS openivm_rank_key, " + rank_col +
-	       " AS openivm_rank_value FROM " + stored_affected + ") openivm_old ON openivm_new." + key +
-	       " IS NOT DISTINCT FROM openivm_old.openivm_rank_key WHERE " + is_stable + ";\n";
+	// The scoped rank is local to the changed keys. While positions are stable, compare only
+	// the payload and keep the original position to avoid spurious DuckLake changes.
+	auto stored_columns = key + ", " + rank_col;
+	string changed;
+	if (lake_output) {
+		stored_columns = columns;
+		vector<string> payload;
+		for (auto &column : visible) {
+			if (!StringUtil::CIEquals(column, rank.rank_col)) {
+				payload.push_back(column);
+			}
+		}
+		changed = " AND (" + lake_output->DistinctRows(payload) + ")";
+	}
+	sql += "CREATE TEMP TABLE " + replaced + " AS SELECT openivm_new.* REPLACE (openivm_old." + rank_col + " AS " +
+	       rank_col + ") FROM " + scoped + " openivm_new JOIN (SELECT " + stored_columns + " FROM " + stored_affected +
+	       ") openivm_old ON openivm_new." + key + " IS NOT DISTINCT FROM openivm_old." + key + " WHERE " + is_stable +
+	       changed + ";\n";
+
 	auto numbered = string(rank.try_cast ? "TRY_CAST" : "CAST") + "(ROW_NUMBER() OVER (ORDER BY " + key +
 	                (rank.descending ? " DESC" : " ASC") + (rank.nulls_first ? " NULLS FIRST" : " NULLS LAST") +
 	                ") AS " + rank_type + ")";
@@ -1459,9 +1487,10 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 				TrackedSources sources {metadata, view_name, delta_table_names, target.SourceCatalog(),
 				                        target.SourceSchema()};
 				auto scoped = sources.KeyedWindowSourceQuery(view_query_sql, collation, stored_lineage.ops);
-				auto sql = scoped ? BuildGlobalRankRefresh(NewCompilationId(view_name), data_table, rank, keys, scoped,
-				                                           column_names, column_types, identity, publication_scope)
-				                  : "";
+				auto sql =
+				    scoped ? BuildGlobalRankRefresh(NewCompilationId(view_name), data_table, rank, keys, scoped,
+				                                    column_names, column_types, identity, publication_scope, &output)
+				           : "";
 				if (!sql.empty()) {
 					return sql;
 				}
