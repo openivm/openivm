@@ -2,7 +2,7 @@
 #define OPENIVM_SEPARATE_METADATA_HPP
 
 #include "core/metadata_location.hpp"
-#include "core/refresh_locks.hpp"
+#include "core/session_connection.hpp"
 
 namespace duckdb {
 
@@ -28,9 +28,8 @@ public:
 	static shared_ptr<SeparateMetadata> Attach(ClientContext &refresh, const string &view_catalog,
 	                                           const string &view_name, Commit order = Commit::MARKED);
 	static shared_ptr<SeparateMetadata> TryGet(ClientContext &refresh);
-	// Runs a program in a transaction of its own on `con`, with the settings of `caller`. `separate` can be null.
-	static void Run(ClientContext &caller, Connection &con, const shared_ptr<SeparateMetadata> &separate,
-	                const string &program);
+	// Runs a program in a transaction of its own on `con`. `separate` can be null.
+	static void Run(SessionConnection &con, const shared_ptr<SeparateMetadata> &separate, const string &program);
 
 	SeparateMetadata(ClientContext &refresh, const string &view_catalog, const string &view_name, Commit order);
 

@@ -196,11 +196,6 @@ static optional<ViewUpgrade> PlanViewUpgrade(ClientContext &context, RefreshMeta
 	return upgrade;
 }
 
-static void CopySettings(ClientContext &context, Connection &con) {
-	con.context->config.user_settings = context.config.user_settings;
-	LakeTransaction::Identify(*con.context);
-}
-
 // Runs the upgrade in a transaction of its own and keeps or undoes it. An error that is not about the upgrade is
 // thrown; any other one is recorded in `failure`.
 static void RunViewUpgrade(ClientContext &context, ViewUpgrade &upgrade, bool keep) {
@@ -208,7 +203,7 @@ static void RunViewUpgrade(ClientContext &context, ViewUpgrade &upgrade, bool ke
 		return;
 	}
 	HelperConnection replacement(context);
-	CopySettings(context, replacement);
+	CopySession(context, *replacement.context);
 	Settings::Set<DefaultCollationSetting>(*replacement.context, SetScope::SESSION, upgrade.collation);
 	ScopedTimeZone creation_timezone(*replacement.context, upgrade.time_zone);
 	try {
@@ -494,31 +489,6 @@ static void ForEachLocation(Connection &con, const vector<RefreshTarget> &nodes,
 	}
 }
 
-// A table name in a hook can be that of a temporary table. DuckDB keeps those per connection, so another connection
-// that runs or binds a hook must share them: else the hook would write to a persistent table of that name.
-static void ShareTemporaryObjects(ClientContext &caller, ClientContext &context) {
-	D_ASSERT(!context.transaction.HasActiveTransaction());
-	ClientData::Get(context).temporary_objects = ClientData::Get(caller).temporary_objects;
-}
-
-// Hooks are user SQL: they run under the caller's search path, collation and TimeZone, and see its temporary tables.
-// Each gets a connection of its own, so one hook's SET reaches no other.
-struct HookConnection : public HelperConnection {
-	explicit HookConnection(ClientContext &caller) : HelperConnection(caller) {
-		ShareTemporaryObjects(caller, *context);
-		SqlUtils::CopyDefaultCollation(caller, *context);
-		SqlUtils::CopyTimeZone(caller, *context);
-		ClientData::Get(*context).catalog_search_path->Set(ClientData::Get(caller).catalog_search_path->GetSetPaths(),
-		                                                   CatalogSetPathType::SET_DIRECTLY);
-	}
-
-	// A hook is part of a refresh, so DuckDB learns of all that it writes.
-	void Begin() {
-		BeginTransaction();
-		LakeTransaction::DeclareWrites(*context);
-	}
-};
-
 // How a statement can change what a name in a later one refers to: not, for the rest of its hook, or also for the hooks
 // after that.
 enum class NameChange : uint8_t { NONE, HOOK, REFRESH };
@@ -552,7 +522,7 @@ static NameChange ChangesNames(const SQLStatement &statement) {
 // an earlier hook of the refresh had such a statement, and is updated for the next one.
 static bool HookNeedsStaging(ClientContext &context, const string &hook_sql, const string &view_catalog,
                              bool &names_changed) {
-	HookConnection caller_names(context);
+	SessionConnection caller_names(context);
 	HelperConnection full_names(context);
 	ClientData::Get(*full_names.context)
 	    .catalog_search_path->Set(CatalogSearchEntry(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA)),
@@ -589,12 +559,11 @@ static bool HookNeedsStaging(ClientContext &context, const string &hook_sql, con
 
 // Refreshes one view as a program in a transaction of its own.
 static void RefreshInOwnTransaction(ClientContext &context, const RefreshTarget &target, bool with_hook) {
-	HelperConnection con(context);
-	ShareTemporaryObjects(context, *con.context);
+	SessionConnection con(context);
 	auto separate = target.cross_system
 	                    ? SeparateMetadata::Attach(*con.context, target.view_catalog_name, target.view_name)
 	                    : nullptr;
-	SeparateMetadata::Run(context, con, separate,
+	SeparateMetadata::Run(con, separate,
 	                      "SELECT * FROM system.main." + string(EXECUTE_REFRESH_FUNCTION) + "(false, " +
 	                          Value(target.view_catalog_name).ToSQLString() + ", " +
 	                          Value(target.view_schema_name).ToSQLString() + ", " +
@@ -616,14 +585,17 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	const auto hook = ReadRefreshHook(con, view_name);
 	// A failing hook fails the refresh: before/replace hooks leave the view unchanged, and a staged after-hook stays
 	// pending so the next refresh retries it.
-	auto hook_statements = ParseHook(con, hook.sql);
+	// Each hook gets a connection of its own, so its SET reaches no other one.
+	SessionConnection hook_con(context);
+	auto hook_statements = ParseHook(hook_con, hook.sql);
 	auto run_hook = [&]() {
-		HookConnection hook_con(context);
 		// One transaction for the whole hook, so a retry repeats nothing that a failed attempt already wrote.
-		hook_con.Begin();
+		hook_con.BeginTransaction();
+		LakeTransaction::DeclareWrites(*hook_con.context);
 		try {
 			RunHook(hook_con, std::move(hook_statements));
 			hook_con.Commit();
+			hook_con.ReturnPrepared();
 		} catch (const std::exception &ex) {
 			throw InvalidInputException("%s-hook for '%s' failed: %s", hook.mode, display_name(),
 			                            ErrorData(ex).Message());
@@ -634,9 +606,8 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	// A repaired hook can change its target catalog while a committed
 	// refresh still needs delivery. Preserve that already-staged boundary.
 	bool names_changed = false;
-	const bool staged_hook =
-	    hook.Exists() && (pending_after_hook || target.cross_system ||
-	                      HookNeedsStaging(context, hook.sql, target.view_catalog_name, names_changed));
+	const bool staged_hook = hook.Exists() && (pending_after_hook || target.cross_system ||
+	                                           HookNeedsStaging(context, hook.sql, target.view_catalog_name, names_changed));
 	if (!staged_hook) {
 		RefreshInOwnTransaction(context, target, true);
 		return;
@@ -798,7 +769,8 @@ struct PipelineBinding {
 	Value time_zone;
 };
 
-static void BindPipelineViews(Connection &con, const MetadataLocation &metadata_location,
+// Binds each view on `session`, which has the caller's settings and variables.
+static void BindPipelineViews(Connection &con, Connection &session, const MetadataLocation &metadata_location,
                               const vector<RefreshTarget> &order) {
 	RefreshMetadata metadata(con);
 	vector<Value> keys;
@@ -847,11 +819,12 @@ static void BindPipelineViews(Connection &con, const MetadataLocation &metadata_
 		auto display_name = binding.schema + "." + binding.sql_name;
 		{
 			// A stored definition binds as its refresh will: under the view's search path and TimeZone.
-			ScopedViewSearchPath binding_path(*con.context, binding.search_path);
-			ScopedTimeZone binding_timezone(*con.context, binding.time_zone);
-			BindQueryOrThrow(con, binding.query, display_name);
+			ScopedViewSearchPath binding_path(*session.context, binding.search_path);
+			ScopedTimeZone binding_timezone(*session.context, binding.time_zone);
+			BindQueryOrThrow(session, binding.query, display_name);
 		}
-		BindQueryOrThrow(con, "SELECT * FROM " + SqlUtils::FullName(binding.catalog, binding.schema, binding.sql_name),
+		BindQueryOrThrow(session,
+		                 "SELECT * FROM " + SqlUtils::FullName(binding.catalog, binding.schema, binding.sql_name),
 		                 display_name);
 	}
 }
@@ -859,10 +832,6 @@ static void BindPipelineViews(Connection &con, const MetadataLocation &metadata_
 static void RefreshViewsLocked(ClientContext &context, const vector<Value> &arguments, bool pipeline) {
 	OPENIVM_DEBUG_PRINT("[UPSERT] RefreshViewsLocked START\n");
 	HelperConnection con(context);
-	SqlUtils::CopyTimeZone(context, *con.context);
-	SqlUtils::CopyDefaultCollation(context, *con.context);
-	// The pipeline preflight binds each stored query on this connection.
-	SqlUtils::CopyExpressionDepth(context, *con.context);
 	auto target = ParseRefreshTarget(context, con, arguments, pipeline);
 
 	// A newly configured openivm_metadata_schema takes effect for this refresh.
@@ -884,8 +853,10 @@ static void RefreshViewsLocked(ClientContext &context, const vector<Value> &argu
 			// incompatible schema must not be discovered after earlier nodes have committed.
 			// Binding finds those errors, so the check stops there: optimizing and building a
 			// physical plan, as EXPLAIN does, can cost far more on large generated SQL (#358).
+			HelperConnection session(context);
+			CopySession(context, *session.context);
 			ForEachLocation(con, order, [&](const MetadataLocation &location, const vector<RefreshTarget> &nodes) {
-				BindPipelineViews(con, location, nodes);
+				BindPipelineViews(con, session, location, nodes);
 			});
 		}
 		auto candidates = ReadPipelineSkipCandidates(context, con, order);

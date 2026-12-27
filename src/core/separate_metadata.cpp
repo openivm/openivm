@@ -7,9 +7,7 @@
 #include "core/refresh_metadata.hpp"
 #include "core/sql_utils.hpp"
 #include "core/transaction_program.hpp"
-#include "core/lake_transaction.hpp"
-#include "duckdb/catalog/catalog_search_path.hpp"
-#include "duckdb/main/client_data.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 
 namespace duckdb {
@@ -33,17 +31,16 @@ SeparateMetadata::SeparateMetadata(ClientContext &refresh, const string &view_ca
       order(order), lease(refresh, location, view_name) {
 }
 
-void SeparateMetadata::Run(ClientContext &caller, Connection &con, const shared_ptr<SeparateMetadata> &separate,
+void SeparateMetadata::Run(SessionConnection &con, const shared_ptr<SeparateMetadata> &separate,
                            const string &program) {
-	con.context->config.user_settings = caller.config.user_settings;
-	LakeTransaction::Identify(*con.context);
-	ClientData::Get(*con.context).catalog_search_path =
-	    make_uniq<CatalogSearchPath>(*con.context, ClientData::Get(caller).catalog_search_path->GetSetPaths());
-	auto result = con.Query(program);
+	Parser parser(SqlUtils::BuiltinParserOptions(*con.context));
+	parser.ParseQuery(program);
+	auto result = con.Query(std::move(parser.statements[0]));
 	if (separate && result->HasError()) {
 		separate->Abort();
 	}
 	result->ThrowIfError();
+	con.ReturnPrepared();
 	if (separate) {
 		MetadataLocator::FailPoint(*con.context, "after_data_commit");
 		MetadataLocator::ConcurrentCommit(*con.context, "concurrent_commit_after_data");

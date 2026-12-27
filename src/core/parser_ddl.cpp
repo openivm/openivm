@@ -371,7 +371,7 @@ static void RunInOwnTransactions(ClientContext &context, const vector<LifecycleP
 	SuspendedPlanningTransaction suspended(context);
 	for (auto &program : programs) {
 		LifecycleLeaseState::Get(context).Require();
-		HelperConnection con(context);
+		SessionConnection con(context);
 		auto separate =
 		    program.separate == SeparateMetadata::Commit::NONE
 		        ? nullptr
@@ -381,7 +381,7 @@ static void RunInOwnTransactions(ClientContext &context, const vector<LifecycleP
 		for (auto &argument : arguments) {
 			call += (call.empty() ? "" : ", ") + argument.ToSQLString();
 		}
-		SeparateMetadata::Run(context, con, separate,
+		SeparateMetadata::Run(con, separate,
 		                      "SELECT * FROM system.main." + string(EXECUTE_LIFECYCLE_FUNCTION) + "(" + call + ")");
 	}
 }

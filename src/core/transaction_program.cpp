@@ -85,8 +85,7 @@ private:
 // not reach the caller or a later hook. Inside an explicit transaction it is part of the caller's session.
 class HookSessionScope {
 public:
-	explicit HookSessionScope(ClientContext &context)
-	    : context(context), settings(context.config.user_settings), variables(context.config.user_variables) {
+	explicit HookSessionScope(ClientContext &context) : context(context), config(context.config) {
 		auto &current = ClientData::Get(context).catalog_search_path;
 		auto copy = make_uniq<CatalogSearchPath>(context, current->GetSetPaths());
 		search_path = std::move(current);
@@ -94,15 +93,13 @@ public:
 	}
 
 	~HookSessionScope() {
-		context.config.user_settings = settings;
-		context.config.user_variables = variables;
+		context.config = std::move(config);
 		ClientData::Get(context).catalog_search_path = std::move(search_path);
 	}
 
 private:
 	ClientContext &context;
-	LocalUserSettings settings;
-	identifier_map_t<Value> variables;
+	ClientConfig config;
 	unique_ptr<CatalogSearchPath> search_path;
 };
 

@@ -33,7 +33,8 @@ Staged refreshes, which write more than one database, execute on helper connecti
 read committed changes. They commit on their own, so they are allowed only when nothing uncommitted
 precedes them: `OwnsTransaction` in `src/core/transaction_program.cpp` is true for an autocommit
 statement that is not itself a step of a refresh, such as a hook. DuckDB's own autocommit flag does
-not tell the two apart. `RefreshStaged` in `src/upsert/refresh.cpp` is the only way into them. The mutation gate prevents another tracked writer or refresh
+not tell the two apart. `RefreshStaged` in `src/upsert/refresh.cpp` is the only way into them. A helper connection that runs SQL of the user is a
+`SessionConnection`, which continues the caller's session; the others keep DuckDB's defaults. The mutation gate prevents another tracked writer or refresh
 from changing OpenIVM state while the refresh is active. It is taken before the
 transaction first touches the database, so a refresh that waited sees what it waited for.
 When refresh runs in the caller's transaction, DuckDB snapshot isolation ensures:
