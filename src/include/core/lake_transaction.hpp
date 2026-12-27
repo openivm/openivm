@@ -60,6 +60,8 @@ public:
 	// The databases that the statement `caller` planned or prepared last writes whenever it runs. It may write others
 	// too.
 	static const set<string> &CertainWrites(ClientContext &caller);
+	// The object that a statement creates, changes or writes rows to, as the statement names it.
+	static QualifiedName WrittenObject(const SQLStatement &statement);
 	// Throws when the query of a view, or a statement that contains it, calls a function that writes to a lake.
 	static void RejectWrites(ClientContext &context, LogicalOperator &plan);
 	// OpenIVM takes part in the transaction of `caller` from here on. Tells DuckDB which lakes it wrote before.

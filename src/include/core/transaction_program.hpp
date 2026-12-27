@@ -2,7 +2,9 @@
 #define OPENIVM_TRANSACTION_PROGRAM_HPP
 
 #include "duckdb.hpp"
+#include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/planner/planner.hpp"
 
 #include <chrono>
 #include <functional>
@@ -57,6 +59,17 @@ using ProgramCompiler = std::function<TransactionProgram(ClientContext &context)
 // planned and executed on the active executor: no second connection, no second transaction. A failing
 // statement ends that transaction once an earlier one wrote.
 unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex table_index, ProgramCompiler compile);
+
+// A statement bound and optimized as a program runs it. For one of the user, LakeTransaction knows what it writes.
+struct PlannedStatement {
+	PlannedStatement(ClientContext &context, unique_ptr<SQLStatement> statement, bool user_sql);
+
+	Planner planner;
+	unique_ptr<LogicalOperator> plan;
+
+private:
+	PreparedStatementData parameters;
+};
 
 // Throws for a statement of a hook that starts or ends a transaction: the hook runs in one of the refresh.
 void RejectTransactionControl(const SQLStatement &statement);

@@ -146,3 +146,100 @@ COPY (SELECT 5 AS i) TO '{TEST_DIR}/hook_session.parquet' (FORMAT parquet);
 endloop
 
 endloop
+
+# The hook itself decides where it writes, and that is the lake of the view. So it is part of the refresh, and undone
+# with it. Its changes of the session end with it.
+statement ok
+RESET VARIABLE target;
+
+foreach hook set use search_path prepare
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql || '; SELECT error(''stop'')' FROM memory.hooks WHERE name = '{hook}');
+INSERT INTO dl.t VALUES (2);
+
+statement error
+PRAGMA refresh('dl.a');
+----
+stop
+
+query IIII
+SELECT * FROM state();
+----
+1	NULL	NULL	false
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = '{hook}');
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+query IIIIII
+SELECT *, getvariable('target'), current_database() FROM state();
+----
+2	[5]	NULL	false	NULL	memory
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELECT 1';
+DELETE FROM dl.audit;
+DELETE FROM dl.t WHERE i = 2;
+PRAGMA refresh('dl.a');
+COPY (SELECT 5 AS i) TO '{TEST_DIR}/hook_session.parquet' (FORMAT parquet);
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+endloop
+
+# A prepared statement stays, as it does for any statement of the caller.
+statement ok
+EXECUTE caller_insert(6);
+
+query IIII
+SELECT * FROM state();
+----
+1	[6]	NULL	false
+
+# A lake that the hook names itself is known before the refresh, whatever the hook changes. That hook commits apart
+# from the refresh, and stays owed when it fails.
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql || '; SELECT error(''stop'')' FROM memory.hooks WHERE name = 'literal');
+INSERT INTO dl.t VALUES (2);
+
+statement error
+PRAGMA refresh('dl.a');
+----
+stop
+
+query IIII
+SELECT * FROM state();
+----
+2	[6]	NULL	true
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = 'literal');
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+DETACH lb;
+DETACH dl;
+ATTACH 'ducklake:{TEST_DIR}/hook_session.db' AS dl;
+ATTACH 'ducklake:{TEST_DIR}/hook_session_other.db' AS lb;
+
+query IIII
+SELECT * FROM state();
+----
+2	[6]	[5]	false

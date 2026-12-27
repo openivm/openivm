@@ -29,19 +29,26 @@
 #include "duckdb/common/printer.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_error_context.hpp"
+#include "duckdb/parser/statement/call_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/statement/set_statement.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/statement/extension_statement.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/planner.hpp"
+#include "duckdb/planner/statement_preprocessor.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
@@ -489,11 +496,26 @@ static void ForEachLocation(Connection &con, const vector<RefreshTarget> &nodes,
 	}
 }
 
-// How a statement can change what a name in a later one refers to: not, for the rest of its hook, or also for the hooks
-// after that.
-enum class NameChange : uint8_t { NONE, HOOK, REFRESH };
+// What the statements of hooks can have changed about the session before another one runs: what a name refers to, or
+// anything, such as a variable.
+struct SessionChanges {
+	bool names = false;
+	bool any = false;
 
-static NameChange ChangesNames(const SQLStatement &statement) {
+	void Add(bool changes_names) {
+		names |= changes_names;
+		any = true;
+	}
+	bool operator==(const SessionChanges &other) const {
+		return names == other.names && any == other.any;
+	}
+};
+
+// Adds what a statement can change about the session for the rest of its hook, and for the hooks after that. In
+// autocommit those get the caller's settings, variables and search path again. `bound` is null for a statement that
+// does not bind yet.
+static void AddSessionChanges(const SQLStatement &statement, optional_ptr<const StatementProperties> bound,
+                              SessionChanges &hook, SessionChanges &later_hooks) {
 	switch (statement.type) {
 	case StatementType::SELECT_STATEMENT:
 	case StatementType::INSERT_STATEMENT:
@@ -502,54 +524,127 @@ static NameChange ChangesNames(const SQLStatement &statement) {
 	case StatementType::MERGE_INTO_STATEMENT:
 	case StatementType::COPY_STATEMENT:
 	case StatementType::CALL_STATEMENT:
-	case StatementType::PREPARE_STATEMENT:
-		return NameChange::NONE;
+		// A function can create tables.
+		if (bound && std::none_of(bound->modified_databases.begin(), bound->modified_databases.end(),
+		                          [](const pair<const Identifier, StatementProperties::ModificationInfo> &modified) {
+			                          auto &changes = modified.second.modifications;
+			                          return changes.CreateCatalogEntry() || changes.DropCatalogEntry();
+		                          })) {
+			return;
+		}
+		break;
 	case StatementType::SET_STATEMENT: {
+		auto &set = statement.Cast<SetStatement>();
 		// USE sets "schema".
-		auto &name = statement.Cast<SetStatement>().name;
-		return name == Identifier("schema") || name == Identifier("search_path") ? NameChange::HOOK : NameChange::NONE;
+		hook.Add(set.scope != SetScope::VARIABLE &&
+		         (set.name == Identifier("schema") || set.name == Identifier("search_path")));
+		if (set.scope != SetScope::GLOBAL) {
+			return;
+		}
+		break;
 	}
+	case StatementType::PREPARE_STATEMENT:
+		hook.Add(false);
+		later_hooks.Add(false);
+		return;
 	default:
-		return NameChange::REFRESH;
+		break;
 	}
+	hook.Add(true);
+	later_hooks.Add(true);
+}
+
+// The database that a statement itself names as the one it writes, or "". `names_changed` says whether a name without a
+// database can by now refer to something else than in the transaction of `context`.
+static string NamedDatabase(ClientContext &context, const SQLStatement &statement, bool names_changed) {
+	auto database_of = [&](const QualifiedName &name) {
+		auto &catalog = name.Catalog().GetIdentifierName();
+		auto &schema = name.Schema().GetIdentifierName();
+		// database.table: DuckDB refuses it when there is also a schema of that name.
+		return catalog.empty() && DatabaseManager::Get(context).GetDatabase(context, name.Schema()) ? schema : catalog;
+	};
+	auto target = LakeTransaction::WrittenObject(statement);
+	if (!target.Name().empty()) {
+		auto database = database_of(target);
+		if (database.empty() && !names_changed) {
+			auto table = Catalog::GetEntry<TableCatalogEntry>(context, target, OnEntryNotFound::RETURN_NULL);
+			database = table ? table->ParentCatalog().GetName().GetIdentifierName() : "";
+		}
+		return database;
+	}
+	// A function of a lake: ducklake_name('database', ...) or database.name(...).
+	optional_ptr<const ParsedExpression> call;
+	if (statement.type == StatementType::CALL_STATEMENT) {
+		call = statement.Cast<CallStatement>().function.get();
+	} else if (statement.type == StatementType::SELECT_STATEMENT &&
+	           statement.Cast<SelectStatement>().node->type == QueryNodeType::SELECT_NODE) {
+		auto &from = *statement.Cast<SelectStatement>().node->Cast<SelectNode>().from_table;
+		if (from.type == TableReferenceType::TABLE_FUNCTION) {
+			call = from.Cast<TableFunctionRef>().function.get();
+		}
+	}
+	if (!call || call->GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return "";
+	}
+	auto &function = call->Cast<FunctionExpression>();
+	auto entry =
+	    Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_FUNCTION_ENTRY, function.GetQualifiedName()),
+	                      OnEntryNotFound::RETURN_NULL);
+	if (!entry || !entry->internal) {
+		return ""; // Only the user's macro knows.
+	}
+	auto database = database_of(function.GetQualifiedName());
+	if (!database.empty() && !StringUtil::CIEquals(database, SYSTEM_CATALOG)) {
+		return database;
+	}
+	auto &arguments = function.GetArguments();
+	if (arguments.empty() || arguments[0].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return "";
+	}
+	return arguments[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
 }
 
 // Whether a hook writes to another database than the view, so that it must commit apart from the refresh. Only a
 // statement that binds before the refresh and certainly writes there proves that. Any other one, for example over a
 // table an earlier statement creates, runs when its turn comes; if it then may write to another database, DuckDB
-// refuses and the refresh rolls back. After a statement that can change what a name refers to, only one that also binds
-// without a search path or temporary tables proves anything: it names its target in full. `names_changed` says whether
-// an earlier hook of the refresh had such a statement, and is updated for the next one.
+// refuses and the refresh rolls back. Before the refresh a statement binds in the caller's session. Once an earlier
+// statement can have changed that session, it proves something only by naming the database itself. `changes` has what
+// the hooks before this one can have changed, and is updated for the next one.
 static bool HookNeedsStaging(ClientContext &context, const string &hook_sql, const string &view_catalog,
-                             bool &names_changed) {
-	SessionConnection caller_names(context);
-	HelperConnection full_names(context);
-	ClientData::Get(*full_names.context)
-	    .catalog_search_path->Set(CatalogSearchEntry(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA)),
-	                              CatalogSetPathType::SET_DIRECTLY);
+                             SessionChanges &changes) {
+	SessionConnection con(context);
 	auto catalog = view_catalog;
 	if (catalog.empty()) {
-		catalog = SqlUtils::RequireCurrentDatabase(caller_names, "Cannot resolve after-hook catalog: %s");
+		catalog = SqlUtils::RequireCurrentDatabase(con, "Cannot resolve after-hook catalog: %s");
 	}
-	bool changed = names_changed;
-	for (auto &statement : caller_names.ExtractStatements(hook_sql)) {
-		auto &con = changed ? full_names : static_cast<HelperConnection &>(caller_names);
-		auto change = ChangesNames(*statement);
-		changed |= change != NameChange::NONE;
-		names_changed |= change == NameChange::REFRESH;
-		if (statement->type == StatementType::PREPARE_STATEMENT) {
-			continue; // Writes nothing itself.
-		}
+	auto hook_changes = changes;
+	for (auto &statement : con.ExtractStatements(hook_sql)) {
 		// Planning a CREATE MATERIALIZED VIEW in autocommit commits its source delta. A transaction of its own for each
 		// statement leaves nothing behind, and an error in one does not affect the next.
 		con.BeginTransaction();
 		bool other_database = false;
-		if (!con.Prepare(std::move(statement))->HasError()) {
-			auto &written = LakeTransaction::CertainWrites(*con.context);
-			other_database = std::any_of(written.begin(), written.end(),
-			                             [&](const string &name) { return !StringUtil::CIEquals(name, catalog); });
+		auto next_changes = hook_changes;
+		try {
+			auto &session = *con.context;
+			session.RunFunctionInTransaction([&]() {
+				auto expanded = StatementPreprocessor(session).ExpandStatement(statement->Copy());
+				for (auto &part : expanded.statements) {
+					PlannedStatement planned(session, std::move(part), true);
+					for (auto &written : LakeTransaction::CertainWrites(session)) {
+						other_database |=
+						    !StringUtil::CIEquals(written, catalog) &&
+						    (!hook_changes.any ||
+						     StringUtil::CIEquals(written, NamedDatabase(session, *statement, hook_changes.names)));
+					}
+					AddSessionChanges(*statement, planned.planner.properties, next_changes, changes);
+				}
+			});
+		} catch (const std::exception &ex) {
+			OPENIVM_DEBUG_PRINT("[HOOK] A statement does not bind before the refresh: %s\n", ex.what());
+			AddSessionChanges(*statement, nullptr, next_changes, changes);
 		}
 		con.Rollback();
+		hook_changes = next_changes;
 		if (other_database) {
 			return true;
 		}
@@ -605,9 +700,9 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	const bool pending_after_hook = view_record && OwesAfterHook(hook, *view_record);
 	// A repaired hook can change its target catalog while a committed
 	// refresh still needs delivery. Preserve that already-staged boundary.
-	bool names_changed = false;
+	SessionChanges changes;
 	const bool staged_hook = hook.Exists() && (pending_after_hook || target.cross_system ||
-	                                           HookNeedsStaging(context, hook.sql, target.view_catalog_name, names_changed));
+	                                           HookNeedsStaging(context, hook.sql, target.view_catalog_name, changes));
 	if (!staged_hook) {
 		RefreshInOwnTransaction(context, target, true);
 		return;
@@ -1594,7 +1689,7 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 		// Elsewhere such a hook stays in the caller's transaction, where DuckDB refuses the second database.
 		auto hooks = ReadRefreshHooks(metadata_con, seen);
 		bool after_hook = false;
-		bool names_changed = false;
+		SessionChanges changes;
 		for (auto &node : nodes) {
 			auto &hook = hooks[node.view_name];
 			after_hook |= hook.Exists();
@@ -1602,7 +1697,7 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 				upgradable.push_back(node);
 			}
 			if (run_hook && hook.Exists() &&
-			    HookNeedsStaging(context, hook.sql, node.view_catalog_name, names_changed)) {
+			    HookNeedsStaging(context, hook.sql, node.view_catalog_name, changes)) {
 				return RefreshStaged(context, metadata_con, nodes, arguments, pipeline,
 				                     "a refresh hook writes to another database");
 			}

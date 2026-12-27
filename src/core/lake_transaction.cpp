@@ -25,13 +25,16 @@
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/delete_query_node.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/query_node/merge_query_node.hpp"
 #include "duckdb/parser/query_node/update_query_node.hpp"
 #include "duckdb/parser/statement/alter_statement.hpp"
+#include "duckdb/parser/statement/copy_statement.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/delete_statement.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/merge_into_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
@@ -189,8 +192,8 @@ ClientContext &LakeTransaction::For(ClientContext &caller, const string &catalog
 	return *connection;
 }
 
-static QualifiedName WrittenObject(SQLStatement &statement) {
-	optional_ptr<TableRef> table;
+QualifiedName LakeTransaction::WrittenObject(const SQLStatement &statement) {
+	optional_ptr<const TableRef> table;
 	switch (statement.type) {
 	case StatementType::INSERT_STATEMENT:
 		return statement.Cast<InsertStatement>().node->qualified_name;
@@ -205,6 +208,14 @@ static QualifiedName WrittenObject(SQLStatement &statement) {
 		break;
 	case StatementType::DELETE_STATEMENT:
 		table = statement.Cast<DeleteStatement>().node->table.get();
+		break;
+	case StatementType::MERGE_INTO_STATEMENT:
+		table = statement.Cast<MergeIntoStatement>().node->target.get();
+		break;
+	case StatementType::COPY_STATEMENT:
+		if (statement.Cast<CopyStatement>().info->is_from) {
+			return statement.Cast<CopyStatement>().info->GetQualifiedName();
+		}
 		break;
 	default:
 		break;
@@ -459,9 +470,7 @@ void LakeTransaction::RecordStatement(ClientContext &caller, LogicalOperator &pl
 			state.planned_writes.insert(lake.first);
 		}
 	}
-	if (plan.type != LogicalOperatorType::LOGICAL_PREPARE) {
-		state.certain_writes = std::move(certain);
-	}
+	state.certain_writes = std::move(certain);
 }
 
 void LakeTransaction::RecordOptimized(ClientContext &caller, LogicalOperator &plan,

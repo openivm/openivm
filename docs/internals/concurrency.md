@@ -23,7 +23,9 @@ becomes one query over `openivm_execute_refresh`, whose operator compiles and ru
 statements of every selected view one after the other, so a cascade commits or rolls back
 as a whole. Planning scans the metadata tables in that same transaction (`ReadMetadata` in
 `src/core/metadata_rows.cpp`), and reads the catalog in it (`RefreshMetadata::ReadCatalog`), so
-transaction-local DML and MV lifecycle changes remain visible and atomic.
+transaction-local DML and MV lifecycle changes remain visible and atomic. `openivm_execute_refresh`
+is internal, for `PRAGMA refresh` only: a query of the user that calls it and then fails does not undo
+a staged refresh.
 
 DuckDB lets a transaction write temporary tables next to one database, and commits its databases in
 reverse order of their first use. A commit that a lake refuses must come before the others, so OpenIVM

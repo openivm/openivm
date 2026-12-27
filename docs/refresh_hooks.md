@@ -66,14 +66,16 @@ The examples below register hooks by selecting the key this way. A hook row whos
   A function of DuckLake that writes, such as `ducklake_add_data_files`, counts as a write to its lake.
   If a hook statement binds before the refresh starts and certainly writes to another database than
   the view's, an autocommit refresh is staged: it commits view by view, and such an after-hook runs
-  after its view's commit. A call of such a function under a filter, a limit or a join may not run,
-  so it does not stage the refresh; DuckDB refuses it as described below. Neither does a statement
-  after one that can change what a name refers to, such as `USE`, `SET search_path`, `CREATE` or
-  `DROP`, in that hook or (except `USE` and `SET`) in one that runs before it, unless the statement
-  names its tables in full, as in `INSERT INTO logs.main.audit`. Each hook is then one
-  transaction of its own on another connection: if it fails, nothing it wrote stays. It sees the
-  caller's temporary tables, but cannot write to two other databases. Views whose metadata is in another
-  database are always staged. OpenIVM records `openivm_views.pending_after_hook` and retries the
+  after its view's commit. A call of such a
+  function under a filter, a limit or a join may not run, so it does not stage the refresh; DuckDB
+  refuses it as described below. Nor does a statement whose target can depend on what an earlier
+  statement did to the session, in that hook or in one that runs before it: a table without its
+  database after `USE`, `CREATE` or `DROP`, or a value such as `getvariable('target')` after `SET`.
+  A statement that names the other database itself always stages the refresh, as in
+  `INSERT INTO logs.main.audit` or `CALL ducklake_add_data_files('logs', ...)`. Each hook is then
+  one transaction of its own on another connection, which continues the caller's session: if it
+  fails, nothing it wrote stays. It cannot write to two other databases. Views whose metadata is in
+  another database are always staged. OpenIVM records `openivm_views.pending_after_hook` and retries the
   hook on the next refresh until it succeeds, even when no input changes remain. A crash after the
   hook commits but before the flag is cleared can repeat the hook, so use idempotent SQL. If the
   hook no longer writes to another database, the next refresh runs it in its own transaction and

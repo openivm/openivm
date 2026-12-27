@@ -396,25 +396,11 @@ public:
 		// Binding is deliberately here, after all prior statements finish.
 		// CREATE SCHEMA/TABLE, replacement and DROP dependencies are now visible
 		// in the caller's transaction, without a second connection or executor.
-		Planner planner(client);
-		// A view can use $name parameters, which read the session's variables. As for any statement, DuckDB fills them
-		// in, and rejects one without a value.
-		PreparedStatementData parameters(statement->type);
-		if (!statement->named_param_map.empty()) {
-			const identifier_map_t<BoundParameterData> no_values;
-			PreparedStatement::VerifyParameters(no_values, statement->named_param_map, &client);
-			parameters.unbound_statement = statement->Copy();
-			parameters.properties.parameter_count = statement->named_param_map.size();
-		}
-		planner.CreatePlan(std::move(statement));
-		if (user_sql) {
-			LakeTransaction::RecordStatement(client, *planner.plan, planner.properties);
-		} else {
-			LakeTransaction::RejectWrites(client, *planner.plan);
-		}
-		if (parameters.unbound_statement) {
-			parameters.value_map = planner.value_map;
-			parameters.Bind(client, {});
+		PlannedStatement planned(client, std::move(statement), user_sql);
+		auto &planner = planned.planner;
+		shared_ptr<ColumnDataCollection> rows;
+		if (KeepsRows(result_column, planner.names)) {
+			rows = make_shared_ptr<ColumnDataCollection>(client, planner.types);
 		}
 		for (auto &entry : planner.properties.modified_databases) {
 			auto &database = Catalog::GetCatalog(client, Identifier(entry.first)).GetAttached();
@@ -422,20 +408,6 @@ public:
 				throw InvalidInputException("Cannot execute OpenIVM writes on read-only database '%s'", entry.first);
 			}
 			MetaTransaction::Get(client).ModifyDatabase(database, entry.second.modifications);
-		}
-		shared_ptr<ColumnDataCollection> rows;
-		if (KeepsRows(result_column, planner.names)) {
-			rows = make_shared_ptr<ColumnDataCollection>(client, planner.types);
-		}
-		auto logical = std::move(planner.plan);
-		// Run the maintenance optimizer extensions even when the caller disables
-		// ordinary query optimization: source retractions still need delta capture.
-		if (logical->RequireOptimizer()) {
-			Optimizer optimizer(*planner.binder, client);
-			logical = optimizer.Optimize(std::move(logical));
-		}
-		if (user_sql) {
-			LakeTransaction::RecordOptimized(client, *logical, planner.properties);
 		}
 		// Retain the plan before Build can register recursive CTEs or events
 		// with the executor, including when pipeline construction throws.
@@ -445,7 +417,7 @@ public:
 		{
 			WithinTransactionScope within(client);
 			PhysicalPlanGenerator physical_planner(client);
-			plans.push_back(physical_planner.Plan(std::move(logical)));
+			plans.push_back(physical_planner.Plan(std::move(planned.plan)));
 		}
 		auto &plan = *plans.back();
 		auto &sink = plan.Make<PhysicalProgramSink>(rows);
@@ -547,6 +519,38 @@ unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex ta
 	// created by earlier ones. Never pre-bind the entire program here.
 	binder.GetStatementProperties().always_require_rebind = true;
 	return make_uniq<LogicalTransactionProgram>(table_index, std::move(compile));
+}
+
+PlannedStatement::PlannedStatement(ClientContext &context, unique_ptr<SQLStatement> statement, bool user_sql)
+    : planner(context), parameters(statement->type) {
+	// A view can use $name parameters, which read the session's variables. As for any statement, DuckDB fills them
+	// in, and rejects one without a value.
+	if (!statement->named_param_map.empty()) {
+		const identifier_map_t<BoundParameterData> no_values;
+		PreparedStatement::VerifyParameters(no_values, statement->named_param_map, &context);
+		parameters.unbound_statement = statement->Copy();
+		parameters.properties.parameter_count = statement->named_param_map.size();
+	}
+	planner.CreatePlan(std::move(statement));
+	plan = std::move(planner.plan);
+	if (user_sql) {
+		LakeTransaction::RecordStatement(context, *plan, planner.properties);
+	} else {
+		LakeTransaction::RejectWrites(context, *plan);
+	}
+	if (parameters.unbound_statement) {
+		parameters.value_map = planner.value_map;
+		parameters.Bind(context, {});
+	}
+	// Run the maintenance optimizer extensions even when the caller disables
+	// ordinary query optimization: source retractions still need delta capture.
+	if (plan->RequireOptimizer()) {
+		Optimizer optimizer(*planner.binder, context);
+		plan = optimizer.Optimize(std::move(plan));
+	}
+	if (user_sql) {
+		LakeTransaction::RecordOptimized(context, *plan, planner.properties);
+	}
 }
 
 void RejectTransactionControl(const SQLStatement &statement) {
