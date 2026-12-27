@@ -52,6 +52,7 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 #include <chrono>
 #include <list>
+#include <map>
 
 namespace duckdb {
 
@@ -1726,11 +1727,21 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 		}
 	}
 
+	// Idle inputs often share a watermark. Identity backfills are table-specific.
+	std::map<int64_t, vector<string>> advances;
 	for (auto &advance : activity.ducklake_snapshot_advances) {
-		if (advance.snapshot_id >= 0) {
-			metadata.UpdateDuckLakeRefreshMetadata(view_name, advance.table_name, advance.snapshot_id,
-			                                       advance.source_table_id);
+		if (advance.snapshot_id < 0) {
+			continue;
 		}
+		if (advance.source_table_id >= 0) {
+			metadata.UpdateDuckLakeRefreshMetadata(view_name, {advance.table_name}, advance.snapshot_id,
+			                                       advance.source_table_id);
+		} else {
+			advances[advance.snapshot_id].push_back(advance.table_name);
+		}
+	}
+	for (auto &batch : advances) {
+		metadata.UpdateDuckLakeRefreshMetadata(view_name, batch.second, batch.first);
 	}
 	OPENIVM_DEBUG_PRINT("[UPSERT] All delta tables empty — skipping refresh for '%s'\n", view_name.c_str());
 	return true;

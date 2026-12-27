@@ -44,6 +44,7 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 
 #include <cctype>
+#include <map>
 
 namespace duckdb {
 
@@ -1230,7 +1231,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			                                                             loc.table_name, snapshot_expr) +
 			                  ")";
 		}
-		return RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(view_name, source.table_name, snapshot_expr,
+		return RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(view_name, {source.table_name}, snapshot_expr,
 		                                                        delta_metadata_table, source_table_id, target_dialect);
 	};
 	// Shared storage needs the visible target columns. A keyed upsert also needs the
@@ -2761,6 +2762,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	bool batch_watermarks = !cross_system && !active_facts.compile_only && duckdb_target &&
 	                        StringUtil::CIEquals(metadata_location.catalog_type, "duckdb");
 	vector<string> watermark_rows;
+	std::map<string, vector<string>> lake_checkpoints;
 	OPENIVM_DEBUG_PRINT("[UPSERT] Building refresh metadata for %zu sources from one metadata snapshot\n",
 	                    delta_sources.size());
 	for (auto &source : delta_sources) {
@@ -2772,8 +2774,13 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				                                          return activity.delta_table_name == dt &&
 				                                                 activity.backfill_source_table_id;
 			                                          });
-			snapshot_update_query += build_ducklake_checkpoint(
-			    source, dispatch_refresh_type == RefreshType::FULL_REFRESH || backfill_source_table_id);
+			const bool update_identity = dispatch_refresh_type == RefreshType::FULL_REFRESH || backfill_source_table_id;
+			if (cross_system && duckdb_target && !active_facts.compile_only && !update_identity &&
+			    !source.catalog_name.empty() && StringUtil::CIEquals(metadata_location.catalog_type, "duckdb")) {
+				lake_checkpoints[source.catalog_name].push_back(dt);
+			} else {
+				snapshot_update_query += build_ducklake_checkpoint(source, update_identity);
+			}
 			continue;
 		}
 		string catalog_name = source.catalog_name.empty() ? view_catalog_name : source.catalog_name;
@@ -2818,6 +2825,11 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			    resolved, dt, delta_metadata_table, deferred_cleanup, delta_metadata_tables, catalog_name, schema_name,
 			    cleanup_data_catalog, duckdb_target, target_dialect);
 		}
+	}
+	// One verified snapshot per catalog. Only advance the inputs included in this program.
+	for (auto &batch : lake_checkpoints) {
+		snapshot_update_query += RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(
+		    view_name, batch.second, DuckLakeSnapshotPlaceholder(batch.first), delta_metadata_table);
 	}
 	if (!watermark_rows.empty()) {
 		update_timestamp_query =

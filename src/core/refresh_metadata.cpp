@@ -2321,20 +2321,29 @@ string RefreshMetadata::DeltaSourceKeyPredicate(const string &view_name, const s
 	       DialectQuoteString(table_name, dialect);
 }
 
-string RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(const string &view_name, const string &table_name,
+string RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(const string &view_name, const vector<string> &table_names,
                                                         const string &snapshot_expr, const string &delta_metadata_table,
                                                         const string &source_table_id_expr, SqlDialect dialect) {
 	auto metadata_table = delta_metadata_table.empty() ? string(openivm::DELTA_TABLES_TABLE) : delta_metadata_table;
+	string predicate;
+	if (table_names.size() == 1) {
+		predicate = DeltaSourceKeyPredicate(view_name, table_names.front(), dialect);
+	} else {
+		D_ASSERT(!table_names.empty() && source_table_id_expr.empty() && dialect == SqlDialect::DUCKDB);
+		auto names = StringUtil::Join(table_names, table_names.size(), ", ",
+		                              [&](const string &name) { return DialectQuoteString(name, dialect); });
+		predicate = ViewKeyPredicate(view_name) + " AND table_name COLLATE \"binary\" IN (" + names + ")";
+	}
 	string identity_assignment = source_table_id_expr.empty() ? "" : ", source_table_id = " + source_table_id_expr;
 	return "UPDATE " + metadata_table + " SET last_snapshot_id = " + snapshot_expr + identity_assignment +
 	       ", last_update = " + string(openivm::UTC_NOW_SQL) + ", last_refresh_ts = " + string(openivm::UTC_NOW_SQL) +
-	       " WHERE " + DeltaSourceKeyPredicate(view_name, table_name, dialect) + ";\n";
+	       " WHERE " + predicate + ";\n";
 }
 
-void RefreshMetadata::UpdateDuckLakeRefreshMetadata(const string &view_name, const string &table_name,
+void RefreshMetadata::UpdateDuckLakeRefreshMetadata(const string &view_name, const vector<string> &table_names,
                                                     int64_t snapshot_id, int64_t source_table_id) {
 	InvalidateView();
-	auto result = con.Query(BuildDuckLakeRefreshMetadataSQL(view_name, table_name, to_string(snapshot_id), "",
+	auto result = con.Query(BuildDuckLakeRefreshMetadataSQL(view_name, table_names, to_string(snapshot_id), "",
 	                                                        source_table_id < 0 ? "" : to_string(source_table_id)));
 	if (result->HasError()) {
 		throw Exception(ExceptionType::EXECUTOR, "Cannot update DuckLake refresh metadata: " + result->GetError());

@@ -896,6 +896,14 @@ SET default_order = 'DESC';
 statement ok
 PRAGMA refresh('mv_cust_orders');
 
+# The two ranges started at different versions but finish on a common snapshot.
+query II
+SELECT COUNT(*), COUNT(DISTINCT last_snapshot_id)
+FROM openivm_delta_tables
+WHERE view_name IN (SELECT view_name FROM openivm_views WHERE view_sql_name = 'mv_cust_orders');
+----
+2	1
+
 query II
 WITH expected AS (SELECT c.name, SUM(o.amount) AS total, COUNT(o.amount) AS cnt
 FROM dl.customers c LEFT JOIN dl.orders o ON c.id=o.cust_id GROUP BY c.name)

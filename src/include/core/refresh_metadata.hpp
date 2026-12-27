@@ -414,11 +414,11 @@ public:
 	                               SqlDialect dialect = SqlDialect::DUCKDB);
 	static string DeltaSourceKeyPredicate(const string &view_name, const string &table_name,
 	                                      SqlDialect dialect = SqlDialect::DUCKDB);
-	static string BuildDuckLakeRefreshMetadataSQL(const string &view_name, const string &table_name,
+	static string BuildDuckLakeRefreshMetadataSQL(const string &view_name, const vector<string> &table_names,
 	                                              const string &snapshot_expr, const string &delta_metadata_table = "",
 	                                              const string &source_table_id_expr = "",
 	                                              SqlDialect dialect = SqlDialect::DUCKDB);
-	void UpdateDuckLakeRefreshMetadata(const string &view_name, const string &table_name, int64_t snapshot_id,
+	void UpdateDuckLakeRefreshMetadata(const string &view_name, const vector<string> &table_names, int64_t snapshot_id,
 	                                   int64_t source_table_id = -1);
 
 	// --- Refresh history (learned cost model) ---
