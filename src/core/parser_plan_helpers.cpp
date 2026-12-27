@@ -5536,6 +5536,32 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 	return true;
 }
 
+// A nullable business key can share its rank-one partition with a fallback row.
+// Only a direct pair from a single scan admits the bucket expansion at refresh.
+static optional<pair<ColumnBinding, ColumnBinding>> NullableLatestPartition(const CreateMVPlanFacts &facts,
+                                                                           const LogicalWindow &window) {
+	auto *rank = GetSingleRowNumber(window);
+	if (facts.ducklake_table_info.empty() || facts.windows.size() != 1 || !rank || rank->Partitions().size() != 1) {
+		return {};
+	}
+	auto &part = WindowKeyExpression(*rank->Partitions().front(), facts);
+	if (part.GetExpressionType() != ExpressionType::OPERATOR_COALESCE || !IsGroupScopeTieSafeType(part.GetReturnType())) {
+		return {};
+	}
+	auto &args = part.Cast<BoundOperatorExpression>().GetChildren();
+	if (args.size() != 2) {
+		return {};
+	}
+	auto &primary = WindowKeyExpression(*args[0], facts);
+	auto &fallback = WindowKeyExpression(*args[1], facts);
+	if (primary.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+	    fallback.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+		return {};
+	}
+	return make_pair(primary.Cast<BoundColumnRefExpression>().Binding(),
+	                 fallback.Cast<BoundColumnRefExpression>().Binding());
+}
+
 bool BuildDerivedWindowKeys(ClientContext &context, const CreateMVPlanFacts &facts, const vector<string> &output_names,
                             vector<RefreshMetadata::WindowPartitionLineageOp> &keys) {
 	auto decline = [&keys](const char *reason) {
@@ -5558,6 +5584,7 @@ bool BuildDerivedWindowKeys(ClientContext &context, const CreateMVPlanFacts &fac
 	// rows that share its value of each column all windows partition by.
 	unordered_set<TableIndex> table_indexes;
 	optional<column_binding_set_t> window_keys;
+	optional<ColumnBinding> null_fallback;
 	for (; node->type != LogicalOperatorType::LOGICAL_GET; node = node->children[0].get()) {
 		if (node->children.size() != 1) {
 			return decline("operator is not unary");
@@ -5576,6 +5603,10 @@ bool BuildDerivedWindowKeys(ClientContext &context, const CreateMVPlanFacts &fac
 					return decline("window operator computes something other than a window");
 				}
 				column_binding_set_t partitions;
+				if (auto pair = NullableLatestPartition(facts, node->Cast<LogicalWindow>())) {
+					partitions.insert(pair->first);
+					null_fallback = pair->second;
+				}
 				for (auto &partition : expression->Cast<BoundWindowExpression>().Partitions()) {
 					auto *ref = GetLocalIdentityRef(*partition);
 					auto binding = ref ? ref->Binding() : ColumnBinding();
@@ -5658,6 +5689,14 @@ bool BuildDerivedWindowKeys(ClientContext &context, const CreateMVPlanFacts &fac
 			// The view may never evaluate the function on rows its filters drop. An error there is no key.
 			op.source_cast = SqlUtils::BuildColumnExpressionSpec("TRY(" + rendered + ")");
 			derived = true;
+		}
+		if (null_fallback) {
+			if (get.table_index != null_fallback->table_index ||
+			    !GetLogicalGetColumnName(get, null_fallback->column_index, op.null_fallback_col)) {
+				return decline("fallback is not a column of the same input");
+			}
+			keys.push_back(std::move(op));
+			return true;
 		}
 		keys.push_back(std::move(op));
 	}

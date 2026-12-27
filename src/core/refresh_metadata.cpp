@@ -2482,6 +2482,7 @@ static void Fields(IO &io, typename IO::template Field<RefreshMetadata::WindowPa
 	io.Str("source", m.source);
 	io.Str("source_col", m.source_col);
 	io.Str("source_cast", m.source_cast, Presence::OMIT_EMPTY);
+	io.Str("null_fallback_col", m.null_fallback_col, Presence::OMIT_EMPTY);
 	if (m.kind == WindowLineageKind::LOOKUP) {
 		io.Str("lookup", m.lookup);
 		io.Str("lookup_col", m.lookup_col);
@@ -2766,7 +2767,8 @@ bool RefreshMetadata::GetWindowPartitionLineage(const string &view_name, WindowP
 		reader.Bool("rank_nulls_first", rank.nulls_first, MetadataJson::Presence::OPTIONAL);
 		out.global_rank = std::move(rank);
 	}
-	bool derived = ReadLineagePath(json, "derived_keys", out.derived_keys);
+	bool derived = ReadLineagePath(json, "derived_keys", out.derived_keys) ||
+	               ReadLineagePath(json, "nullable_derived_keys", out.derived_keys);
 	return ReadLineagePath(json, "ops", out.ops) || derived;
 }
 
@@ -2788,7 +2790,9 @@ string RefreshMetadata::WindowPartitionLineageToJson(const WindowPartitionLineag
 		writer.Str("coalesce_preserved_source", lineage.coalesce_preserved_source);
 	}
 	if (!lineage.derived_keys.empty()) {
-		writer.Objects("derived_keys", WriteEach(lineage.derived_keys));
+		// Older readers cannot account for both branches of a COALESCE partition.
+		auto name = lineage.derived_keys.front().null_fallback_col.empty() ? "derived_keys" : "nullable_derived_keys";
+		writer.Objects(name, WriteEach(lineage.derived_keys));
 	}
 	if (lineage.global_rank) {
 		writer.Str("rank_col", lineage.global_rank->rank_col);

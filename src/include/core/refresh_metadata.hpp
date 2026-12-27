@@ -554,6 +554,8 @@ public:
 		// a key whose changed rows all order strictly after the materialized rank-1 row is not affected.
 		string order_col;
 		string order_out;
+		// Derived key of a latest-row partition COALESCE(source_col, null_fallback_col).
+		string null_fallback_col;
 		// Lookup arm only: match changed source values to lookup values with IS NOT DISTINCT FROM.
 		bool null_safe = false;
 	};

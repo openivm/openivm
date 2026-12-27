@@ -889,6 +889,20 @@ static bool BuildDerivedKeyScope(RefreshMetadata &metadata, const RefreshTarget 
 	if (delta_table.empty() || base_table.empty()) {
 		return false;
 	}
+	if (!keys.front().null_fallback_col.empty()) {
+		if (keys.size() != 1 || !metadata.IsDuckLakeTable(target.view_name, delta_table_names.front())) {
+			return false;
+		}
+		// Stored rows expose f(x), while candidates compete by COALESCE(x, y). For every null
+		// row, include both its visible bucket f(NULL) and the bucket of any rival f(y).
+		// Both change images cover lost rivals. Current null rows keep the entire bucket intact.
+		auto x = SqlUtils::QuoteIdentifier(keys.front().source_col);
+		auto y = SqlUtils::QuoteIdentifier(keys.front().null_fallback_col);
+		auto values = "unnest([" + x + ", " + y + "])";
+		delta_table = "(SELECT unnest(CASE WHEN " + x + " IS NULL THEN [" + x + ", " + y + "] ELSE [" + x +
+		              "] END) AS " + x + " FROM " + delta_table + " UNION ALL SELECT " + values + " FROM " +
+		              base_table + " WHERE " + x + " IS NULL) AS openivm_nullable_keys";
+	}
 	auto source = QualifiedName::Parse(base_table);
 	auto public_source =
 	    ResolvePublicRefreshSource(metadata, source.Name().GetIdentifierName(), source.Catalog().GetIdentifierName(),

@@ -731,6 +731,67 @@ SELECT count(*) FROM (
 ----
 0
 
+# A fallback value can displace an ordinary winner or lose to it. The
+# unchanged nulls still need their own competitors when replacing that bucket.
+statement ok
+CREATE TABLE dl.policy_src(k VARCHAR, fallback VARCHAR, score INT);
+
+statement ok
+INSERT INTO dl.policy_src VALUES ('A','a1',9), (NULL,'A',10), ('B','b1',4), (NULL,'B',1),
+ (NULL,'C',3), (' a ','x',2), (NULL,NULL,1), ('z','z1',7);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.policy_top AS
+SELECT lower(trim(k)) AS k, score FROM dl.policy_src
+QUALIFY row_number() OVER (PARTITION BY coalesce(k, fallback) ORDER BY score DESC, fallback) = 1;
+
+statement ok
+INSERT INTO dl.policy_src VALUES ('A','a2',12);
+
+statement ok
+PRAGMA refresh('policy_top');
+
+query I
+SELECT contains(content, 'openivm_nullable_keys') AND contains(content, 'openivm_derived_keys')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_706f6c6963795f746f70_.sql');
+----
+true
+
+query I
+WITH expected AS (
+    SELECT lower(trim(k)) AS k, score FROM dl.policy_src
+    QUALIFY row_number() OVER (PARTITION BY coalesce(k, fallback) ORDER BY score DESC, fallback) = 1
+)
+SELECT count(*) FROM (
+    (SELECT * FROM dl.policy_top EXCEPT ALL SELECT * FROM expected)
+    UNION ALL
+    (SELECT * FROM expected EXCEPT ALL SELECT * FROM dl.policy_top)
+);
+----
+0
+
+statement ok
+DELETE FROM dl.policy_src WHERE fallback IN ('a2', 'B', 'C');
+
+statement ok
+UPDATE dl.policy_src SET fallback = 'B' WHERE k IS NULL AND fallback = 'A';
+
+statement ok
+PRAGMA refresh('policy_top');
+
+query I
+WITH expected AS (
+    SELECT lower(trim(k)) AS k, score FROM dl.policy_src
+    QUALIFY row_number() OVER (PARTITION BY coalesce(k, fallback) ORDER BY score DESC, fallback) = 1
+)
+SELECT count(*) FROM (
+    (SELECT * FROM dl.policy_top EXCEPT ALL SELECT * FROM expected)
+    UNION ALL
+    (SELECT * FROM expected EXCEPT ALL SELECT * FROM dl.policy_top)
+);
+----
+0
+
 statement ok
 CREATE TABLE dl.trade_like (
     t_id INT,
