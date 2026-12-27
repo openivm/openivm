@@ -7,6 +7,21 @@
 
 namespace duckdb {
 
+static string SnapshotChecks(const string &ids, bool single, const string &watermark, const string &current) {
+	auto contains = [&](const string &key) {
+		auto function = single ? "list_contains" : "list_has_any";
+		return "COALESCE(system.main." + string(function) + "(changes['" + key + "'], " + ids + "), false)";
+	};
+	auto insert_expr = contains("tables_inserted_into") + " OR " + contains("inlined_insert");
+	auto delete_expr = contains("tables_deleted_from") + " OR " + contains("inlined_delete");
+	auto structural_expr = contains("tables_altered") + " OR " + contains("tables_dropped");
+	// An expired watermark or intermediate snapshot invalidates row deltas.
+	auto pending = " FILTER (WHERE snapshot_id > " + watermark + "), false)";
+	return "COALESCE(bool_or(" + insert_expr + ")" + pending + ", COALESCE(bool_or(" + delete_expr + ")" + pending +
+	       ", COALESCE(bool_or(" + structural_expr + ")" + pending + ", COUNT(snapshot_id) - 1 = " + current + " - " +
+	       watermark;
+}
+
 static string BuildDuckLakeSnapshotActivitySQL(const string &catalog_name, const vector<int64_t> &table_ids,
                                                int64_t last_snapshot_id, int64_t current_snapshot_id) {
 	D_ASSERT(!table_ids.empty());
@@ -16,77 +31,99 @@ static string BuildDuckLakeSnapshotActivitySQL(const string &catalog_name, const
 	}
 	const bool single = ids.size() == 1;
 	auto values = single ? ids.front() : "[" + StringUtil::Join(ids, ",") + "]";
-	auto contains = [&](const string &key) {
-		auto function = single ? "list_contains" : "list_has_any";
-		return "COALESCE(system.main." + string(function) + "(changes['" + key + "'], " + values + "), false)";
+	auto first = to_string(last_snapshot_id);
+	auto last = to_string(current_snapshot_id);
+	return "SELECT " + SnapshotChecks(values, single, first, last) + " FROM ducklake_snapshots('" +
+	       SqlUtils::EscapeValue(catalog_name) + "') WHERE snapshot_id BETWEEN " + first + " AND " + last;
+}
+
+// A wide join can read the same DuckLake manifest many times. Resolve each table
+// at its own watermark, then check all outstanding ranges in one scan per catalog.
+static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metadata, Connection &con,
+                                                          const string &view_name,
+                                                          const vector<DuckLakeSourceSpec> &sources) {
+	vector<DuckLakeTableActivity> results(sources.size());
+	struct Pending {
+		idx_t index;
+		int64_t table;
 	};
-	auto insert_expr = contains("tables_inserted_into") + " OR " + contains("inlined_insert");
-	auto delete_expr = contains("tables_deleted_from") + " OR " + contains("inlined_delete");
-	auto structural_expr = contains("tables_altered") + " OR " + contains("tables_dropped");
-	// Expiring a snapshot removes its activity record. Joins can also need the watermark as their old input.
-	auto watermark = to_string(last_snapshot_id);
-	auto pending = " FILTER (WHERE snapshot_id > " + watermark + "), false)";
-	return "SELECT COALESCE(bool_or(" + insert_expr + ")" + pending + ", COALESCE(bool_or(" + delete_expr + ")" +
-	       pending + ", COALESCE(bool_or(" + structural_expr + ")" + pending +
-	       ", COUNT(*) - 1 = " + to_string(current_snapshot_id - last_snapshot_id) + " FROM ducklake_snapshots('" +
-	       SqlUtils::EscapeValue(catalog_name) + "') WHERE snapshot_id >= " + watermark +
-	       " AND snapshot_id <= " + to_string(current_snapshot_id);
+	unordered_map<string, vector<Pending>> probes;
+	for (idx_t i = 0; i < sources.size(); i++) {
+		auto &source = sources[i];
+		auto &activity = results[i];
+		if (source.old_snap < 0 || source.current_snap < 0) {
+			continue;
+		}
+		auto identity =
+		    metadata.ResolveDuckLakeSourceIdentity(view_name, source.metadata_key, source.loc.catalog_name,
+		                                           source.loc.schema_name, source.old_snap, source.current_snap);
+		if (!identity.resolved || identity.current_table_id < 0) {
+			continue;
+		}
+		if (identity.changed || source.current_snap < source.old_snap) {
+			activity.ok = activity.has_changes = activity.has_deletes = activity.requires_full_refresh = true;
+			continue;
+		}
+		// An old transactional refresh may have left an obsolete id even when the watermark matches.
+		if (source.old_snap == source.current_snap) {
+			activity.ok = true;
+			continue;
+		}
+		if (identity.stored_table_id < 0) {
+			activity.source_table_id_to_backfill = identity.current_table_id;
+		}
+		probes[source.loc.catalog_name].push_back({i, identity.current_table_id});
+	}
+	for (auto &entry : probes) {
+		auto &pending = entry.second;
+		string sql;
+		if (pending.size() == 1) {
+			auto &source = sources[pending.front().index];
+			sql = BuildDuckLakeSnapshotActivitySQL(entry.first, {pending.front().table}, source.old_snap,
+			                                       source.current_snap);
+		} else {
+			vector<string> rows;
+			for (auto &probe : pending) {
+				auto &source = sources[probe.index];
+				rows.push_back("(" + to_string(probe.index) + ", '" + to_string(probe.table) + "', " +
+				               to_string(source.old_snap) + "::BIGINT, " + to_string(source.current_snap) +
+				               "::BIGINT)");
+			}
+			// A LEFT JOIN preserves a probe with no manifest records. COUNT(snapshot_id)
+			// then reports missing history rather than an unchanged source.
+			sql = "SELECT " + SnapshotChecks("p.tid", true, "p.lo", "p.hi") + " FROM (VALUES " +
+			      StringUtil::Join(rows, ",") + ") p(idx,tid,lo,hi) LEFT JOIN ducklake_snapshots('" +
+			      SqlUtils::EscapeValue(entry.first) +
+			      "') ON snapshot_id BETWEEN p.lo AND p.hi"
+			      " GROUP BY p.idx, p.lo, p.hi ORDER BY p.idx ASC";
+		}
+		auto result = con.Query(sql);
+		if (result->HasError() || result->RowCount() != pending.size()) {
+			continue; // Caller falls back to the row-level probes for these sources.
+		}
+		auto rows = result->Collection().GetRows();
+		for (idx_t i = 0; i < pending.size(); i++) {
+			auto flag = [&](idx_t col) {
+				auto value = rows[i].GetValue(col);
+				return !value.IsNull() && value.GetValue<bool>();
+			};
+			auto &activity = results[pending[i].index];
+			activity.ok = true;
+			activity.requires_full_refresh = flag(2) || !flag(3);
+			activity.has_deletes = flag(1) || activity.requires_full_refresh;
+			activity.has_changes = flag(0) || activity.has_deletes;
+		}
+	}
+	return results;
 }
 
 DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, Connection &con, const string &view_name,
                                                     const string &table_name, const string &catalog_name,
                                                     const string &schema_name, int64_t last_snapshot_id,
                                                     int64_t current_snapshot_id) {
-	DuckLakeTableActivity activity;
-	if (current_snapshot_id < 0 || last_snapshot_id < 0) {
-		return activity;
-	}
-	auto identity = metadata.ResolveDuckLakeSourceIdentity(view_name, table_name, catalog_name, schema_name,
-	                                                       last_snapshot_id, current_snapshot_id);
-	if (!identity.resolved || identity.current_table_id < 0) {
-		return activity;
-	}
-	if (identity.changed) {
-		activity.ok = true;
-		activity.has_changes = true;
-		activity.has_deletes = true;
-		activity.requires_full_refresh = true;
-		return activity;
-	}
-
-	// Older transactional refreshes could advance the watermark and leave the old ID.
-	// Equal snapshots prove there are no deltas only after verifying the identity.
-	if (last_snapshot_id == current_snapshot_id) {
-		activity.ok = true;
-		return activity;
-	}
-	if (identity.stored_table_id < 0) {
-		activity.source_table_id_to_backfill = identity.current_table_id;
-	}
-
-	// `ducklake_snapshots().changes` is a cheap catalog-level manifest keyed by DuckLake table id.
-	// It lets us skip unrelated catalog snapshots without opening table_insertions/deletions.
-	// Structural changes invalidate row-level deltas, so they force a full recompute.
-	auto result = con.Query(BuildDuckLakeSnapshotActivitySQL(catalog_name, {identity.current_table_id},
-	                                                         last_snapshot_id, current_snapshot_id));
-	if (result->HasError() || result->RowCount() == 0) {
-		return activity;
-	}
-
-	auto flag = [&](idx_t col) {
-		auto value = result->Collection().GetValue(col, 0);
-		return !value.IsNull() && value.GetValue<bool>();
-	};
-	auto has_inserts = flag(0);
-	auto has_deletes = flag(1);
-	auto snapshot_range_complete = flag(3);
-	auto requires_full_refresh = flag(2) || !snapshot_range_complete;
-	OPENIVM_DEBUG_PRINT("[REFRESH] DuckLake snapshot range complete: %d\n", snapshot_range_complete);
-	activity.ok = true;
-	activity.has_changes = has_inserts || has_deletes || requires_full_refresh;
-	activity.has_deletes = has_deletes || requires_full_refresh;
-	activity.requires_full_refresh = requires_full_refresh;
-	return activity;
+	DuckLakeSourceSpec source {
+	    table_name, {catalog_name, schema_name, table_name}, last_snapshot_id, current_snapshot_id};
+	return ProbeDuckLakeSources(metadata, con, view_name, {source}).front();
 }
 
 DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeSourceLocation &loc,
@@ -151,12 +188,13 @@ static void ApplyChangeStats(DeltaActivityResult::Source &source, const RefreshM
 	}
 }
 
-static void AccumulateDuckLakeDeltaSummary(DeltaActivityResult &summary, RefreshMetadata &metadata, Connection &con,
-                                           const RefreshTarget &target, const string &delta_table) {
-	const auto &view_name = target.view_name;
-	auto loc = ResolveDuckLakeSourceLocation(metadata, target, delta_table);
-	auto last_snap = metadata.GetLastSnapshotId(view_name, delta_table);
-	auto cur_snap = metadata.GetDuckLakeSourceSnapshot(loc.catalog_name);
+static void AccumulateDuckLakeDeltaSummary(DeltaActivityResult &summary, RefreshMetadata &metadata,
+                                           const DuckLakeSourceSpec &spec,
+                                           const DuckLakeTableActivity &metadata_activity) {
+	const auto &loc = spec.loc;
+	const auto &delta_table = spec.metadata_key;
+	auto last_snap = spec.old_snap;
+	auto cur_snap = spec.current_snap;
 	DeltaActivityResult::Source source;
 	source.delta_table_name = delta_table;
 	source.source_table_name = loc.table_name.empty() ? delta_table : loc.table_name;
@@ -169,8 +207,6 @@ static void AccumulateDuckLakeDeltaSummary(DeltaActivityResult &summary, Refresh
 		AddDeltaSource(summary, std::move(source));
 		return;
 	}
-	auto metadata_activity = ProbeDuckLakeSnapshotActivity(metadata, con, view_name, delta_table, loc.catalog_name,
-	                                                       loc.schema_name, last_snap, cur_snap);
 	source.backfill_source_table_id = metadata_activity.source_table_id_to_backfill >= 0;
 	if (metadata_activity.ok) {
 		source.ok = true;
@@ -219,11 +255,16 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 	const auto &view_name = target.view_name;
 	DeltaActivityResult summary;
 	summary.has_join = metadata.HasJoin(view_name);
-	// Native deltas are counted together, in one statement; DuckLake sources are probed per snapshot range.
+	// Native deltas are counted together. DuckLake manifests are shared within each catalog.
+	vector<DuckLakeSourceSpec> lake_sources;
 	vector<DeltaActivityResult::Source> standard_sources;
 	vector<pair<string, string>> standard_deltas;
 	for (auto &dt : delta_table_names) {
-		if (!metadata.IsDuckLakeTable(view_name, dt)) {
+		if (metadata.IsDuckLakeTable(view_name, dt)) {
+			auto loc = ResolveDuckLakeSourceLocation(metadata, target, dt);
+			lake_sources.push_back({dt, loc, metadata.GetLastSnapshotId(view_name, dt),
+			                        metadata.GetDuckLakeSourceSnapshot(loc.catalog_name)});
+		} else {
 			standard_sources.push_back(DescribeStandardDeltaSource(metadata, view_name, dt, target.view_catalog_name,
 			                                                       target.view_schema_name));
 			auto &last_update = standard_sources.back().last_update;
@@ -233,10 +274,12 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 		}
 	}
 	auto standard_stats = metadata.GetStandardDeltaChangeStats(standard_deltas);
-	idx_t standard_index = 0;
+	auto lake_stats = ProbeDuckLakeSources(metadata, con, view_name, lake_sources);
+	idx_t standard_index = 0, lake_index = 0;
 	for (auto &dt : delta_table_names) {
-		if (metadata.IsDuckLakeTable(view_name, dt)) {
-			AccumulateDuckLakeDeltaSummary(summary, metadata, con, target, dt);
+		if (lake_index < lake_sources.size() && lake_sources[lake_index].metadata_key == dt) {
+			AccumulateDuckLakeDeltaSummary(summary, metadata, lake_sources[lake_index], lake_stats[lake_index]);
+			lake_index++;
 			continue;
 		}
 		summary.all_ducklake = false;

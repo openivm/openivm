@@ -870,3 +870,53 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# A change to the driver predates the lookup watermark. Both sources
+# have a live change, so neither can inherit the other source's range.
+statement ok
+INSERT INTO dl.customers VALUES (7, 'Eve');
+
+statement ok
+UPDATE openivm_delta_tables SET last_snapshot_id = (SELECT id FROM dl.current_snapshot())
+WHERE table_name = 'orders'
+  AND view_name IN (SELECT view_name FROM openivm_views WHERE view_sql_name = 'mv_cust_orders');
+
+query I
+SELECT COUNT(DISTINCT last_snapshot_id) FROM openivm_delta_tables
+WHERE view_name IN (SELECT view_name FROM openivm_views WHERE view_sql_name = 'mv_cust_orders');
+----
+2
+
+statement ok
+DELETE FROM dl.orders WHERE cust_id = 1;
+
+statement ok
+SET default_order = 'DESC';
+
+statement ok
+PRAGMA refresh('mv_cust_orders');
+
+query II
+WITH expected AS (SELECT c.name, SUM(o.amount) AS total, COUNT(o.amount) AS cnt
+FROM dl.customers c LEFT JOIN dl.orders o ON c.id=o.cust_id GROUP BY c.name)
+SELECT (SELECT count(*) FROM (FROM dl.mv_cust_orders EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.mv_cust_orders));
+----
+0	0
+
+statement ok
+INSERT INTO dl.customers VALUES (8, 'Faye');
+
+statement ok
+PRAGMA refresh('mv_cust_orders');
+
+query II
+WITH expected AS (SELECT c.name, SUM(o.amount) AS total, COUNT(o.amount) AS cnt
+FROM dl.customers c LEFT JOIN dl.orders o ON c.id=o.cust_id GROUP BY c.name)
+SELECT (SELECT count(*) FROM (FROM dl.mv_cust_orders EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.mv_cust_orders));
+----
+0	0
+
+statement ok
+RESET default_order;
