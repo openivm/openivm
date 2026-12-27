@@ -321,3 +321,73 @@ SELECT (SELECT count(*) FROM (FROM dl.nullchain EXCEPT ALL FROM expected)),
        (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.nullchain));
 ----
 0	0
+
+# The winning pair can live in either arm. A change to a peer on one
+# arm also changes the count for a winner on the other arm.
+statement ok
+CREATE MATERIALIZED VIEW dl.peer_pick AS
+WITH pair AS (
+  SELECT k, v, score, row_number() OVER (PARTITION BY k,v ORDER BY score DESC) AS r
+  FROM (SELECT k,v,score FROM dl.recent UNION SELECT k,v,score FROM dl.archive)
+), peers AS (
+  SELECT k, v, score, SUM(1) OVER (PARTITION BY v) AS n FROM pair WHERE r=1
+)
+SELECT k, v, n FROM (
+  SELECT k, v, n, row_number() OVER (PARTITION BY k ORDER BY score DESC,v) AS r FROM peers
+) WHERE r=1;
+
+statement ok
+CREATE VIEW expected_peer_pick AS
+WITH pair AS (
+  SELECT k, v, score, row_number() OVER (PARTITION BY k,v ORDER BY score DESC) AS r
+  FROM (SELECT k,v,score FROM dl.recent UNION SELECT k,v,score FROM dl.archive)
+), peers AS (
+  SELECT k, v, score, SUM(1) OVER (PARTITION BY v) AS n FROM pair WHERE r=1
+)
+SELECT k, v, n FROM (
+  SELECT k, v, n, row_number() OVER (PARTITION BY k ORDER BY score DESC,v) AS r FROM peers
+) WHERE r=1;
+
+statement ok
+INSERT INTO dl.archive VALUES (1,4,7,50),(1,5,NULL,4);
+
+statement ok
+INSERT INTO dl.recent VALUES (1,6,NULL,3),(1,2,7,100);
+
+statement ok
+PRAGMA refresh('peer_pick');
+
+query II
+WITH expected AS (SELECT * FROM expected_peer_pick)
+SELECT (SELECT count(*) FROM (FROM dl.peer_pick EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.peer_pick));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_706565725f7069636b_.sql');
+----
+true
+
+statement ok
+UPDATE dl.archive SET v=8 WHERE k=4;
+
+statement ok
+DELETE FROM dl.recent WHERE k=2;
+
+statement ok
+PRAGMA refresh('peer_pick');
+
+query II
+WITH expected AS (SELECT * FROM expected_peer_pick)
+SELECT (SELECT count(*) FROM (FROM dl.peer_pick EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.peer_pick));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_706565725f7069636b_.sql');
+----
+true

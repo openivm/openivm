@@ -4960,6 +4960,8 @@ struct LinearWindowLookups {
 	// The scanned key column of every keyed scan that no join above pads with NULLs.
 	unordered_map<TableIndex, string> spine_scans;
 	unordered_set<TableIndex> nullable_scans;
+	// An aggregate proven separately over a second key of the same union.
+	const LogicalWindow *shared_partition = nullptr;
 	bool preserved = true;
 };
 
@@ -5052,6 +5054,9 @@ static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &
 		auto *row_number = GetLinearRowNumber(window, lookups != nullptr);
 		if (!key || node.children.size() != 1 || !table_indexes.insert(window.window_index).second) {
 			return false;
+		}
+		if (lookups && lookups->shared_partition == &window) {
+			break;
 		}
 		if (row_number ? std::none_of(row_number->Partitions().begin(), row_number->Partitions().end(),
 		                              [&](const unique_ptr<Expression> &partition) {
@@ -5453,7 +5458,9 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 	};
 	vector<RefreshMetadata::WindowPartitionLineageOp> out;
 	// Joins leave no single window to start from; the key is followed from the output instead.
-	const bool keyed_joins = !facts.comparison_joins.empty();
+	const bool ranked_union = lookup_scope && !facts.ducklake_table_info.empty() && facts.comparison_joins.empty() &&
+	                          !facts.setops_by_index.empty() && facts.windows.size() == 3 && facts.aggregates.empty();
+	const bool keyed_joins = !facts.comparison_joins.empty() || ranked_union;
 	if (!facts.root || !facts.first_projection || (!global_rank && !lookup_scope && partition_columns.size() != 1) ||
 	    facts.source_occurrences.empty() || (!keyed_joins && (lookup_scope || !facts.outer_joins.empty())) ||
 	    (!lookup_scope && !facts.aggregates.empty())) {
@@ -5490,6 +5497,34 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		idx_t scans = 0;
 		case_insensitive_map_t<string> key_columns;
 		LinearWindowLookups lookups;
+		case_insensitive_map_t<string> shared_columns;
+		if (ranked_union) {
+			// A ranked union counts peers by one key, then chooses a winner by
+			// another. Prove the input below the count is linear in BOTH keys.
+			for (auto *window : facts.windows) {
+				if (GetLinearRowNumber(*window, true)) {
+					continue;
+				}
+				if (lookups.shared_partition || window->expressions.size() != 1) {
+					return false;
+				}
+				auto &expr = window->expressions.front()->Cast<BoundWindowExpression>();
+				auto *ref = expr.Partitions().size() == 1 ? GetLocalIdentityRef(*expr.Partitions()[0]) : nullptr;
+				unordered_set<TableIndex> seen;
+				idx_t inputs = 0;
+				LinearWindowLookups peers;
+				if (!ref || !IsGroupScopeTieSafeType(ref->GetReturnType()) ||
+				    !IsKeyedPartitionAggregate(expr, ref->Binding()) ||
+				    !IsLinearWindowInput(*window, facts, seen, inputs, 0, ref->Binding(), shared_columns, &peers) ||
+				    inputs != facts.source_occurrences.size()) {
+					return false;
+				}
+				lookups.shared_partition = window;
+			}
+			if (!lookups.shared_partition) {
+				return false;
+			}
+		}
 		bool full_pair = !facts.ducklake_table_info.empty() && !lookup_scope && facts.comparison_joins.size() == 1 &&
 		                 facts.comparison_joins.front()->join_type == JoinType::OUTER;
 		bool linear = full_pair ? output_key.column_index < top->expressions.size() &&
@@ -5519,7 +5554,27 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 				out.back().source_col = source_col->second;
 			}
 		}
-		if (lookup_scope) {
+		if (ranked_union) {
+			// A change on any arm affects the owners of its old and new peer
+			// groups on every arm. The same lookups retain their competitors.
+			auto owners = out;
+			for (auto &changed : owners) {
+				if (shared_columns[changed.source].empty()) {
+					return false;
+				}
+				for (auto &owner : owners) {
+					auto op = changed;
+					op.kind = WindowLineageKind::LOOKUP;
+					op.source_col = shared_columns[changed.source];
+					op.lookup = owner.source;
+					op.lookup_col = shared_columns[owner.source];
+					op.lookup_out = owner.source_col;
+					op.null_safe = true;
+					out.push_back(std::move(op));
+				}
+			}
+			*lookup_scope = {RefreshMetadata::SerializeWindowColumn(output_col, output_col)};
+		} else if (lookup_scope) {
 			if (!AddLookupLineageOps(facts, lookups, output_col, out)) {
 				return decline("no lookup reads its join value from a preserved keyed scan");
 			}

@@ -804,12 +804,14 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 	}
 	auto build_arm = [&](const RefreshMetadata::WindowPartitionLineageOp &op, string &arm, string &source) {
 		auto *source_spec = FindDuckLakeSourceSpec(specs, op.source);
+		if (!source_spec || !VectorContains(required_sources, source_spec->metadata_key)) {
+			return LineageAffectedKeysResult::UNAVAILABLE;
+		}
 		// A linear arm with a source column passes this key through unchanged.
-		if (source_spec &&
-		    (op.kind == WindowLineageKind::DIRECT ||
-		     (op.kind == WindowLineageKind::LINEAR && !op.source_col.empty() && op.source_cast.empty()))) {
+		if (op.kind == WindowLineageKind::DIRECT ||
+		    (op.kind == WindowLineageKind::LINEAR && !op.source_col.empty() && op.source_cast.empty())) {
 			arm = BuildDuckLakeChangedValuesSQL(*source_spec, op.source_col, op.source_cast, output_col);
-		} else if (source_spec && op.kind == WindowLineageKind::LOOKUP) {
+		} else if (op.kind == WindowLineageKind::LOOKUP) {
 			auto *lookup_spec = FindDuckLakeSourceSpec(specs, op.lookup);
 			if (lookup_spec) {
 				arm = BuildDuckLakeLookupChangedKeysSQL(*source_spec, *lookup_spec, op, output_col);
