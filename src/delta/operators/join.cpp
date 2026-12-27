@@ -2305,6 +2305,64 @@ struct ScopeKeyWalk {
 	}
 };
 
+static bool IsKeyEquality(const LogicalComparisonJoin &join) {
+	if (join.conditions.size() != 1 || !join.conditions.front().IsComparison()) {
+		return false;
+	}
+	auto &condition = join.conditions.front();
+	return condition.GetComparisonType() == ExpressionType::COMPARE_EQUAL &&
+	       condition.GetLHS().GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	       condition.GetRHS().GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
+}
+
+// Test membership before the fact join, e.g. A JOIN (B SEMI JOIN delta_C ON B.k = C.k).
+// A direct key can also cross an outer join on its preserved side.
+static bool PushKeyExistenceProbe(unique_ptr<LogicalOperator> &node, idx_t kept) {
+	auto &join = node->Cast<LogicalComparisonJoin>();
+	auto &condition = join.conditions.front();
+	auto &expr = kept == 0 ? condition.GetLHS() : condition.GetRHS();
+	auto &ref = expr.Cast<BoundColumnRefExpression>();
+	auto binding = ref.Binding();
+	auto *input = node->children[kept].get();
+	while (input->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &projection = input->Cast<LogicalProjection>();
+		if (binding.table_index != projection.table_index ||
+		    binding.column_index.GetIndex() >= projection.expressions.size()) {
+			return false;
+		}
+		auto &column = projection.expressions[binding.column_index.GetIndex()];
+		if (column->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return false;
+		}
+		binding = column->Cast<BoundColumnRefExpression>().Binding();
+		input = input->children[0].get();
+	}
+	if (input->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		return false;
+	}
+	auto type = input->Cast<LogicalComparisonJoin>().join_type;
+	for (idx_t i = 0; i < 2; ++i) {
+		if (type != JoinType::INNER && type != (i == 0 ? JoinType::LEFT : JoinType::RIGHT)) {
+			continue;
+		}
+		auto &side = input->children[i];
+		auto bindings = side->GetColumnBindings();
+		if (std::find(bindings.begin(), bindings.end(), binding) == bindings.end()) {
+			continue;
+		}
+		ref.BindingMutable() = binding;
+		join.left_projection_map.clear();
+		join.right_projection_map.clear();
+		auto result = std::move(node->children[kept]);
+		node->children[kept] = std::move(side);
+		side = std::move(node);
+		PushKeyExistenceProbe(side, kept);
+		node = std::move(result);
+		return true;
+	}
+	return false;
+}
+
 // Empties, inside the term's `current` leaves (nested subtrees read in their current state), every LEFT JOIN lookup
 // that feeds no binding read above it. `needed` holds the bindings read above `node`.
 static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &node, column_binding_set_t &needed, vector<size_t> &path,
@@ -2354,12 +2412,29 @@ static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &node, column_binding
 		}
 		return;
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
-		auto join_type = node->Cast<LogicalComparisonJoin>().join_type;
-		if (join_type != JoinType::LEFT && join_type != JoinType::RIGHT && join_type != JoinType::INNER) {
+		auto &join = node->Cast<LogicalComparisonJoin>();
+		auto join_type = join.join_type;
+		const bool outer = join_type == JoinType::LEFT || join_type == JoinType::RIGHT;
+		const bool probe = leaves.empty() && (join_type == JoinType::SEMI || join_type == JoinType::RIGHT_SEMI);
+		if (!outer && join_type != JoinType::INNER && !probe) {
 			return;
 		}
 		idx_t lookup = join_type == JoinType::RIGHT ? 0 : 1;
-		if (join_type != JoinType::INNER && !ExposesNeeded(*node->children[lookup], needed)) {
+		if (leaves.empty() && join_type == JoinType::INNER && IsKeyEquality(join)) {
+			// A term feeds distinct keys. When only one side contributes to a
+			// key, repeated matches on the other side cannot affect the set.
+			for (idx_t kept : {0, 1}) {
+				if (!ExposesNeeded(*node->children[1 - kept], needed)) {
+					join.join_type = kept == 0 ? JoinType::SEMI : JoinType::RIGHT_SEMI;
+					if (PushKeyExistenceProbe(node, kept)) {
+						EmptyUnreadLookups(node, needed, path, leaves, current, inside);
+						return;
+					}
+					break;
+				}
+			}
+		}
+		if (outer && !ExposesNeeded(*node->children[lookup], needed)) {
 			if (leaves.empty()) {
 				child(1 - lookup);
 				auto preserved = std::move(node->children[1 - lookup]);
@@ -2397,7 +2472,10 @@ static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &term, const vector<i
 	}
 	if (leaves.empty()) {
 		D_ASSERT(term->type == LogicalOperatorType::LOGICAL_PROJECTION);
-		needed.insert(bindings.back()); // Keep the term's multiplicity.
+		// The distinct scope keys have unit weight. The term's signed
+		// multiplicity must not force its lookup columns to survive.
+		term->expressions.back() = make_uniq<BoundConstantExpression>(Value::INTEGER(1));
+		needed.insert(bindings.back());
 	}
 	vector<size_t> path;
 	// With no leaf restriction the whole term is eligible, starting at its root.
