@@ -277,8 +277,11 @@ SELECT (SELECT count(*) FROM (FROM dl.chain EXCEPT ALL FROM expected)),
 ----
 0	0
 
+# No row was removed from the owner lookup. Its current snapshot covers
+# the prior one, even though the ranked codes changed.
 query I
 SELECT contains(content, 'openivm_window_source_key')
+   AND len(regexp_extract_all(content, 'archive AS l AT')) = 1
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_636861696e_.sql');
 ----
 true
@@ -297,6 +300,9 @@ statement ok
 DELETE FROM dl.archive WHERE k=1;
 
 statement ok
+INSERT INTO dl.codes VALUES (8,'new');
+
+statement ok
 PRAGMA refresh('chain');
 
 query II
@@ -306,8 +312,10 @@ SELECT (SELECT count(*) FROM (FROM dl.chain EXCEPT ALL FROM expected)),
 ----
 0	0
 
+# A deletion requires both snapshots when the ranked codes change.
 query I
 SELECT contains(content, 'openivm_window_source_key')
+   AND len(regexp_extract_all(content, 'archive AS l AT')) = 2
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_636861696e_.sql');
 ----
 true

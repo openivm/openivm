@@ -490,7 +490,7 @@ TrackedSources::KeyedWindowSourceQuery(const string &view_query_sql, const strin
 static string BuildDuckLakeLookupChangedKeysSQL(const DuckLakeSourceSpec &source_spec,
                                                 const DuckLakeSourceSpec &lookup_spec,
                                                 const RefreshMetadata::WindowPartitionLineageOp &op,
-                                                const string &output_name) {
+                                                const string &output_name, bool no_removals) {
 	string changed = BuildDuckLakeChangedValuesSQL(source_spec, op.source_col, op.source_cast, "openivm_join_key");
 	string lookup_table =
 	    SqlUtils::FullName(lookup_spec.loc.catalog_name, lookup_spec.loc.schema_name, lookup_spec.loc.table_name);
@@ -503,6 +503,10 @@ static string BuildDuckLakeLookupChangedKeysSQL(const DuckLakeSourceSpec &source
 		       " AS l AT (VERSION => " + to_string(snapshot) + ") ON " + lookup_col + join_operator +
 		       "c.openivm_join_key";
 	};
+	// With no retractions all old matches are present in the new snapshot.
+	if (no_removals) {
+		return lookup_at(lookup_spec.current_snap);
+	}
 	return "(" + lookup_at(lookup_spec.current_snap) + " UNION ALL " + lookup_at(lookup_spec.old_snap) + ")";
 }
 
@@ -823,19 +827,25 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 	     !CanRepairRankedGroups(*group_probe, specs.front(), *lineage.global_rank))) {
 		return false;
 	}
+	// Require an exact snapshot-range witness before omitting any lookup.
+	auto witnessed = [&](const DuckLakeSourceSpec &spec) -> const DeltaActivityResult::Source * {
+		if (activity && lineage.keyed_sources && !activity->requires_full_refresh) {
+			for (auto &source : activity->sources) {
+				if (source.delta_table_name == spec.metadata_key && source.ducklake && source.ok &&
+				    !source.backfill_source_table_id && source.last_snapshot_id == spec.old_snap &&
+				    source.current_snapshot_id == spec.current_snap) {
+					return &source;
+				}
+			}
+		}
+		return nullptr;
+	};
 	vector<string> required_sources;
 	for (auto &spec : specs) {
-		// For a keyed join, a lookup with no inverse key can stay in the
-		// recomputation unchanged. Require an exact snapshot-range witness.
-		if (activity && lineage.keyed_sources && !activity->requires_full_refresh &&
-		    std::any_of(activity->sources.begin(), activity->sources.end(), [&](const auto &source) {
-			    return source.delta_table_name == spec.metadata_key && source.ducklake && source.ok &&
-			           (!source.has_changes || source.unchanged_projection) && !source.backfill_source_table_id &&
-			           source.last_snapshot_id == spec.old_snap && source.current_snapshot_id == spec.current_snap;
-		    })) {
-			continue;
+		auto source = witnessed(spec);
+		if (!source || (source->has_changes && !source->unchanged_projection)) {
+			required_sources.push_back(spec.metadata_key);
 		}
-		required_sources.push_back(spec.metadata_key);
 	}
 	auto build_arm = [&](const RefreshMetadata::WindowPartitionLineageOp &op, string &arm, string &source) {
 		auto *source_spec = FindDuckLakeSourceSpec(specs, op.source);
@@ -849,7 +859,9 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 		} else if (op.kind == WindowLineageKind::LOOKUP) {
 			auto *lookup_spec = FindDuckLakeSourceSpec(specs, op.lookup);
 			if (lookup_spec) {
-				arm = BuildDuckLakeLookupChangedKeysSQL(*source_spec, *lookup_spec, op, output_col);
+				auto lookup = witnessed(*lookup_spec);
+				arm = BuildDuckLakeLookupChangedKeysSQL(*source_spec, *lookup_spec, op, output_col,
+				                                        lookup && !lookup->has_deletes);
 			}
 		}
 		if (arm.empty()) {
