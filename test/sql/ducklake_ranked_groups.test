@@ -177,3 +177,106 @@ SELECT contains(content, 'openivm_ranked_groups')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b65645f6576656e7473_.sql');
 ----
 true
+
+# The same key feeds both arms. Empty and NULL tags can match more than
+# one group, so rank by the joined measure as well as the left groups.
+statement ok
+CREATE TABLE dl.readings(d TIMESTAMP, k INT, tag VARCHAR, v DOUBLE, cap INT);
+
+statement ok
+INSERT INTO dl.readings VALUES ('2026-01-02',1,NULL,2,5),('2026-01-03',1,'',4,7),
+    ('2026-01-01',2,'x',9,9),('2026-01-01',NULL,'z',1,5);
+
+statement ok
+CREATE VIEW joined_check AS SELECT
+    TRY_CAST(ROW_NUMBER() OVER (ORDER BY a.d NULLS FIRST, a.k NULLS FIRST, a.tag NULLS FIRST, b.cap NULLS FIRST) AS INT) AS id,
+    a.k, a.tag, a.v, b.cap
+FROM (SELECT DATE '2026-01-01' d, k, tag, SUM(v) v FROM dl.readings GROUP BY k, tag) a
+LEFT JOIN (SELECT k, tag, SUM(cap) cap FROM (SELECT DISTINCT k, tag, cap FROM dl.readings) GROUP BY k, tag) b
+    ON a.k = b.k AND COALESCE(a.tag, '') = COALESCE(b.tag, '');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.joined_rank AS SELECT
+    TRY_CAST(ROW_NUMBER() OVER (ORDER BY a.d NULLS FIRST, a.k NULLS FIRST, a.tag NULLS FIRST, b.cap NULLS FIRST) AS INT) AS id,
+    a.k, a.tag, a.v, b.cap
+FROM (SELECT DATE '2026-01-01' d, k, tag, SUM(v) v FROM dl.readings GROUP BY k, tag) a
+LEFT JOIN (SELECT k, tag, SUM(cap) cap FROM (SELECT DISTINCT k, tag, cap FROM dl.readings) GROUP BY k, tag) b
+    ON a.k = b.k AND COALESCE(a.tag, '') = COALESCE(b.tag, '');
+
+statement ok
+CREATE VIEW history_check AS WITH daily AS (
+    SELECT d, k, COUNT(DISTINCT tag) n, SUM(v) v FROM dl.readings GROUP BY d, k
+), running AS (
+    SELECT *, SUM(n) OVER (PARTITION BY k ORDER BY d RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) r FROM daily
+)
+SELECT a.d, a.k, a.v, a.r, b.cap FROM running a
+LEFT JOIN (SELECT d, k, SUM(cap) cap FROM dl.readings GROUP BY d, k) b ON a.k = b.k AND a.d = b.d;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.joined_history AS WITH daily AS (
+    SELECT d, k, COUNT(DISTINCT tag) n, SUM(v) v FROM dl.readings GROUP BY d, k
+), running AS (
+    SELECT *, SUM(n) OVER (PARTITION BY k ORDER BY d RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) r FROM daily
+)
+SELECT a.d, a.k, a.v, a.r, b.cap FROM running a
+LEFT JOIN (SELECT d, k, SUM(cap) cap FROM dl.readings GROUP BY d, k) b ON a.k = b.k AND a.d = b.d;
+
+# Inserting an earlier day changes later running values. Moving an
+# existing key changes the positions of rows that were not updated.
+statement ok
+INSERT INTO dl.readings VALUES ('2026-01-01',1,'a',1,3);
+
+statement ok
+UPDATE dl.readings SET k=3 WHERE tag='';
+
+statement ok
+PRAGMA refresh('joined_rank');
+
+query II
+WITH expected AS (FROM joined_check)
+SELECT (SELECT count(*) FROM (FROM dl.joined_rank EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.joined_rank));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_ranked_groups')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6a6f696e65645f72616e6b_.sql');
+----
+true
+
+statement ok
+PRAGMA refresh('joined_history');
+
+query II
+WITH expected AS (FROM history_check)
+SELECT (SELECT count(*) FROM (FROM dl.joined_history EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.joined_history));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6a6f696e65645f686973746f7279_.sql');
+----
+true
+
+# No scoped sum for a source containing a fraction.
+statement ok
+INSERT INTO dl.readings VALUES ('2026-01-03',2,'new',0.5,4);
+
+statement ok
+PRAGMA refresh('joined_history');
+
+query II
+WITH expected AS (FROM history_check)
+SELECT (SELECT count(*) FROM (FROM dl.joined_history EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.joined_history));
+----
+0	0
+
+query I
+SELECT NOT contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6a6f696e65645f686973746f7279_.sql');
+----
+true

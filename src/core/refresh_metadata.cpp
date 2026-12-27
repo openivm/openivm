@@ -2812,7 +2812,7 @@ bool RefreshMetadata::GetWindowPartitionLineage(const string &view_name, WindowP
 	bool ranked_groups = MetadataJson::ExtractJsonString(json, "group_rank_col", rank.rank_col) &&
 	                     MetadataJson::ExtractJsonStringArray(json, "group_rank_order", rank.group_order) &&
 	                     !rank.group_order.empty() &&
-	                     MetadataJson::ExtractJsonString(json, "group_rank_sum", rank.exact_sum_input);
+	                     MetadataJson::ExtractJsonString(json, "group_rank_sum", out.exact_sum_input);
 	if ((ranked_groups || MetadataJson::ExtractJsonString(json, "rank_col", rank.rank_col)) &&
 	    MetadataJson::ExtractJsonString(json, "rank_key", rank.key_col)) {
 		MetadataJson::Reader reader(json);
@@ -2823,13 +2823,22 @@ bool RefreshMetadata::GetWindowPartitionLineage(const string &view_name, WindowP
 	}
 	bool derived = ReadLineagePath(json, "derived_keys", out.derived_keys) ||
 	               ReadLineagePath(json, "nullable_derived_keys", out.derived_keys);
+	if (MetadataJson::ExtractJsonString(json, "window_group_sum", out.exact_sum_input)) {
+		return !out.exact_sum_input.empty() && ReadLineagePath(json, "summed_ops", out.ops);
+	}
 	return ReadLineagePath(json, "ops", out.ops) || derived;
 }
 
 string RefreshMetadata::WindowPartitionLineageToJson(const WindowPartitionLineage &lineage) {
 	MetadataJson::Writer writer;
 	writer.Tag("k", "window_partition");
-	writer.Objects("ops", WriteEach(lineage.ops));
+	// A reader without the sum check must not use these partition keys.
+	if (!lineage.global_rank && !lineage.exact_sum_input.empty()) {
+		writer.Str("window_group_sum", lineage.exact_sum_input);
+		writer.Objects("summed_ops", WriteEach(lineage.ops));
+	} else {
+		writer.Objects("ops", WriteEach(lineage.ops));
+	}
 	writer.Bool("input_delta_proven", lineage.input_delta_proven, MetadataJson::Presence::OMIT_EMPTY);
 	if (lineage.input_delta_proven) {
 		// Earlier proofs did not check whether a pre-cutoff aggregate could observe row order.
@@ -2853,7 +2862,7 @@ string RefreshMetadata::WindowPartitionLineageToJson(const WindowPartitionLineag
 		if (!lineage.global_rank->group_order.empty()) {
 			writer.Str("group_rank_col", lineage.global_rank->rank_col);
 			writer.Arr("group_rank_order", lineage.global_rank->group_order);
-			writer.Str("group_rank_sum", lineage.global_rank->exact_sum_input);
+			writer.Str("group_rank_sum", lineage.exact_sum_input);
 		} else {
 			writer.Str("rank_col", lineage.global_rank->rank_col);
 		}

@@ -570,7 +570,6 @@ public:
 		string rank_col;
 		string key_col;
 		vector<string> group_order;
-		string exact_sum_input;
 		bool try_cast = false;
 		bool descending = false;
 		bool nulls_first = false;
@@ -580,6 +579,8 @@ public:
 		vector<WindowPartitionLineageOp> ops;
 		// Absent in older databases and for every other shape.
 		optional<WindowGlobalRank> global_rank;
+		// If present, a scoped group repair first checks that SUM is exact on this input.
+		string exact_sum_input;
 		// Absent in older databases. An empty proof covers no output columns.
 		optional<vector<string>> proven_columns;
 		// Older DELTA records did not prove that the window input could be replayed.

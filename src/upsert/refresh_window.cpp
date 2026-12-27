@@ -792,12 +792,15 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 // the local position even when a wider lookup scope includes other winners.
 // A DOUBLE SUM is order independent only under a separate exactness proof:
 // integer terms with total absolute mass <= 2^53 have exact partial sums.
-static bool CanRepairRankedGroups(Connection &con, const DuckLakeSourceSpec &source,
-                                  const RefreshMetadata::WindowGlobalRank &rank) {
+static bool CanRepairWindowGroups(Connection &con, const DuckLakeSourceSpec &source,
+                                  const RefreshMetadata::WindowPartitionLineage &lineage) {
 	auto table = SqlUtils::FullName(source.loc.catalog_name, source.loc.schema_name, source.loc.table_name);
-	string check = "TRY_CAST(COUNT(*) AS INTEGER) IS NOT NULL";
-	if (!rank.exact_sum_input.empty()) {
-		auto value = SqlUtils::QuoteIdentifier(rank.exact_sum_input);
+	// Two grouped arms of a self-join can emit at most N * N rows.
+	string check = !lineage.global_rank    ? "true"
+	               : lineage.keyed_sources ? "TRY_CAST(COUNT(*)::HUGEINT * COUNT(*) AS INTEGER) IS NOT NULL"
+	                                       : "TRY_CAST(COUNT(*) AS INTEGER) IS NOT NULL";
+	if (!lineage.exact_sum_input.empty()) {
+		auto value = SqlUtils::QuoteIdentifier(lineage.exact_sum_input);
 		check += " AND COUNT(*) FILTER (WHERE " + value + " IS NOT NULL AND (NOT isfinite(" + value + ") OR trunc(" +
 		         value + ") <> " + value + " OR abs(" + value +
 		         ") > 9007199254740992)) = 0"
@@ -824,9 +827,8 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 	if (!BuildDuckLakeSourceSpecs(metadata, target, delta_table_names, specs)) {
 		return false;
 	}
-	if (lineage.global_rank && !lineage.global_rank->group_order.empty() &&
-	    (!group_probe || specs.size() != 1 ||
-	     !CanRepairRankedGroups(*group_probe, specs.front(), *lineage.global_rank))) {
+	if (((lineage.global_rank && !lineage.global_rank->group_order.empty()) || !lineage.exact_sum_input.empty()) &&
+	    (!group_probe || specs.size() != 1 || !CanRepairWindowGroups(*group_probe, specs.front(), lineage))) {
 		return false;
 	}
 	// Require an exact snapshot-range witness before omitting any lookup.
@@ -1203,7 +1205,7 @@ static string BuildResultDiffPartitionRefreshSQL(const string &view_name, const 
 }
 
 static string BuildDuckLakeWindowRefreshWithLineage(
-    RefreshMetadata &metadata, const RefreshTarget &target, const string &view_query_sql,
+    Connection &con, RefreshMetadata &metadata, const RefreshTarget &target, const string &view_query_sql,
     const vector<string> &delta_table_names, const vector<string> &partition_cols, const string &proof_col,
     const string &data_table, const RefreshMetadata::WindowPartitionLineage &lineage, const WindowOutput &output,
     RefreshPublicationScope *publication_scope, optional_ptr<const DeltaActivityResult> activity) {
@@ -1213,7 +1215,8 @@ static string BuildDuckLakeWindowRefreshWithLineage(
 	auto output_col = RefreshMetadata::ParseWindowColumn(partition_cols[0]).first;
 	if (!lineage.ops.empty() &&
 	    BuildLineageDuckLakeAffectedKeysSQL(metadata, target, delta_table_names, proof_col, output_col,
-	                                        output.KeyCollation(output_col), lineage, affected_keys, activity)) {
+	                                        output.KeyCollation(output_col), lineage, affected_keys, activity,
+	                                        activity ? &con : nullptr)) {
 		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: WINDOW_PARTITION (DuckLake lineage change-feed, %zu "
 		                    "sources)\n",
 		                    delta_table_names.size());
@@ -1561,21 +1564,22 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			auto lineage = read_lineage(require_proof);
 			// The proof uses the saved alias, while DuckLake predicates use the physical name.
 			auto proof_col = RefreshMetadata::ParseWindowColumn(ducklake_proof_spec).first;
-			bool direct_key =
-			    lineage.IsProven(proof_col) && HasDirectDuckLakeWindowPartitionOps(lineage, ducklake_proof_spec);
+			bool direct_key = lineage.exact_sum_input.empty() && lineage.IsProven(proof_col) &&
+			                  HasDirectDuckLakeWindowPartitionOps(lineage, ducklake_proof_spec);
 			if (delta_table_names.size() == 1 && (direct_key || (!require_proof && !lineage.proven_columns))) {
 				return BuildSingleSourceDuckLakeWindowRefresh(metadata, target, view_query_sql, ducklake_scope,
 				                                              order_cols, data_table, delta_table_names[0], output,
 				                                              direct_key, publication_scope);
 			}
-			return BuildDuckLakeWindowRefreshWithLineage(metadata, target, view_query_sql, delta_table_names,
+			return BuildDuckLakeWindowRefreshWithLineage(con, metadata, target, view_query_sql, delta_table_names,
 			                                             ducklake_scope, proof_col, data_table, lineage, output,
 			                                             publication_scope, activity);
 		}
 		// A global row number over a unique key has no partition column. For a single
 		// keyed input, both images of its DuckLake changes identify the affected keys.
 		// The same rank repair as for native tables can keep all other stored rows.
-		if (any_ducklake && stored_lineage.global_rank && partition_cols.empty() && !require_lineage &&
+		if (any_ducklake && stored_lineage.global_rank && partition_cols.empty() &&
+		    (!require_lineage || (stored_lineage.keyed_sources && !stored_lineage.global_rank->group_order.empty())) &&
 		    top_k_scope == WindowLineageKind::DIRECT && !stored_lineage.ops.empty() &&
 		    (stored_lineage.ops.size() == 1 || !stored_lineage.global_rank->group_order.empty()) &&
 		    !emit_cascade_delta && !running_window_incremental && dialect == SqlDialect::DUCKDB) {

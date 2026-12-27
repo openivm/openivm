@@ -4918,15 +4918,26 @@ static bool ReadsWindow(const LogicalOperator &node) {
 }
 
 // An aggregate over whole partitions that include `key`, so it reads only rows of the current row's key.
-static bool IsKeyedPartitionAggregate(const Expression &expr, const ColumnBinding &key) {
+static bool IsKeyedPartitionAggregate(const Expression &expr, const ColumnBinding &key, bool grouped_join = false) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_WINDOW ||
 	    expr.GetExpressionType() != ExpressionType::WINDOW_AGGREGATE) {
 		return false;
 	}
 	auto &window = expr.Cast<BoundWindowExpression>();
-	// Without an ORDER BY the frame must be the whole partition for the value to be deterministic.
-	if (!window.AggregateFunction() || !window.OrderBy().empty() || !window.ArgOrders().empty() || window.StartExpr() ||
-	    window.EndExpr() || window.WindowExclude() != WindowExcludeMode::NO_OTHER ||
+	// Replaying a complete key also preserves a running integral sum over
+	// date peers. Never split the peers of a RANGE frame.
+	if (!window.OrderBy().empty() &&
+	    (!grouped_join || !window.AggregateFunction() ||
+	     window.AggregateFunction()->GetName().GetIdentifierName() != "sum" || window.GetChildren().size() != 1 ||
+	     !window.GetChildren()[0]->GetReturnType().IsIntegral() || window.OrderBy().size() != 1 ||
+	     !GetLocalIdentityRef(*window.OrderBy()[0].expression) ||
+	     (window.OrderBy()[0].expression->GetReturnType().id() != LogicalTypeId::DATE &&
+	      window.OrderBy()[0].expression->GetReturnType().id() != LogicalTypeId::TIMESTAMP) ||
+	     window.WindowEnd() != WindowBoundary::CURRENT_ROW_RANGE)) {
+		return false;
+	}
+	if (!window.AggregateFunction() || !window.ArgOrders().empty() || window.StartExpr() || window.EndExpr() ||
+	    window.WindowExclude() != WindowExcludeMode::NO_OTHER ||
 	    window.WindowStart() != WindowBoundary::UNBOUNDED_PRECEDING ||
 	    (window.WindowEnd() != WindowBoundary::CURRENT_ROW_RANGE &&
 	     window.WindowEnd() != WindowBoundary::UNBOUNDED_FOLLOWING) ||
@@ -4962,7 +4973,7 @@ struct LinearWindowLookups {
 	unordered_set<TableIndex> nullable_scans;
 	// An aggregate proven separately over a second key of the same union.
 	const LogicalWindow *shared_partition = nullptr;
-	// Only the one-source grouped-rank path checks integer-valued DOUBLE sums at refresh.
+	// The grouped DuckLake paths check integer-valued DOUBLE sums at refresh.
 	string *exact_sum_input = nullptr;
 	bool preserved = true;
 };
@@ -5079,7 +5090,10 @@ static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &
 		               : window.expressions.empty() ||
 		                     !std::all_of(window.expressions.begin(), window.expressions.end(),
 		                                  [&](const unique_ptr<Expression> &expression) {
-			                                  return expression && IsKeyedPartitionAggregate(*expression, *key);
+			                                  return expression &&
+			                                         IsKeyedPartitionAggregate(*expression, *key,
+			                                                                   lookups && lookups->exact_sum_input &&
+			                                                                       !facts.comparison_joins.empty());
 		                                  })) {
 			return false;
 		}
@@ -5462,29 +5476,72 @@ static bool RankedFullJoinInputs(const CreateMVPlanFacts &facts, const Expressio
 	return true;
 }
 
-// Monthly facts group a single input, optionally after a per-entity winner.
-// ORDER BY must identify every group. The last visible leading group key
+// A daily fact joins two summaries of one DuckLake source. Require an
+// aggregate on each side so every SUM sees at most the source multiplicity.
+static LogicalAggregate *WindowGroupBelow(LogicalOperator *node) {
+	while (node->children.size() == 1 && node->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		node = node->children.front().get();
+	}
+	return node->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ? &node->Cast<LogicalAggregate>()
+	                                                                         : nullptr;
+}
+
+static bool IsGroupedWindowJoin(const CreateMVPlanFacts &facts) {
+	if (facts.ducklake_table_info.empty() || facts.aggregates.size() != 2 || facts.windows.size() != 1 ||
+	    facts.comparison_joins.size() != 1 || !facts.setops_by_index.empty() || facts.source_occurrences.size() != 2 ||
+	    !StringUtil::CIEquals(facts.source_occurrences.front().table, facts.source_occurrences.back().table)) {
+		return false;
+	}
+	auto &join = *facts.comparison_joins.front();
+	return join.join_type == JoinType::LEFT && join.children.size() == 2 && WindowGroupBelow(join.children[0].get()) &&
+	       WindowGroupBelow(join.children[1].get());
+}
+
+// Monthly facts group one input, optionally after a per-entity winner.
+// Daily facts join two summaries. ORDER BY must identify every visible group. The last visible leading group key
 // scopes the repair. For equal prefixes even hidden sort fields retain their
 // relative order in the local (or stored) row number.
 static bool GroupedRankLineage(const CreateMVPlanFacts &facts, const vector<string> &names, LogicalWindow &outer,
                                const BoundWindowExpression &ranking, RefreshMetadata::WindowGlobalRank rank,
                                RefreshMetadata::WindowPartitionLineage &lineage) {
-	auto &group = *facts.aggregates.front();
-	if (ranking.OrderBy().size() != group.groups.size() ||
-	    (!group.grouping_sets.empty() && group.grouping_sets.front().size() != group.groups.size())) {
+	auto *join = facts.comparison_joins.empty() ? nullptr : facts.comparison_joins.front();
+	auto &group = join ? *WindowGroupBelow(join->children[0].get()) : *facts.aggregates.front();
+	auto *right = join ? WindowGroupBelow(join->children[1].get()) : nullptr;
+	// In the joined shape the date is constant and right-side groups can
+	// match through COALESCE. Only their ordered measures may reach the output.
+	if (right) {
+		auto &date = WindowKeyExpression(*ranking.OrderBy().front().expression, facts);
+		if (date.GetReturnType().id() != LogicalTypeId::DATE || !date.IsFoldable() ||
+		    std::any_of(facts.first_projection->expressions.begin(), facts.first_projection->expressions.end(),
+		                [&](const auto &expr) { return ReadsScan(*expr, facts, right->group_index); })) {
+			return false;
+		}
+	}
+	if (ranking.OrderBy().size() != group.groups.size() + (right ? 1 + right->expressions.size() : 0) ||
+	    (!group.grouping_sets.empty() && group.grouping_sets.front().size() != group.groups.size()) ||
+	    (right && !right->grouping_sets.empty() && right->grouping_sets.front().size() != right->groups.size())) {
 		return false;
 	}
 	column_binding_set_t seen;
 	optional<ColumnBinding> key;
 	bool visible_prefix = true;
-	for (auto &order : ranking.OrderBy()) {
+	for (idx_t pos = right ? 1 : 0; pos < ranking.OrderBy().size(); pos++) {
+		auto &order = ranking.OrderBy()[pos];
 		auto *ref = GetLocalIdentityRef(*order.expression);
 		if (!ref || !IsGroupScopeTieSafeType(ref->GetReturnType())) {
 			return false;
 		}
 		auto binding = ref->Binding();
-		if (!ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH) || binding.table_index != group.group_index ||
-		    binding.column_index >= group.groups.size() || !seen.insert(binding).second) {
+		if (!ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH) || !seen.insert(binding).second) {
+			return false;
+		}
+		if (right && pos > group.groups.size()) {
+			if (binding.table_index != right->aggregate_index || binding.column_index >= right->expressions.size()) {
+				return false;
+			}
+			continue;
+		}
+		if (binding.table_index != group.group_index || binding.column_index >= group.groups.size()) {
 			return false;
 		}
 		if (!visible_prefix) {
@@ -5505,7 +5562,7 @@ static bool GroupedRankLineage(const CreateMVPlanFacts &facts, const vector<stri
 			                  [&](const string &n) { return StringUtil::CIEquals(n, names[i]); }) != 1) {
 				return false;
 			}
-			visible_prefix = true;
+			visible_prefix = !join;
 			rank.group_order.push_back(names[i]);
 			key = ref->Binding();
 			break;
@@ -5517,7 +5574,8 @@ static bool GroupedRankLineage(const CreateMVPlanFacts &facts, const vector<stri
 	rank.key_col = rank.group_order.back();
 	auto &source = facts.source_occurrences.front().table;
 	LinearWindowLookups scope;
-	scope.exact_sum_input = &rank.exact_sum_input;
+	string sum_input;
+	scope.exact_sum_input = &sum_input;
 	case_insensitive_map_t<string> shared;
 	for (auto *window : facts.windows) {
 		if (window == &outer) {
@@ -5542,8 +5600,8 @@ static bool GroupedRankLineage(const CreateMVPlanFacts &facts, const vector<stri
 	unordered_set<TableIndex> inputs;
 	idx_t scans = 0;
 	case_insensitive_map_t<string> columns;
-	if (!IsLinearWindowInput(*outer.children[0], facts, inputs, scans, 0, key, columns, &scope) || scans != 1 ||
-	    columns[source].empty()) {
+	if (!IsLinearWindowInput(*outer.children[0], facts, inputs, scans, 0, key, columns, &scope) ||
+	    scans != facts.source_occurrences.size() || !scope.lookups.empty() || columns[source].empty()) {
 		return false;
 	}
 	lineage = RefreshMetadata::WindowPartitionLineage();
@@ -5565,6 +5623,8 @@ static bool GroupedRankLineage(const CreateMVPlanFacts &facts, const vector<stri
 	}
 	lineage.proven_columns = vector<string> {rank.key_col};
 	lineage.global_rank = std::move(rank);
+	lineage.exact_sum_input = std::move(sum_input);
+	lineage.keyed_sources = join != nullptr;
 	return true;
 }
 
@@ -5581,8 +5641,11 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 	const bool ranked_union = lookup_scope && !facts.ducklake_table_info.empty() && facts.comparison_joins.empty() &&
 	                          !facts.setops_by_index.empty() && facts.windows.size() == 3 && facts.aggregates.empty();
 	const bool keyed_joins = !facts.comparison_joins.empty() || ranked_union;
-	const bool grouped_rank = global_rank && !facts.ducklake_table_info.empty() && facts.aggregates.size() == 1 &&
-	                          facts.source_occurrences.size() == 1 && facts.setops_by_index.empty() && !keyed_joins;
+	const bool joined_groups = IsGroupedWindowJoin(facts);
+	const bool grouped_rank =
+	    global_rank &&
+	    (joined_groups || (!facts.ducklake_table_info.empty() && facts.aggregates.size() == 1 &&
+	                       facts.source_occurrences.size() == 1 && facts.setops_by_index.empty() && !keyed_joins));
 	if (!facts.root || !facts.first_projection || (!global_rank && !lookup_scope && partition_columns.size() != 1) ||
 	    facts.source_occurrences.empty() || (!keyed_joins && (lookup_scope || !facts.outer_joins.empty())) ||
 	    (!lookup_scope && !grouped_rank && !facts.aggregates.empty())) {
@@ -5601,7 +5664,7 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 	if (node != facts.first_projection) {
 		return decline("root does not expose the top projection");
 	}
-	if (keyed_joins) {
+	if (keyed_joins && !grouped_rank) {
 		if (global_rank) {
 			return decline("a joined window needs a partition key");
 		}
@@ -5619,6 +5682,10 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		idx_t scans = 0;
 		case_insensitive_map_t<string> key_columns;
 		LinearWindowLookups lookups;
+		string sum_input;
+		if (joined_groups) {
+			lookups.exact_sum_input = &sum_input;
+		}
 		case_insensitive_map_t<string> shared_columns;
 		if (ranked_union) {
 			// A ranked union counts peers by one key, then chooses a winner by
@@ -5697,7 +5764,11 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 			}
 			*lookup_scope = {RefreshMetadata::SerializeWindowColumn(output_col, output_col)};
 		} else if (lookup_scope) {
-			if (!AddLookupLineageOps(facts, lookups, output_col, out)) {
+			if (joined_groups) {
+				if (out.size() != 1 || !lookups.lookups.empty()) {
+					return decline("both summaries must read the same source key");
+				}
+			} else if (!AddLookupLineageOps(facts, lookups, output_col, out)) {
 				return decline("no lookup reads its join value from a preserved keyed scan");
 			}
 			*lookup_scope = {RefreshMetadata::SerializeWindowColumn(output_col, output_col)};
@@ -5705,6 +5776,7 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		lineage = RefreshMetadata::WindowPartitionLineage();
 		lineage.ops = std::move(out);
 		lineage.proven_columns = vector<string> {output_col};
+		lineage.exact_sum_input = std::move(sum_input);
 		lineage.keyed_sources = true;
 		return true;
 	}
@@ -5721,10 +5793,11 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		                    : nullptr;
 		if (!ranking || !ranking->Partitions().empty() || !ranking->GetChildren().empty() ||
 		    !ranking->ArgOrders().empty() || ranking->Filter() || ranking->StartExpr() || ranking->EndExpr() ||
-		    ranking->OrderBy().empty() || (!grouped_rank && ranking->OrderBy().size() != 1)) {
+		    ranking->OrderBy().empty() || (joined_groups && ranking->OrderBy().size() < 2) ||
+		    (!grouped_rank && ranking->OrderBy().size() != 1)) {
 			return decline("no unpartitioned ROW_NUMBER directly under the output projections");
 		}
-		auto &order = ranking->OrderBy()[0];
+		auto &order = ranking->OrderBy()[joined_groups ? 1 : 0];
 		auto *order_ref = GetLocalIdentityRef(*order.expression);
 		// Ordering a numeric key does not depend on a collation.
 		if (!order_ref || !order_ref->GetReturnType().IsNumeric() || order.type == OrderType::ORDER_DEFAULT ||
