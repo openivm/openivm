@@ -560,11 +560,13 @@ public:
 		bool null_safe = false;
 	};
 
-	// A view whose only unpartitioned window numbers its rows by the unique key of the linear window below.
-	// Every other output column of a key depends only on source rows of that key.
+	// An unpartitioned ROW_NUMBER over winners or groups. A group can have hidden
+	// order columns after its visible prefix. Preserve their order via the stored rank.
 	struct WindowGlobalRank {
 		string rank_col;
 		string key_col;
+		vector<string> group_order;
+		string exact_sum_input;
 		bool try_cast = false;
 		bool descending = false;
 		bool nulls_first = false;

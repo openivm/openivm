@@ -700,6 +700,9 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 	string affected_table = AffectedPartitionsTempTable(view_name);
 	string recompute_table = SqlUtils::QuoteIdentifier("openivm_window_recompute_" + view_name);
 	string changed_table = SqlUtils::QuoteIdentifier("openivm_window_changed_" + view_name);
+	// Global ranks are unique and can shift outside the input repair scope.
+	// Match them directly across the output. Partition-local keys may repeat.
+	const bool by_rank = partition_cols.empty() && affected_keys_sql.empty();
 	auto partition_output_columns = PartitionOutputColumns(partition_cols);
 	string row_key_match = output.MatchPartitionKeys(row_keys, "openivm_old.", "openivm_new.");
 	string old_columns = SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_target");
@@ -737,26 +740,29 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 		return StringUtil::Join(row_keys, row_keys.size(), ", ",
 		                        [&](const string &key) { return output.PartitionKey(key, prefix); });
 	};
-	string old_partition_by = partition_by("openivm_target.");
-	string new_partition_by = partition_by("openivm_recompute.");
+	auto match_id = [&](const string &prefix) {
+		return by_rank ? "1" : "ROW_NUMBER() OVER (PARTITION BY " + partition_by(prefix) + ")";
+	};
 	string sql;
-	sql += "CREATE OR REPLACE TEMP TABLE " + affected_table + " AS\n" + affected_keys_sql + ";\n\n";
+	string old_filter;
+	if (!by_rank) {
+		sql += "CREATE OR REPLACE TEMP TABLE " + affected_table + " AS\n" + affected_keys_sql + ";\n\n";
+		old_filter = " WHERE " + output.AffectedFilter(partition_output_columns, affected_table, "openivm_target.");
+	}
 	sql += "CREATE OR REPLACE TEMP TABLE " + recompute_table + " AS\nSELECT * FROM (" + view_query_sql +
 	       ") openivm_recompute";
-	if (!source_filtered) {
+	if (!by_rank && !source_filtered) {
 		sql += "\nWHERE " + output.AffectedFilter(partition_output_columns, affected_table, "openivm_recompute.");
 	}
 	sql += ";\n\n";
 	sql += "CREATE OR REPLACE TEMP TABLE " + changed_table + " AS\nWITH openivm_old AS (\n  SELECT " + old_columns +
-	       ", openivm_target.rowid AS openivm_old_rowid,\n    ROW_NUMBER() OVER (PARTITION BY " + old_partition_by +
-	       ") AS openivm_match_id\n  FROM " + data_table + " openivm_target\n  WHERE " +
-	       output.AffectedFilter(partition_output_columns, affected_table, "openivm_target.") +
-	       "\n), openivm_new AS (\n  SELECT " + new_columns +
-	       ", TRUE AS openivm_new_present,\n    ROW_NUMBER() OVER (PARTITION BY " + new_partition_by +
-	       ") AS openivm_match_id\n  FROM " + recompute_table + " openivm_recompute\n)\nSELECT " +
-	       "openivm_old.openivm_old_rowid, openivm_new.openivm_new_present, " + old_publication_columns +
-	       changed_new_columns + "\nFROM openivm_old\nFULL OUTER JOIN openivm_new ON " + row_key_match +
-	       " AND openivm_old.openivm_match_id = openivm_new.openivm_match_id\nWHERE " +
+	       ", openivm_target.rowid AS openivm_old_rowid,\n    " + match_id("openivm_target.") +
+	       " AS openivm_match_id\n  FROM " + data_table + " openivm_target" + old_filter +
+	       "\n), openivm_new AS (\n  SELECT " + new_columns + ", TRUE AS openivm_new_present,\n    " +
+	       match_id("openivm_recompute.") + " AS openivm_match_id\n  FROM " + recompute_table +
+	       " openivm_recompute\n)\nSELECT " + "openivm_old.openivm_old_rowid, openivm_new.openivm_new_present, " +
+	       old_publication_columns + changed_new_columns + "\nFROM openivm_old\nFULL OUTER JOIN openivm_new ON " +
+	       row_key_match + " AND openivm_old.openivm_match_id = openivm_new.openivm_match_id\nWHERE " +
 	       "openivm_old.openivm_old_rowid IS NULL OR openivm_new.openivm_new_present IS NULL OR " + distinct_rows +
 	       ";\n\n";
 	sql += "DELETE FROM " + data_table + " WHERE rowid IN (SELECT openivm_old_rowid FROM " + changed_table +
@@ -768,10 +774,33 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 		sql += "DROP TABLE IF EXISTS " + changed_table + ";\n";
 	}
 	sql += "DROP TABLE IF EXISTS " + recompute_table + ";\n";
-	sql += "DROP TABLE IF EXISTS " + affected_table + ";\n";
+	if (!by_rank) {
+		sql += "DROP TABLE IF EXISTS " + affected_table + ";\n";
+	}
 	OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION DuckLake compact row diff for %s (%zu row keys)\n",
 	                    view_name.c_str(), row_keys.size());
 	return sql;
+}
+
+// A group contributes at most one row per input row. An INT cast must retain
+// the local position even when a wider lookup scope includes other winners.
+// A DOUBLE SUM is order independent only under a separate exactness proof:
+// integer terms with total absolute mass <= 2^53 have exact partial sums.
+static bool CanRepairRankedGroups(Connection &con, const DuckLakeSourceSpec &source,
+                                  const RefreshMetadata::WindowGlobalRank &rank) {
+	auto table = SqlUtils::FullName(source.loc.catalog_name, source.loc.schema_name, source.loc.table_name);
+	string check = "TRY_CAST(COUNT(*) AS INTEGER) IS NOT NULL";
+	if (!rank.exact_sum_input.empty()) {
+		auto value = SqlUtils::QuoteIdentifier(rank.exact_sum_input);
+		check += " AND COUNT(*) FILTER (WHERE " + value + " IS NOT NULL AND (NOT isfinite(" + value + ") OR trunc(" +
+		         value + ") <> " + value + " OR abs(" + value +
+		         ") > 9007199254740992)) = 0"
+		         " AND COALESCE(SUM(ABS(TRY_CAST(" +
+		         value + " AS BIGINT)::HUGEINT)), 0) <= 9007199254740992";
+	}
+	auto result =
+	    con.Query("SELECT " + check + " FROM " + table + " AT (VERSION => " + to_string(source.current_snap) + ")");
+	return !result->HasError() && result->RowCount() == 1 && result->Collection().GetValue(0, 0).GetValue<bool>();
 }
 
 static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const RefreshTarget &target,
@@ -779,13 +808,19 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
                                                 const string &output_col, const string &key_collation,
                                                 const RefreshMetadata::WindowPartitionLineage &lineage,
                                                 string &affected_keys_sql,
-                                                optional_ptr<const DeltaActivityResult> activity = nullptr) {
+                                                optional_ptr<const DeltaActivityResult> activity = nullptr,
+                                                optional_ptr<Connection> group_probe = nullptr) {
 	if ((lineage.proven_columns || delta_table_names.size() == 1) && !lineage.IsProven(proof_col)) {
 		return false;
 	}
 
 	vector<DuckLakeSourceSpec> specs;
 	if (!BuildDuckLakeSourceSpecs(metadata, target, delta_table_names, specs)) {
+		return false;
+	}
+	if (lineage.global_rank && !lineage.global_rank->group_order.empty() &&
+	    (!group_probe || specs.size() != 1 ||
+	     !CanRepairRankedGroups(*group_probe, specs.front(), *lineage.global_rank))) {
 		return false;
 	}
 	vector<string> required_sources;
@@ -1303,9 +1338,35 @@ static string BuildGlobalRankRefresh(const string &id, const string &data_table,
 	auto is_replaced = keyed_by("(SELECT " + key + " FROM " + replaced + ")");
 	auto is_stable = "(SELECT openivm_stable FROM " + stable + ")";
 	auto stored_affected = data_table + " WHERE " + is_affected;
-	auto sql = "CREATE TEMP TABLE " + affected + " AS\n" + affected_keys_sql + ";\nCREATE TEMP TABLE " + scoped +
-	           " AS SELECT " + columns + " FROM (\n" + scoped_query(affected) + "\n) openivm_scoped WHERE " +
-	           is_affected + ";\n";
+	auto keys = affected_keys_sql;
+	if (!rank.group_order.empty() && rank.try_cast) {
+		// If a previous cast overflowed, the old NULL positions carry no tie order.
+		keys += " UNION SELECT " + key + " FROM " + data_table + " WHERE " + rank_col + " IS NULL";
+	}
+	auto sql = "CREATE TEMP TABLE " + affected + " AS\n" + keys + ";\nCREATE TEMP TABLE " + scoped + " AS SELECT " +
+	           columns + " FROM (\n" + scoped_query(affected) + "\n) openivm_scoped WHERE " + is_affected + ";\n";
+	if (!rank.group_order.empty()) {
+		// Every prefix belongs entirely to one side. The original rank on that
+		// side breaks ties on hidden group columns without rereading their input.
+		string order;
+		for (auto &column : rank.group_order) {
+			order += SqlUtils::QuoteIdentifier(column) + " ASC NULLS FIRST, ";
+		}
+		auto numbered = string(rank.try_cast ? "TRY_CAST" : "CAST") + "(ROW_NUMBER() OVER (ORDER BY " + order +
+		                rank_col + ") AS " + rank_type + ")";
+		auto current = "SELECT * REPLACE (" + numbered + " AS " + rank_col + ") FROM (SELECT " + columns + " FROM " +
+		               data_table + " WHERE " + is_affected + " IS NOT TRUE UNION ALL SELECT " + columns + " FROM " +
+		               scoped + ") openivm_ranked_groups";
+		auto diff = lake_output ? BuildDuckLakeWindowRowDiffRefreshSQL(
+		                              id, data_table, current, "", {},
+		                              {RefreshMetadata::SerializeWindowColumn(rank.rank_col, rank.rank_col)},
+		                              *lake_output, true, publication_scope)
+		                        : "";
+		if (diff.empty()) {
+			return "";
+		}
+		return sql + diff + "DROP TABLE IF EXISTS " + scoped + ";\nDROP TABLE IF EXISTS " + affected + ";\n";
+	}
 	// Ranks are positions in the ordered key set, so they stand while that set does: every affected key
 	// has one stored row and one new row.
 	sql += "CREATE TEMP TABLE " + stable + " AS SELECT COUNT(*) = 0 AS openivm_stable FROM (SELECT openivm_rank_key" +
@@ -1501,14 +1562,16 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		// keyed input, both images of its DuckLake changes identify the affected keys.
 		// The same rank repair as for native tables can keep all other stored rows.
 		if (any_ducklake && stored_lineage.global_rank && partition_cols.empty() && !require_lineage &&
-		    top_k_scope == WindowLineageKind::DIRECT && stored_lineage.ops.size() == 1 && !emit_cascade_delta &&
-		    !running_window_incremental && dialect == SqlDialect::DUCKDB) {
+		    top_k_scope == WindowLineageKind::DIRECT && !stored_lineage.ops.empty() &&
+		    (stored_lineage.ops.size() == 1 || !stored_lineage.global_rank->group_order.empty()) &&
+		    !emit_cascade_delta && !running_window_incremental && dialect == SqlDialect::DUCKDB) {
 			auto &rank = *stored_lineage.global_rank;
 			string keys;
 			auto collation = output.KeyCollation(rank.key_col);
 			if (stored_lineage.ops.front().kind == WindowLineageKind::LINEAR &&
 			    BuildLineageDuckLakeAffectedKeysSQL(metadata, target, delta_table_names, rank.key_col, rank.key_col,
-			                                        collation, stored_lineage, keys)) {
+			                                        collation, stored_lineage, keys, nullptr,
+			                                        activity ? &con : nullptr)) {
 				TrackedSources sources {metadata, view_name, delta_table_names, target.SourceCatalog(),
 				                        target.SourceSchema()};
 				auto scoped = sources.KeyedWindowSourceQuery(view_query_sql, collation, stored_lineage.ops);

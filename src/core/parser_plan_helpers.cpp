@@ -4962,6 +4962,8 @@ struct LinearWindowLookups {
 	unordered_set<TableIndex> nullable_scans;
 	// An aggregate proven separately over a second key of the same union.
 	const LogicalWindow *shared_partition = nullptr;
+	// Only the one-source grouped-rank path checks integer-valued DOUBLE sums at refresh.
+	string *exact_sum_input = nullptr;
 	bool preserved = true;
 };
 
@@ -4996,9 +4998,21 @@ static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &
 			}
 			auto &function = expression->Cast<BoundAggregateExpression>();
 			if (function.GetOrderBys() || !AllRowLocalDeterministic(function.GetChildren()) ||
-			    (function.GetFilter() && !IsRowLocalDeterministicExpression(*function.GetFilter())) ||
-			    function.Function().GetOrderDependent() == AggregateOrderDependent::ORDER_DEPENDENT) {
+			    (function.GetFilter() && !IsRowLocalDeterministicExpression(*function.GetFilter()))) {
 				return false;
+			}
+			if (function.Function().GetOrderDependent() == AggregateOrderDependent::ORDER_DEPENDENT) {
+				auto *ref =
+				    function.GetChildren().size() == 1 ? GetLocalIdentityRef(*function.GetChildren()[0]) : nullptr;
+				LogicalGet *get = nullptr;
+				ProjectionIndex index;
+				if (!lookups->exact_sum_input || !lookups->exact_sum_input->empty() ||
+				    function.Function().GetName().GetIdentifierName() != "sum" || !ref ||
+				    ref->GetReturnType().id() != LogicalTypeId::DOUBLE ||
+				    !ResolveBareBindingToGet(ref->Binding(), facts, get, index) ||
+				    !GetLogicalGetColumnName(*get, index, *lookups->exact_sum_input)) {
+					return false;
+				}
 			}
 		}
 		auto *ref = GetLocalIdentityRef(*aggregate.groups[key->column_index]);
@@ -5448,6 +5462,112 @@ static bool RankedFullJoinInputs(const CreateMVPlanFacts &facts, const Expressio
 	return true;
 }
 
+// Monthly facts group a single input, optionally after a per-entity winner.
+// ORDER BY must identify every group. The last visible leading group key
+// scopes the repair. For equal prefixes even hidden sort fields retain their
+// relative order in the local (or stored) row number.
+static bool GroupedRankLineage(const CreateMVPlanFacts &facts, const vector<string> &names, LogicalWindow &outer,
+                               const BoundWindowExpression &ranking, RefreshMetadata::WindowGlobalRank rank,
+                               RefreshMetadata::WindowPartitionLineage &lineage) {
+	auto &group = *facts.aggregates.front();
+	if (ranking.OrderBy().size() != group.groups.size() ||
+	    (!group.grouping_sets.empty() && group.grouping_sets.front().size() != group.groups.size())) {
+		return false;
+	}
+	column_binding_set_t seen;
+	optional<ColumnBinding> key;
+	bool visible_prefix = true;
+	for (auto &order : ranking.OrderBy()) {
+		auto *ref = GetLocalIdentityRef(*order.expression);
+		if (!ref || !IsGroupScopeTieSafeType(ref->GetReturnType())) {
+			return false;
+		}
+		auto binding = ref->Binding();
+		if (!ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH) || binding.table_index != group.group_index ||
+		    binding.column_index >= group.groups.size() || !seen.insert(binding).second) {
+			return false;
+		}
+		if (!visible_prefix) {
+			continue;
+		}
+		visible_prefix = false;
+		if (order.type != OrderType::ASCENDING || order.null_order != OrderByNullType::NULLS_FIRST ||
+		    !ref->GetReturnType().IsIntegral()) {
+			continue;
+		}
+		for (idx_t i = 0; i < names.size(); i++) {
+			ColumnBinding output(facts.first_projection->table_index, ProjectionIndex(i));
+			if (!ChaseIdentityBinding(output, facts, LINEAR_BINDING_DEPTH) || output != binding) {
+				continue;
+			}
+			if (IncrementalTableNames::IsInternalColumn(names[i]) ||
+			    std::count_if(names.begin(), names.end(),
+			                  [&](const string &n) { return StringUtil::CIEquals(n, names[i]); }) != 1) {
+				return false;
+			}
+			visible_prefix = true;
+			rank.group_order.push_back(names[i]);
+			key = ref->Binding();
+			break;
+		}
+	}
+	if (!key) {
+		return false;
+	}
+	rank.key_col = rank.group_order.back();
+	auto &source = facts.source_occurrences.front().table;
+	LinearWindowLookups scope;
+	scope.exact_sum_input = &rank.exact_sum_input;
+	case_insensitive_map_t<string> shared;
+	for (auto *window : facts.windows) {
+		if (window == &outer) {
+			continue;
+		}
+		auto *winner = GetLinearRowNumber(*window, true);
+		if (!winner || scope.shared_partition || winner->OrderBy().empty()) {
+			return false;
+		}
+		auto &entity = *winner->Partitions().front();
+		unordered_set<TableIndex> inputs;
+		idx_t scans = 0;
+		LinearWindowLookups peers;
+		if (!IsGroupScopeTieSafeType(entity.GetReturnType()) ||
+		    !IsLinearWindowInput(*window, facts, inputs, scans, 0, entity.Cast<BoundColumnRefExpression>().Binding(),
+		                         shared, &peers) ||
+		    scans != 1 || shared[source].empty()) {
+			return false;
+		}
+		scope.shared_partition = window;
+	}
+	unordered_set<TableIndex> inputs;
+	idx_t scans = 0;
+	case_insensitive_map_t<string> columns;
+	if (!IsLinearWindowInput(*outer.children[0], facts, inputs, scans, 0, key, columns, &scope) || scans != 1 ||
+	    columns[source].empty()) {
+		return false;
+	}
+	lineage = RefreshMetadata::WindowPartitionLineage();
+	RefreshMetadata::WindowPartitionLineageOp op;
+	op.kind = WindowLineageKind::LINEAR;
+	op.output_col = rank.key_col;
+	op.source = source;
+	op.source_col = columns[source];
+	lineage.ops.push_back(op);
+	if (scope.shared_partition) {
+		// A moved winner can change the old group and the new group. Include
+		// all competitors of entities contributing to either group.
+		op.kind = WindowLineageKind::LOOKUP;
+		op.lookup_out = op.source_col;
+		op.source_col = op.lookup_col = shared[source];
+		op.lookup = source;
+		op.null_safe = true;
+		lineage.ops.push_back(op);
+	}
+	lineage.proven_columns = vector<string> {rank.key_col};
+	lineage.global_rank = std::move(rank);
+	return true;
+}
+
 bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &partition_columns,
                                           const vector<string> &output_names,
                                           RefreshMetadata::WindowPartitionLineage &lineage, bool global_rank,
@@ -5461,9 +5581,11 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 	const bool ranked_union = lookup_scope && !facts.ducklake_table_info.empty() && facts.comparison_joins.empty() &&
 	                          !facts.setops_by_index.empty() && facts.windows.size() == 3 && facts.aggregates.empty();
 	const bool keyed_joins = !facts.comparison_joins.empty() || ranked_union;
+	const bool grouped_rank = global_rank && !facts.ducklake_table_info.empty() && facts.aggregates.size() == 1 &&
+	                          facts.source_occurrences.size() == 1 && facts.setops_by_index.empty() && !keyed_joins;
 	if (!facts.root || !facts.first_projection || (!global_rank && !lookup_scope && partition_columns.size() != 1) ||
 	    facts.source_occurrences.empty() || (!keyed_joins && (lookup_scope || !facts.outer_joins.empty())) ||
-	    (!lookup_scope && !facts.aggregates.empty())) {
+	    (!lookup_scope && !grouped_rank && !facts.aggregates.empty())) {
 		return decline("unsupported plan shape");
 	}
 	unordered_set<TableIndex> table_indexes;
@@ -5599,8 +5721,8 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		                    : nullptr;
 		if (!ranking || !ranking->Partitions().empty() || !ranking->GetChildren().empty() ||
 		    !ranking->ArgOrders().empty() || ranking->Filter() || ranking->StartExpr() || ranking->EndExpr() ||
-		    ranking->OrderBy().size() != 1) {
-			return decline("no unpartitioned single-key ROW_NUMBER directly under the output projections");
+		    ranking->OrderBy().empty() || (!grouped_rank && ranking->OrderBy().size() != 1)) {
+			return decline("no unpartitioned ROW_NUMBER directly under the output projections");
 		}
 		auto &order = ranking->OrderBy()[0];
 		auto *order_ref = GetLocalIdentityRef(*order.expression);
@@ -5632,6 +5754,12 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		}
 		rank.rank_col = output_names[rank_columns.begin()->first];
 		rank.try_cast = rank_columns.begin()->second;
+		if (grouped_rank) {
+			auto type = facts.first_projection->expressions[rank_columns.begin()->first]->GetReturnType().id();
+			return (type == LogicalTypeId::BIGINT || type == LogicalTypeId::INTEGER) &&
+			       GroupedRankLineage(facts, output_names, top->Cast<LogicalWindow>(), *ranking, std::move(rank),
+			                          lineage);
+		}
 		node = top->children[0].get();
 		top = node;
 	}

@@ -2760,7 +2760,11 @@ bool RefreshMetadata::GetWindowPartitionLineage(const string &view_name, WindowP
 	out.input_delta_proven = proof_version == 2;
 	MetadataJson::Reader(json).Bool("keyed_sources", out.keyed_sources, MetadataJson::Presence::OPTIONAL);
 	WindowGlobalRank rank;
-	if (MetadataJson::ExtractJsonString(json, "rank_col", rank.rank_col) &&
+	bool ranked_groups = MetadataJson::ExtractJsonString(json, "group_rank_col", rank.rank_col) &&
+	                     MetadataJson::ExtractJsonStringArray(json, "group_rank_order", rank.group_order) &&
+	                     !rank.group_order.empty() &&
+	                     MetadataJson::ExtractJsonString(json, "group_rank_sum", rank.exact_sum_input);
+	if ((ranked_groups || MetadataJson::ExtractJsonString(json, "rank_col", rank.rank_col)) &&
 	    MetadataJson::ExtractJsonString(json, "rank_key", rank.key_col)) {
 		MetadataJson::Reader reader(json);
 		reader.Bool("rank_try_cast", rank.try_cast, MetadataJson::Presence::OPTIONAL);
@@ -2796,7 +2800,14 @@ string RefreshMetadata::WindowPartitionLineageToJson(const WindowPartitionLineag
 		writer.Objects(name, WriteEach(lineage.derived_keys));
 	}
 	if (lineage.global_rank) {
-		writer.Str("rank_col", lineage.global_rank->rank_col);
+		// Older engines must never interpret multiple groups per key as one winner.
+		if (!lineage.global_rank->group_order.empty()) {
+			writer.Str("group_rank_col", lineage.global_rank->rank_col);
+			writer.Arr("group_rank_order", lineage.global_rank->group_order);
+			writer.Str("group_rank_sum", lineage.global_rank->exact_sum_input);
+		} else {
+			writer.Str("rank_col", lineage.global_rank->rank_col);
+		}
 		writer.Str("rank_key", lineage.global_rank->key_col);
 		writer.Bool("rank_try_cast", lineage.global_rank->try_cast);
 		writer.Bool("rank_descending", lineage.global_rank->descending);

@@ -1,0 +1,172 @@
+# name: test/sql/ducklake_ranked_groups.test
+# description: Repair DuckLake grouped global ranks across changing groups and winners
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+ATTACH '{TEST_DIR}/ducklake_ranked_groups.db' AS dl (TYPE ducklake);
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+SET openivm_snapshot_publication=true;
+
+statement ok
+SET openivm_files_path='{TEST_DIR}';
+
+# Groups can sort by a column that the result does not expose.
+statement ok
+CREATE TABLE dl.sales(m INT, k INT, hidden VARCHAR, v DOUBLE);
+
+statement ok
+INSERT INTO dl.sales VALUES (2,1,'x',9),(2,1,'y',1),(3,2,'z',2),(1,3,'b',2),(NULL,NULL,NULL,3);
+
+statement ok
+CREATE VIEW sales_expected AS SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY m NULLS FIRST, k NULLS FIRST, hidden NULLS FIRST) AS INT) AS id,
+       m, k, units FROM (
+    SELECT m, k, hidden, SUM(v) AS units FROM dl.sales GROUP BY m, k, hidden
+) g;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ranked_sales AS SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY m NULLS FIRST, k NULLS FIRST, hidden NULLS FIRST) AS INT) AS id,
+       m, k, units FROM (
+    SELECT m, k, hidden, SUM(v) AS units FROM dl.sales GROUP BY m, k, hidden
+) g;
+
+statement ok
+INSERT INTO dl.sales VALUES (1,2,'a',5),(3,2,'z',-1),(NULL,NULL,NULL,3);
+
+statement ok
+PRAGMA refresh('ranked_sales');
+
+query II
+WITH expected AS (FROM sales_expected)
+SELECT (SELECT count(*) FROM (FROM dl.ranked_sales EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ranked_sales));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_ranked_groups')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b65645f73616c6573_.sql');
+----
+true
+
+statement ok
+DELETE FROM dl.sales WHERE k = 1 OR k IS NULL;
+
+statement ok
+PRAGMA refresh('ranked_sales');
+
+query II
+WITH expected AS (FROM sales_expected)
+SELECT (SELECT count(*) FROM (FROM dl.ranked_sales EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ranked_sales));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_ranked_groups')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b65645f73616c6573_.sql');
+----
+true
+
+# Fractional inputs do not prove that the sum is insensitive to order.
+statement ok
+INSERT INTO dl.sales VALUES (1,2,'a',0.5);
+
+statement ok
+PRAGMA refresh('ranked_sales');
+
+query II
+WITH expected AS (FROM sales_expected)
+SELECT (SELECT count(*) FROM (FROM dl.ranked_sales EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ranked_sales));
+----
+0	0
+
+query I
+SELECT NOT contains(content, 'openivm_ranked_groups')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b65645f73616c6573_.sql');
+----
+true
+
+# Changing a winner can move rows between groups. The losing row is
+# still needed if the winner disappears or moves to another month.
+statement ok
+CREATE TABLE dl.events(m INT, entity VARCHAR, k INT, score INT);
+
+statement ok
+INSERT INTO dl.events VALUES (2,'e',1,3),(2,'e',2,2),(1,'f',2,1),(3,'g',3,2),(2,NULL,NULL,1);
+
+statement ok
+CREATE VIEW events_expected AS WITH latest AS (
+    SELECT m, entity, k, score,
+           ROW_NUMBER() OVER (PARTITION BY entity, m ORDER BY score DESC, k) AS rn
+    FROM dl.events
+), totals AS (
+    SELECT m, k, COUNT(DISTINCT entity) AS n, SUM(score) AS total
+    FROM latest WHERE rn = 1 GROUP BY m, k
+)
+SELECT ROW_NUMBER() OVER (ORDER BY m NULLS FIRST, k NULLS FIRST) AS id, m, k, n, total
+FROM totals WHERE n > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ranked_events AS WITH latest AS (
+    SELECT m, entity, k, score,
+           ROW_NUMBER() OVER (PARTITION BY entity, m ORDER BY score DESC, k) AS rn
+    FROM dl.events
+), totals AS (
+    SELECT m, k, COUNT(DISTINCT entity) AS n, SUM(score) AS total
+    FROM latest WHERE rn = 1 GROUP BY m, k
+)
+SELECT ROW_NUMBER() OVER (ORDER BY m NULLS FIRST, k NULLS FIRST) AS id, m, k, n, total
+FROM totals WHERE n > 0;
+
+statement ok
+INSERT INTO dl.events VALUES (2,'e',4,4),(2,NULL,3,7);
+
+statement ok
+PRAGMA refresh('ranked_events');
+
+query II
+WITH expected AS (FROM events_expected)
+SELECT (SELECT count(*) FROM (FROM dl.ranked_events EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ranked_events));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_ranked_groups')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b65645f6576656e7473_.sql');
+----
+true
+
+statement ok
+DELETE FROM dl.events WHERE k IN (3,4);
+
+statement ok
+PRAGMA refresh('ranked_events');
+
+query II
+WITH expected AS (FROM events_expected)
+SELECT (SELECT count(*) FROM (FROM dl.ranked_events EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ranked_events));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_ranked_groups')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b65645f6576656e7473_.sql');
+----
+true
