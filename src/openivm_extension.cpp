@@ -31,6 +31,7 @@
 #include "core/parser_ddl.hpp"
 #include "rules/incremental_rewrite_rule.hpp"
 #include "rules/refresh_insert_rule.hpp"
+#include "rules/write_evidence_rule.hpp"
 #include "core/openivm_debug.hpp"
 
 namespace duckdb {
@@ -351,6 +352,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	PlannerExtension::Register(db_config, std::move(mv_lifecycle));
 	OptimizerExtension::Register(db_config, IncrementalRewriteRule());
 	OptimizerExtension::Register(db_config, RefreshInsertRule());
+	OptimizerExtension::Register(db_config, WriteEvidenceRule());
 
 	loader.RegisterFunction(SourceColumnsFunction());
 	loader.RegisterFunction(CandidateValueKeyFunction());

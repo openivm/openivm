@@ -437,6 +437,9 @@ public:
 			Optimizer optimizer(*planner.binder, client);
 			logical = optimizer.Optimize(std::move(logical));
 		}
+		if (user_sql) {
+			LakeTransaction::RecordOptimized(client, *logical, planner.properties);
+		}
 		// Retain the plan before Build can register recursive CTEs or events
 		// with the executor, including when pipeline construction throws.
 		state.statements.push_back(make_uniq<StatementPipelines>());

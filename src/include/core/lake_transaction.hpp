@@ -54,6 +54,9 @@ public:
 	// write to a lake without telling DuckDB. Once OpenIVM takes part in the transaction, this adds such a lake to the
 	// databases that the statement modifies, so that DuckDB refuses a second one before the statement runs.
 	static void RecordStatement(ClientContext &caller, LogicalOperator &plan, StatementProperties &properties);
+	// The plan of that statement after optimization, with the same `properties`. A call that DuckDB removed from it, as
+	// under WHERE false or LIMIT 0, does not run and is no change to a source. Without an optimizer the call does run.
+	static void RecordOptimized(ClientContext &caller, LogicalOperator &plan, const StatementProperties &properties);
 	// The databases that the statement `caller` planned or prepared last writes whenever it runs. It may write others
 	// too.
 	static const set<string> &CertainWrites(ClientContext &caller);
@@ -100,8 +103,11 @@ private:
 	// Whether a statement of the user may have changed the database that the transaction modifies. DuckDB also counts a
 	// database as modified by an EXPLAIN of a write, or by the metadata of a refresh.
 	bool other_writes = false;
-	// About the statement that is planned: whether it changes a database, and the result of CertainWrites().
+	// About the statement that is planned: its properties, whether it changes a database, whether DuckDB knows of a
+	// change, and the result of CertainWrites().
+	optional_ptr<const StatementProperties> planned;
 	bool plans_change = false;
+	bool plans_modification = false;
 	set<string> certain_writes;
 	// Lakes, without DuckDB knowing: those the active statement writes if it runs, and those that finished ones wrote.
 	set<string> planned_writes;

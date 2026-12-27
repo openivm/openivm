@@ -36,6 +36,7 @@
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_error_context.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/set_statement.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/statement/extension_statement.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -493,10 +494,18 @@ static void ForEachLocation(Connection &con, const vector<RefreshTarget> &nodes,
 	}
 }
 
-// Hooks are user SQL: they run under the caller's search path, collation and TimeZone. Each gets a connection of its
-// own, so one hook's SET reaches no other.
+// A table name in a hook can be that of a temporary table. DuckDB keeps those per connection, so another connection
+// that runs or binds a hook must share them: else the hook would write to a persistent table of that name.
+static void ShareTemporaryObjects(ClientContext &caller, ClientContext &context) {
+	D_ASSERT(!context.transaction.HasActiveTransaction());
+	ClientData::Get(context).temporary_objects = ClientData::Get(caller).temporary_objects;
+}
+
+// Hooks are user SQL: they run under the caller's search path, collation and TimeZone, and see its temporary tables.
+// Each gets a connection of its own, so one hook's SET reaches no other.
 struct HookConnection : public HelperConnection {
 	explicit HookConnection(ClientContext &caller) : HelperConnection(caller) {
+		ShareTemporaryObjects(caller, *context);
 		SqlUtils::CopyDefaultCollation(caller, *context);
 		SqlUtils::CopyTimeZone(caller, *context);
 		ClientData::Get(*context).catalog_search_path->Set(ClientData::Get(caller).catalog_search_path->GetSetPaths(),
@@ -510,17 +519,54 @@ struct HookConnection : public HelperConnection {
 	}
 };
 
+// How a statement can change what a name in a later one refers to: not, for the rest of its hook, or also for the hooks
+// after that.
+enum class NameChange : uint8_t { NONE, HOOK, REFRESH };
+
+static NameChange ChangesNames(const SQLStatement &statement) {
+	switch (statement.type) {
+	case StatementType::SELECT_STATEMENT:
+	case StatementType::INSERT_STATEMENT:
+	case StatementType::UPDATE_STATEMENT:
+	case StatementType::DELETE_STATEMENT:
+	case StatementType::MERGE_INTO_STATEMENT:
+	case StatementType::COPY_STATEMENT:
+	case StatementType::CALL_STATEMENT:
+	case StatementType::PREPARE_STATEMENT:
+		return NameChange::NONE;
+	case StatementType::SET_STATEMENT: {
+		// USE sets "schema".
+		auto &name = statement.Cast<SetStatement>().name;
+		return name == Identifier("schema") || name == Identifier("search_path") ? NameChange::HOOK : NameChange::NONE;
+	}
+	default:
+		return NameChange::REFRESH;
+	}
+}
+
 // Whether a hook writes to another database than the view, so that it must commit apart from the refresh. Only a
 // statement that binds before the refresh and certainly writes there proves that. Any other one, for example over a
-// table an earlier statement creates or a temporary table of the caller, runs when its turn comes; if it then may write
-// to another database, DuckDB refuses and the refresh rolls back.
-static bool HookNeedsStaging(ClientContext &context, const string &hook_sql, const string &view_catalog) {
-	HookConnection con(context);
+// table an earlier statement creates, runs when its turn comes; if it then may write to another database, DuckDB
+// refuses and the refresh rolls back. After a statement that can change what a name refers to, only one that also binds
+// without a search path or temporary tables proves anything: it names its target in full. `names_changed` says whether
+// an earlier hook of the refresh had such a statement, and is updated for the next one.
+static bool HookNeedsStaging(ClientContext &context, const string &hook_sql, const string &view_catalog,
+                             bool &names_changed) {
+	HookConnection caller_names(context);
+	HelperConnection full_names(context);
+	ClientData::Get(*full_names.context)
+	    .catalog_search_path->Set(CatalogSearchEntry(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA)),
+	                              CatalogSetPathType::SET_DIRECTLY);
 	auto catalog = view_catalog;
 	if (catalog.empty()) {
-		catalog = SqlUtils::RequireCurrentDatabase(con, "Cannot resolve after-hook catalog: %s");
+		catalog = SqlUtils::RequireCurrentDatabase(caller_names, "Cannot resolve after-hook catalog: %s");
 	}
-	for (auto &statement : con.ExtractStatements(hook_sql)) {
+	bool changed = names_changed;
+	for (auto &statement : caller_names.ExtractStatements(hook_sql)) {
+		auto &con = changed ? full_names : static_cast<HelperConnection &>(caller_names);
+		auto change = ChangesNames(*statement);
+		changed |= change != NameChange::NONE;
+		names_changed |= change == NameChange::REFRESH;
 		if (statement->type == StatementType::PREPARE_STATEMENT) {
 			continue; // Writes nothing itself.
 		}
@@ -544,6 +590,7 @@ static bool HookNeedsStaging(ClientContext &context, const string &hook_sql, con
 // Refreshes one view as a program in a transaction of its own.
 static void RefreshInOwnTransaction(ClientContext &context, const RefreshTarget &target, bool with_hook) {
 	HelperConnection con(context);
+	ShareTemporaryObjects(context, *con.context);
 	auto separate = target.cross_system
 	                    ? SeparateMetadata::Attach(*con.context, target.view_catalog_name, target.view_name)
 	                    : nullptr;
@@ -586,8 +633,10 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	const bool pending_after_hook = view_record && OwesAfterHook(hook, *view_record);
 	// A repaired hook can change its target catalog while a committed
 	// refresh still needs delivery. Preserve that already-staged boundary.
-	const bool staged_hook = hook.Exists() && (pending_after_hook || target.cross_system ||
-	                                           HookNeedsStaging(context, hook.sql, target.view_catalog_name));
+	bool names_changed = false;
+	const bool staged_hook =
+	    hook.Exists() && (pending_after_hook || target.cross_system ||
+	                      HookNeedsStaging(context, hook.sql, target.view_catalog_name, names_changed));
 	if (!staged_hook) {
 		RefreshInOwnTransaction(context, target, true);
 		return;
@@ -1574,13 +1623,15 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 		// Elsewhere such a hook stays in the caller's transaction, where DuckDB refuses the second database.
 		auto hooks = ReadRefreshHooks(metadata_con, seen);
 		bool after_hook = false;
+		bool names_changed = false;
 		for (auto &node : nodes) {
 			auto &hook = hooks[node.view_name];
 			after_hook |= hook.Exists();
 			if (!after_hook) {
 				upgradable.push_back(node);
 			}
-			if (run_hook && hook.Exists() && HookNeedsStaging(context, hook.sql, node.view_catalog_name)) {
+			if (run_hook && hook.Exists() &&
+			    HookNeedsStaging(context, hook.sql, node.view_catalog_name, names_changed)) {
 				return RefreshStaged(context, metadata_con, nodes, arguments, pipeline,
 				                     "a refresh hook writes to another database");
 			}

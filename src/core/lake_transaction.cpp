@@ -441,12 +441,11 @@ void LakeTransaction::RecordStatement(ClientContext &caller, LogicalOperator &pl
 			}
 		}
 	}
-	const bool changes = !certain.empty() || !lakes.empty();
-	if (in_program) {
-		state.other_writes |= changes;
-	} else {
-		// DuckDB plans the statement inside a PREPARE or EXECUTE first, and the statement itself last.
-		state.plans_change = changes;
+	// DuckDB plans the statement inside a PREPARE or EXECUTE first, and the statement itself last.
+	state.plans_modification = !certain.empty();
+	state.plans_change = state.plans_modification || !lakes.empty();
+	state.planned = properties;
+	if (!in_program) {
 		state.planned_writes.clear();
 	}
 	for (auto &lake : lakes) {
@@ -461,6 +460,22 @@ void LakeTransaction::RecordStatement(ClientContext &caller, LogicalOperator &pl
 	}
 	if (plan.type != LogicalOperatorType::LOGICAL_PREPARE) {
 		state.certain_writes = std::move(certain);
+	}
+}
+
+void LakeTransaction::RecordOptimized(ClientContext &caller, LogicalOperator &plan,
+                                      const StatementProperties &properties) {
+	auto &state = Get(caller);
+	if (state.planned.get() != &properties) {
+		return; // Another plan, which OpenIVM or DuckDB made for the statement.
+	}
+	state.planned = nullptr;
+	map<string, bool> lakes;
+	FindUndeclaredWrites(caller, plan, lakes);
+	state.plans_change = state.plans_modification || !lakes.empty();
+	if (RunsTransactionProgram(caller)) {
+		state.other_writes |= state.plans_change;
+		state.plans_change = false;
 	}
 }
 
@@ -537,6 +552,7 @@ void LakeTransaction::StatementBegin(ClientContext &context) {
 	// Also what the client only planned since the last statement.
 	planned_writes.clear();
 	plans_change = false;
+	planned = nullptr;
 }
 
 void LakeTransaction::StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) {

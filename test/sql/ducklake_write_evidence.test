@@ -143,12 +143,13 @@ statement ok
 ALTER MATERIALIZED VIEW dl.a SET REFRESH MANUAL;
 
 # A statement that only explains a write changes no source, so the refresh finds nothing to do and runs no hook. Nor
-# does metadata that the transaction wrote before.
+# does metadata that the transaction wrote before, or a call that DuckDB removes from the plan.
 statement ok
 INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO dl.audit VALUES (1)', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
 PREPARE inserted AS INSERT INTO dl.t VALUES (2);
+PREPARE eliminated AS FROM ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_evidence.parquet') WHERE false;
 
-foreach harmless explain explain_execute prepare dry_run alter
+foreach harmless explain explain_execute prepare dry_run alter filter limit eliminated
 
 statement ok
 BEGIN;
@@ -168,6 +169,18 @@ PREPARE again AS INSERT INTO dl.t VALUES (2);
 onlyif harmless=dry_run
 statement ok
 CALL ducklake_expire_snapshots('dl', dry_run => true, older_than => now());
+
+onlyif harmless=filter
+statement ok
+FROM ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_evidence.parquet') WHERE false;
+
+onlyif harmless=limit
+statement ok
+FROM ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_evidence.parquet') LIMIT 0;
+
+onlyif harmless=eliminated
+statement ok
+EXECUTE eliminated;
 
 onlyif harmless=alter
 statement ok
@@ -206,7 +219,7 @@ statement ok
 ROLLBACK;
 
 # A real write counts, also when an EXPLAIN comes after it.
-foreach change analyze execute insert import
+foreach change analyze execute insert import filter unoptimized
 
 statement ok
 BEGIN;
@@ -223,12 +236,24 @@ onlyif change=insert
 statement ok
 INSERT INTO dl.t VALUES (2);
 
+# The filter does not remove this call, and without an optimizer DuckDB runs a call under WHERE false.
+onlyif change=filter
+statement ok
+FROM ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_evidence.parquet') WHERE random() < 2;
+
+onlyif change=unoptimized
+statement ok
+PRAGMA disable_optimizer;
+FROM ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_evidence.parquet') WHERE false;
+PRAGMA enable_optimizer;
+
 onlyif change=import
 statement ok
 CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_evidence.parquet');
 
 statement ok
 EXPLAIN INSERT INTO dl.t VALUES (3);
+EXECUTE eliminated;
 PRAGMA refresh('dl.a');
 
 query II
