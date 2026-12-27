@@ -623,7 +623,7 @@ static TrackedSourceInput ResolveTrackedSourceInput(RefreshMetadata &metadata, c
 	if (metadata.IsDuckLakeTable(view_name, metadata_key)) {
 		auto loc = ResolveDuckLakeSourceLocation(metadata, target, metadata_key);
 		int64_t last_snapshot_id = metadata.GetLastSnapshotId(view_name, metadata_key);
-		int64_t current_snapshot_id = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
+		int64_t current_snapshot_id = metadata.GetDuckLakeSourceSnapshot(loc.catalog_name);
 		if (last_snapshot_id < 0 || current_snapshot_id < last_snapshot_id) {
 			throw Exception(ExceptionType::CATALOG, "IVM: missing DuckLake snapshot metadata for "
 			                                        "refresh of view '" +
@@ -663,7 +663,7 @@ static bool HasPendingDeltaRows(RefreshMetadata &metadata, const string &view_na
 		auto loc =
 		    ResolveDuckLakeSourceLocation(metadata, {view_name, view_catalog_name, view_schema_name}, delta_table);
 		auto last_snapshot = metadata.GetLastSnapshotId(view_name, delta_table);
-		auto current_snapshot = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
+		auto current_snapshot = metadata.GetDuckLakeSourceSnapshot(loc.catalog_name);
 		if (last_snapshot < 0 || current_snapshot < last_snapshot) {
 			return true;
 		}
@@ -1898,7 +1898,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 						if (snapshot == lj_snapshot_cache.end()) {
 							snapshot = lj_snapshot_cache
 							               .emplace(source->catalog_name,
-							                        metadata.GetCurrentDuckLakeSnapshot(source->catalog_name))
+							                        metadata.GetDuckLakeSourceSnapshot(source->catalog_name))
 							               .first;
 						}
 						int64_t cur_snap = snapshot->second;

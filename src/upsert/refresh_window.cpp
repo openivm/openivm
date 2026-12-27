@@ -982,7 +982,7 @@ static string BuildSingleSourceDuckLakeWindowRefresh(RefreshMetadata &metadata, 
 	const auto &view_name = target.view_name;
 	int64_t old_snap = metadata.GetLastSnapshotId(view_name, base_name);
 	auto loc = ResolveDuckLakeSourceLocation(metadata, target, base_name);
-	auto snapshot_id = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
+	auto snapshot_id = metadata.GetDuckLakeSourceSnapshot(loc.catalog_name);
 	int64_t current_snap = snapshot_id >= 0 ? snapshot_id : old_snap;
 
 	string affected_cols = SqlUtils::JoinQuotedColumns(PartitionOutputColumns(partition_cols));

@@ -673,6 +673,9 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	const string display_name = DisplayViewName(probe_meta, view_schema_name, vn);
 	// Before anything reads source deltas, including the empty-delta shortcut below.
 	auto source_pins = PinDuckLakeSources(probe_con, probe_meta, target);
+	if (view_record) {
+		view_record->source_snapshots = source_pins.snapshots;
+	}
 	// After the pin: a source view marks its refresh before it commits maintenance changes, so every such commit
 	// the pin includes is visible here. One made after the pin fails the source check, and the retry reads the marker.
 	if (view_record) {

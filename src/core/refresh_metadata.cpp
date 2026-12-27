@@ -694,8 +694,9 @@ class PlanningHelperState : public ClientContextState {};
 
 } // namespace
 
-shared_ptr<const RefreshMetadata::ViewRecord> RefreshMetadata::LoadView(const string &view_name) {
+shared_ptr<RefreshMetadata::ViewRecord> RefreshMetadata::LoadView(const string &view_name) {
 	view_record.reset();
+	pinned_tables.clear();
 	// One statement for the row and its sources. canonical_plan_blob is matcher-only and can be large. The
 	// aggregate is named in the system catalog, which a macro of that name cannot shadow.
 	auto result = con.Query("SELECT COLUMNS(lambda c: c <> 'canonical_plan_blob'), (SELECT system.main.list(d ORDER BY "
@@ -734,8 +735,8 @@ shared_ptr<const RefreshMetadata::ViewRecord> RefreshMetadata::LoadView(const st
 	}
 	OPENIVM_DEBUG_PRINT("[METADATA] Loaded view record for %s (%zu columns, %zu sources)\n", view_name.c_str(),
 	                    record->view.size(), record->deltas.size());
-	view_record = std::move(record);
-	return view_record;
+	view_record = record;
+	return record;
 }
 
 void RefreshMetadata::InvalidateView() {
@@ -746,7 +747,7 @@ void RefreshMetadata::InvalidateView() {
 }
 
 void RefreshMetadata::UseView(shared_ptr<const ViewRecord> record) {
-	view_record = std::move(record);
+	pinned_tables.clear();	view_record = std::move(record);
 }
 
 void RefreshMetadata::RegisterPlanningView(ClientContext &context, shared_ptr<const ViewRecord> record) {
@@ -2175,6 +2176,16 @@ static int64_t GetTransactionalDuckLakeSnapshot(ClientContext &context, const st
 	return result.size() == 0 || result.GetValue(0, 0).IsNull() ? -1 : result.GetValue(0, 0).GetValue<int64_t>();
 }
 
+int64_t RefreshMetadata::GetDuckLakeSourceSnapshot(const string &catalog_name) {
+	if (view_record && !snapshot_context && !view_record->invalidated) {
+		auto pin = view_record->source_snapshots.find(catalog_name);
+		if (pin != view_record->source_snapshots.end() && pin->second >= 0) {
+			return pin->second;
+		}
+	}
+	return GetCurrentDuckLakeSnapshot(catalog_name);
+}
+
 int64_t RefreshMetadata::GetCurrentDuckLakeSnapshot(const string &catalog_name) {
 	if (catalog_name.empty()) {
 		return -1;
@@ -2211,23 +2222,29 @@ static string BuildDuckLakeTableAtSQL(const string &catalog_name, const string &
 	       " ORDER BY t.table_id DESC LIMIT 1";
 }
 
-struct DuckLakeTableVersion {
-	int64_t table_id = -1;
-	int64_t begin_snapshot = -1;
-};
-
-static DuckLakeTableVersion ReadDuckLakeTableAt(Connection &con, const string &catalog_name, const string &schema_name,
-                                                const string &table_name, int64_t snapshot_id) {
+RefreshMetadata::DuckLakeTableVersion RefreshMetadata::ReadDuckLakeTableAt(const string &catalog_name,
+                                                                            const string &schema_name,
+                                                                            const string &table_name,
+                                                                            int64_t snapshot_id) {
 	if (catalog_name.empty() || table_name.empty() || snapshot_id < 0) {
 		return {};
+	}
+	auto name = SqlUtils::FullName(catalog_name, schema_name, table_name);
+	auto version = pinned_tables.find(name);
+	if (version != pinned_tables.end() && version->second.snapshot == snapshot_id) {
+		return version->second;
 	}
 	auto result = con.Query(BuildDuckLakeTableAtSQL(catalog_name, schema_name, table_name, to_string(snapshot_id),
 	                                                "t.table_id, t.begin_snapshot"));
 	if (result->HasError() || result->RowCount() == 0 || result->Collection().GetValue(0, 0).IsNull()) {
 		return {};
 	}
-	return {result->Collection().GetValue(0, 0).GetValue<int64_t>(),
-	        result->Collection().GetValue(1, 0).GetValue<int64_t>()};
+	DuckLakeTableVersion current {result->Collection().GetValue(0, 0).GetValue<int64_t>(),
+	                              result->Collection().GetValue(1, 0).GetValue<int64_t>(), snapshot_id};
+	if (view_record && !snapshot_context && !view_record->invalidated) {
+		pinned_tables[name] = current;
+	}
+	return current;
 }
 
 RefreshMetadata::DuckLakeSourceIdentity
@@ -2254,7 +2271,7 @@ RefreshMetadata::ResolveDuckLakeSourceIdentity(const string &view_name, const st
 		}
 	}
 	auto source_name = SourceTableName(table_name, catalog_name, schema_name);
-	auto current = ReadDuckLakeTableAt(con, catalog_name, schema_name, source_name, current_snapshot_id);
+	auto current = ReadDuckLakeTableAt(catalog_name, schema_name, source_name, current_snapshot_id);
 	identity.current_table_id = current.table_id;
 	identity.resolved = identity.current_table_id >= 0;
 	if (identity.resolved) {
@@ -2276,7 +2293,7 @@ RefreshMetadata::ResolveDuckLakeSourceIdentity(const string &view_name, const st
 
 int64_t RefreshMetadata::GetDuckLakeTableIdAt(const string &catalog_name, const string &schema_name,
                                               const string &table_name, int64_t snapshot_id) {
-	return ReadDuckLakeTableAt(con, catalog_name, schema_name, table_name, snapshot_id).table_id;
+	return ReadDuckLakeTableAt(catalog_name, schema_name, table_name, snapshot_id).table_id;
 }
 
 string RefreshMetadata::BuildDuckLakeTableIdAtSQL(const string &catalog_name, const string &schema_name,

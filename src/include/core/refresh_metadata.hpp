@@ -31,6 +31,8 @@ public:
 		string view_name;
 		case_insensitive_map_t<Value> view;
 		vector<case_insensitive_map_t<Value>> deltas;
+		// Filled by the refresh owner before sharing the record with SQL generation.
+		unordered_map<string, int64_t> source_snapshots;
 		mutable std::atomic<bool> invalidated {false};
 	};
 
@@ -39,6 +41,15 @@ private:
 	// Explicit refreshes plan using a helper but execute at the caller's DuckLake snapshot.
 	optional_ptr<ClientContext> snapshot_context;
 	shared_ptr<const ViewRecord> view_record;
+	struct DuckLakeTableVersion {
+		int64_t table_id = -1;
+		int64_t begin_snapshot = -1;
+		int64_t snapshot = -1;
+	};
+	// Pinning and change detection resolve the same table at the same snapshot.
+	unordered_map<string, DuckLakeTableVersion> pinned_tables;
+	DuckLakeTableVersion ReadDuckLakeTableAt(const string &catalog_name, const string &schema_name,
+	                                         const string &table_name, int64_t snapshot_id);
 	// The record serving reads of `view_name`, or null when they go to SQL.
 	const ViewRecord *Record(const string &view_name) const;
 	// A missing delta row reads as SQL NULL. An absent optional requires a live read.
@@ -61,7 +72,7 @@ public:
 
 	// Reads `view_name`'s record through this connection and serves later reads of that view from it.
 	// Returns null (reads keep going to SQL) when the view is not registered; throws when the read fails.
-	shared_ptr<const ViewRecord> LoadView(const string &view_name);
+	shared_ptr<ViewRecord> LoadView(const string &view_name);
 	// Serve reads of the record's view from `record` (read earlier in the same refresh); null clears it.
 	void UseView(shared_ptr<const ViewRecord> record);
 	// Every method that immediately writes openivm_views or openivm_delta_tables columns a record serves
@@ -374,6 +385,8 @@ public:
 	bool IsNativeCatalog(const string &catalog_name);
 
 	int64_t GetCurrentDuckLakeSnapshot(const string &catalog_name);
+	// Planning uses the attempt's pin. Commit verification always reads the live catalog.
+	int64_t GetDuckLakeSourceSnapshot(const string &catalog_name);
 
 	// Get the DuckLake snapshot ID at last refresh. Returns -1 if not set.
 	int64_t GetLastSnapshotId(const string &view_name, const string &table_name);

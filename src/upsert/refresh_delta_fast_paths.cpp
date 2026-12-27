@@ -156,7 +156,7 @@ static void AccumulateDuckLakeDeltaSummary(DeltaActivityResult &summary, Refresh
 	const auto &view_name = target.view_name;
 	auto loc = ResolveDuckLakeSourceLocation(metadata, target, delta_table);
 	auto last_snap = metadata.GetLastSnapshotId(view_name, delta_table);
-	auto cur_snap = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
+	auto cur_snap = metadata.GetDuckLakeSourceSnapshot(loc.catalog_name);
 	DeltaActivityResult::Source source;
 	source.delta_table_name = delta_table;
 	source.source_table_name = loc.table_name.empty() ? delta_table : loc.table_name;

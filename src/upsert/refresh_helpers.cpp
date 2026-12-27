@@ -204,7 +204,7 @@ static string ResolveFullOuterDeltaSource(RefreshMetadata &metadata, const strin
 	}
 	auto source = metadata.GetSourceLocation(view_name, delta_key);
 	auto last_snapshot = metadata.GetLastSnapshotId(view_name, delta_key);
-	auto current_snapshot = metadata.GetCurrentDuckLakeSnapshot(source.catalog_name);
+	auto current_snapshot = metadata.GetDuckLakeSourceSnapshot(source.catalog_name);
 	if (last_snapshot < 0 || current_snapshot < last_snapshot) {
 		throw CatalogException("OpenIVM missing DuckLake snapshot metadata for view '%s', source '%s'", view_name,
 		                       delta_key);
@@ -595,7 +595,7 @@ bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, const RefreshTarget &ta
 		spec.metadata_key = dt;
 		spec.loc = ResolveDuckLakeSourceLocation(metadata, target, dt);
 		spec.old_snap = metadata.GetLastSnapshotId(view_name, dt);
-		spec.current_snap = metadata.GetCurrentDuckLakeSnapshot(spec.loc.catalog_name);
+		spec.current_snap = metadata.GetDuckLakeSourceSnapshot(spec.loc.catalog_name);
 		if (spec.loc.catalog_name.empty() || spec.loc.schema_name.empty() || spec.loc.table_name.empty() ||
 		    spec.old_snap < 0 || spec.current_snap < 0) {
 			return false;
@@ -1945,7 +1945,7 @@ vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &m
 			spec.ducklake_catalog = loc.catalog_name;
 			spec.ducklake_schema = loc.schema_name;
 			spec.last_snapshot_id = metadata.GetLastSnapshotId(view_name, dt);
-			spec.current_snapshot_id = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
+			spec.current_snapshot_id = metadata.GetDuckLakeSourceSnapshot(loc.catalog_name);
 			// A view over a snapshot-published parent names the publication, while the parent's changes are
 			// tracked on its maintenance table.
 			auto parent = PublishedSourceViewName(spec.base_table);
