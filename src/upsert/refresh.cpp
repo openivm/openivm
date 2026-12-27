@@ -91,7 +91,7 @@ static void RequireRecoveredSnapshotSources(ClientContext &context, Connection &
 				auto pending = con.Query("SELECT 1 FROM " + views_table + " WHERE refresh_in_progress LIMIT 1");
 				clean_registry = !pending->HasError() && pending->RowCount() == 0;
 			}
-			if (*clean_registry) {
+			if (clean_registry.value_or(false)) {
 				continue;
 			}
 		}
