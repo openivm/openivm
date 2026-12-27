@@ -148,7 +148,7 @@ when any refresh or hook fails, every view keeps its previous contents. DuckLake
 they committed, so a lake view over another view of the pipeline that was refreshed is recomputed. Other views stay
 incremental, unless an earlier hook, or an earlier statement of an explicit transaction, wrote to the lake or called a
 function of DuckLake such as `ducklake_add_data_files`. Pipelines that write more than one database (lakes
-beside native views, metadata outside the lake, or hooks that write elsewhere) are staged instead, and each view commits when it is done. For those,
+beside native views, metadata outside the lake, or hooks that write elsewhere, unless the pipeline skips their views) are staged instead, and each view commits when it is done. For those,
 the default preflight binds all selected definitions and public views before the first
 refresh, so that a broken definition is found before anything commits. Set
 `openivm_pipeline_preflight = false` to skip that pass when binding large definitions is

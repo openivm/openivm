@@ -1,0 +1,122 @@
+# name: test/sql/ducklake_skipped_hooks.test
+# description: The hook of a view that a refresh skips does not decide how the other views commit
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_skip_empty_deltas = true;
+SET openivm_cascade_refresh = 'off';
+ATTACH 'ducklake:{TEST_DIR}/skipped_hooks.db' AS dl (DATA_PATH '{TEST_DIR}/skipped_hooks');
+ATTACH 'ducklake:{TEST_DIR}/skipped_hooks_other.db' AS lb (DATA_PATH '{TEST_DIR}/skipped_hooks_other');
+CREATE TABLE lb.audit(i INT);
+CREATE TEMP TABLE tmp(i INT);
+
+# Only the sources of b and c change. The hook of a writes to another lake.
+foreach catalog memory dl
+
+statement ok
+CREATE TABLE {catalog}.unchanged(i INT);
+CREATE TABLE {catalog}.t(i INT);
+INSERT INTO {catalog}.t VALUES (1);
+CREATE MATERIALIZED VIEW {catalog}.a AS SELECT count(*) AS n FROM {catalog}.unchanged;
+CREATE MATERIALIZED VIEW {catalog}.b AS SELECT count(*) AS n FROM {catalog}.t;
+CREATE MATERIALIZED VIEW {catalog}.c AS SELECT count(*) AS n FROM {catalog}.t;
+INSERT INTO {catalog}.t VALUES (2);
+CREATE MACRO memory.state() AS TABLE
+SELECT (SELECT n FROM {catalog}.a), (SELECT n FROM {catalog}.b), (SELECT n FROM {catalog}.c), (SELECT count(*) FROM lb.audit);
+
+onlyif catalog=memory
+statement ok
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO lb.audit VALUES (7)', 'after' FROM openivm_views WHERE view_sql_name = 'a';
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'SELECT error(''stop'')', 'after' FROM openivm_views WHERE view_sql_name = 'c';
+
+onlyif catalog=dl
+statement ok
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO lb.audit VALUES (7)', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'SELECT error(''stop'')', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'c';
+
+# So the pipeline writes to one database, and an error undoes all of it.
+statement error
+PRAGMA refresh_pipeline('{catalog}.a', '{catalog}.b', '{catalog}.c');
+----
+stop
+
+query IIII
+SELECT * FROM state();
+----
+0	1	1	0
+
+# With a change for a, its hook runs and commits apart from the views, which then commit one by one. The error only
+# undoes c.
+statement ok
+INSERT INTO {catalog}.unchanged VALUES (1);
+
+statement error
+PRAGMA refresh_pipeline('{catalog}.a', '{catalog}.b', '{catalog}.c');
+----
+stop
+
+query IIII
+SELECT * FROM state();
+----
+1	2	1	1
+
+statement ok
+DELETE FROM lb.audit;
+DROP MACRO memory.state;
+
+endloop
+
+# The hook of an earlier view changes the source of a later one, whose hook writes to another lake. Then that hook runs
+# too, and commits apart from the views.
+statement ok
+CREATE MATERIALIZED VIEW dl.d AS SELECT count(*) AS n FROM dl.unchanged;
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'INSERT INTO dl.unchanged VALUES (2)' WHERE hook_sql LIKE '%error%';
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'd') WHERE hook_sql LIKE '%lb.audit%';
+INSERT INTO dl.t VALUES (3);
+PRAGMA refresh_pipeline('dl.b', 'dl.c', 'dl.d');
+
+query III
+SELECT (SELECT n FROM dl.c), (SELECT n FROM dl.d), (SELECT count(*) FROM lb.audit);
+----
+3	2	1
+
+# A temporary table is no source of a view, so a hook that writes only there gives a later view nothing to refresh.
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = CASE WHEN hook_sql LIKE '%lb.audit%' THEN 'INSERT INTO tmp VALUES (1)' ELSE 'INSERT INTO tmp VALUES (3)' END;
+
+foreach transaction auto explicit
+
+statement ok
+INSERT INTO dl.t VALUES (4);
+
+onlyif transaction=explicit
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh_pipeline('dl.b', 'dl.c', 'dl.d');
+
+statement maybe
+COMMIT;
+----
+
+query II
+SELECT (SELECT n FROM dl.c) = (SELECT count(*) FROM dl.t), (SELECT list(i) FROM tmp);
+----
+true	[3]
+
+statement ok
+DELETE FROM tmp;
+
+endloop

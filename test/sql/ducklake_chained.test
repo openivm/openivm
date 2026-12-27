@@ -1409,6 +1409,10 @@ CREATE MATERIALIZED VIEW pipe_drop_mv AS SELECT id FROM pipe_drop_src;
 statement ok
 DROP TABLE pipe_drop_src;
 
+# The refresh of pipe_a runs its hook, which commits apart from it.
+statement ok
+INSERT INTO pipe_src_a VALUES (1,1);
+
 statement error
 PRAGMA refresh_pipeline('pipe_a','pipe_drop_mv');
 ----

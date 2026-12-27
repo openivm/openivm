@@ -1155,6 +1155,57 @@ static bool CanSkipTransactionalRefresh(ClientContext &context, RefreshMetadata 
 	return !metadata.AuxStateNeedsRepair(view_name, aux_target.catalog_name, aux_target.schema_name);
 }
 
+// Finds out before a refresh starts which of its views it will skip, so that their hooks do not run.
+class SkippedNodes {
+public:
+	SkippedNodes(ClientContext &context, Connection &metadata_con, const vector<RefreshTarget> &nodes,
+	             unordered_map<string, RefreshHook> &hooks)
+	    : context(context), metadata_con(metadata_con), nodes(nodes), hooks(hooks), skipped(nodes.size()) {
+	}
+
+	// False when it is not certain: only what runs before a view can give it changes, so none of its sources may
+	// refresh before it, and no hook may run.
+	bool Contains(idx_t index) {
+		auto &known = skipped[index];
+		if (known) {
+			return *known;
+		}
+		const bool skip = IsSkipped(index);
+		known = skip;
+		return skip;
+	}
+
+private:
+	bool IsSkipped(idx_t index) {
+		auto &node = nodes[index];
+		RefreshMetadata metadata(metadata_con, &context);
+		auto record = metadata.LoadView(node.view_name);
+		DeltaActivityResult activity;
+		if (!record || !CanSkipTransactionalRefresh(context, metadata, metadata_con, node, *record,
+		                                            hooks[node.view_name], activity)) {
+			return false;
+		}
+		for (idx_t earlier = 0; earlier < index; earlier++) {
+			auto &view_name = nodes[earlier].view_name;
+			const bool matters =
+			    hooks[view_name].Exists() ||
+			    std::any_of(activity.sources.begin(), activity.sources.end(), [&](const auto &source) {
+				    return StringUtil::CIEquals(PublishedSourceViewName(source.delta_table_name), view_name);
+			    });
+			if (matters && !Contains(earlier)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	ClientContext &context;
+	Connection &metadata_con;
+	const vector<RefreshTarget> &nodes;
+	unordered_map<string, RefreshHook> &hooks;
+	vector<optional<bool>> skipped;
+};
+
 // What the steps of one view's refresh share to record its profile and history.
 struct TransactionalRefreshRun {
 	TransactionalRefreshRun(ClientContext &context, const RefreshTarget &target)
@@ -1690,17 +1741,27 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 		auto hooks = ReadRefreshHooks(metadata_con, seen);
 		bool after_hook = false;
 		SessionChanges changes;
-		for (auto &node : nodes) {
+		SkippedNodes skipped(context, metadata_con, nodes, hooks);
+		for (idx_t i = 0; i < nodes.size(); i++) {
+			auto &node = nodes[i];
 			auto &hook = hooks[node.view_name];
 			after_hook |= hook.Exists();
 			if (!after_hook) {
 				upgradable.push_back(node);
 			}
-			if (run_hook && hook.Exists() &&
-			    HookNeedsStaging(context, hook.sql, node.view_catalog_name, changes)) {
+			if (!run_hook || !hook.Exists()) {
+				continue;
+			}
+			auto changed = changes;
+			const bool other_database = HookNeedsStaging(context, hook.sql, node.view_catalog_name, changed);
+			if ((!other_database && changed == changes) || skipped.Contains(i)) {
+				continue;
+			}
+			if (other_database) {
 				return RefreshStaged(context, metadata_con, nodes, arguments, pipeline,
 				                     "a refresh hook writes to another database");
 			}
+			changes = changed;
 		}
 	}
 

@@ -66,7 +66,7 @@ The examples below register hooks by selecting the key this way. A hook row whos
   A function of DuckLake that writes, such as `ducklake_add_data_files`, counts as a write to its lake.
   If a hook statement binds before the refresh starts and certainly writes to another database than
   the view's, an autocommit refresh is staged: it commits view by view, and such an after-hook runs
-  after its view's commit. A call of such a
+  after its view's commit. The hook of a view that the refresh skips does not count. A call of such a
   function under a filter, a limit or a join may not run, so it does not stage the refresh; DuckDB
   refuses it as described below. Nor does a statement whose target can depend on what an earlier
   statement did to the session, in that hook or in one that runs before it: a table without its
