@@ -2316,6 +2316,13 @@ static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &node, column_binding
 		}
 	}
 	auto child = [&](idx_t index) {
+		// In a finalized term the top projection selects by binding. A positional map
+		// below it may be invalid after dropping a lookup, so expose the child's bindings.
+		if (leaves.empty()) {
+			if (auto map = ChildProjectionMap(*node, index)) {
+				map->clear();
+			}
+		}
 		path.push_back(index);
 		EmptyUnreadLookups(node->children[index], needed, path, leaves, current, inside);
 		path.pop_back();
@@ -2328,6 +2335,11 @@ static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &node, column_binding
 				ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
 				    *projection.expressions[i],
 				    [&](const BoundColumnRefExpression &ref) { needed.insert(ref.Binding()); });
+			} else if (leaves.empty()) {
+				// Finalized DuckLake terms expose only their keys to the consumer. Preserve
+				// the union schema without binding payload columns of a removed lookup.
+				projection.expressions[i] =
+				    make_uniq<BoundConstantExpression>(Value(projection.expressions[i]->GetReturnType()));
 			}
 		}
 		child(0);
@@ -2346,6 +2358,12 @@ static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &node, column_binding
 		}
 		idx_t lookup = join_type == JoinType::RIGHT ? 0 : 1;
 		if (join_type != JoinType::INNER && !ExposesNeeded(*node->children[lookup], needed)) {
+			if (leaves.empty()) {
+				child(1 - lookup);
+				auto preserved = std::move(node->children[1 - lookup]);
+				node = std::move(preserved);
+				return;
+			}
 			auto &lookup_node = node->children[lookup];
 			if (inside && !IsEmptiedLeaf(*lookup_node)) {
 				auto empty = make_uniq<LogicalFilter>(make_uniq<BoundConstantExpression>(Value::BOOLEAN(false)));
@@ -2375,9 +2393,16 @@ static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &term, const vector<i
 	for (auto position : positions) {
 		needed.insert(bindings[position]);
 	}
+	if (leaves.empty()) {
+		D_ASSERT(term->type == LogicalOperatorType::LOGICAL_PROJECTION);
+		needed.insert(bindings.back()); // Keep the term's multiplicity.
+	}
 	vector<size_t> path;
 	// With no leaf restriction the whole term is eligible, starting at its root.
 	EmptyUnreadLookups(term, needed, path, leaves, current, leaves.empty());
+	if (leaves.empty()) {
+		term->ResolveOperatorTypes();
+	}
 }
 
 // The positions of the group's output that a scope-key delta's consumer reads, when the refresh reads only scope keys
