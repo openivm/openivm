@@ -2074,6 +2074,12 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				    VerifiedLeftJoinLookupPatches(metadata, con, view_name, delta_table_names, *refresh_delta_activity);
 			}
 			upsert_query = compile_projection(delete_retry_plan, &appended_projection_rows);
+			// Snapshot readers consume the maintenance table. Append a single
+			// input directly when no reader needs a separate signed delta.
+			if (snapshot_publication && skip_proj_delete && !has_downstream && !active_facts.compile_only &&
+			    !active_facts.force_view_delta_cascade && delta_sources.size() == 1 && !metadata.HasJoin(view_name)) {
+				use_transient_mv_delta = true;
+			}
 			if (delete_retry_plan && delete_retry_plan->IsActive()) {
 				fallback_upsert_query = compile_projection(nullptr, nullptr);
 			}

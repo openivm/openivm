@@ -697,10 +697,17 @@ SELECT a.id = b.id FROM dl.current_snapshot() a, before_empty b;
 true
 
 statement ok
-INSERT INTO dl.j0 VALUES (10, 11);
+INSERT INTO dl.j0 VALUES (10, 11), (10, 11);
 
 statement ok
 PRAGMA refresh('positive');
+
+# The append preserves both copies without persisting an intermediate delta.
+query I
+SELECT contains(content, 'ducklake_table_insertions') AND NOT contains(content, 'openivm_delta_')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_706f736974697665_.sql');
+----
+true
 
 query II
 SELECT (SELECT count(*) FROM (FROM dl.positive EXCEPT ALL FROM dl.j0 WHERE v > 0)),
