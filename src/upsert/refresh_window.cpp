@@ -778,7 +778,8 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
                                                 const vector<string> &delta_table_names, const string &proof_col,
                                                 const string &output_col, const string &key_collation,
                                                 const RefreshMetadata::WindowPartitionLineage &lineage,
-                                                string &affected_keys_sql) {
+                                                string &affected_keys_sql,
+                                                optional_ptr<const DeltaActivityResult> activity = nullptr) {
 	if ((lineage.proven_columns || delta_table_names.size() == 1) && !lineage.IsProven(proof_col)) {
 		return false;
 	}
@@ -789,7 +790,17 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 	}
 	vector<string> required_sources;
 	for (auto &spec : specs) {
-		required_sources.push_back(StripOpenIVMDataPrefix(spec.metadata_key));
+		// For a keyed join, a lookup with no inverse key can stay in the
+		// recomputation unchanged. Require an exact snapshot-range witness.
+		if (activity && lineage.keyed_sources && !activity->requires_full_refresh &&
+		    std::any_of(activity->sources.begin(), activity->sources.end(), [&](const auto &source) {
+			    return source.delta_table_name == spec.metadata_key && source.ducklake && source.ok &&
+			           !source.has_changes && !source.backfill_source_table_id &&
+			           source.last_snapshot_id == spec.old_snap && source.current_snapshot_id == spec.current_snap;
+		    })) {
+			continue;
+		}
+		required_sources.push_back(spec.metadata_key);
 	}
 	auto build_arm = [&](const RefreshMetadata::WindowPartitionLineageOp &op, string &arm, string &source) {
 		auto *source_spec = FindDuckLakeSourceSpec(specs, op.source);
@@ -807,7 +818,7 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 		if (arm.empty()) {
 			return LineageAffectedKeysResult::UNAVAILABLE;
 		}
-		source = StripOpenIVMDataPrefix(source_spec->metadata_key);
+		source = source_spec->metadata_key;
 		return LineageAffectedKeysResult::AVAILABLE;
 	};
 	vector<string> arms;
@@ -1140,19 +1151,18 @@ static string BuildResultDiffPartitionRefreshSQL(const string &view_name, const 
 	       diff.cleanup;
 }
 
-static string
-BuildDuckLakeWindowRefreshWithLineage(RefreshMetadata &metadata, const RefreshTarget &target,
-                                      const string &view_query_sql, const vector<string> &delta_table_names,
-                                      const vector<string> &partition_cols, const string &proof_col,
-                                      const string &data_table, const RefreshMetadata::WindowPartitionLineage &lineage,
-                                      const WindowOutput &output, RefreshPublicationScope *publication_scope) {
+static string BuildDuckLakeWindowRefreshWithLineage(
+    RefreshMetadata &metadata, const RefreshTarget &target, const string &view_query_sql,
+    const vector<string> &delta_table_names, const vector<string> &partition_cols, const string &proof_col,
+    const string &data_table, const RefreshMetadata::WindowPartitionLineage &lineage, const WindowOutput &output,
+    RefreshPublicationScope *publication_scope, optional_ptr<const DeltaActivityResult> activity) {
 	const auto &view_name = target.view_name;
 	string affected_keys;
 	D_ASSERT(partition_cols.size() == 1);
 	auto output_col = RefreshMetadata::ParseWindowColumn(partition_cols[0]).first;
 	if (!lineage.ops.empty() &&
 	    BuildLineageDuckLakeAffectedKeysSQL(metadata, target, delta_table_names, proof_col, output_col,
-	                                        output.KeyCollation(output_col), lineage, affected_keys)) {
+	                                        output.KeyCollation(output_col), lineage, affected_keys, activity)) {
 		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: WINDOW_PARTITION (DuckLake lineage change-feed, %zu "
 		                    "sources)\n",
 		                    delta_table_names.size());
@@ -1483,7 +1493,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			}
 			return BuildDuckLakeWindowRefreshWithLineage(metadata, target, view_query_sql, delta_table_names,
 			                                             ducklake_scope, proof_col, data_table, lineage, output,
-			                                             publication_scope);
+			                                             publication_scope, activity);
 		}
 		// A global row number over a unique key has no partition column. For a single
 		// keyed input, both images of its DuckLake changes identify the affected keys.

@@ -5139,11 +5139,21 @@ static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &
 			std::swap(spine_column, lookup_key);
 		}
 		case_insensitive_map_t<string> lookup_columns;
-		if (!lookups || !spine_column || (!keeps_right && join.join_type != JoinType::LEFT) ||
-		    !VectorContains(spine->GetColumnBindings(), *key) ||
+		if (!lookups || (!spine_column && (facts.ducklake_table_info.empty() || keeps_right)) ||
+		    (!keeps_right && join.join_type != JoinType::LEFT) || !VectorContains(spine->GetColumnBindings(), *key) ||
 		    !IsLinearWindowInput(*spine, facts, table_indexes, scans, depth + 1, key, key_columns, lookups) ||
 		    !IsLinearWindowInput(*lookup, facts, table_indexes, scans, depth + 1, lookup_key, lookup_columns)) {
 			return false;
+		}
+		if (!spine_column) {
+			// A dimension joined on an expression has no inverse key. Leave its scan
+			// unfiltered and require it to be unchanged at refresh. It must not also
+			// occur under another alias that the keyed repair would filter.
+			return lookup_columns.size() == 1 &&
+			       std::count_if(facts.source_occurrences.begin(), facts.source_occurrences.end(),
+			                     [&](const auto &occurrence) {
+				                     return StringUtil::CIEquals(occurrence.table, lookup_columns.begin()->first);
+			                     }) == 1;
 		}
 		for (auto &column : lookup_columns) {
 			if (column.second.empty()) {
@@ -5217,15 +5227,35 @@ static string TopWindowOutputKey(const CreateMVPlanFacts &facts, const vector<st
 // scan must carry that value and the key unchanged, and no join above it may pad its rows with NULLs.
 static bool AddLookupLineageOps(const CreateMVPlanFacts &facts, const LinearWindowLookups &lookups,
                                 const string &output_col, vector<RefreshMetadata::WindowPartitionLineageOp> &out) {
-	for (auto &lookup : lookups.lookups) {
+	auto pending = lookups.lookups;
+	for (idx_t i = 0; i < pending.size(); ++i) {
+		auto lookup = pending[i];
 		auto binding = lookup.spine_column;
 		LogicalGet *get = nullptr;
+		bool expanded_union = false;
 		for (idx_t depth = 0; depth < LINEAR_BINDING_DEPTH && !get; depth++) {
 			if (!ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH)) {
 				return false;
 			}
 			get = LookupOperator(facts.gets_by_index, binding.table_index);
 			if (get) {
+				break;
+			}
+			// Each UNION ALL arm can supply the lookup value for a ranked key.
+			if (auto *setop = LookupOperator(facts.setops_by_index, binding.table_index)) {
+				if (facts.ducklake_table_info.empty() || !setop->setop_all ||
+				    setop->type != LogicalOperatorType::LOGICAL_UNION || setop->children.empty()) {
+					return false;
+				}
+				for (auto &child : setop->children) {
+					auto columns = child->GetColumnBindings();
+					if (binding.column_index >= columns.size()) {
+						return false;
+					}
+					lookup.spine_column = columns[binding.column_index];
+					pending.push_back(lookup);
+				}
+				expanded_union = true;
 				break;
 			}
 			// A GROUP BY column is the grouped value itself.
@@ -5240,6 +5270,9 @@ static bool AddLookupLineageOps(const CreateMVPlanFacts &facts, const LinearWind
 				return false;
 			}
 			binding = group->Binding();
+		}
+		if (expanded_union) {
+			continue;
 		}
 		auto spine = get ? lookups.spine_scans.find(get->table_index) : lookups.spine_scans.end();
 		auto occurrence = get ? facts.occurrence_by_index.find(get->table_index) : facts.occurrence_by_index.end();

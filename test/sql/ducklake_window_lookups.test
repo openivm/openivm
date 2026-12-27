@@ -1,0 +1,150 @@
+# name: test/sql/ducklake_window_lookups.test
+# description: Check DuckLake ranked lookups with changed and unchanged dimension tables
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+ATTACH '{TEST_DIR}/ducklake_window_lookups.db' AS dl (TYPE ducklake);
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+SET openivm_snapshot_publication=true;
+
+statement ok
+SET openivm_files_path='{TEST_DIR}';
+
+statement ok
+CREATE TABLE dl.recent(day INT, k INT, v INT, score INT);
+
+statement ok
+CREATE TABLE dl.archive(day INT, k INT, v INT, score INT);
+
+statement ok
+CREATE TABLE dl.owners(k INT, dim_id INT);
+
+statement ok
+CREATE TABLE dl.codes(v INT, label VARCHAR);
+
+statement ok
+CREATE TABLE dl.dims(id INT, kind VARCHAR);
+
+statement ok
+INSERT INTO dl.recent VALUES (1,1,7,10),(2,1,9,10),(1,2,7,1);
+
+statement ok
+INSERT INTO dl.archive VALUES (1,1,8,2),(1,2,8,5);
+
+statement ok
+INSERT INTO dl.owners VALUES (1, NULL),(2,42);
+
+statement ok
+INSERT INTO dl.codes VALUES (7,'A'),(8,'B');
+
+statement ok
+INSERT INTO dl.dims VALUES (-1,'other'),(42,'answer');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.picks AS
+SELECT r.day, r.k, r.score, c.label, d.kind
+FROM (
+  SELECT day, k, v, score, row_number() OVER (PARTITION BY day, k ORDER BY score DESC, v) AS rn
+  FROM (SELECT * FROM dl.recent UNION ALL SELECT * FROM dl.archive) s
+) r
+INNER JOIN dl.owners o ON o.k = r.k
+LEFT JOIN dl.codes c ON c.v = r.v
+LEFT JOIN dl.dims d ON d.id = coalesce(o.dim_id, -1)
+WHERE r.rn = 1;
+
+# A lookup change can reach either arm of the union.
+statement ok
+UPDATE dl.codes SET label = label || '!' WHERE v IN (7,8);
+
+statement ok
+PRAGMA refresh('picks');
+
+query II
+WITH expected AS (SELECT r.day, r.k, r.score, c.label, d.kind
+FROM (
+  SELECT day, k, v, score, row_number() OVER (PARTITION BY day, k ORDER BY score DESC, v) AS rn
+  FROM (SELECT * FROM dl.recent UNION ALL SELECT * FROM dl.archive) s
+) r
+INNER JOIN dl.owners o ON o.k = r.k
+LEFT JOIN dl.codes c ON c.v = r.v
+LEFT JOIN dl.dims d ON d.id = coalesce(o.dim_id, -1)
+WHERE r.rn = 1)
+SELECT (SELECT count(*) FROM (FROM dl.picks EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.picks));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_7069636b73_.sql');
+----
+true
+
+statement ok
+DELETE FROM dl.recent WHERE k=1 AND day=1;
+
+statement ok
+PRAGMA refresh('picks');
+
+query II
+WITH expected AS (SELECT r.day, r.k, r.score, c.label, d.kind
+FROM (
+  SELECT day, k, v, score, row_number() OVER (PARTITION BY day, k ORDER BY score DESC, v) AS rn
+  FROM (SELECT * FROM dl.recent UNION ALL SELECT * FROM dl.archive) s
+) r
+INNER JOIN dl.owners o ON o.k = r.k
+LEFT JOIN dl.codes c ON c.v = r.v
+LEFT JOIN dl.dims d ON d.id = coalesce(o.dim_id, -1)
+WHERE r.rn = 1)
+SELECT (SELECT count(*) FROM (FROM dl.picks EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.picks));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_7069636b73_.sql');
+----
+true
+
+# A change on the coalesced lookup must not disappear behind a keyed refresh.
+statement ok
+UPDATE dl.dims SET kind='changed' WHERE id=-1;
+
+statement ok
+PRAGMA refresh('picks');
+
+query II
+WITH expected AS (SELECT r.day, r.k, r.score, c.label, d.kind
+FROM (
+  SELECT day, k, v, score, row_number() OVER (PARTITION BY day, k ORDER BY score DESC, v) AS rn
+  FROM (SELECT * FROM dl.recent UNION ALL SELECT * FROM dl.archive) s
+) r
+INNER JOIN dl.owners o ON o.k = r.k
+LEFT JOIN dl.codes c ON c.v = r.v
+LEFT JOIN dl.dims d ON d.id = coalesce(o.dim_id, -1)
+WHERE r.rn = 1)
+SELECT (SELECT count(*) FROM (FROM dl.picks EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.picks));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_current_')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_7069636b73_.sql');
+----
+true
