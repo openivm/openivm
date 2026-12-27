@@ -1353,7 +1353,7 @@ static string BuildGlobalRankRefresh(const string &id, const string &data_table,
 			order += SqlUtils::QuoteIdentifier(column) + " ASC NULLS FIRST, ";
 		}
 		auto numbered = string(rank.try_cast ? "TRY_CAST" : "CAST") + "(ROW_NUMBER() OVER (ORDER BY " + order +
-		                rank_col + ") AS " + rank_type + ")";
+		                rank_col + " ASC) AS " + rank_type + ")";
 		auto current = "SELECT * REPLACE (" + numbered + " AS " + rank_col + ") FROM (SELECT " + columns + " FROM " +
 		               data_table + " WHERE " + is_affected + " IS NOT TRUE UNION ALL SELECT " + columns + " FROM " +
 		               scoped + ") openivm_ranked_groups";
