@@ -62,6 +62,8 @@ public:
 	// Keyed by the source's qualified catalog.schema.table name. Lets join compilation reuse the
 	// refresh's delta-activity counts and watermarks instead of re-querying every leaf.
 	unordered_map<string, SourceDeltaActivity> delta_activity;
+	// Native only. Map the exact signed DuckLake scan (including bounds) to its one published change.
+	unordered_map<string, string> ducklake_single_changes;
 };
 
 // RAII installer for `CompileFacts` on the active ClientContext. The

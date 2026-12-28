@@ -1665,9 +1665,22 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 		if (!source.has_deletes) {
 			return false;
 		}
+		string proof;
+		if (!source.single_change.empty()) {
+			proof = source.single_change + ":window:" + key;
+			auto cached = LookupDuckLakeProjection(context, proof);
+			if (cached) {
+				return *cached;
+			}
+		}
 		auto result =
 		    con.Query("SELECT 1 FROM " + delta + " GROUP BY " + key + " HAVING sum(" + weight + ") <> 0 LIMIT 1");
-		return !result->HasError() && result->RowCount() == 0;
+		if (result->HasError()) {
+			return false;
+		}
+		bool empty = result->RowCount() == 0;
+		RememberDuckLakeProjection(context, proof, empty);
+		return empty;
 	}
 	// A count of zero means the last copy left. A count equal to the net
 	// increase means the first copy arrived. Both change the distinct set.
@@ -1677,7 +1690,7 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 	// key was present on both sides, even if its multiplicity changed. This
 	// is not true over several commits: a key can appear and disappear.
 	auto changed = "sum(" + weight + ") <> 0";
-	if (source.single_commit && source.has_deletes) {
+	if (!source.single_change.empty() && source.has_deletes) {
 		changed += " AND min(" + weight + ") = max(" + weight + ")";
 	}
 	auto sql = "WITH d AS (SELECT " + key + " AS k, sum(" + weight + ") AS n, row_number() OVER () AS g FROM " + delta +

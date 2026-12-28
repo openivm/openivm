@@ -11,11 +11,48 @@
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/storage/object_cache.hpp"
 
 namespace duckdb {
 
+// Different consumers can have different watermarks but see the same one
+// table change. The key includes the attachment, table, immutable publication
+// and projection. An evicted or unproven entry simply runs the usual scan.
+class DuckLakeProjectionVerdict : public ObjectCacheEntry {
+public:
+	DuckLakeProjectionVerdict(bool empty, idx_t key_size) : empty(empty), key_size(key_size) {
+	}
+	static string ObjectType() {
+		return "openivm_ducklake_projection";
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	optional_idx GetEstimatedCacheMemory() const override {
+		return sizeof(*this) + key_size;
+	}
+	const bool empty;
+	const idx_t key_size;
+};
+
+optional<bool> LookupDuckLakeProjection(ClientContext &context, const string &key) {
+	auto verdict = context.db->GetObjectCache().Get<DuckLakeProjectionVerdict>(DuckLakeProjectionVerdict::ObjectType() +
+	                                                                           ":" + key);
+	if (!verdict) {
+		return {};
+	}
+	return verdict->empty;
+}
+
+void RememberDuckLakeProjection(ClientContext &context, const string &key, bool empty) {
+	if (!key.empty()) {
+		auto name = DuckLakeProjectionVerdict::ObjectType() + ":" + key;
+		context.db->GetObjectCache().Put(name, make_shared_ptr<DuckLakeProjectionVerdict>(empty, name.capacity()));
+	}
+}
+
 static string SnapshotChecks(const string &ids, bool single, const string &watermark, const string &current,
-                             const string &pin = "", bool single_source_probe = false) {
+                             const string &pin = "") {
 	auto contains = [&](const string &key) {
 		auto function = single ? "list_contains" : "list_has_any";
 		return "COALESCE(system.main." + string(function) + "(changes['" + key + "'], " + ids + "), false)";
@@ -33,10 +70,8 @@ static string SnapshotChecks(const string &ids, bool single, const string &water
 	if (!pin.empty()) {
 		checks += ", " + counts(pin) + " AND NOT COALESCE(bool_or(" + insert_expr + " OR " + delete_expr + " OR " +
 		          structural_expr + ") FILTER (WHERE snapshot_id > " + pin + "), false)";
-		if (single_source_probe) {
-			checks += ", COUNT(*) FILTER (WHERE snapshot_id > " + watermark + " AND (" + insert_expr + " OR " +
-			          delete_expr + ")) = 1";
-		}
+		checks += ", COUNT(*) FILTER (WHERE snapshot_id > " + watermark + " AND (" + insert_expr + " OR " +
+		          delete_expr + ")) = 1";
 	}
 	return checks;
 }
@@ -55,7 +90,7 @@ static string BuildDuckLakeSnapshotActivitySQL(const string &catalog_name, const
 	auto last = to_string(current_snapshot_id);
 	auto pin = publication < 0 ? "" : to_string(publication);
 	auto lower = publication < 0 || publication >= last_snapshot_id ? first : pin;
-	return "SELECT " + SnapshotChecks(values, single, first, last, pin, true) + " FROM ducklake_snapshots('" +
+	return "SELECT " + SnapshotChecks(values, single, first, last, pin) + " FROM ducklake_snapshots('" +
 	       SqlUtils::EscapeValue(catalog_name) + "') WHERE snapshot_id BETWEEN " + lower + " AND " + last;
 }
 
@@ -64,6 +99,7 @@ static string BuildDuckLakeSnapshotActivitySQL(const string &catalog_name, const
 // than reading the changed rows. A child may bind the current table instead
 // only after checking BOTH the publication and the intervening history.
 struct PublicationScan {
+	idx_t catalog_id = 0;
 	int64_t snapshot = -1;
 	bool current = false;
 	string projection;
@@ -144,6 +180,7 @@ static void FindPublicationScans(ClientContext &context, SelectStatement &query,
 				}
 				pub.projection = star.ToString();
 				pub.snapshot = snapshot;
+				pub.catalog_id = Catalog::GetCatalog(context, Identifier(loc.catalog_name)).GetOid();
 			}
 			pub.refs.emplace_back(&ref, public_view);
 			return;
@@ -286,7 +323,13 @@ static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metad
 			activity.has_changes = flag(0) || activity.has_deletes;
 			auto &pub = publications[pending[i].index];
 			pub.current = pub.snapshot >= 0 && !activity.requires_full_refresh && flag(4);
-			activity.single_commit = pending.size() == 1 && pub.current && flag(5);
+			// Watermarks can differ across siblings. If each range touches this table
+			// exactly once and the pinned publication is current, both must contain
+			// the same (last) table change through that publication.
+			if (pub.current && flag(5) && activity.source_table_id_to_backfill < 0) {
+				activity.single_change =
+				    to_string(pub.catalog_id) + ":" + to_string(pending[i].table) + ":" + to_string(pub.snapshot);
+			}
 		}
 	}
 	return results;
@@ -389,7 +432,7 @@ static void AccumulateDuckLakeDeltaSummary(DeltaActivityResult &summary, Refresh
 		source.has_changes = metadata_activity.has_changes;
 		source.has_deletes = metadata_activity.has_deletes;
 		source.requires_full_refresh = metadata_activity.requires_full_refresh;
-		source.single_commit = metadata_activity.single_commit;
+		source.single_change = metadata_activity.single_change;
 	} else {
 		ApplyChangeStats(source, GetDuckLakeDeltaChangeStats(metadata, loc, last_snap, cur_snap));
 	}

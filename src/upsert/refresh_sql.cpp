@@ -1376,6 +1376,12 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			if (!source.ducklake || !source.ok || source.source_table_name.empty()) {
 				continue;
 			}
+			if (source.has_deletes && !source.single_change.empty()) {
+				auto scan = BuildDuckLakeSignedDeltaRelation(
+				    {source.catalog_name, source.schema_name, source.source_table_name}, source.last_snapshot_id,
+				    source.current_snapshot_id);
+				inner_facts_slot_facts->ducklake_single_changes.emplace(std::move(scan), source.single_change);
+			}
 			const char *shape = !source.has_changes ? "UNCHANGED" : (source.has_deletes ? "MIXED" : "INSERT_ONLY");
 			inner_facts_slot_facts
 			    ->delta_shape[SqlUtils::FullName(source.catalog_name, source.schema_name, source.source_table_name)] =

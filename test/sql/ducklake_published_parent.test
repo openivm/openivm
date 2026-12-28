@@ -908,3 +908,127 @@ SELECT count(*) FROM openivm_refresh_profile
 WHERE step_name = 'generate_refresh_sql.delta_fast_paths' AND contains(detail, 'current_publication=true');
 ----
 1
+
+# One parent commit cancels on the columns two ranked consumers read.
+# Their watermarks differ since the views were created at different snapshots.
+statement ok
+CREATE TABLE dl.amendments(id INT, score INT, note VARCHAR);
+
+statement ok
+INSERT INTO dl.amendments VALUES (1,5,'initial'), (2,9,'other');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ratings AS SELECT * FROM dl.amendments;
+
+statement ok
+CREATE VIEW expected_ratings AS SELECT id, score, row_number() OVER (ORDER BY id, score) AS pos FROM dl.amendments;
+
+foreach v rank_a rank_b
+
+statement ok
+CREATE MATERIALIZED VIEW dl.{v} AS SELECT id, score, row_number() OVER (ORDER BY id, score) AS pos FROM dl.ratings;
+
+endloop
+
+statement ok
+UPDATE dl.amendments SET note='new' WHERE id=1;
+
+statement ok
+PRAGMA refresh('ratings');
+
+query I
+SELECT count(*) FROM (
+    (FROM dl.ratings EXCEPT ALL FROM dl.amendments)
+    UNION ALL
+    (FROM dl.amendments EXCEPT ALL FROM dl.ratings)
+);
+----
+0
+
+statement ok
+CALL enable_logging('QueryLog', storage='memory');
+
+foreach v rank_a rank_b
+
+statement ok
+PRAGMA refresh('{v}');
+
+query I
+SELECT count(*) FROM (
+    (FROM dl.{v} EXCEPT ALL FROM expected_ratings)
+    UNION ALL
+    (FROM expected_ratings EXCEPT ALL FROM dl.{v})
+);
+----
+0
+
+endloop
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE type='QueryLog' AND starts_with(message, 'SELECT 1 FROM (SELECT *,')
+    AND contains(message, 'ducklake_table_deletions') AND contains(message, 'GROUP BY');
+----
+1
+
+# A distinct publication must invalidate the proof. Only rank_a consumes
+# this one. The next publication alone cancels, but rank_b still needs both.
+statement ok
+UPDATE dl.amendments SET score=15 WHERE id=1;
+
+statement ok
+PRAGMA refresh('ratings');
+
+query I
+SELECT count(*) FROM (
+    (FROM dl.ratings EXCEPT ALL FROM dl.amendments)
+    UNION ALL
+    (FROM dl.amendments EXCEPT ALL FROM dl.ratings)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('rank_a');
+
+query I
+SELECT count(*) FROM (
+    (FROM dl.rank_a EXCEPT ALL FROM expected_ratings)
+    UNION ALL
+    (FROM expected_ratings EXCEPT ALL FROM dl.rank_a)
+);
+----
+0
+
+statement ok
+UPDATE dl.amendments SET note='again' WHERE id=1;
+
+statement ok
+PRAGMA refresh('ratings');
+
+query I
+SELECT count(*) FROM (
+    (FROM dl.ratings EXCEPT ALL FROM dl.amendments)
+    UNION ALL
+    (FROM dl.amendments EXCEPT ALL FROM dl.ratings)
+);
+----
+0
+
+foreach v rank_a rank_b
+
+statement ok
+PRAGMA refresh('{v}');
+
+query I
+SELECT count(*) FROM (
+    (FROM dl.{v} EXCEPT ALL FROM expected_ratings)
+    UNION ALL
+    (FROM expected_ratings EXCEPT ALL FROM dl.{v})
+);
+----
+0
+
+endloop

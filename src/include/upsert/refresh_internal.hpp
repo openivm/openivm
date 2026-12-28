@@ -181,12 +181,17 @@ struct DeltaActivityResult {
 		int64_t last_snapshot_id = -1;
 		int64_t current_snapshot_id = -1;
 		bool backfill_source_table_id = false;
-		bool single_commit = false;
+		// Identity of a published parent with exactly one pending data commit.
+		string single_change;
 		// Signed changes cancel on all columns read by the current window query.
 		bool unchanged_projection = false;
 	};
 	vector<Source> sources;
 };
+
+// Cache only a completed check on an immutable change range and exact projection.
+optional<bool> LookupDuckLakeProjection(ClientContext &context, const string &key);
+void RememberDuckLakeProjection(ClientContext &context, const string &key, bool empty);
 
 struct DuckLakeTableActivity {
 	bool ok = false;
@@ -194,7 +199,7 @@ struct DuckLakeTableActivity {
 	bool has_deletes = false;
 	bool requires_full_refresh = false;
 	int64_t source_table_id_to_backfill = -1;
-	bool single_commit = false;
+	string single_change;
 };
 
 struct RefreshCostEstimate;

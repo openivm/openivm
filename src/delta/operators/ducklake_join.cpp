@@ -100,7 +100,11 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 	vector<bool> activity_known(N, false);
 	if (skip_empty_enabled) {
 		auto compile_facts = openivm::CompileFactsContextSlot::Get(context);
-		std::map<string, vector<idx_t>> net_probes;
+		struct Probe {
+			vector<idx_t> leaves;
+			string proof;
+		};
+		std::map<string, Probe> net_probes;
 		// Compile facts are an optimization cache; skipping this scan falls back to authoritative metadata probes.
 		for (size_t i = 0; i < N; i++) { // mull-ignore: cxx_lt_to_ge
 			auto &get = *GetLeafScan(leaves[i]);
@@ -123,7 +127,20 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 				                                              old_snapshots[i], current_snapshots[i]);
 				auto probe = NetDeltaProbeSQL(con, get, delta);
 				if (!probe.empty()) {
-					net_probes[probe].push_back(i);
+					string proof;
+					auto change = compile_facts.ducklake_single_changes.find(delta);
+					if (change != compile_facts.ducklake_single_changes.end()) {
+						proof = change->second + ":join:" + NetDeltaProbeSQL(con, get, "");
+						auto cached = LookupDuckLakeProjection(context, proof);
+						if (cached) {
+							empty_table_delta[i] = *cached;
+							activity_known[i] = true;
+							continue;
+						}
+					}
+					auto &check = net_probes[probe];
+					check.leaves.push_back(i);
+					check.proof = std::move(proof);
 				}
 			}
 			activity_known[i] = empty_table_delta[i] || StringUtil::CIEquals(shape, "INSERT_ONLY") ||
@@ -142,9 +159,11 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 				idx_t column = 0;
 				for (auto &probe : net_probes) {
 					auto empty = result->Collection().GetValue(column++, 0);
-					if (!empty.IsNull() && empty.GetValue<bool>()) {
-						for (auto leaf : probe.second) {
-							empty_table_delta[leaf] = true;
+					if (!empty.IsNull()) {
+						auto verdict = empty.GetValue<bool>();
+						RememberDuckLakeProjection(context, probe.second.proof, verdict);
+						for (auto leaf : probe.second.leaves) {
+							empty_table_delta[leaf] = verdict;
 						}
 					}
 				}
