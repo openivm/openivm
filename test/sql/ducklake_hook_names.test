@@ -243,6 +243,50 @@ SELECT * FROM state();
 ----
 1	0	0	0	false
 
+# Naming a lake says nothing when the function can be a macro of the user by then. Only a function in the system database
+# cannot: the last hook writes, commits apart, and stays owed.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/hook_names_other.db' AS lb (DATA_PATH '{TEST_DIR}/hook_names_other');
+CREATE TABLE lb.audit(i INT);
+COPY (SELECT 9 AS i) TO '{TEST_DIR}/hook_names.parquet' (FORMAT parquet);
+CREATE SCHEMA memory.shadow;
+CREATE MACRO memory.shadow.ducklake_add_data_files(a, b, c) AS TABLE SELECT 1;
+CREATE OR REPLACE TABLE memory.hooks AS FROM (VALUES
+    ('macro', 'CREATE TEMP MACRO ducklake_add_data_files(a, b, c) AS TABLE SELECT 1; CALL ducklake_add_data_files(''lb'', ''audit'', ''{TEST_DIR}/hook_names.parquet'')'),
+    ('path', 'SET search_path = ''memory.shadow''; CALL ducklake_add_data_files(''lb'', ''audit'', ''{TEST_DIR}/hook_names.parquet'')'),
+    ('system', 'USE memory; CALL system.main.ducklake_add_data_files(''lb'', ''audit'', ''{TEST_DIR}/hook_names.parquet'')')) hooks(name, sql);
+
+foreach hook macro path system
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql || '; SELECT error(''stop'')' FROM memory.hooks WHERE name = '{hook}');
+
+statement error
+PRAGMA refresh('dl.a');
+----
+stop
+
+query III
+SELECT n = CASE '{hook}' WHEN 'system' THEN 2 ELSE 1 END, owed = ('{hook}' = 'system'), (SELECT count(*) FROM lb.audit) FROM state() result(n, dl_rows, logs_rows, memory_rows, owed);
+----
+true	true	0
+
+endloop
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELECT 1';
+DELETE FROM dl.t WHERE i = 2;
+PRAGMA refresh('dl.a');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
+       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0	0
+
+statement ok
+INSERT INTO dl.t VALUES (2);
+
 # A table that the hook of one view creates also counts for the hook of the next view: both are one refresh.
 statement ok
 CREATE MATERIALIZED VIEW dl.b AS SELECT n + 1 AS m FROM dl.a;

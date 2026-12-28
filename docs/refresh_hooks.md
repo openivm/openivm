@@ -79,7 +79,9 @@ The examples below register hooks by selecting the key this way. A hook row whos
   statement did to the session, in that hook or in one that runs before it: a table without its
   database after `USE`, `CREATE` or `DROP`, or a value such as `getvariable('target')` after `SET`.
   A statement that names the other database itself always stages the refresh, as in
-  `INSERT INTO logs.main.audit` or `CALL ducklake_add_data_files('logs', ...)`. Each hook is then
+  `INSERT INTO logs.main.audit` or `CALL ducklake_add_data_files('logs', ...)`. After a `USE`, `CREATE`
+  or `DROP`, that name can be a macro, so such a call must also name the function in full, as
+  `system.main.ducklake_add_data_files`. Each hook is then
   one transaction of its own on another connection, which continues the caller's session: if it
   fails, nothing it wrote stays. It cannot write to two other databases. Views whose metadata is in
   another database are always staged. OpenIVM records `openivm_views.pending_after_hook` and retries the

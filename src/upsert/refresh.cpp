@@ -614,6 +614,10 @@ static string NamedDatabase(ClientContext &context, const SQLStatement &statemen
 		return ""; // Only the user's macro knows.
 	}
 	auto database = database_of(function.GetQualifiedName());
+	if (names_changed &&
+	    !StringUtil::CIEquals(function.GetQualifiedName().Catalog().GetIdentifierName(), SYSTEM_CATALOG)) {
+		return ""; // By now it can be a macro. Nobody can create one in the system database.
+	}
 	if (!database.empty() && !StringUtil::CIEquals(database, SYSTEM_CATALOG)) {
 		return database;
 	}
