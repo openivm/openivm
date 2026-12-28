@@ -509,50 +509,42 @@ SELECT id, val FROM (
   FROM dl.members m LEFT JOIN direct_choice d ON m.id=d.id LEFT JOIN group_choice g ON m.grp=g.grp
 ) z WHERE rn=1;
 
+# First change only the score in a constant group. Then the score in
+# group b changes the winner to NULL. Finally change the payload itself.
+foreach step 1 2 3
+
 statement ok
-UPDATE dl.choices SET score=40 WHERE id=1;
+UPDATE dl.choices SET score=40, val=CASE WHEN {step}=3 THEN 50 ELSE val END
+WHERE id=CASE WHEN {step}=2 THEN 3 ELSE 1 END;
 
 statement ok
 PRAGMA refresh('choices_mv');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.choices_mv EXCEPT ALL FROM dl.choices)),
+       (SELECT count(*) FROM (FROM dl.choices EXCEPT ALL FROM dl.choices_mv));
+----
+0	0
+
 statement ok
 PRAGMA refresh('chosen');
+
+query II
+WITH expected AS (
+  SELECT m.id, coalesce(
+    (SELECT val FROM dl.choices c WHERE c.id=m.id ORDER BY score DESC LIMIT 1),
+    (SELECT val FROM dl.choices c WHERE c.grp=m.grp ORDER BY score DESC LIMIT 1)) AS val
+  FROM dl.members m
+)
+SELECT (SELECT count(*) FROM (FROM dl.chosen EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.chosen));
+----
+0	0
+
+endloop
 
 query I
 SELECT count(*) FROM openivm_refresh_profile
 WHERE step_name='check_empty_delta' AND detail='unchanged ranked lookups';
 ----
 1
-
-# Group b has two different payloads, including NULL, so order matters.
-statement ok
-UPDATE dl.choices SET score=40 WHERE id=3;
-
-statement ok
-PRAGMA refresh('choices_mv');
-
-statement ok
-PRAGMA refresh('chosen');
-
-query II
-SELECT * FROM dl.chosen ORDER BY id;
-----
-1	20
-8	NULL
-9	20
-
-statement ok
-UPDATE dl.choices SET val=50 WHERE id=1;
-
-statement ok
-PRAGMA refresh('choices_mv');
-
-statement ok
-PRAGMA refresh('chosen');
-
-query II
-SELECT * FROM dl.chosen ORDER BY id;
-----
-1	50
-8	NULL
-9	50
