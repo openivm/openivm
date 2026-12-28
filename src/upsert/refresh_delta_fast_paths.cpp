@@ -51,6 +51,88 @@ void RememberDuckLakeProjection(ClientContext &context, const string &key, bool 
 	}
 }
 
+// ducklake_snapshots() binds and decodes the whole catalog history before applying a
+// snapshot filter. Read just the pinned interval for ordinary table writes. Use the
+// public manifest reader below for structural changes, gaps and unfamiliar record formats.
+struct DuckLakeWriteRange {
+	struct Writes {
+		int64_t latest = -1;
+		int64_t previous = -1;
+		int64_t deletion = -1;
+	};
+	unordered_map<string, Writes> tables;
+
+	bool Read(Connection &con, const string &catalog, int64_t lo, int64_t hi) {
+		if (lo < 0 || hi <= lo) {
+			return false;
+		}
+		auto prefix = SqlUtils::QuoteIdentifier("__ducklake_metadata_" + catalog) + ".";
+		auto result = con.Query("SELECT snapshot_id, changes_made FROM " + prefix + "ducklake_snapshot JOIN " + prefix +
+		                        "ducklake_snapshot_changes USING (snapshot_id) WHERE snapshot_id BETWEEN " +
+		                        to_string(lo) + " AND " + to_string(hi) + " ORDER BY snapshot_id");
+		if (result->HasError() || result->RowCount() != static_cast<idx_t>(hi - lo) + 1) {
+			return false;
+		}
+		auto rows = result->Collection().GetRows();
+		for (idx_t i = 0; i < result->RowCount(); i++) {
+			auto snapshot = rows[i].GetValue(0);
+			auto expected = lo + static_cast<int64_t>(i);
+			if (snapshot.IsNull() || snapshot.GetValue<int64_t>() != expected) {
+				return false;
+			}
+			if (i == 0) {
+				continue; // Only the presence of the starting snapshot matters.
+			}
+			auto changes = rows[i].GetValue(1);
+			if (changes.IsNull() || !Record(expected, changes.GetValue<string>())) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	bool Record(int64_t snapshot, const string &changes) {
+		if (changes.empty()) {
+			return false;
+		}
+		for (auto &item : StringUtil::Split(changes, ',')) {
+			auto split = item.find(':');
+			if (split == string::npos || split + 1 == item.size()) {
+				return false;
+			}
+			auto type = item.substr(0, split);
+			auto value = item.substr(split + 1);
+			if (type == "created_view" || type == "created_table") {
+				// A new object cannot write an existing table id. Reject quoted
+				// names containing separators instead of interpreting any fragments.
+				if (value.front() != '"' || value.back() != '"' || std::count(value.begin(), value.end(), '"') % 2) {
+					return false;
+				}
+				continue;
+			}
+			if (value.front() == '0' || !std::all_of(value.begin(), value.end(), StringUtil::CharacterIsDigit)) {
+				return false;
+			}
+			if (type == "dropped_view") {
+				continue;
+			}
+			bool removed = type == "deleted_from_table" || type == "inlined_delete";
+			if (!removed && type != "inserted_into_table" && type != "inlined_insert") {
+				return false;
+			}
+			auto &write = tables[value];
+			if (removed) {
+				write.deletion = snapshot;
+			}
+			if (write.latest != snapshot) {
+				write.previous = write.latest;
+				write.latest = snapshot;
+			}
+		}
+		return true;
+	}
+};
+
 static string SnapshotChecks(const string &ids, bool single, const string &watermark, const string &current,
                              const string &pin = "") {
 	auto contains = [&](const string &key) {
@@ -281,6 +363,43 @@ static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metad
 	}
 	for (auto &entry : probes) {
 		auto &pending = entry.second;
+		auto set_publication = [&](const Pending &probe, bool current, bool single) {
+			auto &activity = results[probe.index];
+			auto &pub = publications[probe.index];
+			pub.current = pub.snapshot >= 0 && !activity.requires_full_refresh && current;
+			// Watermarks can differ across siblings. If each range touches this table
+			// exactly once and the pinned publication is current, both must contain
+			// the same (last) table change through that publication.
+			if (pub.current && single && activity.source_table_id_to_backfill < 0) {
+				activity.single_change =
+				    to_string(pub.catalog_id) + ":" + to_string(probe.table) + ":" + to_string(pub.snapshot);
+			}
+		};
+		auto hi = sources[pending.front().index].current_snap;
+		auto lo = hi;
+		for (auto &probe : pending) {
+			auto &source = sources[probe.index];
+			auto pin = publications[probe.index].snapshot;
+			if (source.current_snap != hi || pin > hi) {
+				lo = -1;
+				break;
+			}
+			lo = MinValue(lo, pin < 0 ? source.old_snap : MinValue(pin, source.old_snap));
+		}
+		DuckLakeWriteRange writes;
+		if (writes.Read(con, entry.first, lo, hi)) {
+			for (auto &probe : pending) {
+				const auto &table = writes.tables[to_string(probe.table)];
+				auto watermark = sources[probe.index].old_snap;
+				auto &activity = results[probe.index];
+				activity.ok = true;
+				activity.has_deletes = table.deletion > watermark;
+				activity.has_changes = table.latest > watermark;
+				set_publication(probe, table.latest <= publications[probe.index].snapshot,
+				                activity.has_changes && table.previous <= watermark);
+			}
+			continue;
+		}
 		string sql;
 		bool check_pins = std::any_of(pending.begin(), pending.end(),
 		                              [&](const Pending &p) { return publications[p.index].snapshot >= 0; });
@@ -321,14 +440,8 @@ static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metad
 			activity.requires_full_refresh = flag(2) || !flag(3);
 			activity.has_deletes = flag(1) || activity.requires_full_refresh;
 			activity.has_changes = flag(0) || activity.has_deletes;
-			auto &pub = publications[pending[i].index];
-			pub.current = pub.snapshot >= 0 && !activity.requires_full_refresh && flag(4);
-			// Watermarks can differ across siblings. If each range touches this table
-			// exactly once and the pinned publication is current, both must contain
-			// the same (last) table change through that publication.
-			if (pub.current && flag(5) && activity.source_table_id_to_backfill < 0) {
-				activity.single_change =
-				    to_string(pub.catalog_id) + ":" + to_string(pending[i].table) + ":" + to_string(pub.snapshot);
+			if (check_pins) {
+				set_publication(pending[i], flag(4), flag(5));
 			}
 		}
 	}
@@ -357,6 +470,13 @@ DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeS
 		return activity;
 	}
 	if (!table_ids.empty() && std::all_of(table_ids.begin(), table_ids.end(), [](int64_t id) { return id >= 0; })) {
+		DuckLakeWriteRange writes;
+		if (writes.Read(con, loc.catalog_name, after_snapshot_id, through_snapshot_id)) {
+			activity.ok = true;
+			activity.has_changes = std::any_of(table_ids.begin(), table_ids.end(),
+			                                   [&](int64_t id) { return writes.tables.count(to_string(id)); });
+			return activity;
+		}
 		// The manifest also reports ALTER and DROP, and a recreated table drops the old id.
 		auto sql =
 		    BuildDuckLakeSnapshotActivitySQL(loc.catalog_name, table_ids, after_snapshot_id, through_snapshot_id);
