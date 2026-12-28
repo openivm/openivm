@@ -172,9 +172,10 @@ static void LoadDuckLakeParentLocations(Connection &con, RefreshMetadata::ViewRe
 	if (parents.empty() || !record.view.count("internal_schema")) {
 		return;
 	}
-	auto locations =
-	    con.Query("SELECT view_name, view_catalog, view_schema, internal_schema FROM " + string(openivm::VIEWS_TABLE) +
-	              " WHERE view_name COLLATE \"binary\" IN (" + StringUtil::Join(parents, ", ") + ")");
+	auto locations = con.Query("SELECT view_name, view_catalog, view_schema, internal_schema, view_sql_name, "
+	                           "(sql_string IS NOT NULL AND sql_string <> '') AS parent_has_query FROM " +
+	                           string(openivm::VIEWS_TABLE) + " WHERE view_name COLLATE \"binary\" IN (" +
+	                           StringUtil::Join(parents, ", ") + ")");
 	if (locations->HasError()) {
 		return;
 	}
@@ -931,6 +932,9 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		bool has_downstream = cross_system && !split_native && !split_protocol && probe_meta.HasDownstreamViews(vn);
 		bool standalone_ducklake = cross_system && !split_native && !split_protocol && !has_downstream &&
 		                           probe_meta.IsDuckLakeCatalog(view_catalog_name);
+		if (view_record) {
+			view_record->standalone_ducklake = standalone_ducklake;
+		}
 		bool atomic_ducklake_data =
 		    cross_system && !split_native && (split_protocol || has_downstream || standalone_ducklake);
 		// Source-delta cleanup outside the database the data transaction writes (or, for native

@@ -34,6 +34,7 @@ public:
 		// Filled by the refresh owner before sharing the record with SQL generation.
 		unordered_map<string, int64_t> source_snapshots;
 		unordered_map<string, case_insensitive_map_t<Value>> parent_locations;
+		bool standalone_ducklake = false;
 		mutable std::atomic<bool> invalidated {false};
 	};
 

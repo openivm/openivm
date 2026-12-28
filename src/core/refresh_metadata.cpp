@@ -527,12 +527,21 @@ string RefreshMetadata::GetViewSQLName(const string &view_key) {
 
 unordered_map<string, QualifiedName> RefreshMetadata::GetPublicViewNames(const vector<string> &view_keys) {
 	unordered_map<string, QualifiedName> names;
-	if (view_keys.empty()) {
-		return names;
-	}
 	vector<string> keys;
 	for (const auto &key : view_keys) {
-		keys.push_back(Value(key).ToSQLString());
+		// The attempt already read the names of its DuckLake parents when
+		// resolving the physical table pins. Other registries still need SQL.
+		auto live = CachedValue(key, "parent_has_query");
+		if (!live) {
+			keys.push_back(Value(key).ToSQLString());
+		} else if (!live->IsNull() && live->GetValue<bool>()) {
+			names.emplace(key, QualifiedName(Identifier(ReadViewString(key, "view_catalog")),
+			                                 Identifier(ReadViewString(key, "view_schema")),
+			                                 Identifier(GetViewSQLName(key))));
+		}
+	}
+	if (keys.empty()) {
+		return names;
 	}
 	auto rows =
 	    SqlUtils::QueryOrThrow(con,

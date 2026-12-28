@@ -1422,7 +1422,10 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 
 	string delta_view_name_bare = SqlUtils::DeltaName(view_name);
 	string delta_view_name = internal_catalog_prefix + SqlUtils::QuoteIdentifier(delta_view_name_bare);
-	bool has_downstream = metadata.HasDownstreamViews(view_name, false);
+	// Within this locked attempt the owner's check included both published
+	// and direct consumers. A negative result covers this narrower question.
+	bool standalone = view_record && !view_record->invalidated && view_record->standalone_ducklake;
+	bool has_downstream = !standalone && metadata.HasDownstreamViews(view_name, false);
 	bool full_recompute_needs_cascade_delta = has_downstream || active_facts.force_view_delta_cascade;
 	bool use_full_recompute = force_full_refresh || metadata_requires_full_refresh ||
 	                          view_query_type == RefreshType::FULL_REFRESH || adaptive_recompute;
