@@ -2196,10 +2196,9 @@ bool RefreshMetadata::IsNativeCatalog(const string &catalog_name) {
 // Bind and read DuckLake's snapshot function directly so the query pragma can use
 // the caller's transaction without re-entering the locked SQL query interface.
 static int64_t GetTransactionalDuckLakeSnapshot(ClientContext &context, const string &catalog_name,
-                                               const char *function_name = "ducklake_current_snapshot") {
+                                                const char *function_name = "ducklake_current_snapshot") {
 	auto &entry = Catalog::GetEntry<TableFunctionCatalogEntry>(
-	    context,
-	    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(function_name)));
+	    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(function_name)));
 	BoundTableFunction function(*entry.functions.GetFunctionByOffset(0));
 	vector<Value> arguments {Value(catalog_name)};
 	named_argument_map_t named_arguments;

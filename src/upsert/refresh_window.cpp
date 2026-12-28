@@ -901,8 +901,7 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 				    source_spec == lookup_spec && op.lookup_out_cast.empty() &&
 				    std::any_of(lineage.ops.begin(), lineage.ops.end(), [&](const auto &direct) {
 					    return (direct.kind == WindowLineageKind::DIRECT || direct.kind == WindowLineageKind::LINEAR) &&
-					           direct.source_cast.empty() &&
-					           StringUtil::CIEquals(direct.output_col, proof_col) &&
+					           direct.source_cast.empty() && StringUtil::CIEquals(direct.output_col, proof_col) &&
 					           StringUtil::CIEquals(direct.source_col, op.lookup_out) &&
 					           StringUtil::CIEquals(direct.source, op.source);
 				    });
