@@ -474,3 +474,85 @@ SELECT contains(split_part(content, ';', 1), 'region = ''west''') AND contains(c
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_77657374_.sql');
 ----
 true
+
+# The same ranked input supplies direct and indirect household keys. A score
+# change is harmless only when every touched partition has a constant payload.
+statement ok
+CREATE TABLE dl.members(id INTEGER, grp VARCHAR);
+
+statement ok
+INSERT INTO dl.members VALUES (1,'a'),(8,'b'),(9,'a');
+
+statement ok
+CREATE TABLE dl.choices(id INTEGER, grp VARCHAR, val INTEGER, score INTEGER);
+
+statement ok
+INSERT INTO dl.choices VALUES (1,'a',20,10),(2,'a',20,20),(3,'b',NULL,10),(4,'b',30,20);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.choices_mv AS SELECT * FROM dl.choices;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.chosen AS
+WITH direct_choice AS (
+  SELECT id, val FROM (
+    SELECT id, val, row_number() OVER (PARTITION BY id ORDER BY score DESC) AS rn FROM dl.choices_mv
+  ) t WHERE rn=1
+), group_choice AS (
+  SELECT grp, val FROM (
+    SELECT grp, val, row_number() OVER (PARTITION BY grp ORDER BY score DESC) AS rn FROM dl.choices_mv
+  ) t WHERE rn=1
+)
+SELECT id, val FROM (
+  SELECT m.id, coalesce(d.val, g.val) AS val,
+    row_number() OVER (PARTITION BY m.id ORDER BY m.grp) AS rn
+  FROM dl.members m LEFT JOIN direct_choice d ON m.id=d.id LEFT JOIN group_choice g ON m.grp=g.grp
+) z WHERE rn=1;
+
+statement ok
+UPDATE dl.choices SET score=40 WHERE id=1;
+
+statement ok
+PRAGMA refresh('choices_mv');
+
+statement ok
+PRAGMA refresh('chosen');
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE step_name='check_empty_delta' AND detail='unchanged ranked lookups';
+----
+1
+
+# Group b has two different payloads, including NULL, so order matters.
+statement ok
+UPDATE dl.choices SET score=40 WHERE id=3;
+
+statement ok
+PRAGMA refresh('choices_mv');
+
+statement ok
+PRAGMA refresh('chosen');
+
+query II
+SELECT * FROM dl.chosen ORDER BY id;
+----
+1	20
+8	NULL
+9	20
+
+statement ok
+UPDATE dl.choices SET val=50 WHERE id=1;
+
+statement ok
+PRAGMA refresh('choices_mv');
+
+statement ok
+PRAGMA refresh('chosen');
+
+query II
+SELECT * FROM dl.chosen ORDER BY id;
+----
+1	50
+8	NULL
+9	50

@@ -1632,16 +1632,48 @@ static AuxCatalogTarget ResolveAuxCatalogTarget(RefreshMetadata &metadata, Conne
 	return target;
 }
 
+// Ignore order-only churn when all winners are interchangeable. First prove
+// the bag of (partition, payload) is unchanged for every lookup. Then check
+// that no touched key has a different payload in the pinned current rows.
+static bool UnchangedRankedLookups(Connection &con, const WindowRankedLookup &lookups, const string &delta,
+                                   const string &current) {
+	// Constant per single key implies constant on each finer composite partition.
+	auto &value = lookups.value;
+	auto &keys = lookups.keys;
+	if (value.empty() || keys.size() < 2 || std::find(keys.begin(), keys.end(), value) != keys.end() ||
+	    !std::all_of(lookups.composite.begin(), lookups.composite.end(),
+	                 [&](auto &col) { return std::find(keys.begin(), keys.end(), col) != keys.end(); })) {
+		return false;
+	}
+	vector<string> checks;
+	for (auto &key : keys) {
+		checks.push_back("SELECT 1 FROM (SELECT * FROM " + current + ") c SEMI JOIN d ON c." + key +
+		                 " IS NOT DISTINCT FROM d." + key + " AND c." + value + " IS DISTINCT FROM d." + value);
+	}
+	auto names = StringUtil::Join(keys, ", ") + ", " + value;
+	auto weight = string(openivm::MULTIPLICITY_COL);
+	ScopedDefaultCollation binary(*con.context, Value(""));
+	auto changes =
+	    con.Query("SELECT 1 FROM " + delta + " GROUP BY " + names + " HAVING sum(" + weight + ") <> 0 LIMIT 1");
+	if (changes->HasError() || changes->RowCount() != 0) {
+		return false;
+	}
+	auto result = con.Query("WITH d AS MATERIALIZED (SELECT " + names + " FROM " + delta + " WHERE " + weight +
+	                        " > 0) " + StringUtil::Join(checks, " UNION ALL ") + " LIMIT 1");
+	return !result->HasError() && result->RowCount() == 0;
+}
+
 // Check the projection as a bag unless every occurrence feeds a deduplication.
 static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata &metadata, Connection &con,
                                          const string &view, const DeltaActivityResult::Source &source,
-                                         const string &current_query, bool &distinct) {
+                                         const string &current_query, bool &distinct, bool ranked) {
 	if (!source.ok || source.backfill_source_table_id || source.last_snapshot_id < 0 ||
 	    source.current_snapshot_id <= source.last_snapshot_id) {
 		return false;
 	}
 	auto query = current_query.empty() ? metadata.GetViewQuery(view) : current_query;
 	auto table = SqlUtils::FullName(source.catalog_name, source.schema_name, source.source_table_name);
+	WindowRankedLookup lookups;
 	string key;
 	try {
 		auto collation = metadata.GetRefreshCollation(view, context);
@@ -1651,7 +1683,8 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 		ScopedDefaultCollation creation_collation(*con.context, collation);
 		ScopedTimeZone timezone(*con.context, metadata.GetCreationTimeZone(view));
 		ScopedViewSearchPath path(*con.context, metadata.GetCreationSearchPath(view));
-		con.context->RunFunctionInTransaction([&]() { key = WindowInputKey(*con.context, query, table, distinct); });
+		con.context->RunFunctionInTransaction(
+		    [&]() { key = WindowInputKey(*con.context, query, table, distinct, ranked ? &lookups : nullptr); });
 	} catch (std::exception &) {
 		return false;
 	}
@@ -1660,6 +1693,10 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 	}
 	auto delta = BuildDuckLakeSignedDeltaRelation({source.catalog_name, source.schema_name, source.source_table_name},
 	                                              source.last_snapshot_id, source.current_snapshot_id);
+	if (ranked) {
+		return UnchangedRankedLookups(con, lookups, delta,
+		                              table + " AT (VERSION => " + to_string(source.current_snapshot_id) + ")");
+	}
 	auto weight = string(openivm::MULTIPLICITY_COL);
 	if (!distinct) {
 		if (!source.has_deletes) {
@@ -1747,17 +1784,30 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 				continue;
 			}
 			// A changed lookup outside the keyed plan forces a whole-view comparison.
-			// Do not rescan deltas that already have a usable partition key.
-			if (!unscoped && (!lineage.keyed_sources || !source.has_deletes ||
-			                  std::any_of(lineage.ops.begin(), lineage.ops.end(), [&](const auto &op) {
-				                  return ResolveDeltaMetadataKey(metadata, view_name, op.source, delta_tables) ==
-				                         source.delta_table_name;
-			                  }))) {
-				continue;
+			// Recheck keyed inputs only when the same parent feeds direct and lookup keys.
+			bool ranked = false;
+			if (!unscoped) {
+				if (!lineage.keyed_sources || !source.has_deletes) {
+					continue;
+				}
+				bool covered = false, direct = false, lookup = false;
+				for (auto &op : lineage.ops) {
+					if (ResolveDeltaMetadataKey(metadata, view_name, op.source, delta_tables) ==
+					    source.delta_table_name) {
+						covered = true;
+						direct |= op.kind == WindowLineageKind::DIRECT;
+						lookup |= op.kind == WindowLineageKind::LOOKUP;
+					}
+				}
+				ranked =
+				    direct && lookup && activity.tables_with_changes == 1 && !activity.current_source_query.empty();
+				if (covered && !ranked) {
+					continue;
+				}
 			}
 			bool distinct = false;
 			if (!UnchangedDuckLakeWindowInput(context, metadata, con, view_name, source, activity.current_source_query,
-			                                  distinct)) {
+			                                  distinct, ranked)) {
 				continue;
 			}
 			source.unchanged_projection = !distinct;
@@ -1765,7 +1815,9 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 				activity.ducklake_snapshot_advances.emplace_back(source.delta_table_name, source.current_snapshot_id,
 				                                                 -1);
 				if (reason) {
-					*reason = distinct ? "unchanged distinct input" : "unchanged window input";
+					*reason = ranked     ? "unchanged ranked lookups"
+					          : distinct ? "unchanged distinct input"
+					                     : "unchanged window input";
 				}
 				activity.active_delta_table_names.clear();
 				break;

@@ -26,8 +26,15 @@ class Planner;
 
 // Compiler-only source boundary; generated columns retain their logical identity.
 void PlanWithSourceColumns(Planner &planner, unique_ptr<SQLStatement> statement);
-// Identity of the raw input columns read by the view, and whether every use discards duplicates.
-string WindowInputKey(ClientContext &context, const string &query, const string &source, bool &distinct);
+struct WindowRankedLookup {
+	vector<string> keys;
+	vector<string> composite;
+	string value;
+};
+// Identity of the raw input columns read by the view. When lookups are requested,
+// every scan must also feed a rank-one lookup exposing one value per partition.
+string WindowInputKey(ClientContext &context, const string &query, const string &source, bool &distinct,
+                      WindowRankedLookup *lookups);
 // Throws when a bound, unoptimized plan reads a source's virtual rowid (issue #136).
 void RejectRowIdReferences(LogicalOperator &op);
 TableFunction SourceColumnsFunction();

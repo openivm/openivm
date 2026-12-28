@@ -4842,8 +4842,80 @@ static bool DeduplicatesInput(const CreateMVPlanFacts &facts, LogicalOperator &n
 	                   [&](const auto &expr) { return IsRankEqualsOne(*expr, facts, window); });
 }
 
+// A lookup that exposes the partition columns and one payload. The ordering
+// can change without changing the lookup when the payload is constant per key.
+static bool RankedLookup(const CreateMVPlanFacts &facts, LogicalGet &scan, WindowRankedLookup &lookup) {
+	auto column = [&](Expression &expr, string &name) {
+		auto ref = GetLocalIdentityRef(expr);
+		LogicalGet *get;
+		ProjectionIndex index;
+		if (!ref || !IsGroupScopeTieSafeType(ref->GetReturnType()) ||
+		    !ResolveBareBindingToGet(ref->Binding(), facts, get, index) || get != &scan ||
+		    !GetLogicalGetColumnName(scan, index, name)) {
+			return false;
+		}
+		name = SqlUtils::QuoteIdentifier(name);
+		return true;
+	};
+	auto next = [&](LogicalOperator &op) {
+		auto node = facts.positions.at(&op).parent;
+		while (node && node->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+		       std::all_of(node->expressions.begin(), node->expressions.end(),
+		                   [](auto &e) { return GetLocalIdentityRef(*e) != nullptr; })) {
+			node = facts.positions.at(node).parent;
+		}
+		return node;
+	};
+	auto node = next(scan);
+	if (!node || node->type != LogicalOperatorType::LOGICAL_WINDOW) {
+		return false;
+	}
+	auto &window = node->Cast<LogicalWindow>();
+	auto rank = GetLinearRowNumber(window, true);
+	auto filter = next(window);
+	if (!rank || !filter || filter->type != LogicalOperatorType::LOGICAL_FILTER || filter->expressions.size() != 1 ||
+	    filter->expressions[0]->GetExpressionType() != ExpressionType::COMPARE_EQUAL ||
+	    !IsRankEqualsOne(*filter->expressions[0], facts, window)) {
+		return false;
+	}
+	auto output = facts.positions.at(filter).parent;
+	if (!output || output->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return false;
+	}
+	string name;
+	for (auto &order : rank->OrderBy()) {
+		if (!column(*order.expression, name)) {
+			return false;
+		}
+	}
+	vector<string> partition;
+	for (auto &expr : rank->Partitions()) {
+		if (!column(*expr, name)) {
+			return false;
+		}
+		partition.push_back(name);
+		auto &keys = rank->Partitions().size() == 1 ? lookup.keys : lookup.composite;
+		if (!VectorContains(keys, name)) {
+			keys.push_back(name);
+		}
+	}
+	for (auto &expr : output->expressions) {
+		if (!column(*expr, name)) {
+			return false;
+		}
+		if (!VectorContains(partition, name)) {
+			if (!lookup.value.empty() && lookup.value != name) {
+				return false;
+			}
+			lookup.value = name;
+		}
+	}
+	return true;
+}
+
 // Compare the values read by every occurrence of this input, before filters and normalization.
-string WindowInputKey(ClientContext &context, const string &query, const string &source, bool &distinct) {
+string WindowInputKey(ClientContext &context, const string &query, const string &source, bool &distinct,
+                      WindowRankedLookup *lookups) {
 	distinct = true;
 	auto statement = SqlUtils::TryParseSelect(query);
 	if (!statement) {
@@ -4882,6 +4954,9 @@ string WindowInputKey(ClientContext &context, const string &query, const string 
 				return "";
 			}
 			node = facts.positions.at(node).parent;
+		}
+		if (lookups && !RankedLookup(facts, scan, *lookups)) {
+			return "";
 		}
 		distinct = distinct && node && DeduplicatesInput(facts, *node);
 		for (auto &id : ids) {
