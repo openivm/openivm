@@ -1850,13 +1850,17 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 	}
 	auto metadata_location = RefreshMetadata::UseCatalog(context, con, resolved.view_catalog_name);
 	RefreshMetadata metadata(con);
-	auto key = metadata.FindViewKey(resolved.view_catalog_name, resolved.view_schema_name, name);
+	// The successful registry lookup also gives the exact spelling of the
+	// catalog and schema. Only fallback resolution needs another lookup.
+	RefreshMetadata::StoredViewLocation location;
+	auto key = metadata.FindViewKey(resolved.view_catalog_name, resolved.view_schema_name, name, false, &location);
 	// Before the first materialized view there is no metadata to search or to point the user at. A missing
 	// view registry next to existing source metadata is damage, and keeps the detailed error below.
 	auto table_exists = [&](const char *table) {
 		return !con.Query("SELECT 1 FROM " + string(table) + " LIMIT 0")->HasError();
 	};
-	const bool has_metadata = table_exists(openivm::VIEWS_TABLE) || table_exists(openivm::DELTA_TABLES_TABLE);
+	const bool has_metadata =
+	    !key.empty() || table_exists(openivm::VIEWS_TABLE) || table_exists(openivm::DELTA_TABLES_TABLE);
 	if (key.empty() && parts.size() == 1 && has_metadata) {
 		key = metadata.ResolveViewName(name, resolved.view_catalog_name, resolved.view_schema_name);
 		if (metadata.GetViewQuery(key).empty()) {
@@ -1900,7 +1904,9 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 		                       "view_catalog and view_schema in %s",
 		                       view_name, RefreshMetadata::MetadataTable(con, openivm::VIEWS_TABLE));
 	}
-	auto location = metadata.GetStoredViewLocation(key, resolved.view_catalog_name, resolved.view_schema_name);
+	if (location.catalog_name.empty() || location.schema_name.empty()) {
+		location = metadata.GetStoredViewLocation(key, resolved.view_catalog_name, resolved.view_schema_name);
+	}
 	resolved.view_catalog_name = location.catalog_name;
 	resolved.view_schema_name = location.schema_name;
 	resolved.view_name = key;

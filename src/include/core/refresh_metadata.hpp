@@ -120,9 +120,14 @@ public:
 
 	void SnapshotTransaction(ClientContext &context);
 	string ResolveViewName(const string &view_name, const string &catalog = "", const string &schema = "");
+	struct StoredViewLocation {
+		string catalog_name;
+		string schema_name;
+	};
 	// The key of the materialized view named catalog.schema.name, or "" when none. A failed lookup also yields ""
 	// unless strict, which then throws unless the selected metadata location has no views table.
-	string FindViewKey(const string &catalog, const string &schema, const string &name, bool strict = false);
+	string FindViewKey(const string &catalog, const string &schema, const string &name, bool strict = false,
+	                   optional_ptr<StoredViewLocation> location = nullptr);
 	string GetViewSQLName(const string &view_key);
 	unordered_map<string, QualifiedName> GetPublicViewNames(const vector<string> &view_keys);
 	string AllocateViewKey(const string &catalog, const string &schema, const string &name);
@@ -192,10 +197,6 @@ public:
 		string table_name;
 		string delta_schema_name;
 		string delta_table_name;
-	};
-	struct StoredViewLocation {
-		string catalog_name;
-		string schema_name;
 	};
 	struct DeltaSource {
 		string table_name;

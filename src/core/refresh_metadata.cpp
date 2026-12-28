@@ -560,9 +560,11 @@ unordered_map<string, QualifiedName> RefreshMetadata::GetPublicViewNames(const v
 	return names;
 }
 
-string RefreshMetadata::FindViewKey(const string &catalog, const string &schema, const string &name, bool strict) {
+string RefreshMetadata::FindViewKey(const string &catalog, const string &schema, const string &name, bool strict,
+                                    optional_ptr<StoredViewLocation> stored) {
+	auto columns = stored ? "view_name, view_catalog, view_schema" : "view_name";
 	auto result = con.Query(
-	    "SELECT view_name FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
+	    "SELECT " + string(columns) + " FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
 	    SqlUtils::IdentifierEqualsSQL("COALESCE(view_sql_name, view_name)", Value(name).ToSQLString()) + " AND " +
 	    SqlUtils::IdentifierEqualsSQL("COALESCE(view_catalog, " + Value(catalog).ToSQLString() + ")",
 	                                  Value(catalog).ToSQLString()) +
@@ -584,6 +586,10 @@ string RefreshMetadata::FindViewKey(const string &catalog, const string &schema,
 	}
 	if (result->RowCount() != 1) {
 		throw CatalogException("Ambiguous materialized view '%s'", SqlUtils::FullName(catalog, schema, name));
+	}
+	if (stored) {
+		stored->catalog_name = StringOr(result->Collection().GetValue(1, 0), catalog);
+		stored->schema_name = StringOr(result->Collection().GetValue(2, 0), schema);
 	}
 	return result->Collection().GetValue(0, 0).ToString();
 }
