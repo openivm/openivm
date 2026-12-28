@@ -926,7 +926,8 @@ static bool HasDirectDuckLakeWindowPartitionOps(const RefreshMetadata::WindowPar
 // literal equality on that scan also restricts both images of a changed
 // row. Do not copy expressions that might bind a SELECT alias, a virtual
 // column or an implicit cast differently on the change feed.
-static string DuckLakeKeyFilter(Connection &con, const string &query, const QualifiedName &source) {
+static string DuckLakeKeyFilter(Connection &con, const string &query, const QualifiedName &source,
+                                bool *exact = nullptr) {
 	auto statement = SqlUtils::TryParseSelect(query);
 	if (!statement || statement->node->cte_map.map.size() != 1) {
 		return "";
@@ -943,7 +944,9 @@ static string DuckLakeKeyFilter(Connection &con, const string &query, const Qual
 		if (!table) {
 			return;
 		}
+		idx_t clauses = 0;
 		auto add_filter = [&](ParsedExpression &expr) {
+			clauses++;
 			if (expr.GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
 				return;
 			}
@@ -971,8 +974,58 @@ static string DuckLakeKeyFilter(Connection &con, const string &query, const Qual
 		} else {
 			add_filter(*scan.where_clause);
 		}
+		if (exact) {
+			*exact = !filters.empty() && filters.size() == clauses;
+		}
 	});
 	return filters.empty() ? "" : " WHERE " + StringUtil::Join(filters, " AND ");
+}
+
+// For append-only histories ordered by a visible date, a strictly newer batch
+// supplies the winning row of every incoming partition. Ties, NULLs and late
+// arrivals still go through the ordinary affected-partition program.
+static string AppendedWinners(Connection &con, const string &query, const string &table, const string &incoming,
+                              const string &stored, const WindowOutput &output, const string &partition,
+                              const string &transform) {
+	if (incoming.empty() || !output.cascade_delta.empty() || output.dialect != SqlDialect::DUCKDB ||
+	    !output.default_collation.empty() || query.find('*') != string::npos) {
+		return "";
+	}
+	bool exact = false;
+	auto filter = DuckLakeKeyFilter(con, query, QualifiedName::Parse(table), &exact);
+	if (!exact) {
+		return "";
+	}
+	string order;
+	con.context->RunFunctionInTransaction(
+	    [&] { order = WindowWinnerOrder(*con.context, query, output.column_names, partition); });
+	auto key = SqlUtils::QuoteIdentifier(partition);
+	if (order.empty() || StringUtil::CIEquals(order, key)) {
+		return "";
+	}
+	string sql = "WITH arrivals AS MATERIALIZED (SELECT " + key + ", " + order + " FROM " + incoming + filter +
+	             ") SELECT count(*) = 0 OR (count(*) = count(" + order + ") AND min(" + order + ") > (SELECT max(" +
+	             order + ") FROM " + stored + " HAVING count(*) = count(" + order + "))";
+	if (!transform.empty()) {
+		// Lowercasing and trimming can collapse different raw partitions into
+		// one output key. Keep all of them unless every such partition arrived.
+		auto visible = [&](const string &alias) {
+			return BuildLineageColumnExpr(partition, transform, alias);
+		};
+		sql += " AND NOT EXISTS (SELECT 1 FROM (SELECT " + key + " FROM " + table + filter +
+		       ") p SEMI JOIN arrivals a ON " + visible("p") + " IS NOT DISTINCT FROM " + visible("a") +
+		       " ANTI JOIN arrivals b ON p." + key + " IS NOT DISTINCT FROM b." + key + ")";
+	}
+	auto proof = con.Query(sql + ") FROM arrivals");
+	if (proof->HasError() || proof->RowCount() != 1) {
+		return "";
+	}
+	auto newer = proof->Collection().GetValue(0, 0);
+	if (newer.IsNull() || !newer.GetValue<bool>()) {
+		return "";
+	}
+	auto winners = SqlUtils::ReplaceTableReferences(query, table, "(SELECT * FROM " + incoming + ")");
+	return winners == query ? "" : winners;
 }
 
 // Scopes a refresh by outputs that are functions of the partition columns of one linear source: the
@@ -980,11 +1033,13 @@ static string DuckLakeKeyFilter(Connection &con, const string &query, const Qual
 // value of every key are read. Those are whole partitions, including untouched ones that share a value.
 static bool BuildDerivedKeyScope(Connection &con, RefreshMetadata &metadata, const RefreshTarget &target,
                                  const string &view_query_sql, const vector<string> &delta_table_names,
+                                 const string &data_table,
                                  const vector<RefreshMetadata::WindowPartitionLineageOp> &keys,
                                  const WindowOutput &output, const string &delta_ts_filter,
                                  vector<string> &partition_cols, string &affected_keys_sql,
                                  AffectedScopedQuery &scoped_query, optional_ptr<const DeltaActivityResult> activity) {
 	string base_table, delta_table;
+	bool inserted = false;
 	auto &source_name = keys.front().source;
 	if (metadata.IsDuckLakeTable(target.view_name, delta_table_names.front())) {
 		vector<DuckLakeSourceSpec> specs;
@@ -996,6 +1051,7 @@ static bool BuildDerivedKeyScope(Connection &con, RefreshMetadata &metadata, con
 		auto &loc = spec.loc;
 		base_table = SqlUtils::FullName(loc.catalog_name, loc.schema_name, loc.table_name);
 		delta_table = WindowInsertions(activity, spec);
+		inserted = !delta_table.empty();
 		if (delta_table.empty()) {
 			delta_table = BuildDuckLakeSignedDeltaRelation(loc, spec.old_snap, spec.current_snap);
 		}
@@ -1066,6 +1122,18 @@ static bool BuildDerivedKeyScope(Connection &con, RefreshMetadata &metadata, con
 	affected_keys_sql = "SELECT DISTINCT " + StringUtil::Join(changed, ", ") + " FROM " + delta_table;
 	if (keys.front().null_fallback_col.empty() &&
 	    metadata.IsDuckLakeTable(target.view_name, delta_table_names.front())) {
+		if (inserted && keys.size() == 1) {
+			auto &key = keys.front();
+			auto winners = AppendedWinners(con, view_query_sql, base_table, delta_table, data_table, output,
+			                               key.source_col, key.source_cast);
+			if (!winners.empty()) {
+				affected_keys_sql = std::move(winners);
+				scoped_query = [](const string &name) {
+					return "SELECT * FROM " + name;
+				};
+				return true;
+			}
+		}
 		affected_keys_sql += DuckLakeKeyFilter(con, view_query_sql, source);
 	}
 	scoped_query = [=](const string &affected_table) {
@@ -1130,8 +1198,9 @@ static ReboundWindowPartition RebindWindowPartitionLineage(Connection &con, cons
 	return rebound;
 }
 
-static string BuildSingleSourceDuckLakeWindowRefresh(RefreshMetadata &metadata, const RefreshTarget &target,
-                                                     const string &view_query_sql, const vector<string> &partition_cols,
+static string BuildSingleSourceDuckLakeWindowRefresh(Connection &con, RefreshMetadata &metadata,
+                                                     const RefreshTarget &target, const string &view_query_sql,
+                                                     const vector<string> &partition_cols,
                                                      const vector<string> &order_cols, const string &data_table,
                                                      const string &base_name, const WindowOutput &output,
                                                      bool direct_key, RefreshPublicationScope *publication_scope,
@@ -1169,6 +1238,16 @@ static string BuildSingleSourceDuckLakeWindowRefresh(RefreshMetadata &metadata, 
 			    SqlUtils::TryAddSingleSourceFilter(view_query_sql, source, public_source, [&](const string &alias) {
 				    return AffectedSourceKeyFilter(alias, affected, key.second, output.KeyCollation(key.first));
 			    });
+			if (filtered_query && !insertions.empty()) {
+				auto winners = AppendedWinners(con, view_query_sql,
+				                               SqlUtils::FullName(loc.catalog_name, loc.schema_name, loc.table_name),
+				                               insertions, data_table, output, key.second, "");
+				if (!winners.empty()) {
+					filtered_query = "SELECT * FROM " + affected;
+					// The staged winners supply both the deletion keys and the replacement rows.
+					affected_keys = std::move(winners);
+				}
+			}
 			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION %s source partition filter for '%s'\n",
 			                    filtered_query ? "added" : "skipped", view_name.c_str());
 		}
@@ -1648,7 +1727,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			bool direct_key = lineage.exact_sum_input.empty() && lineage.IsProven(proof_col) &&
 			                  HasDirectDuckLakeWindowPartitionOps(lineage, ducklake_proof_spec);
 			if (delta_table_names.size() == 1 && (direct_key || (!require_proof && !lineage.proven_columns))) {
-				return BuildSingleSourceDuckLakeWindowRefresh(metadata, target, view_query_sql, ducklake_scope,
+				return BuildSingleSourceDuckLakeWindowRefresh(con, metadata, target, view_query_sql, ducklake_scope,
 				                                              order_cols, data_table, delta_table_names[0], output,
 				                                              direct_key, publication_scope, activity);
 			}
@@ -1694,8 +1773,9 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		if (!stored_lineage.derived_keys.empty() && delta_table_names.size() == 1 && !has_join &&
 		    dialect == SqlDialect::DUCKDB && (any_ducklake || !target.cross_system) && !running_window_incremental &&
 		    top_k_scope == WindowLineageKind::DIRECT && saved_result_diff && !*saved_result_diff &&
-		    BuildDerivedKeyScope(con, metadata, target, view_query_sql, delta_table_names, stored_lineage.derived_keys,
-		                         output, delta_ts_filter, derived_cols, affected_keys_sql, scoped_query, activity)) {
+		    BuildDerivedKeyScope(con, metadata, target, view_query_sql, delta_table_names, data_table,
+		                         stored_lineage.derived_keys, output, delta_ts_filter, derived_cols, affected_keys_sql,
+		                         scoped_query, activity)) {
 			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION scoped by derived keys of '%s'\n", view_name.c_str());
 			if (emit_cascade_delta && !any_ducklake) {
 				return CompileWindowRecompute(view_name, view_query_sql, delta_ts_filter, internal_catalog_prefix,

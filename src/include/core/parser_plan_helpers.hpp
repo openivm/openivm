@@ -31,6 +31,9 @@ struct WindowRankedLookup {
 	vector<string> composite;
 	string value;
 };
+// Single base scan, one deterministic ROW_NUMBER and only the rank-one filter above it.
+string WindowWinnerOrder(ClientContext &context, const string &query, const vector<string> &outputs,
+                         const string &partition);
 // Identity of the raw input columns read by the view. When lookups are requested,
 // every scan must also feed a rank-one lookup exposing one value per partition.
 string WindowInputKey(ClientContext &context, const string &query, const string &source, bool &distinct,

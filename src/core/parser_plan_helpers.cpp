@@ -4802,6 +4802,56 @@ static const BoundWindowExpression *GetLinearRowNumber(const LogicalWindow &wind
 	return row_number;
 }
 
+// Single base scan, one deterministic ROW_NUMBER and only the rank-one filter above it.
+string WindowWinnerOrder(ClientContext &context, const string &query, const vector<string> &outputs,
+                         const string &partition) {
+	auto statement = SqlUtils::TryParseSelect(query);
+	if (!statement) {
+		return "";
+	}
+	Planner planner(context);
+	PlanWithSourceColumns(planner, std::move(statement));
+	InlineCtesIfPresent(context, *planner.binder, planner.plan);
+	auto facts = BuildCreateMVPlanFacts(planner.plan.get(), SqlUtils::SessionDefaultLocation(context).catalog);
+	if (facts.windows.size() != 1 || facts.source_occurrences.size() != 1 || facts.gets_by_index.size() != 1) {
+		return "";
+	}
+	auto &window = *facts.windows.front();
+	auto rank = GetLinearRowNumber(window);
+	auto &scan = *facts.gets_by_index.begin()->second;
+	auto &source = facts.source_occurrences.front();
+	WindowLineageOp key(partition, {source.table, source.occurrence, partition}, "");
+	string order, output;
+	if (!rank || !scan.GetTable() || scan.extra_info.sample_options ||
+	    !IsRawWindowKey(*rank->Partitions().front(), facts, key) ||
+	    !IsGroupScopeTieSafeType(rank->Partitions().front()->GetReturnType()) ||
+	    !BuildWindowOrderTrim(facts, outputs, key, order, output) || !StringUtil::CIEquals(order, output)) {
+		return "";
+	}
+	bool above = false;
+	for (auto *node : facts.plan_nodes_post_order) {
+		if (node == &scan) {
+			continue;
+		}
+		if (node == &window) {
+			above = true;
+			continue;
+		}
+		if (node->type == LogicalOperatorType::LOGICAL_FILTER && above) {
+			if (node->expressions.size() != 1 ||
+			    !KeepsFirstRowNumber(*node->expressions[0], ColumnBinding(window.window_index, ProjectionIndex(0)),
+			                         facts, true)) {
+				return "";
+			}
+		} else if ((node->type != LogicalOperatorType::LOGICAL_PROJECTION &&
+		            node->type != LogicalOperatorType::LOGICAL_FILTER) ||
+		           !AllRowLocalDeterministic(node->expressions)) {
+			return "";
+		}
+	}
+	return SqlUtils::QuoteIdentifier(order);
+}
+
 // A rank-one filter also ignores duplicate copies when its partition and
 // ordering identify the complete input row. Never rely on arbitrary tie order.
 static bool DeduplicatesInput(const CreateMVPlanFacts &facts, LogicalOperator &node) {

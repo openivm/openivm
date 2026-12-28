@@ -548,3 +548,78 @@ SELECT count(*) FROM openivm_refresh_profile
 WHERE step_name='check_empty_delta' AND detail='unchanged ranked lookups';
 ----
 1
+
+# IVM-DS latest-current histories. Strictly newer arrivals can replace their
+# partitions directly. A second spelling of the same output key must survive.
+statement ok
+CREATE TABLE dl.versions(raw_id VARCHAR, started TIMESTAMP, v INTEGER, active BOOLEAN);
+INSERT INTO dl.versions VALUES ('A','2020-01-01',1,true), ('B','2020-01-01',2,true);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.latest AS
+WITH ranked AS (
+  SELECT raw_id, started, v, row_number() OVER (PARTITION BY raw_id ORDER BY started DESC, v DESC) AS rn
+  FROM dl.versions WHERE active = true
+)
+SELECT lower(trim(raw_id)) AS raw_id, started, v FROM ranked WHERE rn = 1;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.direct_latest AS
+WITH ranked AS (
+  SELECT raw_id, started, v, row_number() OVER (PARTITION BY raw_id ORDER BY started DESC, v DESC) AS rn
+  FROM dl.versions WHERE active = true
+)
+SELECT raw_id, started, v FROM ranked WHERE rn = 1;
+
+# New, overlapping normalized keys, order tie, late arrival, NULL, retraction.
+foreach step 1 2 3 4 5 6
+
+statement ok
+INSERT INTO dl.versions
+SELECT raw_id, started::TIMESTAMP, v, active FROM (VALUES
+  (1,'A','2020-02-01',3,true), (1,'A','2020-02-01',4,true),
+  (1,'B','2020-02-01',5,false), (1,NULL,'2020-02-01',6,true),
+  (2,' a ','2020-03-01',7,true), (3,'A','2020-02-01',0,true),
+  (4,'B','2019-01-01',8,true), (5,'B',NULL,9,true)
+) t(seq, raw_id, started, v, active) WHERE seq = {step};
+DELETE FROM dl.versions WHERE {step} = 6 AND v = 4;
+
+statement ok
+PRAGMA refresh('latest');
+
+query II
+WITH expected AS (
+  SELECT lower(trim(raw_id)) AS k, started, v FROM dl.versions WHERE active
+  QUALIFY row_number() OVER (PARTITION BY raw_id ORDER BY started DESC, v DESC) = 1
+)
+SELECT (SELECT count(*) FROM (FROM dl.latest EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.latest));
+----
+0	0
+
+query I
+SELECT contains(content,'SELECT * FROM ducklake_table_insertions(') = ({step} = 1)
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6c6174657374_.sql');
+----
+true
+
+statement ok
+PRAGMA refresh('direct_latest');
+
+query II
+WITH expected AS (
+  SELECT raw_id, started, v FROM dl.versions WHERE active
+  QUALIFY row_number() OVER (PARTITION BY raw_id ORDER BY started DESC, v DESC) = 1
+)
+SELECT (SELECT count(*) FROM (FROM dl.direct_latest EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.direct_latest));
+----
+0	0
+
+query I
+SELECT contains(content,'SELECT * FROM ducklake_table_insertions(') = ({step} IN (1, 2))
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6469726563745f6c6174657374_.sql');
+----
+true
+
+endloop
