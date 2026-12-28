@@ -423,11 +423,13 @@ UPDATE dl.staff SET region = CASE ts WHEN 2 THEN 'east' WHEN 3 THEN 'west' ELSE 
 statement ok
 PRAGMA refresh('west');
 
-query TI
-SELECT * FROM dl.west ORDER BY path;
+query II
+WITH expected AS (SELECT lower(trim(path)) AS path, max(ts) AS ts
+  FROM dl.staff WHERE active = true AND region = 'west' GROUP BY path)
+SELECT (SELECT count(*) FROM (FROM dl.west EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.west));
 ----
-a	1
-b	3
+0	0
 
 query I
 SELECT contains(split_part(content, ';', 1), 'region = ''west''')

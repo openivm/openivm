@@ -550,10 +550,20 @@ CREATE MATERIALIZED VIEW dl.ranked_values AS
 SELECT row_number() OVER (ORDER BY x) AS pos, x FROM (SELECT DISTINCT x FROM dl.ready);
 
 statement ok
+CREATE VIEW expected_ranked_values AS
+SELECT row_number() OVER (ORDER BY x) AS pos, x FROM (SELECT DISTINCT x FROM dl.items);
+
+statement ok
 INSERT INTO dl.items VALUES (3,11),(4,11);
 
 statement ok
 PRAGMA refresh('ready');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ready EXCEPT ALL FROM dl.items)),
+       (SELECT count(*) FROM (FROM dl.items EXCEPT ALL FROM dl.ready));
+----
+0	0
 
 statement ok
 DELETE FROM dl.items WHERE id=4;
@@ -561,15 +571,20 @@ DELETE FROM dl.items WHERE id=4;
 statement ok
 PRAGMA refresh('ready');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ready EXCEPT ALL FROM dl.items)),
+       (SELECT count(*) FROM (FROM dl.items EXCEPT ALL FROM dl.ready));
+----
+0	0
+
 statement ok
 PRAGMA refresh('ranked_values');
 
 query II
-SELECT * FROM dl.ranked_values ORDER BY pos;
+SELECT (SELECT count(*) FROM (FROM dl.ranked_values EXCEPT ALL FROM expected_ranked_values)),
+       (SELECT count(*) FROM (FROM expected_ranked_values EXCEPT ALL FROM dl.ranked_values));
 ----
-1	5
-2	8
-3	11
+0	0
 
 # In one publication both 8 and 11 are replaced and 8 gains a copy.
 statement ok
@@ -581,8 +596,20 @@ INSERT INTO dl.items VALUES (4,8);
 statement ok
 PRAGMA refresh('ready');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ready EXCEPT ALL FROM dl.items)),
+       (SELECT count(*) FROM (FROM dl.items EXCEPT ALL FROM dl.ready));
+----
+0	0
+
 statement ok
 PRAGMA refresh('ranked_values');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_values EXCEPT ALL FROM expected_ranked_values)),
+       (SELECT count(*) FROM (FROM expected_ranked_values EXCEPT ALL FROM dl.ranked_values));
+----
+0	0
 
 query I
 SELECT count(*) FROM openivm_refresh_profile

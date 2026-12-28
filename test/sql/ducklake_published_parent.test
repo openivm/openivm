@@ -548,16 +548,19 @@ UPDATE dl.j2 SET v=44 WHERE k=1;
 statement ok
 PRAGMA refresh('repair');
 
+query II
+WITH expected AS (SELECT d.k, d.v, a.v AS av, b.v AS bv
+  FROM dl.j0 d LEFT JOIN dl.j1 a ON d.k=a.k LEFT JOIN dl.j2 b ON d.k=b.k)
+SELECT (SELECT count(*) FROM (FROM dl.repair EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.repair));
+----
+0	0
+
 query I
 SELECT contains(content, 'openivm_visible___openivm_mv_646c_6d61696e_647269766572_ openivm_lj_src INNER JOIN openivm_affected')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_726570616972_.sql');
 ----
 true
-
-query I
-SELECT count(*) FROM dl.repair WHERE v=900;
-----
-0
 
 # A ranked lookup can appear on the left of an inner join, or under a
 # filtered join whose other lookup uses a different key.
@@ -864,20 +867,27 @@ INSERT INTO dl.items VALUES (1,10);
 statement ok
 PRAGMA refresh('ready');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ready EXCEPT ALL FROM dl.items)),
+       (SELECT count(*) FROM (FROM dl.items EXCEPT ALL FROM dl.ready));
+----
+0	0
+
 statement ok
 PRAGMA refresh('winners');
+
+query II
+WITH expected AS (SELECT id, max(x) AS x FROM dl.items GROUP BY id)
+SELECT (SELECT count(*) FROM (FROM dl.winners EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.winners));
+----
+0	0
 
 query I
 SELECT count(*) FROM openivm_refresh_profile
 WHERE step_name = 'generate_refresh_sql.delta_fast_paths' AND contains(detail, 'current_publication=true');
 ----
 1
-
-query II
-SELECT * FROM dl.winners ORDER BY id;
-----
-1	10
-2	8
 
 # Simulate a committed change which has not been published.
 statement ok
@@ -886,14 +896,15 @@ INSERT INTO dl.openivm_data___openivm_mv_646c_6d61696e_7265616479_ VALUES (2,99)
 statement ok
 PRAGMA refresh('winners');
 
+query II
+WITH expected AS (SELECT id, max(x) AS x FROM dl.items GROUP BY id)
+SELECT (SELECT count(*) FROM (FROM dl.winners EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.winners));
+----
+0	0
+
 query I
 SELECT count(*) FROM openivm_refresh_profile
 WHERE step_name = 'generate_refresh_sql.delta_fast_paths' AND contains(detail, 'current_publication=true');
 ----
 1
-
-query II
-SELECT * FROM dl.winners ORDER BY id;
-----
-1	10
-2	8
