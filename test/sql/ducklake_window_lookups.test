@@ -417,6 +417,43 @@ WITH latest AS (
 )
 SELECT lower(trim(path)) AS path, ts FROM latest WHERE rn = 1;
 
+# On a proven insert-only range both direct and derived keys need just the after images.
+statement ok
+CREATE MATERIALIZED VIEW dl.staff_latest AS
+SELECT path, ts FROM dl.staff QUALIFY row_number() OVER (PARTITION BY path ORDER BY ts DESC) = 1;
+
+statement ok
+INSERT INTO dl.staff VALUES ('A',5,true,'west'),('D',6,true,'east');
+
+statement ok
+PRAGMA refresh('west');
+
+query II
+WITH expected AS (SELECT lower(trim(path)) AS path, max(ts) AS ts
+  FROM dl.staff WHERE active = true AND region = 'west' GROUP BY path)
+SELECT (SELECT count(*) FROM (FROM dl.west EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.west));
+----
+0	0
+
+statement ok
+PRAGMA refresh('staff_latest');
+
+query II
+WITH expected AS (SELECT path, max(ts) AS ts FROM dl.staff GROUP BY path)
+SELECT (SELECT count(*) FROM (FROM dl.staff_latest EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.staff_latest));
+----
+0	0
+
+query I
+SELECT count(*) FROM read_text([
+    '{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_77657374_.sql',
+    '{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_73746166665f6c6174657374_.sql'])
+WHERE contains(content, 'ducklake_table_insertions') AND NOT contains(content, 'ducklake_table_deletions');
+----
+2
+
 statement ok
 UPDATE dl.staff SET region = CASE ts WHEN 2 THEN 'east' WHEN 3 THEN 'west' ELSE 'north' END WHERE ts > 1;
 
@@ -432,7 +469,7 @@ SELECT (SELECT count(*) FROM (FROM dl.west EXCEPT ALL FROM expected)),
 0	0
 
 query I
-SELECT contains(split_part(content, ';', 1), 'region = ''west''')
+SELECT contains(split_part(content, ';', 1), 'region = ''west''') AND contains(content, 'ducklake_table_deletions')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_77657374_.sql');
 ----
 true

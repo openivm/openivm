@@ -804,6 +804,31 @@ static bool CanRepairWindowGroups(Connection &con, const DuckLakeSourceSpec &sou
 	return CanRepairDuckLakeGroups(con, source, lineage.exact_sum_input, check);
 }
 
+// Only a proof for this physical source and exact pending range can exclude before images.
+static const DeltaActivityResult::Source *WindowSourceActivity(optional_ptr<const DeltaActivityResult> activity,
+                                                               const DuckLakeSourceSpec &spec) {
+	if (activity && !activity->requires_full_refresh) {
+		for (auto &source : activity->sources) {
+			if (source.delta_table_name == spec.metadata_key && source.ducklake && source.ok &&
+			    !source.backfill_source_table_id && source.last_snapshot_id == spec.old_snap &&
+			    source.current_snapshot_id == spec.current_snap) {
+				return &source;
+			}
+		}
+	}
+	return nullptr;
+}
+
+static string WindowInsertions(optional_ptr<const DeltaActivityResult> activity, const DuckLakeSourceSpec &spec) {
+	auto source = WindowSourceActivity(activity, spec);
+	if (!source || !source->has_changes || source->has_deletes || spec.old_snap < 0 ||
+	    spec.old_snap >= spec.current_snap) {
+		return "";
+	}
+	return SqlUtils::DuckLakeTableFunction("ducklake_table_insertions", spec.loc.catalog_name, spec.loc.schema_name,
+	                                       spec.loc.table_name, spec.old_snap + 1, spec.current_snap);
+}
+
 static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const RefreshTarget &target,
                                                 const vector<string> &delta_table_names, const string &proof_col,
                                                 const string &output_col, const string &key_collation,
@@ -823,18 +848,8 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 	    (!group_probe || specs.size() != 1 || !CanRepairWindowGroups(*group_probe, specs.front(), lineage))) {
 		return false;
 	}
-	// Require an exact snapshot-range witness before omitting any lookup.
-	auto witnessed = [&](const DuckLakeSourceSpec &spec) -> const DeltaActivityResult::Source * {
-		if (activity && lineage.keyed_sources && !activity->requires_full_refresh) {
-			for (auto &source : activity->sources) {
-				if (source.delta_table_name == spec.metadata_key && source.ducklake && source.ok &&
-				    !source.backfill_source_table_id && source.last_snapshot_id == spec.old_snap &&
-				    source.current_snapshot_id == spec.current_snap) {
-					return &source;
-				}
-			}
-		}
-		return nullptr;
+	auto witnessed = [&](const DuckLakeSourceSpec &spec) {
+		return lineage.keyed_sources ? WindowSourceActivity(activity, spec) : nullptr;
 	};
 	vector<string> required_sources;
 	for (auto &spec : specs) {
@@ -967,7 +982,7 @@ static bool BuildDerivedKeyScope(Connection &con, RefreshMetadata &metadata, con
                                  const vector<RefreshMetadata::WindowPartitionLineageOp> &keys,
                                  const WindowOutput &output, const string &delta_ts_filter,
                                  vector<string> &partition_cols, string &affected_keys_sql,
-                                 AffectedScopedQuery &scoped_query) {
+                                 AffectedScopedQuery &scoped_query, optional_ptr<const DeltaActivityResult> activity) {
 	string base_table, delta_table;
 	auto &source_name = keys.front().source;
 	if (metadata.IsDuckLakeTable(target.view_name, delta_table_names.front())) {
@@ -979,7 +994,10 @@ static bool BuildDerivedKeyScope(Connection &con, RefreshMetadata &metadata, con
 		auto &spec = specs.front();
 		auto &loc = spec.loc;
 		base_table = SqlUtils::FullName(loc.catalog_name, loc.schema_name, loc.table_name);
-		delta_table = BuildDuckLakeSignedDeltaRelation(loc, spec.old_snap, spec.current_snap);
+		delta_table = WindowInsertions(activity, spec);
+		if (delta_table.empty()) {
+			delta_table = BuildDuckLakeSignedDeltaRelation(loc, spec.old_snap, spec.current_snap);
+		}
 	} else {
 		TrackedSources sources {metadata, target.view_name, delta_table_names, target.SourceCatalog(),
 		                        target.SourceSchema()};
@@ -1115,7 +1133,8 @@ static string BuildSingleSourceDuckLakeWindowRefresh(RefreshMetadata &metadata, 
                                                      const string &view_query_sql, const vector<string> &partition_cols,
                                                      const vector<string> &order_cols, const string &data_table,
                                                      const string &base_name, const WindowOutput &output,
-                                                     bool direct_key, RefreshPublicationScope *publication_scope) {
+                                                     bool direct_key, RefreshPublicationScope *publication_scope,
+                                                     optional_ptr<const DeltaActivityResult> activity) {
 	const auto &view_name = target.view_name;
 	int64_t old_snap = metadata.GetLastSnapshotId(view_name, base_name);
 	auto loc = ResolveDuckLakeSourceLocation(metadata, target, base_name);
@@ -1128,8 +1147,10 @@ static string BuildSingleSourceDuckLakeWindowRefresh(RefreshMetadata &metadata, 
 		return ProjectWindowKey(SqlUtils::QuoteIdentifier(parsed.second), parsed.first,
 		                        output.KeyCollation(parsed.first));
 	});
-	auto changes = SqlUtils::DuckLakeChangesSQL(affected_select, loc.catalog_name, loc.schema_name, loc.table_name,
-	                                            old_snap, current_snap);
+	auto insertions = WindowInsertions(activity, {base_name, loc, old_snap, current_snap});
+	auto changes = insertions.empty() ? SqlUtils::DuckLakeChangesSQL(affected_select, loc.catalog_name, loc.schema_name,
+	                                                                 loc.table_name, old_snap, current_snap)
+	                                  : "SELECT " + affected_select + " FROM " + insertions;
 	string affected_keys = ChangedPartitionKeysSQL(affected_cols, {"(" + changes + ")"});
 	// The compact row diff applies changes without a view delta, so cascading uses the partition snapshot.
 	optional<string> filtered_query;
@@ -1628,7 +1649,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			if (delta_table_names.size() == 1 && (direct_key || (!require_proof && !lineage.proven_columns))) {
 				return BuildSingleSourceDuckLakeWindowRefresh(metadata, target, view_query_sql, ducklake_scope,
 				                                              order_cols, data_table, delta_table_names[0], output,
-				                                              direct_key, publication_scope);
+				                                              direct_key, publication_scope, activity);
 			}
 			return BuildDuckLakeWindowRefreshWithLineage(con, metadata, target, view_query_sql, delta_table_names,
 			                                             ducklake_scope, proof_col, data_table, lineage, output,
@@ -1673,7 +1694,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		    dialect == SqlDialect::DUCKDB && (any_ducklake || !target.cross_system) && !running_window_incremental &&
 		    top_k_scope == WindowLineageKind::DIRECT && saved_result_diff && !*saved_result_diff &&
 		    BuildDerivedKeyScope(con, metadata, target, view_query_sql, delta_table_names, stored_lineage.derived_keys,
-		                         output, delta_ts_filter, derived_cols, affected_keys_sql, scoped_query)) {
+		                         output, delta_ts_filter, derived_cols, affected_keys_sql, scoped_query, activity)) {
 			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION scoped by derived keys of '%s'\n", view_name.c_str());
 			if (emit_cascade_delta && !any_ducklake) {
 				return CompileWindowRecompute(view_name, view_query_sql, delta_ts_filter, internal_catalog_prefix,
