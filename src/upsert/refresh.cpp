@@ -832,7 +832,12 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			}
 		}
 	}
-	if (pinned_probe) {
+	// An active standalone DuckLake refresh can plan on the same read snapshot as the
+	// change probe. It still checks the current sources on a fresh connection before commit.
+	const bool share_probe = pinned_probe && precomputed_delta_activity && precomputed_delta_activity->all_ducklake &&
+	                         !precomputed_delta_activity->requires_full_refresh && !reclassified &&
+	                         !SqlUtils::GetBoolSetting(context, "openivm_adaptive_refresh", false);
+	if (pinned_probe && !share_probe) {
 		probe_con.Commit();
 	}
 	const bool archive_enabled = CompiledSQLArchiveEnabled(context);
@@ -970,7 +975,11 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		                       /*facts=*/nullptr, /*metadata_connection=*/nullptr, &delete_retry_plan,
 		                       /*write_query_file=*/true, collect_cleanup ? &deferred_cleanup : nullptr, view_record,
 		                       /*guard_nonfinite_repair=*/true, &disable_row_group_pruner, bool(plan_cache),
-		                       after_hook.empty() && !was_interrupted && !reclassified ? &stable_write : nullptr);
+		                       after_hook.empty() && !was_interrupted && !reclassified ? &stable_write : nullptr,
+		                       share_probe ? &probe_con : nullptr);
+		if (share_probe) {
+			probe_con.Commit();
+		}
 		// The ranked rowid program is compiled with the primary one, before refresh_in_progress is set.
 		// It only runs when DuckLake reports that the exhaustive tuple delete removed more rows than the
 		// negative delta requested, and defers the same cleanup, so it never writes outside the data

@@ -389,7 +389,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
                           vector<string> *deferred_cleanup = nullptr,
                           shared_ptr<const RefreshMetadata::ViewRecord> view_record = nullptr,
                           bool guard_nonfinite_repair = false, bool *disable_row_group_pruner = nullptr,
-                          bool reuse_execution_connection = false, StableRankWrite *stable_write = nullptr);
+                          bool reuse_execution_connection = false, StableRankWrite *stable_write = nullptr,
+                          Connection *pinned_reader = nullptr);
 
 } // namespace duckdb
 

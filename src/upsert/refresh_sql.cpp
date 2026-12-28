@@ -741,7 +741,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
                           bool write_query_file, vector<string> *deferred_cleanup,
                           shared_ptr<const RefreshMetadata::ViewRecord> view_record, bool guard_nonfinite_repair,
                           bool *disable_row_group_pruner, bool reuse_execution_connection,
-                          StableRankWrite *stable_write) {
+                          StableRankWrite *stable_write, Connection *pinned_reader) {
 	const auto &view_catalog_name = target.view_catalog_name;
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &view_name = target.view_name;
@@ -778,15 +778,16 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	auto context_start = profile_now();
 
 	const bool caller_transaction = metadata_connection != nullptr;
-	unique_ptr<Connection> owned_connection;
-	if (!metadata_connection) {
-		owned_connection = make_uniq<Connection>(*context.db.get());
-		metadata_connection = owned_connection.get();
+	D_ASSERT(!caller_transaction || !pinned_reader);
+	unique_ptr<Connection> fresh;
+	if (!metadata_connection && !pinned_reader) {
+		fresh = make_uniq<Connection>(*context.db.get());
+		RefreshMetadata::UseCatalog(context, *fresh, view_catalog_name);
 	}
-	auto &con = *metadata_connection;
-	auto &planning_context = owned_connection ? *con.context : context;
-	if (owned_connection) {
-		RefreshMetadata::UseCatalog(context, con, view_catalog_name);
+	auto helper = pinned_reader ? pinned_reader : fresh.get();
+	auto &con = helper ? *helper : *metadata_connection;
+	auto &planning_context = helper ? *con.context : context;
+	if (helper) {
 		// Its planning transactions only read committed metadata: no caller snapshot to copy.
 		RefreshMetadata::MarkPlanningHelper(planning_context);
 	}
@@ -824,14 +825,14 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	string internal_schema_name = view_schema_name;
 	string internal_catalog_prefix = catalog_prefix;
 	auto metadata_start = profile_now();
-	RefreshMetadata metadata(con, owned_connection ? nullptr : &context);
+	RefreshMetadata metadata(con, helper ? nullptr : &context);
 	// Read the view's metadata once (or reuse the caller's read from this refresh) instead of per column.
 	if (view_record) {
 		metadata.UseView(view_record);
 	} else {
 		view_record = metadata.LoadView(view_name);
 	}
-	if (owned_connection) {
+	if (helper) {
 		RefreshMetadata::RegisterPlanningView(planning_context, view_record);
 	}
 	// Plan (and run repair or probe queries) under the view's collation and TimeZone, restoring a caller's context.
@@ -840,8 +841,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	auto creation_timezone = metadata.GetCreationTimeZone(view_name);
 	ScopedTimeZone planning_timezone(planning_context, creation_timezone);
 	auto creation_search_path = metadata.GetCreationSearchPath(view_name);
-	ScopedDefaultCollation metadata_collation(*con.context, owned_connection ? Value() : creation_collation);
-	ScopedTimeZone metadata_timezone(*con.context, owned_connection ? Value() : creation_timezone);
+	ScopedDefaultCollation metadata_collation(*con.context, helper ? Value() : creation_collation);
+	ScopedTimeZone metadata_timezone(*con.context, helper ? Value() : creation_timezone);
 	RowIdentity row_identity {Settings::Get<DefaultCollationSetting>(planning_context), target_dialect};
 	auto delta_metadata_tables =
 	    duckdb_target ? RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE) : vector<string>();
@@ -951,10 +952,11 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	// Reuse one read snapshot for the private DuckLake planner. Otherwise every
 	// catalog lookup and affected-key probe opens the same remote catalog anew.
 	bool adaptive_refresh = SqlUtils::GetBoolSetting(context, "openivm_adaptive_refresh", false);
-	const bool plan_snapshot = target_is_ducklake && owned_connection && duckdb_target && precomputed_delta_activity &&
+	const bool plan_snapshot = target_is_ducklake && helper && duckdb_target && precomputed_delta_activity &&
 	                           precomputed_delta_activity->all_ducklake && !active_facts.compile_only &&
 	                           !adaptive_refresh;
-	if (plan_snapshot) {
+	D_ASSERT(!pinned_reader || plan_snapshot);
+	if (plan_snapshot && !pinned_reader) {
 		con.BeginTransaction();
 	}
 	auto qualify_start = profile_now();
@@ -977,8 +979,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	// A direct native refresh executes this program at once, under the mutation gate and in one
 	// transaction. Publication consumers can then be read now, and the interruption marker is
 	// never visible to anyone. Reusable programs keep the runtime check and the marker.
-	bool direct_native_refresh = !facts_in && owned_connection && !active_facts.compile_only && !cross_system &&
-	                             !target_is_ducklake && duckdb_target;
+	bool direct_native_refresh =
+	    !facts_in && helper && !active_facts.compile_only && !cross_system && !target_is_ducklake && duckdb_target;
 	bool private_native_refresh = direct_native_refresh && !reuse_execution_connection;
 	string publication_sql;
 	vector<string> publication_columns;
@@ -3124,7 +3126,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	                 "sql_bytes=" + to_string(clean_query.size()) +
 	                     "; meta_post_bytes=" + to_string(meta_post_sql.size()));
 
-	if (plan_snapshot) {
+	if (plan_snapshot && !pinned_reader) {
 		con.Rollback();
 	}
 	return clean_query;
