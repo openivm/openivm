@@ -56,6 +56,7 @@ vector<vector<DeltaJoinKeyProbe>> BuildJoinKeyProbes(LogicalOperator *root, cons
 bool DeltaJoinProbeExists(Connection &con, const string &relation_sql, const char *label);
 
 // Selects a row for a net change on the columns this leaf reads. Empty SQL means no proof.
+string NetDeltaProbeSQL(const vector<string> &columns, const string &pending_rows);
 string NetDeltaProbeSQL(Connection &con, LogicalGet &get, const string &pending_rows);
 
 unique_ptr<LogicalOperator> &GetNodeAtPath(unique_ptr<LogicalOperator> &root, const vector<size_t> &path);

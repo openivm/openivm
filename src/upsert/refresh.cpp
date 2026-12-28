@@ -1,5 +1,6 @@
 #include "upsert/refresh.hpp"
 #include "core/mv_profiler.hpp"
+#include "delta/operators/join.hpp"
 
 #include "core/compiled_sql_archive.hpp"
 #include "core/incremental_checker.hpp"
@@ -959,6 +960,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		bool collect_cleanup = !cross_system || split_native || atomic_ducklake_data;
 		RefreshCompileProfile compile_profile;
 		ProjectionDeleteRetryPlan delete_retry_plan;
+		StableRankWrite stable_write;
 		bool disable_row_group_pruner = false;
 		auto generate_start = std::chrono::steady_clock::now();
 		string sql =
@@ -967,7 +969,8 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		                       precomputed_delta_activity, adaptive_refresh ? &cost_estimate : nullptr,
 		                       /*facts=*/nullptr, /*metadata_connection=*/nullptr, &delete_retry_plan,
 		                       /*write_query_file=*/true, collect_cleanup ? &deferred_cleanup : nullptr, view_record,
-		                       /*guard_nonfinite_repair=*/true, &disable_row_group_pruner, bool(plan_cache));
+		                       /*guard_nonfinite_repair=*/true, &disable_row_group_pruner, bool(plan_cache),
+		                       after_hook.empty() && !was_interrupted && !reclassified ? &stable_write : nullptr);
 		// The ranked rowid program is compiled with the primary one, before refresh_in_progress is set.
 		// It only runs when DuckLake reports that the exhaustive tuple delete removed more rows than the
 		// negative delta requested, and defers the same cleanup, so it never writes outside the data
@@ -1089,8 +1092,10 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		// between inserts and deletes makes a bag cancellation probe redundant.
 		auto backing = IncrementalTableNames::DataTableName(vn);
 		int64_t inserted = -1, deleted = -1;
+		bool kept_ranks = false;
 		auto execute_program = [&](const string &program, const ProjectionDeleteRetryPlan *retry_plan) {
 			inserted = deleted = -1;
+			kept_ranks = false;
 			execution_started = true;
 			// Cross-catalog data statements outside a transaction commit individually.
 			effects_may_be_committed = effects_may_be_committed || !tx_open;
@@ -1214,6 +1219,9 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 					if ((insert || type == StatementType::DELETE_STATEMENT) &&
 					    WritesTable(statement, insert ? "INSERT INTO " : "DELETE FROM ", backing)) {
 						auto count = program_result->Collection().GetValue(0, 0);
+						if (insert && statement == stable_write.statement && !count.IsNull()) {
+							kept_ranks = count.GetValue<int64_t>() > 0;
+						}
 						auto &rows = insert ? inserted : deleted;
 						// Use only an unambiguous single delete/insert pair.
 						rows = rows == -1 && !count.IsNull() ? count.GetValue<int64_t>() : -2;
@@ -1420,7 +1428,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		    catalog_unchanged && view_record && !was_interrupted && !reclassified && skip_empty_refresh &&
 		    after_hook.empty() &&
 		    !StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full");
-		string nonempty_hint;
+		string nonempty_hint, stable_change;
 		auto publication_start = std::chrono::steady_clock::now();
 		if (cross_system && !reuse_publication &&
 		    IsSnapshotPublication(*exec_con.context, view_catalog_name, internal_schema_name, vn)) {
@@ -1435,10 +1443,12 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			publish_sql = BuildSnapshotPublicationSQL(exec_con, view_catalog_name,
 			                                          prefix + SqlUtils::QuoteIdentifier(PublishedViewName(vn)), data,
 			                                          publication.ToString(), &version);
-			if (standalone_ducklake && version >= 0 && inserted >= 0 && deleted > 0) {
+			if (standalone_ducklake && version >= 0 && (kept_ranks || (inserted >= 0 && deleted > 0))) {
 				auto oid = Catalog::GetCatalog(*exec_con.context, Identifier(view_catalog_name)).GetOid();
 				auto change = DuckLakePublicationKey(oid, data, version);
-				if (inserted != deleted) {
+				if (kept_ranks) {
+					stable_change = std::move(change);
+				} else if (inserted != deleted) {
 					nonempty_hint = std::move(change);
 				} else if (executed_program->find("openivm_window_changed_" + vn) != string::npos) {
 					// A compact write already discarded unchanged rows. This hint
@@ -1453,6 +1463,16 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		if (standalone_ducklake) {
 			exec_con.Commit();
 			tx_open = false;
+		}
+		if (!stable_change.empty()) {
+			// A join looking up only these columns need not reread both
+			// change feeds. The consumer must prove this is its sole change.
+			for (auto &pair : {vector<string> {stable_write.key, stable_write.rank},
+			                   vector<string> {stable_write.rank, stable_write.key}}) {
+				RememberDuckLakeProjection(context, stable_change + ":join:" + NetDeltaProbeSQL(pair, ""), true);
+				auto row = "ROW(" + StringUtil::Join(pair, ", ") + ")";
+				RememberDuckLakeProjection(context, stable_change + ":window:" + row, true);
+			}
 		}
 		if (!nonempty_hint.empty()) {
 			RememberDuckLakeProjection(context, nonempty_hint, false);

@@ -207,6 +207,13 @@ struct DuckLakeTableActivity {
 
 struct RefreshCostEstimate;
 
+// A nonempty write by this statement preserves the exact (key, rank) bag.
+struct StableRankWrite {
+	string statement;
+	string key;
+	string rank;
+};
+
 struct RefreshCompileProfile {
 	vector<MVProfileStep> steps;
 
@@ -363,17 +370,15 @@ DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeS
                                                 const vector<int64_t> &table_ids, int64_t after_snapshot_id,
                                                 int64_t through_snapshot_id);
 
-string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
-                                   const string &view_query_sql, const vector<string> &delta_table_names,
-                                   const vector<string> &column_names, const vector<LogicalType> &column_types,
-                                   const string &data_table, const string &delta_ts_filter,
-                                   const string &internal_catalog_prefix, bool has_join,
-                                   optional_ptr<const DeltaActivityResult> activity, bool caller_transaction,
-                                   bool emit_cascade_delta = false, bool running_window_incremental = false,
-                                   bool *uses_running_suffix = nullptr,
-                                   RefreshPublicationScope *publication_scope = nullptr,
-                                   const string &views_metadata_table = "", const RowIdentity &identity = {},
-                                   const std::function<string()> &window_input_delta_keys = nullptr);
+string BuildWindowPartitionRefresh(
+    RefreshMetadata &metadata, Connection &con, const RefreshTarget &target, const string &view_query_sql,
+    const vector<string> &delta_table_names, const vector<string> &column_names,
+    const vector<LogicalType> &column_types, const string &data_table, const string &delta_ts_filter,
+    const string &internal_catalog_prefix, bool has_join, optional_ptr<const DeltaActivityResult> activity,
+    bool caller_transaction, bool emit_cascade_delta = false, bool running_window_incremental = false,
+    bool *uses_running_suffix = nullptr, RefreshPublicationScope *publication_scope = nullptr,
+    const string &views_metadata_table = "", const RowIdentity &identity = {},
+    const std::function<string()> &window_input_delta_keys = nullptr, StableRankWrite *stable_write = nullptr);
 string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, string *out_pre_meta = nullptr,
                           string *out_post_meta = nullptr, RefreshCompileProfile *compile_profile = nullptr,
                           const DeltaActivityResult *precomputed_delta_activity = nullptr,
@@ -383,7 +388,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
                           vector<string> *deferred_cleanup = nullptr,
                           shared_ptr<const RefreshMetadata::ViewRecord> view_record = nullptr,
                           bool guard_nonfinite_repair = false, bool *disable_row_group_pruner = nullptr,
-                          bool reuse_execution_connection = false);
+                          bool reuse_execution_connection = false, StableRankWrite *stable_write = nullptr);
 
 } // namespace duckdb
 

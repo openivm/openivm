@@ -1242,6 +1242,10 @@ string NetDeltaProbeSQL(Connection &con, LogicalGet &get, const string &pending_
 		                                             SqlDialect::DUCKDB, collation);
 		columns.push_back(exact.empty() ? column : column + ", " + exact);
 	}
+	return NetDeltaProbeSQL(columns, pending_rows);
+}
+
+string NetDeltaProbeSQL(const vector<string> &columns, const string &pending_rows) {
 	auto mul = string(openivm::MULTIPLICITY_COL);
 	return "SELECT 1 FROM " + pending_rows + (columns.empty() ? "" : " GROUP BY " + StringUtil::Join(columns, ", ")) +
 	       " HAVING SUM(" + mul + ") <> 0 LIMIT 1";

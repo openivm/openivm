@@ -740,7 +740,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
                           Connection *metadata_connection, ProjectionDeleteRetryPlan *delete_retry_plan,
                           bool write_query_file, vector<string> *deferred_cleanup,
                           shared_ptr<const RefreshMetadata::ViewRecord> view_record, bool guard_nonfinite_repair,
-                          bool *disable_row_group_pruner, bool reuse_execution_connection) {
+                          bool *disable_row_group_pruner, bool reuse_execution_connection,
+                          StableRankWrite *stable_write) {
 	const auto &view_catalog_name = target.view_catalog_name;
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &view_name = target.view_name;
@@ -2165,7 +2166,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			    active_facts.compile_only ? nullptr : refresh_delta_activity, !context.transaction.IsAutoCommit(),
 			    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix, scope,
 			    !cross_system && !active_facts.compile_only && duckdb_target ? views_metadata_table : string(),
-			    row_identity, render_window_partition_keys);
+			    row_identity, render_window_partition_keys, standalone ? stable_write : nullptr);
 		};
 		if (!shared_recompute) {
 			retained_publication_scope.keys_replace_delta =

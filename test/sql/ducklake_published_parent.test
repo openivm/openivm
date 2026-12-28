@@ -1143,3 +1143,86 @@ SELECT count(*) = 1-{full} FROM duckdb_logs WHERE type='QueryLog' AND starts_wit
 true
 
 endloop
+
+# Changing only the winner's payload leaves the lookup (k, pos) unchanged.
+# A later replacement of one key by another can renumber surviving keys.
+statement ok
+CREATE MATERIALIZED VIEW dl.ordered_stock AS
+WITH winners AS (
+ SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY ts DESC) AS rn FROM dl.stock
+)
+SELECT CAST(row_number() OVER (ORDER BY k NULLS FIRST) AS INTEGER) AS pos, k, v FROM winners WHERE rn=1;
+
+statement ok
+CREATE VIEW expected_stock AS
+ SELECT CAST(row_number() OVER (ORDER BY k NULLS FIRST) AS INTEGER) AS pos, k, v
+ FROM (SELECT * FROM dl.stock QUALIFY row_number() OVER (PARTITION BY k ORDER BY ts DESC)=1);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ticket_positions AS
+ SELECT t.k, s.pos, c.tag FROM dl.tickets t
+ LEFT JOIN dl.ordered_stock s ON t.k=s.k LEFT JOIN dl.codes c ON c.k=t.k;
+
+statement ok
+CREATE VIEW expected_tickets AS
+ SELECT t.k, s.pos, c.tag FROM dl.tickets t
+ LEFT JOIN expected_stock s ON t.k=s.k LEFT JOIN dl.codes c ON c.k=t.k;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ranked_positions AS
+ SELECT k, pos, row_number() OVER (ORDER BY k, pos) AS n FROM dl.ordered_stock;
+
+loop shift 0 2
+
+statement ok
+UPDATE dl.stock SET v=v+1 WHERE k=1;
+UPDATE dl.stock SET k=0 WHERE k=2 AND {shift}=1;
+
+statement ok
+PRAGMA refresh('ordered_stock');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ordered_stock EXCEPT ALL FROM expected_stock)),
+       (SELECT count(*) FROM (FROM expected_stock EXCEPT ALL FROM dl.ordered_stock));
+----
+0	0
+
+statement ok
+CALL truncate_duckdb_logs();
+CALL enable_logging('QueryLog', storage='memory');
+
+statement ok
+PRAGMA refresh('ticket_positions');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ticket_positions EXCEPT ALL FROM expected_tickets)),
+       (SELECT count(*) FROM (FROM expected_tickets EXCEPT ALL FROM dl.ticket_positions));
+----
+0	0
+
+statement ok
+PRAGMA refresh('ranked_positions');
+
+query II
+WITH expected AS (SELECT k, pos, row_number() OVER (ORDER BY k, pos) AS n FROM expected_stock)
+SELECT (SELECT count(*) FROM (FROM dl.ranked_positions EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ranked_positions));
+----
+0	0
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*)={shift} FROM duckdb_logs WHERE type='QueryLog' AND starts_with(message, 'SELECT NOT EXISTS (SELECT 1 FROM')
+ AND contains(message, 'ducklake_table_deletions');
+----
+true
+
+query I
+SELECT count(*)={shift} FROM duckdb_logs WHERE type='QueryLog' AND starts_with(message, 'SELECT 1 FROM (SELECT *,')
+    AND contains(message, 'ducklake_table_deletions') AND contains(message, 'GROUP BY');
+----
+true
+
+endloop

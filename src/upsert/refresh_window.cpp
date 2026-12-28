@@ -1570,15 +1570,20 @@ static string BuildGlobalRankRefresh(const string &id, const string &data_table,
                                      const AffectedScopedQuery &scoped_query, const vector<string> &column_names,
                                      const vector<LogicalType> &column_types, const RowIdentity &identity,
                                      RefreshPublicationScope *publication_scope,
-                                     const WindowOutput *lake_output = nullptr) {
+                                     const WindowOutput *lake_output = nullptr,
+                                     StableRankWrite *stable_write = nullptr) {
 	auto visible = SqlUtils::WithoutMultiplicity(column_names);
 	string rank_type;
 	bool has_key = false;
+	bool integral_key = false;
 	for (idx_t i = 0; i < visible.size() && i < column_types.size(); i++) {
 		if (StringUtil::CIEquals(visible[i], rank.rank_col)) {
 			rank_type = column_types[i].ToString();
 		}
-		has_key = has_key || StringUtil::CIEquals(visible[i], rank.key_col);
+		if (StringUtil::CIEquals(visible[i], rank.key_col)) {
+			has_key = true;
+			integral_key = column_types[i].IsIntegral() && !column_types[i].HasAlias();
+		}
 	}
 	if (rank_type.empty() || !has_key) {
 		return "";
@@ -1663,9 +1668,13 @@ static string BuildGlobalRankRefresh(const string &id, const string &data_table,
 	               columns + " FROM " + scoped + " WHERE NOT " + is_stable + ") openivm_ranked";
 	sql += BuildChangedRowsRefresh(id, data_table, current, column_names, column_types, identity, publication_scope,
 	                               is_stable, {replaced, data_table + " WHERE " + is_replaced});
-	// `replaced` is empty unless the keys are stable.
-	sql += "DELETE FROM " + data_table + " WHERE " + is_replaced + ";\nINSERT INTO " + data_table + " (" + columns +
-	       ") SELECT " + columns + " FROM " + replaced + ";\n";
+	// A nonempty replacement proves every affected key still occurs once and
+	// retains its old rank. Limit the proof to keys whose equality is exact.
+	auto insert = "INSERT INTO " + data_table + " (" + columns + ") SELECT " + columns + " FROM " + replaced;
+	if (stable_write && integral_key) {
+		*stable_write = {insert, key, rank_col};
+	}
+	sql += "DELETE FROM " + data_table + " WHERE " + is_replaced + ";\n" + insert + ";\n";
 	for (auto &table : {replaced, stable, scoped, affected}) {
 		sql += "DROP TABLE IF EXISTS " + table + ";\n";
 	}
@@ -1680,8 +1689,8 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
                                    optional_ptr<const DeltaActivityResult> activity, bool caller_transaction,
                                    bool emit_cascade_delta, bool running_window_incremental, bool *uses_running_suffix,
                                    RefreshPublicationScope *publication_scope, const string &views_metadata_table,
-                                   const RowIdentity &identity,
-                                   const std::function<string()> &window_input_delta_keys) {
+                                   const RowIdentity &identity, const std::function<string()> &window_input_delta_keys,
+                                   StableRankWrite *stable_write) {
 	const auto &view_name = target.view_name;
 	// Metadata recovered for a legacy view commits with this refresh.
 	string recovered_metadata_sql;
@@ -1839,10 +1848,10 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 				TrackedSources sources {metadata, view_name, delta_table_names, target.SourceCatalog(),
 				                        target.SourceSchema()};
 				auto scoped = sources.KeyedWindowSourceQuery(view_query_sql, collation, stored_lineage.ops);
-				auto sql =
-				    scoped ? BuildGlobalRankRefresh(NewCompilationId(view_name), data_table, rank, keys, scoped,
-				                                    column_names, column_types, identity, publication_scope, &output)
-				           : "";
+				auto sql = scoped ? BuildGlobalRankRefresh(NewCompilationId(view_name), data_table, rank, keys, scoped,
+				                                           column_names, column_types, identity, publication_scope,
+				                                           &output, stable_write)
+				                  : "";
 				if (!sql.empty()) {
 					return sql;
 				}
