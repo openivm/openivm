@@ -1402,6 +1402,15 @@ WHERE type = 'QueryLog' AND starts_with(message, 'SELECT snapshot_id, changes_ma
 ----
 true
 
+# The preceding intent has its own commit. The two completion writes
+# must be atomic, including when metadata lives in the default database.
+query II
+SELECT count(*), count(DISTINCT transaction_id) FROM duckdb_logs
+WHERE type = 'QueryLog' AND regexp_matches(message, '^\s*UPDATE ')
+  AND (contains(message, 'openivm_delta_tables') OR contains(message, 'refresh_in_progress = false'));
+----
+2	1
+
 statement ok
 CREATE TABLE dl."tag,inserted_into_table:10" (id INTEGER);
 DELETE FROM dl.change_feed WHERE k=20;

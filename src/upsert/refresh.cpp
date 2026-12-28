@@ -892,12 +892,12 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		}
 	};
 	bool intent_recorded = false;
-	// Metadata statements of the split protocol run in one fenced metadata transaction.
+	// Each metadata phase of the split protocol runs in one fenced transaction.
 	// Returns the error, or an empty string once committed.
-	auto run_metadata = [&](const string &statements) -> string {
+	auto run_metadata = [&](const string &statements, bool atomic_progress = false) -> string {
 		Connection meta_con(*context.db.get());
 		TransactionalMVLockState::ShareMutationOwner(context, *meta_con.context);
-		if (!split_protocol) {
+		if (!split_protocol && !atomic_progress) {
 			auto result = meta_con.Query(statements);
 			return result->HasError() ? result->GetError() : string();
 		}
@@ -1432,7 +1432,13 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 				// The takeover is not noticed locally: only the fence can stop this commit.
 				lease.SimulateTakeover(false);
 			}
-			auto meta_error = run_metadata(meta_post_sql);
+			// The local DuckLake protocol has already committed the data and
+			// publication. Advance the native watermarks and clear the recovery
+			// marker in one commit. On rollback the old watermarks remain and
+			// the separately committed interruption marker stays set.
+			bool atomic_progress = standalone_ducklake && metadata_location.IsNative() && precomputed_delta_activity &&
+			                       precomputed_delta_activity->all_ducklake;
+			auto meta_error = run_metadata(meta_post_sql, atomic_progress);
 			if (!meta_error.empty()) {
 				string recovery;
 				if (lease.Active()) {
