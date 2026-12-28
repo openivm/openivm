@@ -656,6 +656,12 @@ DELETE FROM dl.signals WHERE {step}=3 AND id IN (3,5);
 statement ok
 PRAGMA refresh('signals_projected');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.signals_projected EXCEPT ALL FROM dl.signals)),
+       (SELECT count(*) FROM (FROM dl.signals EXCEPT ALL FROM dl.signals_projected));
+----
+0	0
+
 statement ok
 SET VARIABLE pick_version = (SELECT id FROM dl.current_snapshot());
 

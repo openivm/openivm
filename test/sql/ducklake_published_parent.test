@@ -1049,12 +1049,24 @@ DELETE FROM dl.amendments WHERE {step}=2 AND id=3;
 statement ok
 PRAGMA refresh('ratings');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ratings EXCEPT ALL FROM dl.amendments)),
+       (SELECT count(*) FROM (FROM dl.amendments EXCEPT ALL FROM dl.ratings));
+----
+0	0
+
 statement ok
 CALL truncate_duckdb_logs();
 CALL enable_logging('QueryLog', storage='memory');
 
 statement ok
 PRAGMA refresh('rank_a');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.rank_a EXCEPT ALL FROM expected_ratings)),
+       (SELECT count(*) FROM (FROM expected_ratings EXCEPT ALL FROM dl.rank_a));
+----
+0	0
 
 statement ok
 CALL disable_logging();
@@ -1064,11 +1076,5 @@ SELECT count(*) FROM duckdb_logs WHERE type='QueryLog' AND starts_with(message, 
     AND contains(message, 'ducklake_table_deletions') AND contains(message, 'GROUP BY');
 ----
 0
-
-query II
-SELECT (SELECT count(*) FROM (FROM dl.rank_a EXCEPT ALL FROM expected_ratings)),
-       (SELECT count(*) FROM (FROM expected_ratings EXCEPT ALL FROM dl.rank_a));
-----
-0	0
 
 endloop

@@ -628,6 +628,12 @@ DELETE FROM dl.items WHERE {step} >= 3 AND id BETWEEN 96 + 2 * {step} AND 97 + 2
 statement ok
 PRAGMA refresh('ready');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ready EXCEPT ALL FROM dl.items)),
+       (SELECT count(*) FROM (FROM dl.items EXCEPT ALL FROM dl.ready));
+----
+0	0
+
 statement ok
 PRAGMA refresh('ranked_values');
 
