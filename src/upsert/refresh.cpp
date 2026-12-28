@@ -737,6 +737,11 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	if (view_record) {
 		LoadDuckLakeParentLocations(probe_con, *view_record);
 	}
+	bool pinned_probe = cross_system && !split_protocol && view_record && skip_empty_refresh &&
+	                    context.transaction.IsAutoCommit() && probe_meta.IsDuckLakeCatalog(view_catalog_name);
+	if (pinned_probe) {
+		probe_con.BeginTransaction();
+	}
 	auto source_pins = PinDuckLakeSources(probe_con, probe_meta, target);
 	if (view_record) {
 		view_record->source_snapshots = source_pins.snapshots;
@@ -744,7 +749,10 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	// After the pin: a source view marks its refresh before it commits maintenance changes, so every such commit
 	// the pin includes is visible here. One made after the pin fails the source check, and the retry reads the marker.
 	if (view_record) {
-		RequireRecoveredSnapshotSources(context, probe_con, probe_meta, target, *view_record,
+		// The catalog pin can also serve the publication and input probes. Recovery
+		// markers still require a fresh read taken strictly after the pin.
+		auto marker = pinned_probe ? make_uniq<Connection>(*context.db) : nullptr;
+		RequireRecoveredSnapshotSources(context, marker ? *marker : probe_con, probe_meta, target, *view_record,
 		                                metadata_location.Table(openivm::VIEWS_TABLE), display_name);
 	}
 	bool was_interrupted = false;
@@ -804,6 +812,9 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		lease.Require(display_name);
 		string reason = "no pending source changes";
 		if (TrySkipEmptyRefresh(context, probe_meta, probe_con, target, &delta_activity, skippable_plan, &reason)) {
+			if (pinned_probe) {
+				probe_con.Commit();
+			}
 			profiler.AddStep("check_empty_delta", delta_check_start, reason);
 			profiler.AddTotal();
 			profiler.Flush();
@@ -818,6 +829,9 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 				view_record->view["sql_string"] = Value(delta_activity.current_source_query);
 			}
 		}
+	}
+	if (pinned_probe) {
+		probe_con.Commit();
 	}
 	const bool archive_enabled = CompiledSQLArchiveEnabled(context);
 	CompiledProgram archived;
