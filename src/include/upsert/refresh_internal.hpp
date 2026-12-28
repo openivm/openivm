@@ -191,8 +191,9 @@ struct DeltaActivityResult {
 	vector<Source> sources;
 };
 
-// Cache only a completed check on an immutable change range and exact projection.
-optional<bool> LookupDuckLakeProjection(ClientContext &context, const string &key);
+// The same physical table in the same immutable publication.
+string DuckLakePublicationKey(idx_t catalog_id, const string &table, int64_t snapshot);
+optional<bool> LookupDuckLakeProjection(ClientContext &context, const string &key, const string &change);
 void RememberDuckLakeProjection(ClientContext &context, const string &key, bool empty);
 
 struct DuckLakeTableActivity {

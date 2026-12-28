@@ -17,7 +17,8 @@ bool IsSnapshotPublication(ClientContext &context, const string &catalog, const 
 bool SharesNativePublicationStorage(ClientContext &context, const string &catalog, const string &schema,
                                     const string &view_name);
 string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const string &published,
-                                   const string &data_table, const string &query);
+                                   const string &data_table, const string &query,
+                                   optional_ptr<int64_t> version = nullptr);
 string BuildPublishViewSQL(const string &view_name, const string &prefix, const string &query,
                            const vector<string> &columns, const vector<LogicalType> &column_types, bool ducklake,
                            const string &metadata_table, const vector<string> &scope_columns = {},

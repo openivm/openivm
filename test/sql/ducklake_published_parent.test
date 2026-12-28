@@ -1032,3 +1032,43 @@ SELECT count(*) FROM (
 0
 
 endloop
+
+# A changed row count rules out cancellation on every bag projection,
+# even when only a subset of the columns survives. Exercise both the
+# profiled and normal execution paths, on growth and on shrinkage.
+foreach step 1 2
+
+statement ok
+SET openivm_profile_refresh = {step} = 2;
+
+statement ok
+UPDATE dl.amendments SET note = 'replacement' || {step} WHERE id=2;
+INSERT INTO dl.amendments SELECT 3, 5, 'extra' WHERE {step}=1;
+DELETE FROM dl.amendments WHERE {step}=2 AND id=3;
+
+statement ok
+PRAGMA refresh('ratings');
+
+statement ok
+CALL truncate_duckdb_logs();
+CALL enable_logging('QueryLog', storage='memory');
+
+statement ok
+PRAGMA refresh('rank_a');
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE type='QueryLog' AND starts_with(message, 'SELECT 1 FROM (SELECT *,')
+    AND contains(message, 'ducklake_table_deletions') AND contains(message, 'GROUP BY');
+----
+0
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.rank_a EXCEPT ALL FROM expected_ratings)),
+       (SELECT count(*) FROM (FROM expected_ratings EXCEPT ALL FROM dl.rank_a));
+----
+0	0
+
+endloop

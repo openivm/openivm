@@ -305,15 +305,12 @@ static void InjectConcurrentCommit(ClientContext &context, const string &point, 
 	}
 }
 
-// Test-only: whether a refresh statement inserts into the view's own delta table (delta_<mv>).
 // Parse qualified identifiers so whitespace inside quoted namespaces is preserved.
-static bool WritesViewDelta(const string &statement, const string &view_name) {
-	const string insert = "INSERT INTO ";
-	auto delta_name = SqlUtils::DeltaName(view_name);
-	for (auto pos = statement.find(insert); pos != string::npos; pos = statement.find(insert, pos + 1)) {
+static bool WritesTable(const string &statement, const string &op, const string &name) {
+	for (auto pos = statement.find(op); pos != string::npos; pos = statement.find(op, pos + 1)) {
 		idx_t end = 0;
-		auto target = SqlUtils::ReadQualifiedIdentifier(statement, pos + insert.size(), end);
-		if (!target.empty() && StringUtil::CIEquals(target.back(), delta_name)) {
+		auto target = SqlUtils::ReadQualifiedIdentifier(statement, pos + op.size(), end);
+		if (!target.empty() && StringUtil::CIEquals(target.back(), name)) {
 			return true;
 		}
 	}
@@ -1068,7 +1065,12 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		bool retry_required = false;
 		int64_t expected_delete_count = -1;
 		int64_t actual_delete_count = -1;
+		// DuckDB already returns the number of rows written. A difference
+		// between inserts and deletes makes a bag cancellation probe redundant.
+		auto backing = IncrementalTableNames::DataTableName(vn);
+		int64_t inserted = -1, deleted = -1;
 		auto execute_program = [&](const string &program, const ProjectionDeleteRetryPlan *retry_plan) {
+			inserted = deleted = -1;
 			execution_started = true;
 			// Cross-catalog data statements outside a transaction commit individually.
 			effects_may_be_committed = effects_may_be_committed || !tx_open;
@@ -1084,8 +1086,11 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			}
 			bool fail_data_statement = !fail_data_point.empty();
 			bool guarded_repair = program.find(NONFINITE_REPAIR_MARKER) != string::npos;
-			bool split_program = plan_cache || profiler.Enabled() || (retry_plan && retry_plan->IsActive()) ||
-			                     lease.Active() || crash_after_view_delta || fail_data_statement;
+			const bool count_rows = standalone_ducklake && WritesTable(program, "DELETE FROM ", backing) &&
+			                        WritesTable(program, "INSERT INTO ", backing);
+			bool split_program = count_rows || plan_cache || profiler.Enabled() ||
+			                     (retry_plan && retry_plan->IsActive()) || lease.Active() || crash_after_view_delta ||
+			                     fail_data_statement;
 			if (!split_program && !guarded_repair) {
 				executed_statement_count++;
 				return exec_con.Query(program);
@@ -1180,8 +1185,22 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 				if (program_result->HasError()) {
 					break;
 				}
+				if (count_rows &&
+				    program_result->GetStatementProperties().return_type == StatementReturnType::CHANGED_ROWS &&
+				    program_result->RowCount() == 1 && program_result->ColumnCount() == 1 &&
+				    program_result->GetTypes()[0] == LogicalType::BIGINT) {
+					auto type = program_result->GetStatementType();
+					auto insert = type == StatementType::INSERT_STATEMENT;
+					if ((insert || type == StatementType::DELETE_STATEMENT) &&
+					    WritesTable(statement, insert ? "INSERT INTO " : "DELETE FROM ", backing)) {
+						auto count = program_result->Collection().GetValue(0, 0);
+						auto &rows = insert ? inserted : deleted;
+						// Use only an unambiguous single delete/insert pair.
+						rows = rows == -1 && !count.IsNull() ? count.GetValue<int64_t>() : -2;
+					}
+				}
 				read_repair_flag(*program_result);
-				if (crash_after_view_delta && WritesViewDelta(statements[stmt_idx], vn)) {
+				if (crash_after_view_delta && WritesTable(statement, "INSERT INTO ", SqlUtils::DeltaName(vn))) {
 					MetadataLocator::FailPoint(context, "after_view_delta");
 				}
 				if (fail_data_statement) {
@@ -1381,6 +1400,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			exec_con.BeginTransaction();
 			tx_open = true;
 		}
+		string count_change;
 		auto publication_start = std::chrono::steady_clock::now();
 		if (cross_system && !reuse_publication &&
 		    IsSnapshotPublication(*exec_con.context, view_catalog_name, internal_schema_name, vn)) {
@@ -1390,9 +1410,15 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 				throw CatalogException("Could not read snapshot publication query for '%s'", vn);
 			}
 			auto prefix = SqlUtils::QualifiedPrefix(view_catalog_name, internal_schema_name);
-			publish_sql = BuildSnapshotPublicationSQL(
-			    exec_con, view_catalog_name, prefix + SqlUtils::QuoteIdentifier(PublishedViewName(vn)),
-			    prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(vn)), publication.ToString());
+			auto data = prefix + SqlUtils::QuoteIdentifier(backing);
+			int64_t version = -1;
+			publish_sql = BuildSnapshotPublicationSQL(exec_con, view_catalog_name,
+			                                          prefix + SqlUtils::QuoteIdentifier(PublishedViewName(vn)), data,
+			                                          publication.ToString(), &version);
+			if (publish_tx && version >= 0 && inserted >= 0 && deleted > 0 && inserted != deleted) {
+				auto oid = Catalog::GetCatalog(*exec_con.context, Identifier(view_catalog_name)).GetOid();
+				count_change = DuckLakePublicationKey(oid, data, version);
+			}
 			set_archived_program();
 			data_may_be_committed = true;
 			SqlUtils::QueryOrThrow(exec_con, publish_sql, "Could not advance snapshot publication for '%s': %s", vn);
@@ -1400,6 +1426,9 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		if (publish_tx) {
 			exec_con.Commit();
 			tx_open = false;
+		}
+		if (!count_change.empty()) {
+			RememberDuckLakeProjection(context, count_change, false);
 		}
 		if (!publish_sql.empty()) {
 			profiler.AddStep("publish_snapshot", publication_start, "no physical publication copy");
@@ -1724,7 +1753,7 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 		string proof;
 		if (!source.single_change.empty()) {
 			proof = source.single_change + ":window:" + key;
-			auto cached = LookupDuckLakeProjection(context, proof);
+			auto cached = LookupDuckLakeProjection(context, proof, source.single_change);
 			if (cached) {
 				return *cached;
 			}

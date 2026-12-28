@@ -35,7 +35,18 @@ public:
 	const idx_t key_size;
 };
 
-optional<bool> LookupDuckLakeProjection(ClientContext &context, const string &key) {
+string DuckLakePublicationKey(idx_t catalog_id, const string &table, int64_t snapshot) {
+	return to_string(catalog_id) + ":" + to_string(snapshot) + ":" + to_string(table.size()) + ":" + table;
+}
+
+optional<bool> LookupDuckLakeProjection(ClientContext &context, const string &key, const string &change) {
+	// A bag projection cannot hide a change in row count. The publisher's
+	// hint can only keep work, never suppress it. DISTINCT uses a separate
+	// support check and must not consult this hint.
+	if (context.db->GetObjectCache().Get<DuckLakeProjectionVerdict>(DuckLakeProjectionVerdict::ObjectType() + ":" +
+	                                                                change)) {
+		return false;
+	}
 	auto verdict = context.db->GetObjectCache().Get<DuckLakeProjectionVerdict>(DuckLakeProjectionVerdict::ObjectType() +
 	                                                                           ":" + key);
 	if (!verdict) {
@@ -371,8 +382,10 @@ static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metad
 			// exactly once and the pinned publication is current, both must contain
 			// the same (last) table change through that publication.
 			if (pub.current && single && activity.source_table_id_to_backfill < 0) {
-				activity.single_change =
-				    to_string(pub.catalog_id) + ":" + to_string(probe.table) + ":" + to_string(pub.snapshot);
+				auto &loc = sources[probe.index].loc;
+				activity.single_change = DuckLakePublicationKey(
+				    pub.catalog_id, SqlUtils::FullName(loc.catalog_name, loc.schema_name, loc.table_name),
+				    pub.snapshot);
 			}
 		};
 		auto hi = sources[pending.front().index].current_snap;

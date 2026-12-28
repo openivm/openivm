@@ -88,7 +88,7 @@ void WarnSnapshotHistoryDeletion(ClientContext &context, LogicalOperator &plan) 
 }
 
 string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const string &published,
-                                   const string &data_table, const string &query) {
+                                   const string &data_table, const string &query, optional_ptr<int64_t> version) {
 	// Use this writer's commit, not a newer commit from another catalog writer.
 	// An empty refresh can have no commit of its own; its maintenance is
 	// unchanged.
@@ -99,8 +99,12 @@ string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const
 	if (snapshot->HasError() || snapshot->RowCount() != 1 || snapshot->Collection().GetValue(0, 0).IsNull()) {
 		throw CatalogException("Could not resolve committed snapshot for publication '%s'", published);
 	}
-	auto pinned = SqlUtils::ReplaceTableReferences(
-	    query, data_table, data_table + " AT (VERSION => " + snapshot->Collection().GetValue(0, 0).ToString() + ")");
+	auto id = snapshot->Collection().GetValue(0, 0).GetValue<int64_t>();
+	if (version) {
+		*version = id;
+	}
+	auto pinned =
+	    SqlUtils::ReplaceTableReferences(query, data_table, data_table + " AT (VERSION => " + to_string(id) + ")");
 	if (pinned == query) {
 		throw InternalException("Snapshot publication query does not reference its maintenance table");
 	}

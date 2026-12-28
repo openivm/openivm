@@ -131,7 +131,7 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 					auto change = compile_facts.ducklake_single_changes.find(delta);
 					if (change != compile_facts.ducklake_single_changes.end()) {
 						proof = change->second + ":join:" + NetDeltaProbeSQL(con, get, "");
-						auto cached = LookupDuckLakeProjection(context, proof);
+						auto cached = LookupDuckLakeProjection(context, proof, change->second);
 						if (cached) {
 							empty_table_delta[i] = *cached;
 							activity_known[i] = true;
