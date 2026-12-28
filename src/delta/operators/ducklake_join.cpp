@@ -12,6 +12,7 @@
 #include "upsert/refresh_internal.hpp"
 
 #include <algorithm>
+#include <map>
 
 namespace duckdb {
 
@@ -99,7 +100,7 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 	vector<bool> activity_known(N, false);
 	if (skip_empty_enabled) {
 		auto compile_facts = openivm::CompileFactsContextSlot::Get(context);
-		unordered_map<string, bool> empty_changes;
+		std::map<string, vector<idx_t>> net_probes;
 		// Compile facts are an optimization cache; skipping this scan falls back to authoritative metadata probes.
 		for (size_t i = 0; i < N; i++) { // mull-ignore: cxx_lt_to_ge
 			auto &get = *GetLeafScan(leaves[i]);
@@ -120,10 +121,34 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 			    })) {
 				auto delta = BuildDuckLakeSignedDeltaRelation({table_catalogs[i], table_schemas[i], table_names[i]},
 				                                              old_snapshots[i], current_snapshots[i]);
-				empty_table_delta[i] = DeltaNetsToNothing(con, get, delta, empty_changes);
+				auto probe = NetDeltaProbeSQL(con, get, delta);
+				if (!probe.empty()) {
+					net_probes[probe].push_back(i);
+				}
 			}
 			activity_known[i] = empty_table_delta[i] || StringUtil::CIEquals(shape, "INSERT_ONLY") ||
 			                    StringUtil::CIEquals(shape, "MIXED");
+		}
+		// Run independent probes together so DuckLake resolves one catalog snapshot.
+		// A failed probe must keep all its terms. Repeated scans can share a verdict
+		// only if the range and the projected columns agree.
+		if (!net_probes.empty()) {
+			vector<string> checks;
+			for (auto &probe : net_probes) {
+				checks.push_back("NOT EXISTS (" + probe.first + ")");
+			}
+			auto result = con.Query("SELECT " + StringUtil::Join(checks, ", "));
+			if (!result->HasError() && result->RowCount() == 1) {
+				idx_t column = 0;
+				for (auto &probe : net_probes) {
+					auto empty = result->Collection().GetValue(column++, 0);
+					if (!empty.IsNull() && empty.GetValue<bool>()) {
+						for (auto leaf : probe.second) {
+							empty_table_delta[leaf] = true;
+						}
+					}
+				}
+			}
 		}
 		OPENIVM_DEBUG_PRINT("[DuckLakeJoin] Reused source activity for %zu/%zu leaves\n",
 		                    (size_t)std::count(activity_known.begin(), activity_known.end(), true), N);

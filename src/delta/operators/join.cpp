@@ -1225,19 +1225,14 @@ bool FactsProveSourceUnchanged(const openivm::CompileFacts &facts, TableCatalogE
 	return activity && activity->pending_rows == 0;
 }
 
-/// For each leaf, detect delta status in a single query per table, or from the
-/// refresh's delta activity (CompileFacts::delta_activity) when it already counted that source.
-/// Returns both insert_only_mask (no deletes) and empty_mask (no rows at all).
-/// Also records each catalog leaf's watermark and physical delta in probe_sources for key-domain probes.
 // Whether the pending changes of a scan's source cancel out on the columns the scan reads, as when a change
 // only touches other columns.
-bool DeltaNetsToNothing(Connection &con, LogicalGet &get, const string &pending_rows,
-                        unordered_map<string, bool> &known) {
+string NetDeltaProbeSQL(Connection &con, LogicalGet &get, const string &pending_rows) {
 	vector<string> columns;
 	auto collation = Settings::Get<DefaultCollationSetting>(*con.context);
 	for (auto &id : get.GetColumnIds()) {
 		if (id.IsVirtualColumn() || id.GetPrimaryIndex() >= get.names.size()) {
-			return false;
+			return "";
 		}
 		auto column = SqlUtils::QuoteIdentifier(get.names[id.GetPrimaryIndex()].GetIdentifierName());
 		// Values that compare equal but differ, such as case under a collation, are a change.
@@ -1246,9 +1241,16 @@ bool DeltaNetsToNothing(Connection &con, LogicalGet &get, const string &pending_
 		columns.push_back(exact.empty() ? column : column + ", " + exact);
 	}
 	auto mul = string(openivm::MULTIPLICITY_COL);
-	auto changes = "SELECT 1 FROM " + pending_rows +
-	               (columns.empty() ? "" : " GROUP BY " + StringUtil::Join(columns, ", ")) + " HAVING SUM(" + mul +
-	               ") <> 0 LIMIT 1";
+	return "SELECT 1 FROM " + pending_rows + (columns.empty() ? "" : " GROUP BY " + StringUtil::Join(columns, ", ")) +
+	       " HAVING SUM(" + mul + ") <> 0 LIMIT 1";
+}
+
+static bool DeltaNetsToNothing(Connection &con, LogicalGet &get, const string &pending_rows,
+                               unordered_map<string, bool> &known) {
+	auto changes = NetDeltaProbeSQL(con, get, pending_rows);
+	if (changes.empty()) {
+		return false;
+	}
 	auto entry = known.find(changes);
 	if (entry == known.end()) {
 		auto result = con.Query(changes);
@@ -1257,6 +1259,10 @@ bool DeltaNetsToNothing(Connection &con, LogicalGet &get, const string &pending_
 	return entry->second;
 }
 
+/// For each leaf, detect delta status in a single query per table, or from the
+/// refresh's delta activity (CompileFacts::delta_activity) when it already counted that source.
+/// Returns both insert_only_mask (no deletes) and empty_mask (no rows at all).
+/// Also records each catalog leaf's watermark and physical delta in probe_sources for key-domain probes.
 static DeltaStatus DetectDeltaStatus(Connection &con, const string &view_name, const vector<JoinLeafInfo> &leaves,
                                      DeltaSourceCache &cache, unordered_map<string, bool> &empty_changes,
                                      vector<JoinProbeSource> &probe_sources, const openivm::CompileFacts &facts) {
