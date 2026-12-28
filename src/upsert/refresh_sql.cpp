@@ -2801,13 +2801,25 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			                    view_name.c_str());
 		} else {
 			transient_delta_name = SqlUtils::QuoteIdentifier("openivm_refresh_delta_" + view_name);
-			transient_delta_preamble = "CREATE OR REPLACE TEMP TABLE " + transient_delta_name + " (";
-			for (idx_t i = 0; i < column_names.size(); i++) {
-				transient_delta_preamble +=
-				    SqlUtils::QuoteIdentifier(column_names[i]) + " " + column_types[i].ToString() + ", ";
+			// A transient key repair reads only the left key and its timestamp twice.
+			// Avoid writing a row of typed NULLs for every changed key.
+			if (inner_facts_slot_facts->left_join_scope_keys_only && !inline_delta_select_query.empty() &&
+			    companion_query.empty() && pre_companion.empty() && post_companion.empty() &&
+			    fallback_upsert_query.empty()) {
+				delta_query = "CREATE OR REPLACE TEMP TABLE " + transient_delta_name + " AS SELECT " +
+				              SqlUtils::QuoteIdentifier(string(openivm::LEFT_KEY_COL)) + ", " +
+				              string(openivm::UTC_NOW_SQL) + " AS " +
+				              SqlUtils::QuoteIdentifier(string(openivm::TIMESTAMP_COL)) + " FROM (" +
+				              inline_delta_select_query + ") openivm_scope;\n";
+			} else {
+				transient_delta_preamble = "CREATE OR REPLACE TEMP TABLE " + transient_delta_name + " (";
+				for (idx_t i = 0; i < column_names.size(); i++) {
+					transient_delta_preamble +=
+					    SqlUtils::QuoteIdentifier(column_names[i]) + " " + column_types[i].ToString() + ", ";
+				}
+				transient_delta_preamble += SqlUtils::QuoteIdentifier(string(openivm::TIMESTAMP_COL)) +
+				                            " TIMESTAMP DEFAULT " + string(openivm::UTC_NOW_SQL) + ");\n";
 			}
-			transient_delta_preamble += SqlUtils::QuoteIdentifier(string(openivm::TIMESTAMP_COL)) +
-			                            " TIMESTAMP DEFAULT " + string(openivm::UTC_NOW_SQL) + ");\n";
 			for (auto sql : {&delta_query, &companion_query, &upsert_query, &fallback_upsert_query, &post_companion}) {
 				*sql = StringUtil::Replace(*sql, delta_view_name, transient_delta_name);
 			}

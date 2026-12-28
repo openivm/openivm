@@ -650,8 +650,8 @@ true
 # The delta is used only for the set of affected event keys. Reading star_dim6
 # cannot change that set. The repair still reads it to produce the result.
 query I
-SELECT NOT contains(split_part(content, 'INSERT INTO openivm_refresh_delta_', 1), 'star_dim6')
-       AND contains(split_part(content, 'INSERT INTO openivm_refresh_delta_', 2), 'star_dim6')
+SELECT contains(content, ' AS SELECT openivm_left_key, ') AND NOT contains(split_part(content, ') openivm_scope;', 1), 'star_dim6')
+       AND contains(split_part(content, ') openivm_scope;', 2), 'star_dim6')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d765f737461725f70726f6a656374696f6e_.sql');
 ----
 true
@@ -998,7 +998,7 @@ SELECT (SELECT count(*) FROM (FROM dl.mv_account_keys EXCEPT ALL FROM expected))
 0	0
 
 query I
-SELECT contains(split_part(content, 'INSERT INTO openivm_refresh_delta_', 1), 'SEMI JOIN')
+SELECT contains(split_part(content, ') openivm_scope;', 1), 'SEMI JOIN')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d765f6163636f756e745f6b657973_.sql');
 ----
 true
@@ -1082,7 +1082,7 @@ SELECT (SELECT count(*) FROM (FROM dl.probes EXCEPT ALL FROM expected)),
 query II
 SELECT len(regexp_extract_all(keys, 'FROM\s+dl\.main\.star_events\b')),
        len(regexp_extract_all(keys, 'FROM\s+dl\.main\.star_accounts\b'))
-FROM (SELECT split_part(content, 'INSERT INTO openivm_refresh_delta_', 1) AS keys
+FROM (SELECT split_part(content, ') openivm_scope;', 1) AS keys
       FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_70726f626573_.sql'));
 ----
 2	2
@@ -1156,7 +1156,7 @@ SELECT (SELECT count(*) FROM (FROM dl.tagged EXCEPT ALL FROM expected_tags)),
 0	0
 
 query I
-SELECT len(regexp_extract_all(split_part(content, 'INSERT INTO openivm_refresh_delta_', 1),
+SELECT len(regexp_extract_all(split_part(content, ') openivm_scope;', 1),
                               'FROM\s+dl\.main\.star_events\b'))
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_746167676564_.sql');
 ----
