@@ -265,6 +265,7 @@ bool BuildProjectionKeyLineage(const CreateMVPlanFacts &facts, const vector<stri
 pair<string, string> DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names);
 void SetJoinedGroupScope(const CreateMVPlanFacts &facts, const vector<string> &names,
                          const vector<string> &group_columns, RefreshMetadata::GroupRecomputeSourceOccurrence &source);
+vector<string> DirectUnionGroupKeys(ClientContext &context, const string &query, const vector<string> &keys);
 pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts, const vector<string> &output_names);
 bool BuildLeftJoinKeySource(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinKeySource &out);
 /// Records in `out` the lookups of an identity-scoped LEFT JOIN projection `plan` whose changes can rewrite the

@@ -1226,3 +1226,121 @@ SELECT count(*)={shift} FROM duckdb_logs WHERE type='QueryLog' AND starts_with(m
 true
 
 endloop
+
+# A changed UNION ALL arm only contributes its old and new grouping keys.
+# The other arm still participates in recomputing those groups.
+statement ok
+CREATE TABLE dl.sales(d INTEGER, h INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO dl.sales VALUES (1, 2, 20), (1, 2, 20), (2, 3, 10), (4, NULL, 5);
+
+statement ok
+CREATE TABLE dl.gifts(d INTEGER, h INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO dl.gifts VALUES (1, 2, 8), (3, 4, 9), (4, NULL, 3);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.orders_1 AS SELECT * FROM dl.sales;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.union_units AS
+SELECT d AS day_key, h AS household, SUM(n) AS total FROM (
+  SELECT d, h, SUM(v) AS n FROM dl.orders_1 GROUP BY d, h
+  UNION ALL
+  SELECT d, h, SUM(v) AS n FROM dl.gifts GROUP BY d, h
+) t GROUP BY d, h;
+
+statement ok
+CREATE VIEW union_units_ref AS
+SELECT d AS day_key, h AS household, SUM(n) AS total FROM (
+  SELECT d, h, SUM(v) AS n FROM dl.sales GROUP BY d, h
+  UNION ALL
+  SELECT d, h, SUM(v) AS n FROM dl.gifts GROUP BY d, h
+) t GROUP BY d, h;
+
+statement ok
+UPDATE dl.sales SET h = NULL WHERE h = 2;
+
+statement ok
+DELETE FROM dl.sales WHERE d = 2;
+
+statement ok
+PRAGMA refresh('orders_1');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.orders_1 EXCEPT ALL FROM dl.sales)),
+       (SELECT count(*) FROM (FROM dl.sales EXCEPT ALL FROM dl.orders_1));
+----
+0	0
+
+statement ok
+PRAGMA refresh('union_units');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.union_units EXCEPT ALL FROM union_units_ref)),
+       (SELECT count(*) FROM (FROM union_units_ref EXCEPT ALL FROM dl.union_units));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_group_keys')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_756e696f6e5f756e697473_.sql');
+----
+true
+
+statement ok
+DELETE FROM dl.sales WHERE h IS NULL;
+
+statement ok
+INSERT INTO dl.gifts VALUES (1, NULL, 33), (4, NULL, 5);
+
+statement ok
+PRAGMA refresh('orders_1');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.orders_1 EXCEPT ALL FROM dl.sales)),
+       (SELECT count(*) FROM (FROM dl.sales EXCEPT ALL FROM dl.orders_1));
+----
+0	0
+
+statement ok
+PRAGMA refresh('union_units');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.union_units EXCEPT ALL FROM union_units_ref)),
+       (SELECT count(*) FROM (FROM union_units_ref EXCEPT ALL FROM dl.union_units));
+----
+0	0
+
+# Computing a grouping key in even one arm rules out direct key discovery.
+statement ok
+CREATE MATERIALIZED VIEW dl.adjusted AS
+SELECT h, SUM(n) AS total FROM (
+  SELECT h, SUM(v) AS n FROM dl.orders_1 GROUP BY h
+  UNION ALL
+  SELECT h + 1, SUM(v) AS n FROM dl.gifts GROUP BY h
+) t GROUP BY h;
+
+statement ok
+INSERT INTO dl.gifts VALUES (2, 2, 12);
+
+statement ok
+CREATE VIEW adjusted_ref AS
+SELECT h, SUM(v) AS total FROM (SELECT h, v FROM dl.sales UNION ALL SELECT h+1, v FROM dl.gifts) t GROUP BY h;
+
+statement ok
+PRAGMA refresh('adjusted');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.adjusted EXCEPT ALL FROM adjusted_ref)),
+       (SELECT count(*) FROM (FROM adjusted_ref EXCEPT ALL FROM dl.adjusted));
+----
+0	0
+
+query I
+SELECT NOT contains(content, 'openivm_group_keys')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_61646a7573746564_.sql');
+----
+true

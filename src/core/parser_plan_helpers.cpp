@@ -2523,7 +2523,8 @@ static LogicalOperator *SelectRoot(LogicalOperator *root) {
 }
 
 static pair<string, string> FindSourcePartition(const CreateMVPlanFacts &facts, const vector<string> &output_names,
-                                                bool grouped_distinct) {
+                                                bool grouped_distinct,
+                                                case_insensitive_map_t<string> *all_keys = nullptr) {
 	if (!facts.root || facts.source_occurrences.empty()) {
 		return {};
 	}
@@ -2541,6 +2542,10 @@ static pair<string, string> FindSourcePartition(const CreateMVPlanFacts &facts, 
 		auto keys = DirectSourceKeyBindings(*root, facts, column, source, 0, grouped_distinct);
 		for (idx_t i = 0; i < first_output; i++) {
 			if (!IncrementalTableNames::IsInternalColumn(output_names[i]) && VectorContains(keys, outputs[i])) {
+				if (all_keys) {
+					(*all_keys)[output_names[i]] = column;
+					continue;
+				}
 				partition = {output_names[i], column};
 				// Grouped DISTINCT prefers the first output. Ordinary groups prefer the first source column.
 				if (!grouped_distinct) {
@@ -4449,6 +4454,37 @@ static bool IsGroupScopeTieSafeType(const LogicalType &type) {
 	return type.IsIntegral() || LogicalType::TypeIsTimestamp(type) || id == LogicalTypeId::BOOLEAN ||
 	       id == LogicalTypeId::DECIMAL || id == LogicalTypeId::DATE || id == LogicalTypeId::TIME ||
 	       id == LogicalTypeId::UUID || (id == LogicalTypeId::VARCHAR && StringType::GetCollation(type).empty());
+}
+
+vector<string> DirectUnionGroupKeys(ClientContext &context, const string &query, const vector<string> &keys) {
+	auto statement = SqlUtils::TryParseSelect(query);
+	if (!statement) {
+		return {};
+	}
+	Planner planner(context);
+	PlanWithSourceColumns(planner, std::move(statement));
+	auto facts = BuildCreateMVPlanFacts(planner.plan.get(), SqlUtils::SessionDefaultLocation(context).catalog);
+	if (facts.setops_by_index.empty() || facts.aggregates.empty()) {
+		return {};
+	}
+	case_insensitive_map_t<string> columns;
+	auto outputs = IdentifiersToStrings(planner.names);
+	// Follow only bare keys present in every grouping set and every arm.
+	// An alias is fine, an expression or a different source column is not.
+	FindSourcePartition(facts, outputs, true, &columns);
+	vector<string> projections;
+	for (auto &key : keys) {
+		auto entry = columns.find(key);
+		if (entry == columns.end() || std::count(outputs.begin(), outputs.end(), key) != 1) {
+			return {};
+		}
+		auto pos = std::find(outputs.begin(), outputs.end(), key) - outputs.begin();
+		if (!IsGroupScopeTieSafeType(planner.types[NumericCast<idx_t>(pos)])) {
+			return {};
+		}
+		projections.push_back(SqlUtils::QuoteIdentifier(entry->second) + " AS " + SqlUtils::QuoteIdentifier(key));
+	}
+	return projections;
 }
 
 bool BuildWindowGroupScopeLineage(const CreateMVPlanFacts &facts, const vector<string> &output_names,

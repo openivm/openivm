@@ -3,6 +3,7 @@
 #include "core/openivm_constants.hpp"
 #include "core/incremental_checker.hpp"
 #include "core/openivm_debug.hpp"
+#include "core/parser_plan_helpers.hpp"
 #include "core/sql_utils.hpp"
 #include "core/vector_utils.hpp"
 #include "rules/column_hider.hpp"
@@ -2721,6 +2722,36 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			}
 		}
 		affected_mode = GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER;
+	}
+	// Substituting one delta in a grouped UNION leaves every other arm in the
+	// discovery query. When every grouping column comes through unchanged
+	// from each arm, just read those columns from the changed row images.
+	if (dialect == SqlDialect::DUCKDB && !emit_cascade_delta && !output.render_query && affected_query_sql.empty() &&
+	    (affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA ||
+	     affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER) &&
+	    StringUtil::Contains(view_query_sql, "UNION ALL") && Settings::Get<DefaultCollationSetting>(context).empty() &&
+	    std::all_of(delta_table_specs.begin(), delta_table_specs.end(),
+	                [](const auto &spec) { return spec.is_ducklake; })) {
+		vector<string> projection;
+		try {
+			context.RunFunctionInTransaction(
+			    [&] { projection = DirectUnionGroupKeys(context, view_query_sql, group_columns); });
+		} catch (const Exception &ex) {
+			OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] skipped direct UNION keys: %s\n", ex.what());
+		}
+		if (!projection.empty()) {
+			vector<string> arms;
+			for (auto &spec : delta_table_specs) {
+				auto delta =
+				    BuildDuckLakeSignedDeltaRelation({spec.ducklake_catalog, spec.ducklake_schema, spec.base_table},
+				                                     spec.last_snapshot_id, spec.current_snapshot_id);
+				arms.emplace_back("SELECT DISTINCT " + StringUtil::Join(projection, ", ") + " FROM " + delta +
+				                  " openivm_group_keys");
+			}
+			return BuildAffectedGroupRecomputeSQL(view_name, data_table, recompute_query,
+			                                      StringUtil::Join(arms, " UNION "), affected_temp_table, group_columns,
+			                                      output, dialect);
+		}
 	}
 	// DIRECT_SOURCE_KEYS embeds this relation in the recompute query as well as its final filter.
 	affected_temp_table = QualifySparkRefreshStage(affected_temp_table, data_table, dialect);
