@@ -10,6 +10,12 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/comparison_expression.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
@@ -900,11 +906,64 @@ static bool HasDirectDuckLakeWindowPartitionOps(const RefreshMetadata::WindowPar
 	return found;
 }
 
+// A derived-key window already proved a linear single-scan CTE chain. A
+// literal equality on that scan also restricts both images of a changed
+// row. Do not copy expressions that might bind a SELECT alias, a virtual
+// column or an implicit cast differently on the change feed.
+static string DuckLakeKeyFilter(Connection &con, const string &query, const QualifiedName &source) {
+	auto statement = SqlUtils::TryParseSelect(query);
+	if (!statement || statement->node->cte_map.map.size() != 1) {
+		return "";
+	}
+	auto &scan = statement->node->cte_map.map.begin()->second->query_node->Cast<SelectNode>();
+	if (!scan.where_clause || scan.from_table->Cast<BaseTableRef>().at_clause ||
+	    !(scan.from_table->Cast<BaseTableRef>().GetQualifiedName() == source)) {
+		return "";
+	}
+	vector<string> filters;
+	con.context->RunFunctionInTransaction([&] {
+		auto table = SqlUtils::TryGetTable(*con.context, source.Catalog().GetIdentifierName(),
+		                                   source.Schema().GetIdentifierName(), source.Name().GetIdentifierName());
+		if (!table) {
+			return;
+		}
+		auto add_filter = [&](ParsedExpression &expr) {
+			if (expr.GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+				return;
+			}
+			auto &comp = expr.Cast<ComparisonExpression>();
+			if (comp.Left().GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+			    comp.Right().GetExpressionClass() != ExpressionClass::CONSTANT) {
+				return;
+			}
+			auto &col = comp.Left().Cast<ColumnRefExpression>();
+			auto &name = col.GetColumnName();
+			if (col.IsQualified() || !table->ColumnExists(name)) {
+				return;
+			}
+			auto type = table->GetColumn(name).GetType();
+			auto value = comp.Right().Cast<ConstantExpression>().GetLiteral().ToValue();
+			if ((type == LogicalType::VARCHAR || type == LogicalType::BOOLEAN) && type == value.type() &&
+			    !SqlUtils::IsCollatedString(type, "")) {
+				filters.push_back(expr.ToString());
+			}
+		};
+		if (scan.where_clause->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+			for (auto &expr : scan.where_clause->Cast<ConjunctionExpression>().GetChildren()) {
+				add_filter(*expr);
+			}
+		} else {
+			add_filter(*scan.where_clause);
+		}
+	});
+	return filters.empty() ? "" : " WHERE " + StringUtil::Join(filters, " AND ");
+}
+
 // Scopes a refresh by outputs that are functions of the partition columns of one linear source: the
 // affected values are those functions over the delta rows, and only source rows that map to an affected
 // value of every key are read. Those are whole partitions, including untouched ones that share a value.
-static bool BuildDerivedKeyScope(RefreshMetadata &metadata, const RefreshTarget &target, const string &view_query_sql,
-                                 const vector<string> &delta_table_names,
+static bool BuildDerivedKeyScope(Connection &con, RefreshMetadata &metadata, const RefreshTarget &target,
+                                 const string &view_query_sql, const vector<string> &delta_table_names,
                                  const vector<RefreshMetadata::WindowPartitionLineageOp> &keys,
                                  const WindowOutput &output, const string &delta_ts_filter,
                                  vector<string> &partition_cols, string &affected_keys_sql,
@@ -986,6 +1045,10 @@ static bool BuildDerivedKeyScope(RefreshMetadata &metadata, const RefreshTarget 
 		partition_cols.push_back(RefreshMetadata::SerializeWindowColumn(key.output_col, key.output_col));
 	}
 	affected_keys_sql = "SELECT DISTINCT " + StringUtil::Join(changed, ", ") + " FROM " + delta_table;
+	if (keys.front().null_fallback_col.empty() &&
+	    metadata.IsDuckLakeTable(target.view_name, delta_table_names.front())) {
+		affected_keys_sql += DuckLakeKeyFilter(con, view_query_sql, source);
+	}
 	scoped_query = [=](const string &affected_table) {
 		return *restrict_source(affected_table);
 	};
@@ -1609,7 +1672,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		if (!stored_lineage.derived_keys.empty() && delta_table_names.size() == 1 && !has_join &&
 		    dialect == SqlDialect::DUCKDB && (any_ducklake || !target.cross_system) && !running_window_incremental &&
 		    top_k_scope == WindowLineageKind::DIRECT && saved_result_diff && !*saved_result_diff &&
-		    BuildDerivedKeyScope(metadata, target, view_query_sql, delta_table_names, stored_lineage.derived_keys,
+		    BuildDerivedKeyScope(con, metadata, target, view_query_sql, delta_table_names, stored_lineage.derived_keys,
 		                         output, delta_ts_filter, derived_cols, affected_keys_sql, scoped_query)) {
 			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION scoped by derived keys of '%s'\n", view_name.c_str());
 			if (emit_cascade_delta && !any_ducklake) {

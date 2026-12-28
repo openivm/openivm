@@ -400,3 +400,37 @@ SELECT contains(content, 'openivm_window_source_key')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_706565725f7069636b_.sql');
 ----
 true
+
+# The region filter precedes the ranking. A row leaving the region must
+# invalidate its old key, and a row entering it must add its new key.
+statement ok
+CREATE TABLE dl.staff(path VARCHAR, ts INTEGER, active BOOLEAN, region VARCHAR);
+
+statement ok
+INSERT INTO dl.staff VALUES ('A',1,true,'west'),('A',2,true,'west'),('B',3,true,'east'),('C',4,true,'east');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.west AS
+WITH latest AS (
+  SELECT path, ts, row_number() OVER (PARTITION BY path ORDER BY ts DESC) AS rn
+  FROM dl.staff WHERE active = true AND region = 'west'
+)
+SELECT lower(trim(path)) AS path, ts FROM latest WHERE rn = 1;
+
+statement ok
+UPDATE dl.staff SET region = CASE ts WHEN 2 THEN 'east' WHEN 3 THEN 'west' ELSE 'north' END WHERE ts > 1;
+
+statement ok
+PRAGMA refresh('west');
+
+query TI
+SELECT * FROM dl.west ORDER BY path;
+----
+a	1
+b	3
+
+query I
+SELECT contains(split_part(content, ';', 1), 'region = ''west''')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_77657374_.sql');
+----
+true
