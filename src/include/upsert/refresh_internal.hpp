@@ -243,7 +243,8 @@ struct ProjectionDeleteRetryPlan {
 void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to);
 // Rewrites DuckDB-only casts, now() and IS NOT DISTINCT FROM into Spark-portable SQL.
 string SparkPortableRefreshSQL(string sql);
-string BuildDeltaTimestampFilter(Connection &con, const string &view_name, bool has_ts_col);
+string BuildDeltaTimestampFilter(Connection &con, const string &view_name, bool has_ts_col,
+                                 const RefreshMetadata::ViewRecord *record);
 bool IsEmptyDeltaPlan(LogicalOperator *op);
 string BuildEmptyDeltaInsert(const string &insert_target, const vector<string> &column_names,
                              const vector<LogicalType> &column_types, SqlDialect dialect = SqlDialect::DUCKDB);

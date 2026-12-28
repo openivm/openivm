@@ -360,17 +360,38 @@ string BuildFullOuterAffectedGroupRefresh(RefreshMetadata &metadata, const strin
 	                                   affected_where(recompute_alias));
 }
 
-string BuildDeltaTimestampFilter(Connection &con, const string &view_name, bool has_ts_col) {
+string BuildDeltaTimestampFilter(Connection &con, const string &view_name, bool has_ts_col,
+                                 const RefreshMetadata::ViewRecord *record) {
 	if (!has_ts_col) {
 		return "";
 	}
-	auto last_refresh_result =
-	    con.Query("SELECT COALESCE(last_refresh_ts, last_update) FROM " + string(openivm::DELTA_TABLES_TABLE) +
-	              " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name) + " LIMIT 1");
-	if (last_refresh_result->HasError() || last_refresh_result->RowCount() == 0) {
-		return "";
+	// Reuse the locked attempt's watermarks only when LIMIT 1 cannot pick
+	// a different timestamp. Old metadata and differing clocks use the query.
+	optional<Value> common;
+	if (record && !record->invalidated && record->view_name == view_name) {
+		for (auto &row : record->deltas) {
+			auto last = row.find("last_refresh_ts");
+			if (last != row.end() && last->second.IsNull()) {
+				last = row.find("last_update");
+			}
+			if (last == row.end() || last->second.IsNull() || last->second.type().id() != LogicalTypeId::TIMESTAMP ||
+			    (common && *common != last->second)) {
+				common.reset();
+				break;
+			}
+			common = last->second;
+		}
 	}
-	auto ts = last_refresh_result->Collection().GetValue(0, 0);
+	if (!common) {
+		auto last_refresh_result =
+		    con.Query("SELECT COALESCE(last_refresh_ts, last_update) FROM " + string(openivm::DELTA_TABLES_TABLE) +
+		              " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name) + " LIMIT 1");
+		if (last_refresh_result->HasError() || last_refresh_result->RowCount() == 0) {
+			return "";
+		}
+		common = last_refresh_result->Collection().GetValue(0, 0);
+	}
+	const auto &ts = *common;
 	if (ts.IsNull()) {
 		return "";
 	}

@@ -1590,7 +1590,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	string fallback_upsert_query;
 	string appended_projection_rows;
 	bool window_uses_suffix = false;
-	string delta_ts_filter = BuildDeltaTimestampFilter(con, view_name, has_ts_col);
+	string delta_ts_filter = BuildDeltaTimestampFilter(con, view_name, has_ts_col, standalone ? view_record.get() : nullptr);
 	bool has_left_join = VectorContains(column_names, openivm::LEFT_KEY_COL);
 	bool has_full_outer = VectorContains(column_names, openivm::RIGHT_KEY_COL);
 	OPENIVM_DEBUG_PRINT("[UPSERT] has_left_join=%d has_full_outer=%d\n", has_left_join, has_full_outer);
