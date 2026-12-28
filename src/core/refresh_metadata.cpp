@@ -1847,24 +1847,43 @@ vector<string> RefreshMetadata::GetPipelineRefreshOrder(const vector<string> &ta
 bool RefreshMetadata::HasDownstreamViews(const string &view_name, bool include_published,
                                          optional_ptr<TransactionalMVMetadataState> transaction_state) {
 	auto internal = GetInternalLocation(view_name);
+	// Use a single cheap filter for both qualified and legacy names. As in
+	// IdentifierEqualsSQL, lower() is only a prefilter: Unicode case folding
+	// and session collations must not widen DuckDB's identifier equality.
+	case_insensitive_set_t names;
+	auto add_source = [&](const string &source) {
+		auto name = SourceTableName(source, internal.catalog_name, internal.schema_name);
+		names.insert(name);
+		names.insert(SqlUtils::FullName(internal.catalog_name, internal.schema_name, name));
+	};
+	add_source(SqlUtils::DeltaName(view_name));
+	if (include_published) {
+		auto published = PublishedViewName(view_name);
+		add_source(published);
+		add_source(SqlUtils::DeltaName(published));
+	}
+	vector<string> candidates;
+	for (auto &name : names) {
+		candidates.push_back("system.main.lower(" + Value(name).ToSQLString() + ")");
+	}
 	auto matches = [&](Connection &reader, const MetadataLocation &location, const string &target) {
-		auto predicate = "(" +
-		                 SourcePredicate(SqlUtils::DeltaName(view_name), internal.catalog_name, internal.schema_name,
-		                                 location.catalog, DEFAULT_SCHEMA) +
-		                 ")";
-		if (include_published) {
-			for (auto &source : {SqlUtils::DeltaName(PublishedViewName(view_name)), PublishedViewName(view_name)}) {
-				predicate += " OR (" +
-				             SourcePredicate(source, internal.catalog_name, internal.schema_name, location.catalog,
-				                             DEFAULT_SCHEMA) +
-				             ")";
+		auto result = SqlUtils::QueryOrThrow(reader,
+		                                     "SELECT table_name, source_catalog, source_schema FROM " + target +
+		                                         " WHERE system.main.lower(table_name) COLLATE \"binary\" IN (" +
+		                                         StringUtil::Join(candidates, ", ") + ")",
+		                                     "Cannot resolve downstream consumers for '%s': %s", view_name);
+		bool downstream = false;
+		for (auto &row : result->Collection().Rows()) {
+			if (names.count(row.GetValue(0).ToString()) &&
+			    StringUtil::CIEquals(StringOr(row.GetValue(1), location.catalog), internal.catalog_name) &&
+			    StringUtil::CIEquals(StringOr(row.GetValue(2), DEFAULT_SCHEMA), internal.schema_name)) {
+				downstream = true;
+				break;
 			}
 		}
-		auto result = SqlUtils::QueryOrThrow(reader, "SELECT 1 FROM " + target + " WHERE " + predicate + " LIMIT 1",
-		                                     "Cannot resolve downstream consumers for '%s': %s", view_name);
 		OPENIVM_DEBUG_PRINT("[DELTA OWNERSHIP] Downstream consumers for %s in %s: %d\n", view_name.c_str(),
-		                    target.c_str(), result->RowCount() != 0);
-		return result->RowCount() != 0;
+		                    target.c_str(), downstream);
+		return downstream;
 	};
 	return AnyMetadataOwnership(con, openivm::DELTA_TABLES_TABLE, transaction_state, matches);
 }
