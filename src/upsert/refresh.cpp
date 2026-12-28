@@ -259,9 +259,10 @@ static bool UnchangedCatalogInputs(Connection &con, const DuckLakeSourcePins &pi
 // between the pin and it, so it is as valid a watermark as the pin, and it skips the
 // refresh's own commits to its backing, delta and aux tables.
 static unordered_map<string, int64_t> RequireUnchangedSources(ClientContext &context, const DuckLakeSourcePins &pins,
-                                                              const string &display_name) {
+                                                              const string &display_name,
+                                                              optional_ptr<Connection> snapshot_reader = nullptr) {
 	Connection con(*context.db.get());
-	RefreshMetadata metadata(con);
+	RefreshMetadata metadata(snapshot_reader ? *snapshot_reader : con);
 	unordered_map<string, int64_t> current;
 	unordered_set<string> unchanged;
 	for (auto &source : pins.sources) {
@@ -1363,12 +1364,19 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			MetadataLocator::FailPoint(context, "after_data_commit");
 		}
 		InjectConcurrentCommit(context, "concurrent_commit_after_data", attempt);
+		// Read the post-commit snapshot on the connection that will publish it.
+		// Manifest probes still have their own connection so a failed optional
+		// probe cannot abort the publication transaction.
+		if (standalone_ducklake) {
+			exec_con.BeginTransaction();
+			tx_open = true;
+		}
 		bool catalog_unchanged = false;
 		if (standalone_ducklake && !source_pins.sources.empty()) {
 			// The transaction may have committed an MV snapshot after the pre-commit source
 			// check. Verify sources again before advancing their watermarks past that snapshot.
 			auto verify_start = std::chrono::steady_clock::now();
-			auto verified = RequireUnchangedSources(context, source_pins, display_name);
+			auto verified = RequireUnchangedSources(context, source_pins, display_name, &exec_con);
 			advance_watermarks(verified);
 			// A zero-row write may leave the entire catalog at the pinned
 			// version. Replacing the publication in that case would needlessly
@@ -1393,13 +1401,6 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		    catalog_unchanged && view_record && !was_interrupted && !reclassified && skip_empty_refresh &&
 		    after_hook.empty() &&
 		    !StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full");
-		// Read and replace the publication in the same DuckLake snapshot.
-		// The separate data commit above remains the publication boundary.
-		const bool publish_tx = standalone_ducklake && !reuse_publication;
-		if (publish_tx) {
-			exec_con.BeginTransaction();
-			tx_open = true;
-		}
 		string count_change;
 		auto publication_start = std::chrono::steady_clock::now();
 		if (cross_system && !reuse_publication &&
@@ -1415,7 +1416,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			publish_sql = BuildSnapshotPublicationSQL(exec_con, view_catalog_name,
 			                                          prefix + SqlUtils::QuoteIdentifier(PublishedViewName(vn)), data,
 			                                          publication.ToString(), &version);
-			if (publish_tx && version >= 0 && inserted >= 0 && deleted > 0 && inserted != deleted) {
+			if (standalone_ducklake && version >= 0 && inserted >= 0 && deleted > 0 && inserted != deleted) {
 				auto oid = Catalog::GetCatalog(*exec_con.context, Identifier(view_catalog_name)).GetOid();
 				count_change = DuckLakePublicationKey(oid, data, version);
 			}
@@ -1423,7 +1424,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			data_may_be_committed = true;
 			SqlUtils::QueryOrThrow(exec_con, publish_sql, "Could not advance snapshot publication for '%s': %s", vn);
 		}
-		if (publish_tx) {
+		if (standalone_ducklake) {
 			exec_con.Commit();
 			tx_open = false;
 		}
