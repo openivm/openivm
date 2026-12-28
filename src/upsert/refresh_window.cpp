@@ -851,12 +851,35 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 	auto witnessed = [&](const DuckLakeSourceSpec &spec) {
 		return lineage.keyed_sources ? WindowSourceActivity(activity, spec) : nullptr;
 	};
-	vector<string> required_sources;
+	vector<string> required_sources, feeds;
 	for (auto &spec : specs) {
 		auto source = witnessed(spec);
-		spec.insertions = WindowInsertions(activity, spec);
-		if (!source || (source->has_changes && !source->unchanged_projection)) {
-			required_sources.push_back(spec.metadata_key);
+		if (source && (!source->has_changes || source->unchanged_projection)) {
+			continue;
+		}
+		required_sources.push_back(spec.metadata_key);
+		spec.key_feed = WindowInsertions(activity, spec);
+		// When changed rows also identify affected peers, read both key columns
+		// from one change feed. The lookup still uses the original base snapshots.
+		vector<string> columns;
+		idx_t references = 0;
+		for (auto &op : lineage.ops) {
+			if (!op.source_col.empty() && StringUtil::CIEquals(op.output_col, proof_col) &&
+			    FindDuckLakeSourceSpec(specs, op.source) == &spec) {
+				references++;
+				if (!VectorContains(columns, op.source_col)) {
+					columns.push_back(op.source_col);
+				}
+			}
+		}
+		if (references > 1) {
+			auto keys = SqlUtils::JoinQuotedColumns(columns);
+			auto feed = spec.key_feed.empty()
+			                ? SqlUtils::DuckLakeChangesSQL(keys, spec.loc.catalog_name, spec.loc.schema_name,
+			                                               spec.loc.table_name, spec.old_snap, spec.current_snap)
+			                : "SELECT " + keys + " FROM " + spec.key_feed;
+			spec.key_feed = "openivm_key_feed_" + to_string(feeds.size());
+			feeds.push_back(spec.key_feed + " AS MATERIALIZED (" + feed + ")");
 		}
 	}
 	auto build_arm = [&](const RefreshMetadata::WindowPartitionLineageOp &op, string &arm, string &source) {
@@ -901,6 +924,9 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 	auto key_column = SqlUtils::QuoteIdentifier(output_col);
 	affected_keys_sql = ChangedPartitionKeysSQL(
 	    key_collation.empty() ? key_column : ProjectWindowKey(key_column, output_col, key_collation), arms);
+	if (!feeds.empty()) {
+		affected_keys_sql = "(WITH " + StringUtil::Join(feeds, ", ") + " " + affected_keys_sql + ")";
+	}
 	return true;
 }
 

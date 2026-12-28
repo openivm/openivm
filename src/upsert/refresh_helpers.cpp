@@ -627,8 +627,8 @@ string BuildDuckLakeChangedValuesSQL(const DuckLakeSourceSpec &spec, const strin
                                      const string &source_cast, const string &output_col) {
 	string source_expr = SqlUtils::ApplyCastSpec(SqlUtils::QuoteIdentifier(source_col), source_cast);
 	auto projection = source_expr + " AS " + SqlUtils::QuoteIdentifier(output_col);
-	if (!spec.insertions.empty()) {
-		return "(SELECT " + projection + " FROM " + spec.insertions + ")";
+	if (!spec.key_feed.empty()) {
+		return "(SELECT " + projection + " FROM " + spec.key_feed + ")";
 	}
 	return "(" +
 	       SqlUtils::DuckLakeChangesSQL(projection, spec.loc.catalog_name, spec.loc.schema_name, spec.loc.table_name,

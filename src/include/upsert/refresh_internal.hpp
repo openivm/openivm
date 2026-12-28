@@ -119,8 +119,8 @@ struct DuckLakeSourceSpec {
 	DuckLakeSourceLocation loc;
 	int64_t old_snap = -1;
 	int64_t current_snap = -1;
-	// Verified insert-only ranges need no deletion branch when projecting changed keys.
-	string insertions = {};
+	// Either a verified insertion feed or a shared relation of changed key columns.
+	string key_feed = {};
 };
 
 string StripOpenIVMDataPrefix(const string &name);
