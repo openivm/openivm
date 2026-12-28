@@ -1762,9 +1762,10 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 		return true;
 	}
 	if (groups == 1) {
-		auto witness =
-		    con.Query("SELECT 1 FROM " + current + " WHERE " + key + " IS NOT DISTINCT FROM (SELECT k FROM " + stage +
-		              ") LIMIT 1 OFFSET (SELECT greatest(n, 0) FROM " + stage + ")");
+		const string threshold = "(SELECT greatest(n, 0) FROM " + stage + ")";
+		auto witness = con.Query("SELECT 1 FROM (SELECT 1 FROM " + current + " WHERE " + key +
+		                         " IS NOT DISTINCT FROM (SELECT k FROM " + stage + ") LIMIT (" + threshold +
+		                         " + 1)) copies HAVING count(*) > " + threshold);
 		return !witness->HasError() && witness->RowCount() != 0;
 	}
 	auto sql = "WITH d AS (SELECT *, row_number() OVER () AS g FROM " + stage + "), s AS (SELECT " + key +
