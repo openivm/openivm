@@ -5,6 +5,7 @@
 #include "core/refresh_metadata.hpp"
 #include "core/sql_utils.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -123,6 +124,18 @@ CompileFacts CompileFactsContextSlot::Get(ClientContext &ctx) {
 		return CompileFacts();
 	}
 	return *state->facts;
+}
+
+bool CompileFactsContextSlot::CanAppendDuckLakeProjection(ClientContext &ctx, TableCatalogEntry &source, int64_t after,
+                                                          int64_t through) {
+	auto state = ctx.registered_state->Get<CompileFactsState>(SLOT_KEY);
+	if (!state || !state->facts) {
+		return false;
+	}
+	const auto &range = state->facts->ducklake_append;
+	return range.after == after && range.through == through && !range.source.empty() &&
+	       range.source == SqlUtils::FullName(source.ParentCatalog().GetName().GetIdentifierName(),
+	                                          source.schema.name.GetIdentifierName(), source.name.GetIdentifierName());
 }
 
 void CompileFactsContextSlot::MarkStoredResultDelta(ClientContext &ctx) {

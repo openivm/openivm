@@ -2118,6 +2118,16 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			if (snapshot_publication && skip_proj_delete && !has_downstream && !active_facts.compile_only &&
 			    !active_facts.force_view_delta_cascade && delta_sources.size() == 1 && !metadata.HasJoin(view_name)) {
 				use_transient_mv_delta = true;
+				if (refresh_delta_activity && refresh_delta_activity->sources.size() == 1 && duckdb_target) {
+					const auto &source = refresh_delta_activity->sources.front();
+					if (source.ducklake && source.ok && source.has_changes && !source.has_deletes &&
+					    !source.requires_full_refresh && !source.backfill_source_table_id &&
+					    source.last_snapshot_id >= 0) {
+						inner_facts_slot_facts->ducklake_append = {
+						    SqlUtils::FullName(source.catalog_name, source.schema_name, source.source_table_name),
+						    source.last_snapshot_id, source.current_snapshot_id};
+					}
+				}
 			}
 			if (delete_retry_plan && delete_retry_plan->IsActive()) {
 				fallback_upsert_query = compile_projection(nullptr, nullptr);

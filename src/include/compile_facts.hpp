@@ -64,6 +64,12 @@ public:
 	unordered_map<string, SourceDeltaActivity> delta_activity;
 	// Native only. Map the exact signed DuckLake scan (including bounds) to its one published change.
 	unordered_map<string, string> ducklake_single_changes;
+	// A single projection source whose change feed was verified insert-only at runtime.
+	struct {
+		string source;
+		int64_t after = -1;
+		int64_t through = -1;
+	} ducklake_append;
 };
 
 // RAII installer for `CompileFacts` on the active ClientContext. The
@@ -88,6 +94,8 @@ public:
 	// CompileFacts when no slot is present (preserves native-refresh
 	// semantics). Safe to call from any optimizer-rule entry point.
 	static CompileFacts Get(ClientContext &ctx);
+	static bool CanAppendDuckLakeProjection(ClientContext &ctx, TableCatalogEntry &source, int64_t after,
+	                                        int64_t through);
 	static void MarkStoredResultDelta(ClientContext &ctx);
 	bool UsesStoredResultDelta() const;
 
