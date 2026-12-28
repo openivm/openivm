@@ -616,3 +616,31 @@ SELECT count(*) FROM openivm_refresh_profile
 WHERE step_name='check_empty_delta' AND detail='unchanged distinct input';
 ----
 1
+
+# The first and last copies of NULL change the set. Adding or removing
+# another pair in between only changes the multiplicity.
+foreach step 1 2 3 4
+
+statement ok
+INSERT INTO dl.items SELECT 100 + 2 * {step} + i, NULL FROM range(2) t(i) WHERE {step} <= 2;
+DELETE FROM dl.items WHERE {step} >= 3 AND id BETWEEN 96 + 2 * {step} AND 97 + 2 * {step};
+
+statement ok
+PRAGMA refresh('ready');
+
+statement ok
+PRAGMA refresh('ranked_values');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_values EXCEPT ALL FROM expected_ranked_values)),
+       (SELECT count(*) FROM (FROM expected_ranked_values EXCEPT ALL FROM dl.ranked_values));
+----
+0	0
+
+query I
+SELECT count(*) = 1 + least({step} - 1, 2) FROM openivm_refresh_profile
+WHERE step_name='check_empty_delta' AND detail='unchanged distinct input';
+----
+true
+
+endloop

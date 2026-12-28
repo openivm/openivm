@@ -1740,8 +1740,6 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 	}
 	// A count of zero means the last copy left. A count equal to the net
 	// increase means the first copy arrived. Both change the distinct set.
-	// Number the changed keys once so the count over all matching copies
-	// groups by an integer. Each group has a single net change n.
 	// A delete and an insert for the same key in one commit prove that the
 	// key was present on both sides, even if its multiplicity changed. This
 	// is not true over several commits: a key can appear and disappear.
@@ -1749,10 +1747,29 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 	if (!source.single_change.empty() && source.has_deletes) {
 		changed += " AND min(" + weight + ") = max(" + weight + ")";
 	}
-	auto sql = "WITH d AS (SELECT " + key + " AS k, sum(" + weight + ") AS n, row_number() OVER () AS g FROM " + delta +
-	           " GROUP BY 1 HAVING " + changed + "), s AS (SELECT " + key + " AS k, 1 AS present FROM " + table +
-	           " AT (VERSION => " + to_string(source.current_snapshot_id) +
-	           ")) SELECT 1 FROM d LEFT JOIN s ON d.k IS NOT DISTINCT FROM s.k GROUP BY d.g " +
+	auto current = table + " AT (VERSION => " + to_string(source.current_snapshot_id) + ")";
+	auto counts = "SELECT " + key + " AS k, sum(" + weight + ") AS n FROM " + delta + " GROUP BY 1 HAVING " + changed;
+	// Project each changed value once. A net insertion of n rows needs n+1
+	// copies now to prove it already existed. For a net removal one remaining
+	// copy suffices. Stop on that witness instead of counting all equal rows.
+	const string stage = "temp.main.openivm_distinct_changes";
+	auto rows = con.Query("CREATE OR REPLACE TEMP TABLE " + stage + " AS " + counts);
+	if (rows->HasError() || rows->RowCount() != 1) {
+		return false;
+	}
+	auto groups = rows->Collection().GetValue(0, 0).GetValue<int64_t>();
+	if (groups == 0) {
+		return true;
+	}
+	if (groups == 1) {
+		auto witness =
+		    con.Query("SELECT 1 FROM " + current + " WHERE " + key + " IS NOT DISTINCT FROM (SELECT k FROM " + stage +
+		              ") LIMIT 1 OFFSET (SELECT greatest(n, 0) FROM " + stage + ")");
+		return !witness->HasError() && witness->RowCount() != 0;
+	}
+	auto sql = "WITH d AS (SELECT *, row_number() OVER () AS g FROM " + stage + "), s AS (SELECT " + key +
+	           " AS k, 1 AS present FROM " + current +
+	           ") SELECT 1 FROM d LEFT JOIN s ON d.k IS NOT DISTINCT FROM s.k GROUP BY d.g " +
 	           "HAVING count(s.present) = 0 OR count(s.present) <= max(d.n) LIMIT 1";
 	auto result = con.Query(sql);
 	return !result->HasError() && result->RowCount() == 0;
