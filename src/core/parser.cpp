@@ -537,6 +537,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Plan with the optimizers refresh disables: the semi/anti subquery rewrite expects
 	// DELIM joins, which the deliminator would otherwise replace before it runs.
 	auto compile_optimizers = make_uniq<ScopedDisabledOptimizers>(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
+	auto compilation = make_uniq<ScopedViewCompilation>(context);
 	// Peel time-travel pins the catalog cannot bind before anything plans this statement, keeping
 	// each pin keyed by its relation so it can be re-attached to the generated SQL below.
 	auto time_travel_pins = openivm::TimeTravelPins::Peel(context, *statement);
@@ -799,6 +800,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 	con.Rollback();
 	compile_optimizers.reset();
+	compilation.reset();
 
 	OPENIVM_DEBUG_PRINT("[CREATE MV] View name: %s\n", view_name.c_str());
 	OPENIVM_DEBUG_PRINT("[CREATE MV] View query: %s\n", view_query.c_str());

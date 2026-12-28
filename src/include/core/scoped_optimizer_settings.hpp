@@ -5,7 +5,9 @@
 #include "duckdb/common/enums/optimizer_type.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/settings.hpp"
 
 namespace duckdb {
 
@@ -128,6 +130,62 @@ private:
 
 	DBConfig &config;
 	set<OptimizerType> types;
+};
+
+// Turns the optimizer on for statements of OpenIVM itself when the user turned it off. Their rules and their SQL count
+// on it: without it a cast can run on rows that the query of a view filters out before.
+class ScopedOptimizer {
+public:
+	explicit ScopedOptimizer(ClientContext &context)
+	    : settings(context.config.user_settings), changed(!Settings::Get<EnableOptimizerSetting>(context)),
+	      own_setting(settings.IsSet(EnableOptimizerSetting::SettingIndex)) {
+		if (changed) {
+			settings.SetUserSetting(EnableOptimizerSetting::SettingIndex, Value::BOOLEAN(true));
+		}
+	}
+	~ScopedOptimizer() {
+		if (changed && own_setting) {
+			settings.SetUserSetting(EnableOptimizerSetting::SettingIndex, Value::BOOLEAN(false));
+		} else if (changed) {
+			settings.ClearSetting(EnableOptimizerSetting::SettingIndex);
+		}
+	}
+	ScopedOptimizer(const ScopedOptimizer &) = delete;
+	ScopedOptimizer &operator=(const ScopedOptimizer &) = delete;
+
+private:
+	LocalUserSettings &settings;
+	const bool changed;
+	//! The session turned the optimizer off, not the database.
+	const bool own_setting;
+};
+
+// OpenIVM is compiling a view: it plans statements that never run.
+class ScopedViewCompilation {
+public:
+	explicit ScopedViewCompilation(ClientContext &context)
+	    : optimizer(context), state(context.registered_state->GetOrCreate<State>(STATE)) {
+		state->depth++;
+	}
+	~ScopedViewCompilation() {
+		state->depth--;
+	}
+	ScopedViewCompilation(const ScopedViewCompilation &) = delete;
+	ScopedViewCompilation &operator=(const ScopedViewCompilation &) = delete;
+
+	static bool IsActive(ClientContext &context) {
+		auto state = context.registered_state->Get<State>(STATE);
+		return state && state->depth > 0;
+	}
+
+private:
+	static constexpr const char *STATE = "openivm_view_compilation";
+	struct State : ClientContextState {
+		idx_t depth = 0;
+	};
+
+	ScopedOptimizer optimizer;
+	shared_ptr<State> state;
 };
 
 } // namespace duckdb

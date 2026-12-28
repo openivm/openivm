@@ -15,7 +15,7 @@ DeltaPlanFragment CompileWindowDelta(DeltaOperatorInput input) {
 	// Passthrough: recurse into the child (which has scans/joins/aggregates),
 	// then pass the WINDOW operator through unchanged. The multiplicity column
 	// from the child propagates through — the window doesn't consume or produce it.
-	// WINDOW_PARTITION refresh skips ComputeDelta and uses partition recompute; this
+	// WINDOW_PARTITION refresh skips the delta plan and uses partition recompute; this
 	// rule keeps the plan structurally valid for callers that still rewrite through it.
 	auto child_mul = input.CompileChild(input.plan->children[0], input.root);
 	input.plan->children[0] = std::move(child_mul.op);

@@ -1,0 +1,136 @@
+# name: test/sql/optimizer_disabled.test
+# description: Views are created, captured and refreshed the same way when the user turns the optimizer or its extensions off
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+SET openivm_disable_daemon = true;
+ATTACH 'ducklake:{TEST_DIR}/optimizer_disabled.db' AS dl (DATA_PATH '{TEST_DIR}/optimizer_disabled');
+
+foreach setting optimizer extension
+
+foreach catalog memory dl
+
+statement ok
+CREATE TABLE {catalog}.t(k INT, v INT);
+INSERT INTO {catalog}.t VALUES (1, 10), (2, 20);
+CREATE MATERIALIZED VIEW {catalog}.a AS SELECT k, sum(v) AS s, count(*) AS n FROM {catalog}.t GROUP BY k;
+INSERT INTO {catalog}.t VALUES (1, 5), (3, 30);
+PREPARE before_off AS INSERT INTO {catalog}.t VALUES ($1::INT, 1);
+
+onlyif setting=optimizer
+statement ok
+PRAGMA disable_optimizer;
+
+onlyif setting=extension
+statement ok
+SET disabled_optimizers = 'extension';
+
+# The change was made with the optimizer, and only the refresh runs without it.
+statement ok
+PRAGMA refresh('{catalog}.a');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {catalog}.a EXCEPT ALL SELECT k, sum(v), count(*) FROM {catalog}.t GROUP BY k) UNION ALL (SELECT k, sum(v), count(*) FROM {catalog}.t GROUP BY k EXCEPT ALL SELECT * FROM {catalog}.a));
+----
+0
+
+# Changes without the optimizer reach the view too, also through prepared statements, and just once.
+statement ok
+INSERT INTO {catalog}.t VALUES (4, 40);
+UPDATE {catalog}.t SET v = v + (SELECT count(*) FROM {catalog}.t AS o WHERE o.k < t.k) WHERE k >= 2;
+DELETE FROM {catalog}.t WHERE k = (SELECT min(k) FROM {catalog}.t) AND v = 5;
+MERGE INTO {catalog}.t USING (VALUES (3, 300), (5, 50)) AS s(k, v) ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v);
+PREPARE inserted AS INSERT INTO {catalog}.t VALUES ($1::INT, 7);
+EXECUTE inserted(6);
+EXECUTE inserted(6);
+EXPLAIN ANALYZE EXECUTE inserted(7);
+EXECUTE before_off(8);
+EXPLAIN INSERT INTO {catalog}.t VALUES (9, 90);
+PRAGMA refresh('{catalog}.a');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {catalog}.a EXCEPT ALL SELECT k, sum(v), count(*) FROM {catalog}.t GROUP BY k) UNION ALL (SELECT k, sum(v), count(*) FROM {catalog}.t GROUP BY k EXCEPT ALL SELECT * FROM {catalog}.a));
+----
+0
+
+query II
+SELECT count(*), sum(n) FROM {catalog}.a;
+----
+8	9
+
+# A view created now is as incremental as any other.
+statement ok
+CREATE MATERIALIZED VIEW {catalog}.b AS SELECT x.k, sum(x.v + y.v) AS s FROM {catalog}.t AS x JOIN {catalog}.t AS y ON x.k = y.k WHERE x.v > 1 GROUP BY x.k;
+
+query I
+SELECT count(*) FROM pragma_table_info('{catalog}.b');
+----
+2
+
+onlyif setting=optimizer
+query I
+SELECT current_setting('enable_optimizer');
+----
+false
+
+statement ok
+PRAGMA enable_optimizer;
+RESET disabled_optimizers;
+
+# Nor does turning it on again leave anything behind.
+statement ok
+EXECUTE inserted(2);
+EXECUTE before_off(3);
+PRAGMA refresh_pipeline('{catalog}.a', '{catalog}.b');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {catalog}.a EXCEPT ALL SELECT k, sum(v), count(*) FROM {catalog}.t GROUP BY k) UNION ALL (SELECT k, sum(v), count(*) FROM {catalog}.t GROUP BY k EXCEPT ALL SELECT * FROM {catalog}.a));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {catalog}.b EXCEPT ALL SELECT x.k, sum(x.v + y.v) FROM {catalog}.t AS x JOIN {catalog}.t AS y ON x.k = y.k WHERE x.v > 1 GROUP BY x.k) UNION ALL (SELECT x.k, sum(x.v + y.v) FROM {catalog}.t AS x JOIN {catalog}.t AS y ON x.k = y.k WHERE x.v > 1 GROUP BY x.k EXCEPT ALL SELECT * FROM {catalog}.b));
+----
+0
+
+statement ok
+DEALLOCATE before_off;
+DEALLOCATE inserted;
+DROP VIEW {catalog}.b;
+DROP VIEW {catalog}.a;
+DROP TABLE {catalog}.t;
+
+endloop
+
+endloop
+
+# The type does not depend on the setting. Without a plan of the optimizer this view would be refreshed in full.
+statement ok
+CREATE TABLE t(k INT, v INT);
+CREATE MATERIALIZED VIEW optimized AS SELECT k, sum(v) AS s FROM t GROUP BY k;
+RESET SESSION enable_optimizer;
+SET GLOBAL enable_optimizer = false;
+CREATE MATERIALIZED VIEW unoptimized AS SELECT k, sum(v) AS s FROM t GROUP BY k;
+
+query II
+SELECT count(*), count(DISTINCT type) FROM openivm_views;
+----
+2	1
+
+query I
+SELECT current_setting('enable_optimizer');
+----
+false
+
+statement ok
+RESET GLOBAL enable_optimizer;

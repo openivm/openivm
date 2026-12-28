@@ -728,6 +728,7 @@ RefreshCostEstimate EstimateViewRefreshCost(ClientContext &context, const string
 	}
 	// The stored view query is generated SQL; plan it as refresh does.
 	ScopedDisabledOptimizers refresh_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
+	ScopedViewCompilation compilation(context);
 	Planner planner(context);
 	{
 		ScopedViewSearchPath binding_path(context, creation_search_path);

@@ -29,51 +29,11 @@
 #include "core/parser.hpp"
 #include "core/parser_plan_helpers.hpp"
 #include "core/parser_ddl.hpp"
-#include "rules/incremental_rewrite_rule.hpp"
 #include "rules/refresh_insert_rule.hpp"
 #include "rules/write_evidence_rule.hpp"
 #include "core/openivm_debug.hpp"
 
 namespace duckdb {
-
-static duckdb::unique_ptr<FunctionData> ComputeDeltaBind(ClientContext &context, TableFunctionBindInput &input,
-                                                         vector<LogicalType> &return_types, vector<Identifier> &names) {
-	// ComputeDelta(view_catalog_name, view_schema_name, view_name[, mode])
-	if (input.inputs.size() == 4 && (input.inputs[3].IsNull() || StringValue::Get(input.inputs[3]) !=
-	                                                                 openivm::COMPUTE_DELTA_WINDOW_PARTITION_KEYS)) {
-		throw BinderException("Unknown ComputeDelta mode: %s", input.inputs[3].ToSQLString());
-	}
-	string view_catalog_name = StringValue::Get(input.inputs[0]);
-	string view_name = StringValue::Get(input.inputs[2]);
-	OPENIVM_DEBUG_PRINT("View to be incrementally maintained: %s \n", view_name.c_str());
-
-	unique_ptr<Connection> owned_connection;
-	auto &con = RefreshMetadata::PlanningConnection(context, view_catalog_name, owned_connection);
-	Value creation_search_path;
-	auto stored = IncrementalRewriteRule::LoadStoredViewStatement(
-	    context, con, view_name, "IVM: materialized view '" + view_name + "' not found or its definition is missing",
-	    creation_search_path);
-	Planner planner(context);
-	{
-		ScopedViewSearchPath binding_path(context, creation_search_path);
-		planner.CreatePlan(std::move(stored));
-	}
-	OPENIVM_DEBUG_PRINT("[ComputeDelta Bind] Plan:\n%s\n", planner.plan->ToString().c_str());
-	for (size_t i = 0; i < planner.names.size(); i++) {
-		return_types.emplace_back(planner.types[i]);
-		names.emplace_back(planner.names[i]);
-		OPENIVM_DEBUG_PRINT("[ComputeDelta Bind] Column %zu: %s (%s)\n", i, planner.names[i].c_str(),
-		                    planner.types[i].ToString().c_str());
-	}
-
-	return_types.emplace_back(LogicalTypeId::INTEGER);
-	names.emplace_back(openivm::MULTIPLICITY_COL);
-	return make_uniq<TableFunctionData>();
-}
-
-// ComputeDelta only marks a plan for IncrementalRewriteRule, which replaces it; it never produces rows.
-static void ComputeDeltaFunction(ClientContext &, TableFunctionInput &, DataChunk &) {
-}
 
 static void ValidateOneOf(const char *name, const vector<string> &allowed, Value &parameter) {
 	auto value = parameter.IsNull() ? string() : StringUtil::Lower(parameter.ToString());
@@ -350,7 +310,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	PlannerExtension mv_lifecycle;
 	mv_lifecycle.post_bind_function = BindMaterializedViewLifecycle;
 	PlannerExtension::Register(db_config, std::move(mv_lifecycle));
-	OptimizerExtension::Register(db_config, IncrementalRewriteRule());
+	PlannerExtension capture;
+	capture.post_bind_function = RefreshInsertRule::PostBind;
+	PlannerExtension::Register(db_config, std::move(capture));
 	OptimizerExtension::Register(db_config, RefreshInsertRule());
 	OptimizerExtension::Register(db_config, WriteEvidenceRule());
 
@@ -362,14 +324,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(DropEntryFunction(CatalogType::VIEW_ENTRY));
 	loader.RegisterFunction(DropEntryFunction(CatalogType::TABLE_ENTRY));
 	loader.RegisterFunction(DropEntryFunction(CatalogType::SCHEMA_ENTRY));
-
-	// ComputeDelta(view_catalog_name, view_schema_name, view_name[, mode])
-	TableFunctionSet compute_delta(Identifier("ComputeDelta"));
-	vector<LogicalType> arguments(3, LogicalType::VARCHAR);
-	compute_delta.AddFunction(TableFunction(arguments, ComputeDeltaFunction, ComputeDeltaBind));
-	arguments.push_back(LogicalType::VARCHAR);
-	compute_delta.AddFunction(TableFunction(arguments, ComputeDeltaFunction, ComputeDeltaBind));
-	loader.RegisterFunction(compute_delta);
 
 	// openivm_compile_with_facts(view_name VARCHAR, facts_json VARCHAR)
 	//   → (refresh_type INTEGER, refresh_type_name VARCHAR, stmt_order INTEGER,

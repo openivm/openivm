@@ -143,9 +143,6 @@ constexpr const char *TEMPLATE_DISABLED_OPTIMIZERS =
 // DuckDB's aggregates over nested values return 0.0 for a stored -0.0.
 constexpr const char *REFRESH_DISABLED_OPTIMIZERS = "deliminator,join_filter_pushdown,top_n_window_elimination";
 
-// ComputeDelta mode: the partition keys of the rows a window's input gained or lost.
-constexpr const char *COMPUTE_DELTA_WINDOW_PARTITION_KEYS = "window_partition_keys";
-
 // Timestamp::GetCurrentTimestamp() (used by transactional delta capture) is UTC. Casting now()
 // from TIMESTAMPTZ to TIMESTAMP applies the session time zone, so use an epoch round-trip for all
 // watermark timestamps that are compared with captured delta timestamps.

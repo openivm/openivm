@@ -103,7 +103,7 @@ SELECT count(*) <= 35 FROM duckdb_logs WHERE type = 'QueryLog' AND message NOT L
 ----
 true
 
-# ComputeDelta binding and rewriting share the definition loaded for this refresh.
+# Planning the delta uses the definition loaded for this refresh.
 query I
 SELECT count(*) FROM duckdb_logs WHERE type = 'QueryLog' AND message ILIKE 'SELECT sql_string, creation_search_path FROM openivm_views%';
 ----

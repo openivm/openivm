@@ -69,7 +69,7 @@ public:
 	// (anything but the volatile columns) must call this first. Writes emitted as refresh program text
 	// (watermark and DuckLake checkpoint UPDATEs) are exempt: they run after the attempt's last read.
 	void InvalidateView();
-	// While it lives, the optimizer rules planning ComputeDelta on `context` read the metadata of the refresh that
+	// While it lives, the rules planning a view's delta on `context` read the metadata of the refresh that
 	// plans it: its view record, and its connection for everything else.
 	class PlanningScope {
 	public:

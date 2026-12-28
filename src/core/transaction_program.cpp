@@ -327,6 +327,7 @@ private:
 			}
 			return;
 		}
+		ScopedOptimizer optimizer(client);
 		auto options = SqlUtils::BuiltinParserOptions(client);
 		options.extensions = nullptr;
 		vector<unique_ptr<SQLStatement>> statements;
@@ -545,8 +546,6 @@ PlannedStatement::PlannedStatement(ClientContext &context, unique_ptr<SQLStateme
 		parameters.value_map = planner.value_map;
 		parameters.Bind(context, {});
 	}
-	// Run the maintenance optimizer extensions even when the caller disables
-	// ordinary query optimization: source retractions still need delta capture.
 	if (plan->RequireOptimizer()) {
 		Optimizer optimizer(*planner.binder, context);
 		plan = optimizer.Optimize(std::move(plan));

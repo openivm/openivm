@@ -1,4 +1,5 @@
 #include "rules/refresh_insert_rule.hpp"
+#include "core/scoped_optimizer_settings.hpp"
 #include "compile_facts.hpp"
 #include "rules/schema_evolution.hpp"
 #include "core/metadata_location.hpp"
@@ -660,5 +661,25 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 	// Put the execution marker in the DML input pipeline, before its native sink.
 	// Plain EXPLAIN builds this operator but never initializes its runtime state.
 	WrapOperator(dml->children[0], make_uniq<LogicalSourceWriteExecution>(*table, delta_table));
+}
+
+void RefreshInsertRule::PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
+	if (!statement.plan || !Optimizer::OptimizerDisabled(input.context, OptimizerType::EXTENSION) ||
+	    ScopedViewCompilation::IsActive(input.context)) {
+		return;
+	}
+	// The statement inside a PREPARE or EXECUTE was planned, and got here, before them.
+	for (auto op = statement.plan.get();; op = op->children[0].get()) {
+		if (!op->children.empty() &&
+		    (op->type == LogicalOperatorType::LOGICAL_PREPARE || op->type == LogicalOperatorType::LOGICAL_EXECUTE)) {
+			return;
+		}
+		if (op->type != LogicalOperatorType::LOGICAL_EXPLAIN) {
+			break;
+		}
+	}
+	Optimizer optimizer(input.binder, input.context);
+	OptimizerExtensionInput rule_input {input.context, optimizer, nullptr};
+	RefreshInsertRuleFunction(rule_input, statement.plan);
 }
 } // namespace duckdb

@@ -17,6 +17,7 @@
 #include "core/time_travel_pins.hpp"
 #include "core/transaction_program.hpp"
 #include "rules/column_hider.hpp"
+#include "rules/incremental_rewrite_rule.hpp"
 #include "upsert/refresh_compiler.hpp"
 #include "upsert/refresh_cost_model.hpp"
 #include "lpts_pipeline.hpp"
@@ -533,7 +534,7 @@ static RowIdentity ReadSemiAntiLeafIdentity(ClientContext &context, const string
 	return BindRefreshRowIdentity(context, SqlDialect::DUCKDB, table_sql, "openivm_saj_leaf", {});
 }
 
-// These strategies compute their own affected rows instead of using ComputeDelta.
+// These strategies compute their own affected rows instead of using the delta plan.
 static const char *DeltaProductionSkipReason(RefreshType type) {
 	switch (type) {
 	case RefreshType::DISTINCT_INCREMENTAL:
@@ -737,6 +738,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 		// Its planning transactions only read committed metadata: no caller snapshot to copy.
 		RefreshMetadata::MarkPlanningHelper(planning_context);
 	}
+	ScopedViewCompilation compilation(planning_context);
 	// Also when the caller's context plans: parts of the program are bound on the metadata connection.
 	PropagateRefreshPlanningSettings(context, *con.context);
 	// Mirror the active CompileFacts onto the inner connection's ClientContext
@@ -1605,7 +1607,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 	// AGGREGATE_GROUP cascade-delta dispatch.
 	//
 	// When force_view_delta_cascade=true, CompileAggregateGroups's recompute
-	// branch emits the cascade-delta via the LPTS ComputeDelta query plus a
+	// branch emits the cascade-delta via the LPTS delta query plus a
 	// NULL-padded retract/add-back companion. For MIN/MAX (and other
 	// recompute-driving aggregates) the LPTS sum-delta produces rows with
 	// stale non-key values, and the NULL companion cancels out when a
@@ -1754,24 +1756,16 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 		}
 		return options;
 	};
-	// Plan ComputeDelta(<view>[, mode]); the rewrite rule compiles the delta plan while it is optimized.
-	auto plan_compute_delta = [&](const string &mode) {
-		string compute_delta = "select * from ComputeDelta('" + SqlUtils::EscapeValue(internal_catalog_name) + "','" +
-		                       SqlUtils::EscapeValue(internal_schema_name) + "','" + SqlUtils::EscapeValue(view_name) +
-		                       "'" + (mode.empty() ? string() : ",'" + mode + "'") + ");";
-		OPENIVM_DEBUG_PRINT("[UPSERT] Planning ComputeDelta query: %s\n", compute_delta.c_str());
-		Parser p(SqlUtils::BuiltinParserOptions(context));
-		p.ParseQuery(compute_delta);
+	auto plan_compute_delta = [&](bool window_partition_keys) {
 		con.BeginTransaction();
-		Planner planner(planning_context);
-		planner.CreatePlan(std::move(p.statements[0]));
 		// deliminator: overflow guard on the deep generated SQL. Template set: keep the serialized
-		// delta plan data-independent (the rewrite rule fires within this Optimize()).
+		// delta plan data-independent.
 		ScopedDisabledOptimizers disabled_optimizers(planning_context,
 		                                             string(openivm::REFRESH_DISABLED_OPTIMIZERS) + "," +
 		                                                 FinalPlanDisabledOptimizers(planning_context, cross_system));
-		Optimizer optimizer(*planner.binder, planning_context);
-		auto plan = optimizer.Optimize(std::move(planner.plan));
+		auto binder = Binder::CreateBinder(planning_context);
+		auto plan = IncrementalRewriteRule::PlanDelta(planning_context, *binder, internal_catalog_name,
+		                                              internal_schema_name, view_name, window_partition_keys);
 		LowerNegativeSignWitness(planning_context, *plan, target_dialect);
 		con.Rollback();
 		if (!duckdb_target) {
@@ -1781,7 +1775,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 	};
 	// A window over a nested top-k: SELECT the partition keys of the rows its input gained or lost, or "" if none.
 	auto render_window_partition_keys = [&]() {
-		auto plan = plan_compute_delta(openivm::COMPUTE_DELTA_WINDOW_PARTITION_KEYS);
+		auto plan = plan_compute_delta(true);
 		if (IsEmptyDeltaPlan(plan.get())) {
 			return string();
 		}
@@ -2545,9 +2539,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 	};
 
 	if (delta_skip_reason || aggregate_outcome.handled_cascade_delta) {
-		OPENIVM_DEBUG_PRINT("[UPSERT] Skipping ComputeDelta for %s\n", aggregate_outcome.handled_cascade_delta
-		                                                                   ? "AGGREGATE_GROUP_RECOMPUTE_CASCADE"
-		                                                                   : delta_skip_reason);
+		OPENIVM_DEBUG_PRINT("[UPSERT] Skipping the delta plan for %s\n", aggregate_outcome.handled_cascade_delta
+		                                                                     ? "AGGREGATE_GROUP_RECOMPUTE_CASCADE"
+		                                                                     : delta_skip_reason);
 		delta_query = "";
 		if (has_downstream && !recompute_handles_own_cascade_delta) {
 			if (split_safe_full_refresh_cascade) {
@@ -2558,7 +2552,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 		}
 	} else {
 		auto compute_delta_plan_start = profile_now();
-		auto plan = plan_compute_delta("");
+		auto plan = plan_compute_delta(false);
 		if (dispatch_refresh_type == RefreshType::SIMPLE_AGGREGATE && inner_facts_slot.UsesStoredResultDelta()) {
 			// These are complete scalar result rows. Additive upsert can lose precision subtracting old state.
 			upsert_query = CompileProjectionDelta(data_table, delta_view_name, column_names, column_types,

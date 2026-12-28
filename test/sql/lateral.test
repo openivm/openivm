@@ -775,7 +775,7 @@ SELECT COUNT(*) FROM (
 0
 
 # A retained macro definition resolves its input names under the creation path
-# during the initial ComputeDelta bind and the incremental rewrite.
+# when the delta plan is made.
 statement ok
 CREATE SCHEMA lateral_inputs;
 CREATE TABLE lateral_inputs.span(n INTEGER);

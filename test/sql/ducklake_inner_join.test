@@ -373,14 +373,6 @@ SELECT COUNT(*) FROM (
 0
 
 query I
-SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile
-WHERE view_name = '__openivm_mv_646c_6d61696e_70726f6a656374696f6e5f6b65795f686f6c64696e6773_'
-  AND step_name = 'execute_refresh_sql_stmt'
-  AND detail LIKE '%ComputeDelta%';
-----
-0
-
-query I
 SELECT COUNT(*) FROM (
     SELECT pname, total_rev, sale_count FROM dl.product_summary
     EXCEPT ALL

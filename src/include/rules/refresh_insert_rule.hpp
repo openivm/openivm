@@ -3,6 +3,7 @@
 
 #include "duckdb.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 
 namespace duckdb {
 
@@ -12,6 +13,9 @@ public:
 		optimize_function = RefreshInsertRuleFunction;
 	}
 
+	// Applies the rule to a statement that DuckDB will not optimize, because the user disabled the optimizer or its
+	// extensions: the changes of a source must be captured all the same.
+	static void PostBind(PlannerExtensionInput &input, BoundStatement &statement);
 	static void RefreshInsertRuleFunction(OptimizerExtensionInput &input, duckdb::unique_ptr<LogicalOperator> &plan);
 };
 
