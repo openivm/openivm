@@ -4963,8 +4963,98 @@ static bool RankedLookup(const CreateMVPlanFacts &facts, LogicalGet &scan, Windo
 	return true;
 }
 
+// Monthly summaries count entities after a rank-one filter. If the group
+// plus the counted value determines the partition, COUNT(x) already counts
+// each non-NULL value once. Follow only identity projections.
+static bool UniqueRankedCount(const CreateMVPlanFacts &facts) {
+	if (facts.aggregates.size() != 1 || facts.windows.size() != 2 || !facts.comparison_joins.empty()) {
+		return false;
+	}
+	auto &group = *facts.aggregates.front();
+	if (group.grouping_sets.size() > 1 ||
+	    (!group.grouping_sets.empty() && group.grouping_sets.front().size() != group.groups.size())) {
+		return false;
+	}
+	auto filter = SkipUnaryProjections(&group.children[0])->get();
+	if (filter->type != LogicalOperatorType::LOGICAL_FILTER) {
+		return false;
+	}
+	auto input = SkipUnaryProjections(&filter->children[0])->get();
+	if (input->type != LogicalOperatorType::LOGICAL_WINDOW) {
+		return false;
+	}
+	auto &window = input->Cast<LogicalWindow>();
+	auto rank = GetLinearRowNumber(window, true);
+	if (!rank || !std::any_of(filter->expressions.begin(), filter->expressions.end(),
+	                          [&](const auto &expr) { return IsRankEqualsOne(*expr, facts, window); })) {
+		return false;
+	}
+	column_binding_set_t keys;
+	auto include = [&](Expression &expr) {
+		auto ref = GetLocalIdentityRef(expr);
+		if (!ref || !IsGroupScopeTieSafeType(ref->GetReturnType())) {
+			return false;
+		}
+		auto binding = ref->Binding();
+		return ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH) && keys.insert(binding).second;
+	};
+	if (!std::all_of(group.groups.begin(), group.groups.end(), [&](auto &e) { return include(*e); })) {
+		return false;
+	}
+	bool found = false;
+	for (auto &expr : group.expressions) {
+		auto &agg = expr->Cast<BoundAggregateExpression>();
+		if (agg.IsDistinct()) {
+			if (found || agg.GetFilter() || agg.GetOrderBys() ||
+			    agg.Function().GetName().GetIdentifierName() != "count" || agg.GetChildren().size() != 1 ||
+			    !include(*agg.GetChildren().front())) {
+				return false;
+			}
+			found = true;
+		}
+	}
+	return found && std::all_of(rank->Partitions().begin(), rank->Partitions().end(), [&](auto &part) {
+		       auto binding = GetLocalIdentityRef(*part)->Binding();
+		       return ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH) && keys.count(binding);
+	       });
+}
+
+static void SimplifyRankedCount(string &query) {
+	// The raw query is attempt-local. Only change the aliased CTE
+	// projection, so users of that name keep the same output schema.
+	auto statement = SqlUtils::TryParseSelect(query);
+	if (!statement) {
+		return;
+	}
+	FunctionExpression *count = nullptr;
+	for (auto &cte : statement->node->cte_map.map) {
+		auto *body = cte.second->query_node.get();
+		if (!body || body->type != QueryNodeType::SELECT_NODE) {
+			continue;
+		}
+		for (auto &expr : body->Cast<SelectNode>().select_list) {
+			if (expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
+				continue;
+			}
+			auto &fn = expr->Cast<FunctionExpression>();
+			if (!fn.Distinct() || fn.FunctionName().GetIdentifierName() != "count") {
+				continue;
+			}
+			if (count || !expr->HasAlias() || fn.GetArguments().size() != 1 || fn.Filter() || fn.ExportState() ||
+			    fn.GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				return;
+			}
+			count = &fn;
+		}
+	}
+	if (count) {
+		count->DistinctMutable() = false;
+		query = statement->ToString();
+	}
+}
+
 // Compare the values read by every occurrence of this input, before filters and normalization.
-string WindowInputKey(ClientContext &context, const string &query, const string &source, bool &distinct,
+string WindowInputKey(ClientContext &context, string &query, const string &source, bool &distinct,
                       WindowRankedLookup *lookups) {
 	distinct = true;
 	auto statement = SqlUtils::TryParseSelect(query);
@@ -4978,6 +5068,9 @@ string WindowInputKey(ClientContext &context, const string &query, const string 
 	Optimizer optimizer(*planner.binder, context);
 	RemoveUnusedColumns(optimizer).VisitOperator(planner.plan);
 	auto facts = BuildCreateMVPlanFacts(planner.plan.get(), SqlUtils::SessionDefaultLocation(context).catalog);
+	if (UniqueRankedCount(facts)) {
+		SimplifyRankedCount(query);
+	}
 	vector<string> keys;
 	for (auto &entry : facts.gets_by_index) {
 		auto &scan = *entry.second;

@@ -1734,7 +1734,7 @@ static bool UnchangedRankedLookups(Connection &con, const WindowRankedLookup &lo
 // Check the projection as a bag unless every occurrence feeds a deduplication.
 static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata &metadata, Connection &con,
                                          const string &view, const DeltaActivityResult::Source &source,
-                                         const string &current_query, bool &distinct, bool ranked) {
+                                         string &current_query, bool &distinct, bool ranked) {
 	if (!source.ok || source.backfill_source_table_id || source.last_snapshot_id < 0 ||
 	    source.current_snapshot_id <= source.last_snapshot_id) {
 		return false;
@@ -1753,6 +1753,9 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 		ScopedViewSearchPath path(*con.context, metadata.GetCreationSearchPath(view));
 		con.context->RunFunctionInTransaction(
 		    [&]() { key = WindowInputKey(*con.context, query, table, distinct, ranked ? &lookups : nullptr); });
+		if (!current_query.empty() && !key.empty()) {
+			current_query = std::move(query);
+		}
 	} catch (std::exception &) {
 		return false;
 	}
