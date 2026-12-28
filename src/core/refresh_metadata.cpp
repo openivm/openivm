@@ -2263,6 +2263,12 @@ int64_t RefreshMetadata::GetLastSnapshotId(const string &view_name, const string
 	return value.IsNull() ? -1 : value.GetValue<int64_t>();
 }
 
+string RefreshMetadata::DuckLakeSQLiteCatalog(Connection &con, const string &catalog_name) {
+	auto name = "__ducklake_metadata_" + catalog_name;
+	auto db = DatabaseManager::Get(*con.context->db).GetDatabase(Identifier(name));
+	return db && db->GetCatalog().GetCatalogType() == "sqlite" ? name : string();
+}
+
 static string DuckLakeTablesAt(const string &catalog_name, const string &schema_name, const string &snapshot_expr) {
 	string catalog_prefix = SqlUtils::QuoteIdentifier("__ducklake_metadata_" + catalog_name) + ".";
 	string schema_filter = schema_name.empty() ? "main" : schema_name;
@@ -2282,31 +2288,59 @@ static string BuildDuckLakeTableAtSQL(const string &catalog_name, const string &
 	       " ORDER BY t.table_id DESC LIMIT 1";
 }
 
+static string LookupDuckLakeTableVersions(Connection &con, const string &catalog_name, const string &schema_name,
+                                          const vector<string> &table_names, int64_t snapshot_id) {
+	auto at = to_string(snapshot_id);
+	auto sqlite = RefreshMetadata::DuckLakeSQLiteCatalog(con, catalog_name);
+	vector<string> requested;
+	if (!sqlite.empty()) {
+		// Push name and validity tests into SQLite. Its NOCASE only folds ASCII, just like catalog lookup.
+		// Bind user names as data, and keep each caller's spelling in case sources differ only in case.
+		vector<string> params;
+		for (auto &table : table_names) {
+			requested.push_back("(?)");
+			params.push_back(Value(table).ToSQLString());
+		}
+		params.push_back(Value(schema_name.empty() ? "main" : schema_name).ToSQLString());
+		auto query = "WITH p(requested) AS (VALUES " + StringUtil::Join(requested, ", ") +
+		             ") SELECT t.table_id, t.begin_snapshot, p.requested FROM p JOIN main.ducklake_table t "
+		             "ON t.table_name = p.requested COLLATE NOCASE JOIN main.ducklake_schema s USING (schema_id) "
+		             "WHERE s.schema_name = ? COLLATE NOCASE AND t.begin_snapshot <= " +
+		             at + " AND (t.end_snapshot IS NULL OR t.end_snapshot > " + at + ") AND s.begin_snapshot <= " + at +
+		             " AND (s.end_snapshot IS NULL OR s.end_snapshot > " + at + ") ORDER BY t.table_id DESC";
+		return "SELECT table_id::BIGINT, begin_snapshot::BIGINT, requested FROM system.main.sqlite_query(" +
+		       Value(sqlite).ToSQLString() + ", " + Value(query).ToSQLString() + ", params = row(" +
+		       StringUtil::Join(params, ", ") + "))";
+	}
+	if (table_names.size() == 1) {
+		return BuildDuckLakeTableAtSQL(catalog_name, schema_name, table_names.front(), at,
+		                               "t.table_id, t.begin_snapshot");
+	}
+	for (auto &table : table_names) {
+		requested.push_back("(" + Value(table).ToSQLString() + ")");
+	}
+	return "SELECT t.table_id, t.begin_snapshot, p.requested FROM (VALUES " + StringUtil::Join(requested, ", ") +
+	       ") p(requested), " + DuckLakeTablesAt(catalog_name, schema_name, at) + " AND " +
+	       SqlUtils::IdentifierEqualsSQL("t.table_name", "p.requested") + " ORDER BY t.table_id DESC";
+}
+
 void RefreshMetadata::PrefetchDuckLakeTableIds(const string &catalog_name, const string &schema_name,
                                                const vector<string> &table_names, int64_t snapshot_id) {
 	if (table_names.size() < 2 || snapshot_id < 0 || !view_record || snapshot_context || view_record->invalidated) {
 		return;
 	}
-	vector<string> requested;
-	for (auto &table : table_names) {
-		requested.push_back("(" + Value(table).ToSQLString() + ")");
-	}
-	// Keep the spelling used by each source, including differently cased references to the same table.
-	auto result =
-	    con.Query("SELECT p.requested, t.table_id, t.begin_snapshot FROM (VALUES " + StringUtil::Join(requested, ", ") +
-	              ") p(requested), " + DuckLakeTablesAt(catalog_name, schema_name, to_string(snapshot_id)) + " AND " +
-	              SqlUtils::IdentifierEqualsSQL("t.table_name", "p.requested") + " ORDER BY t.table_id DESC");
+	auto result = con.Query(LookupDuckLakeTableVersions(con, catalog_name, schema_name, table_names, snapshot_id));
 	if (result->HasError()) {
 		return;
 	}
 	for (auto &row : result->Collection().GetRows()) {
-		if (row.GetValue(1).IsNull() || row.GetValue(2).IsNull()) {
+		if (row.GetValue(0).IsNull() || row.GetValue(1).IsNull()) {
 			continue;
 		}
-		auto key = SqlUtils::FullName(catalog_name, schema_name, row.GetValue(0).ToString());
+		auto key = SqlUtils::FullName(catalog_name, schema_name, row.GetValue(2).ToString());
 		// First match wins, just like ORDER BY table_id DESC LIMIT 1 in the individual lookup.
-		pinned_tables.emplace(key, DuckLakeTableVersion {row.GetValue(1).GetValue<int64_t>(),
-		                                                 row.GetValue(2).GetValue<int64_t>(), snapshot_id});
+		pinned_tables.emplace(key, DuckLakeTableVersion {row.GetValue(0).GetValue<int64_t>(),
+		                                                 row.GetValue(1).GetValue<int64_t>(), snapshot_id});
 	}
 }
 
@@ -2324,8 +2358,7 @@ RefreshMetadata::DuckLakeTableVersion RefreshMetadata::ReadDuckLakeTableAt(const
 			return version->second;
 		}
 	}
-	auto result = con.Query(BuildDuckLakeTableAtSQL(catalog_name, schema_name, table_name, to_string(snapshot_id),
-	                                                "t.table_id, t.begin_snapshot"));
+	auto result = con.Query(LookupDuckLakeTableVersions(con, catalog_name, schema_name, {table_name}, snapshot_id));
 	if (result->HasError() || result->RowCount() == 0 || result->Collection().GetValue(0, 0).IsNull()) {
 		return {};
 	}

@@ -77,10 +77,18 @@ struct DuckLakeWriteRange {
 		if (lo < 0 || hi <= lo) {
 			return false;
 		}
-		auto prefix = SqlUtils::QuoteIdentifier("__ducklake_metadata_" + catalog) + ".";
-		auto result = con.Query("SELECT snapshot_id, changes_made FROM " + prefix + "ducklake_snapshot JOIN " + prefix +
-		                        "ducklake_snapshot_changes USING (snapshot_id) WHERE snapshot_id BETWEEN " +
-		                        to_string(lo) + " AND " + to_string(hi) + " ORDER BY snapshot_id");
+		// SQLite's scan doesn't push down the interval. Use the same SQLite transaction
+		// as the attached catalog, keeping the join and the history-gap checks below.
+		auto sqlite = RefreshMetadata::DuckLakeSQLiteCatalog(con, catalog);
+		auto prefix = sqlite.empty() ? SqlUtils::QuoteIdentifier("__ducklake_metadata_" + catalog) + "." : "main.";
+		auto sql = "SELECT snapshot_id, changes_made FROM " + prefix + "ducklake_snapshot JOIN " + prefix +
+		           "ducklake_snapshot_changes USING (snapshot_id) WHERE snapshot_id BETWEEN " + to_string(lo) +
+		           " AND " + to_string(hi) + " ORDER BY snapshot_id";
+		if (!sqlite.empty()) {
+			sql = "SELECT snapshot_id::BIGINT, changes_made FROM system.main.sqlite_query(" +
+			      Value(sqlite).ToSQLString() + ", " + Value(sql).ToSQLString() + ")";
+		}
+		auto result = con.Query(sql);
 		if (result->HasError() || result->RowCount() != static_cast<idx_t>(hi - lo) + 1) {
 			return false;
 		}

@@ -415,6 +415,8 @@ public:
 	int64_t GetDuckLakeTableIdAt(const string &catalog_name, const string &schema_name, const string &table_name,
 	                             int64_t snapshot_id);
 
+	// Return the attached SQLite metadata catalog, or an empty string for other DuckLake stores.
+	static string DuckLakeSQLiteCatalog(Connection &con, const string &catalog_name);
 	static string BuildDuckLakeTableIdAtSQL(const string &catalog_name, const string &schema_name,
 	                                        const string &table_name, const string &snapshot_expr);
 	//! The stored keys are already canonical. Application collation must not alias metadata rows.
