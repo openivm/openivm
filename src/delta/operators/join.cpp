@@ -2847,6 +2847,26 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	if (N > max_inputs) { // mull-ignore: cxx_gt_to_ge
 		throw NotImplementedException("IVM not supported for joins with more than %llu tables", max_inputs);
 	}
+	vector<idx_t> scope_key_positions;
+	bool scope_keys_only = ScopeKeyGroupPositions(input, scope_key_positions);
+	// Put the preserved input before its lookups in the telescoping expansion.
+	// Lookup changes then see the current driver. A driver change needs no old
+	// copies of unread lookups because the term contributes only repair keys.
+	if (all_ducklake && has_left_join && scope_keys_only && join_facts.only_inner_or_one_sided_outer_joins) {
+		std::stable_partition(leaves.begin(), leaves.end(), [&](const JoinLeafInfo &leaf) {
+			auto node = input.plan.get();
+			for (auto side : leaf.path) {
+				if (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+					auto type = node->Cast<LogicalComparisonJoin>().join_type;
+					if ((type == JoinType::LEFT && side == 1) || (type == JoinType::RIGHT && side == 0)) {
+						return false;
+					}
+				}
+				node = node->children[side].get();
+			}
+			return true;
+		});
+	}
 	auto unchanged_mask = ComputeFactsUnchangedMask(compile_facts, leaves);
 	// Equality probes between leaf columns, shared by FK detection and key-domain pruning. The DuckLake path only
 	// traces bare scan leaves.
@@ -2867,8 +2887,6 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	// under a projected join, always looks changed; openivm_ducklake_nterm=false keeps it on inclusion-exclusion.
 	bool native_nterm = false;
 	// A scope-key delta always telescopes: each of its terms keeps only the joins that reach its own delta.
-	vector<idx_t> scope_key_positions;
-	bool scope_keys_only = ScopeKeyGroupPositions(input, scope_key_positions);
 	idx_t native_min_changed = scope_keys_only ? 1 : openivm::REGULAR_NTERM_NATIVE_MIN_CHANGED;
 	if (regular_nterm_allowed && !compile_facts.compile_only && N >= native_min_changed &&
 	    SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) &&
