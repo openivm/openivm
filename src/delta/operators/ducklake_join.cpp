@@ -132,6 +132,11 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 					if (change != compile_facts.ducklake_single_changes.end()) {
 						proof = change->second + ":join:" + NetDeltaProbeSQL(con, get, "");
 						auto cached = LookupDuckLakeProjection(context, proof, change->second);
+						// No projection can hide the changed field if the leaf
+						// reads every column. Keep the term for a compact write.
+						if (!cached && get.GetColumnIds().size() == get.GetTable()->GetColumns().LogicalColumnCount()) {
+							cached = LookupDuckLakeProjection(context, change->second + ":compact", change->second);
+						}
 						if (cached) {
 							empty_table_delta[i] = *cached;
 							activity_known[i] = true;

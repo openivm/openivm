@@ -1078,3 +1078,68 @@ SELECT count(*) FROM duckdb_logs WHERE type='QueryLog' AND starts_with(message, 
 0
 
 endloop
+
+# The first join reads the entire compacted lookup. The second does
+# not read the changed timestamp and can still cancel the projected rows.
+statement ok
+CREATE TABLE dl.stock(k INTEGER, v INTEGER, ts INTEGER);
+INSERT INTO dl.stock VALUES (1, 21, 100), (2, 22, 200);
+CREATE MATERIALIZED VIEW dl.stock_latest AS
+ SELECT k, v, ts FROM dl.stock QUALIFY row_number() OVER (PARTITION BY k ORDER BY ts DESC) = 1;
+
+statement ok
+CREATE TABLE dl.tickets(k INTEGER);
+INSERT INTO dl.tickets VALUES (1), (1), (3);
+CREATE TABLE dl.codes(k INTEGER, tag INTEGER);
+INSERT INTO dl.codes VALUES (1, 5);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.check_stock_0 AS
+ SELECT t.k, s.v, c.tag, NULL::INTEGER AS stamp
+ FROM dl.tickets t LEFT JOIN dl.stock_latest s ON t.k=s.k LEFT JOIN dl.codes c ON c.k=t.k;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.check_stock_1 AS
+ SELECT t.k, s.v, c.tag, s.ts AS stamp
+ FROM dl.tickets t LEFT JOIN dl.stock_latest s ON t.k=s.k LEFT JOIN dl.codes c ON c.k=t.k;
+
+statement ok
+UPDATE dl.stock SET ts=ts+1 WHERE k=1;
+
+statement ok
+PRAGMA refresh('stock_latest');
+
+query II
+WITH expected AS (SELECT k, v, ts FROM dl.stock QUALIFY row_number() OVER (PARTITION BY k ORDER BY ts DESC)=1)
+SELECT (SELECT count(*) FROM (FROM dl.stock_latest EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.stock_latest));
+----
+0	0
+
+foreach full 0 1
+
+statement ok
+CALL truncate_duckdb_logs();
+CALL enable_logging('QueryLog',storage='memory');
+
+statement ok
+PRAGMA refresh('check_stock_{full}');
+
+query II
+WITH expected AS (SELECT t.k, s.v, c.tag, CASE WHEN {full}=1 THEN s.ts ELSE NULL END AS stamp
+ FROM dl.tickets t LEFT JOIN dl.stock_latest s ON t.k=s.k LEFT JOIN dl.codes c ON c.k=t.k)
+SELECT (SELECT count(*) FROM (FROM dl.check_stock_{full} EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.check_stock_{full}));
+----
+0	0
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*) = 1-{full} FROM duckdb_logs WHERE type='QueryLog' AND starts_with(message, 'SELECT NOT EXISTS (SELECT 1 FROM')
+ AND contains(message, 'ducklake_table_deletions');
+----
+true
+
+endloop

@@ -1420,7 +1420,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		    catalog_unchanged && view_record && !was_interrupted && !reclassified && skip_empty_refresh &&
 		    after_hook.empty() &&
 		    !StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full");
-		string count_change;
+		string nonempty_hint;
 		auto publication_start = std::chrono::steady_clock::now();
 		if (cross_system && !reuse_publication &&
 		    IsSnapshotPublication(*exec_con.context, view_catalog_name, internal_schema_name, vn)) {
@@ -1435,9 +1435,16 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			publish_sql = BuildSnapshotPublicationSQL(exec_con, view_catalog_name,
 			                                          prefix + SqlUtils::QuoteIdentifier(PublishedViewName(vn)), data,
 			                                          publication.ToString(), &version);
-			if (standalone_ducklake && version >= 0 && inserted >= 0 && deleted > 0 && inserted != deleted) {
+			if (standalone_ducklake && version >= 0 && inserted >= 0 && deleted > 0) {
 				auto oid = Catalog::GetCatalog(*exec_con.context, Identifier(view_catalog_name)).GetOid();
-				count_change = DuckLakePublicationKey(oid, data, version);
+				auto change = DuckLakePublicationKey(oid, data, version);
+				if (inserted != deleted) {
+					nonempty_hint = std::move(change);
+				} else if (executed_program->find("openivm_window_changed_" + vn) != string::npos) {
+					// A compact write already discarded unchanged rows. This hint
+					// only keeps work and is only useful for a complete projection.
+					nonempty_hint = change + ":compact";
+				}
 			}
 			set_archived_program();
 			data_may_be_committed = true;
@@ -1447,8 +1454,8 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			exec_con.Commit();
 			tx_open = false;
 		}
-		if (!count_change.empty()) {
-			RememberDuckLakeProjection(context, count_change, false);
+		if (!nonempty_hint.empty()) {
+			RememberDuckLakeProjection(context, nonempty_hint, false);
 		}
 		if (!publish_sql.empty()) {
 			profiler.AddStep("publish_snapshot", publication_start, "no physical publication copy");
