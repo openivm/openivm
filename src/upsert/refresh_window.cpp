@@ -1024,7 +1024,7 @@ static string AppendedWinners(Connection &con, const string &query, const string
 	}
 	string order;
 	con.context->RunFunctionInTransaction(
-	    [&] { order = WindowWinnerOrder(*con.context, query, output.column_names, partition); });
+	    [&] { order = WindowAppendColumn(*con.context, query, output.column_names, partition, true); });
 	auto key = SqlUtils::QuoteIdentifier(partition);
 	if (order.empty() || StringUtil::CIEquals(order, key)) {
 		return "";
@@ -1232,6 +1232,38 @@ static ReboundWindowPartition RebindWindowPartitionLineage(Connection &con, cons
 	return rebound;
 }
 
+// If every visible value except ROW_NUMBER is constant per affected
+// partition, inserting n rows just extends the bag of ranks by n. The
+// order of old and new rows cannot affect the output in this case.
+static string AppendConstantRanks(Connection &con, const string &query, const string &table, const string &incoming,
+                                  const string &stored, const WindowOutput &output, const string &partition) {
+	if (!output.default_collation.empty() || query.find('*') != string::npos) {
+		return "";
+	}
+	string rank;
+	con.context->RunFunctionInTransaction(
+	    [&] { rank = WindowAppendColumn(*con.context, query, output.column_names, partition, false); });
+	if (rank.empty()) {
+		return "";
+	}
+	auto arrivals = SqlUtils::ReplaceTableReferences(query, table, "(SELECT * FROM " + incoming + ")");
+	if (arrivals == query) {
+		return "";
+	}
+	auto key = SqlUtils::QuoteIdentifier(partition);
+	auto cte = "WITH arrivals AS MATERIALIZED (" + arrivals + ") ";
+	auto current = stored + " s SEMI JOIN arrivals a ON s." + key + " IS NOT DISTINCT FROM a." + key;
+	auto proof =
+	    con.Query(cte + "SELECT NOT EXISTS (SELECT " + key + " FROM (SELECT * EXCLUDE (" + rank + ") FROM " + current +
+	              " UNION SELECT * EXCLUDE (" + rank + ") FROM arrivals) GROUP BY " + key + " HAVING count(*) > 1)");
+	if (proof->HasError() || proof->RowCount() != 1 || !proof->Collection().GetValue(0, 0).GetValue<bool>()) {
+		return "";
+	}
+	return "INSERT INTO " + stored + " " + cte + "SELECT a.* REPLACE (a." + rank + " + coalesce(o.n, 0) AS " + rank +
+	       ") FROM arrivals a LEFT JOIN (SELECT s." + key + ", count(*) FROM " + current + " GROUP BY 1) o(k,n) ON a." +
+	       key + " IS NOT DISTINCT FROM o.k;\n";
+}
+
 static string BuildSingleSourceDuckLakeWindowRefresh(Connection &con, RefreshMetadata &metadata,
                                                      const RefreshTarget &target, const string &view_query_sql,
                                                      const vector<string> &partition_cols,
@@ -1279,6 +1311,14 @@ static string BuildSingleSourceDuckLakeWindowRefresh(Connection &con, RefreshMet
 				    return AffectedSourceKeyFilter(alias, affected, key.second, output.KeyCollation(key.first));
 			    });
 			if (filtered_query && !insertions.empty()) {
+				if (!publication_scope && StringUtil::CIEquals(key.first, key.second)) {
+					auto append = AppendConstantRanks(
+					    con, view_query_sql, SqlUtils::FullName(loc.catalog_name, loc.schema_name, loc.table_name),
+					    insertions, data_table, output, key.second);
+					if (!append.empty()) {
+						return append;
+					}
+				}
 				auto winners = AppendedWinners(con, view_query_sql,
 				                               SqlUtils::FullName(loc.catalog_name, loc.schema_name, loc.table_name),
 				                               insertions, data_table, output, key.second, "");

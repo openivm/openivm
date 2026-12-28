@@ -4802,9 +4802,10 @@ static const BoundWindowExpression *GetLinearRowNumber(const LogicalWindow &wind
 	return row_number;
 }
 
-// Single base scan, one deterministic ROW_NUMBER and only the rank-one filter above it.
-string WindowWinnerOrder(ClientContext &context, const string &query, const vector<string> &outputs,
-                         const string &partition) {
+// A single deterministic ROW_NUMBER. Return the leading order column for a
+// rank-one filter, or the bare rank column if the projection keeps all rows.
+string WindowAppendColumn(ClientContext &context, const string &query, const vector<string> &outputs,
+                          const string &partition, bool first_only) {
 	auto statement = SqlUtils::TryParseSelect(query);
 	if (!statement) {
 		return "";
@@ -4825,7 +4826,8 @@ string WindowWinnerOrder(ClientContext &context, const string &query, const vect
 	if (!rank || !scan.GetTable() || scan.extra_info.sample_options ||
 	    !IsRawWindowKey(*rank->Partitions().front(), facts, key) ||
 	    !IsGroupScopeTieSafeType(rank->Partitions().front()->GetReturnType()) ||
-	    !BuildWindowOrderTrim(facts, outputs, key, order, output) || !StringUtil::CIEquals(order, output)) {
+	    (first_only &&
+	     (!BuildWindowOrderTrim(facts, outputs, key, order, output) || !StringUtil::CIEquals(order, output)))) {
 		return "";
 	}
 	bool above = false;
@@ -4837,8 +4839,11 @@ string WindowWinnerOrder(ClientContext &context, const string &query, const vect
 			above = true;
 			continue;
 		}
+		if (!first_only && above && node != facts.root) {
+			return "";
+		}
 		if (node->type == LogicalOperatorType::LOGICAL_FILTER && above) {
-			if (node->expressions.size() != 1 ||
+			if (!first_only || node->expressions.size() != 1 ||
 			    !KeepsFirstRowNumber(*node->expressions[0], ColumnBinding(window.window_index, ProjectionIndex(0)),
 			                         facts, true)) {
 				return "";
@@ -4849,7 +4854,36 @@ string WindowWinnerOrder(ClientContext &context, const string &query, const vect
 			return "";
 		}
 	}
-	return SqlUtils::QuoteIdentifier(order);
+	if (first_only) {
+		return SqlUtils::QuoteIdentifier(order);
+	}
+	// The output must be a projection immediately above the window. No
+	// column other than the bare rank can depend on the assigned position.
+	if (!RawWindowKeyIsProjected(facts, outputs, key) || facts.first_projection != facts.root ||
+	    facts.root->expressions.size() > outputs.size()) {
+		return "";
+	}
+	string number;
+	for (idx_t i = 0; i < facts.root->expressions.size(); ++i) {
+		auto &expr = *facts.root->expressions[i];
+		if (!IsGroupScopeTieSafeType(expr.GetReturnType())) {
+			return "";
+		}
+		bool reads_rank = false;
+		ExpressionIterator::EnumerateExpression(facts.root->expressions[i], [&](const Expression &child) {
+			if (child.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+			    child.Cast<BoundColumnRefExpression>().Binding().table_index == window.window_index) {
+				reads_rank = true;
+			}
+		});
+		if (reads_rank) {
+			if (!number.empty() || expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+				return "";
+			}
+			number = SqlUtils::QuoteIdentifier(outputs[i]);
+		}
+	}
+	return number;
 }
 
 // A rank-one filter also ignores duplicate copies when its partition and

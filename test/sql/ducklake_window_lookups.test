@@ -691,3 +691,45 @@ FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_706
 true
 
 endloop
+
+# Every visible payload is constant per registry key in the first
+# insert. Older and newer rows both extend its bag of ranks. A different
+# payload, an already heterogeneous partition, and a delete need repair.
+statement ok
+CREATE TABLE dl.registry(k VARCHAR, path VARCHAR, ts INTEGER, active BOOLEAN);
+INSERT INTO dl.registry VALUES ('a', 'Ab',2,true), (NULL,NULL,3,true), ('z','x',4,false);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.registry_ranks AS
+SELECT k, lower(trim(path)) AS p, row_number() OVER (PARTITION BY k ORDER BY ts DESC, path) AS rn
+FROM dl.registry WHERE active;
+
+loop step 1 5
+
+statement ok
+INSERT INTO dl.registry SELECT k, p, ts, active FROM (VALUES
+ (1,'a','AB',1,true), (1,'a',' ab ',4,true), (1,NULL,NULL,5,true), (1,'z','zz',7,true),
+ (1,'a','different',3,false), (2,'a','another',6,true), (3,'a','AB',8,true)
+) t(seq,k,p,ts,active) WHERE seq={step};
+DELETE FROM dl.registry WHERE {step}=4 AND ts=1;
+
+statement ok
+PRAGMA refresh('registry_ranks');
+
+query II
+WITH expected AS (
+ SELECT k, lower(trim(path)) AS p, row_number() OVER (PARTITION BY k ORDER BY ts DESC, path) AS rn
+ FROM dl.registry WHERE active
+)
+SELECT (SELECT count(*) FROM (FROM dl.registry_ranks EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.registry_ranks));
+----
+0	0
+
+query I
+SELECT contains(content,'WITH arrivals AS MATERIALIZED') = ({step}=1)
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72656769737472795f72616e6b73_.sql');
+----
+true
+
+endloop
