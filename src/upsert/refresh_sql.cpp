@@ -947,6 +947,15 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	                 "refresh_type=" + string(RefreshTypeName(view_query_type)) +
 	                     "; delta_tables=" + to_string(delta_table_names.size()) +
 	                     "; target_ducklake=" + string(target_is_ducklake ? "true" : "false"));
+	// Reuse one read snapshot for the private DuckLake planner. Otherwise every
+	// catalog lookup and affected-key probe opens the same remote catalog anew.
+	bool adaptive_refresh = SqlUtils::GetBoolSetting(context, "openivm_adaptive_refresh", false);
+	const bool plan_snapshot = target_is_ducklake && owned_connection && duckdb_target && precomputed_delta_activity &&
+	                           precomputed_delta_activity->all_ducklake && !active_facts.compile_only &&
+	                           !adaptive_refresh;
+	if (plan_snapshot) {
+		con.BeginTransaction();
+	}
 	auto qualify_start = profile_now();
 	auto view_time_travel_pins = PrepareViewQuerySources(con, target, view_query_sql, delta_sources);
 	// Zero-sign state is partly DuckDB-only: only the native program repairs nested keys from the nested counts, and
@@ -1389,7 +1398,6 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		}
 	}
 
-	bool adaptive_refresh = SqlUtils::GetBoolSetting(context, "openivm_adaptive_refresh", false);
 	bool adaptive_recompute = false;
 	if (adaptive_refresh) {
 		auto adaptive_start = profile_now();
@@ -1831,7 +1839,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		OPENIVM_DEBUG_PRINT("[UPSERT] Planning ComputeDelta query: %s\n", compute_delta.c_str());
 		Parser p(SqlUtils::BuiltinParserOptions(context));
 		p.ParseQuery(compute_delta);
-		con.BeginTransaction();
+		if (!plan_snapshot) {
+			con.BeginTransaction();
+		}
 		Planner planner(planning_context);
 		planner.CreatePlan(std::move(p.statements[0]));
 		// deliminator: overflow guard on the deep generated SQL. Template set: keep the serialized
@@ -1842,7 +1852,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		Optimizer optimizer(*planner.binder, planning_context);
 		auto plan = optimizer.Optimize(std::move(planner.plan));
 		LowerNegativeSignWitness(planning_context, *plan, target_dialect);
-		con.Rollback();
+		if (!plan_snapshot) {
+			con.Rollback();
+		}
 		if (!duckdb_target) {
 			NeutralizeNestedZeroCounts(*plan);
 		}
@@ -3085,6 +3097,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	                 "sql_bytes=" + to_string(clean_query.size()) +
 	                     "; meta_post_bytes=" + to_string(meta_post_sql.size()));
 
+	if (plan_snapshot) {
+		con.Rollback();
+	}
 	return clean_query;
 }
 

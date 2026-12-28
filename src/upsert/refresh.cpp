@@ -1374,10 +1374,17 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		    catalog_unchanged && view_record && !was_interrupted && !reclassified && skip_empty_refresh &&
 		    after_hook.empty() &&
 		    !StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full");
+		// Read and replace the publication in the same DuckLake snapshot.
+		// The separate data commit above remains the publication boundary.
+		const bool publish_tx = standalone_ducklake && !reuse_publication;
+		if (publish_tx) {
+			exec_con.BeginTransaction();
+			tx_open = true;
+		}
+		auto publication_start = std::chrono::steady_clock::now();
 		if (cross_system && !reuse_publication &&
 		    IsSnapshotPublication(*exec_con.context, view_catalog_name, internal_schema_name, vn)) {
 			lease.Require(display_name);
-			auto publication_start = std::chrono::steady_clock::now();
 			auto publication = probe_meta.GetPublishedQuery(vn);
 			if (publication.IsNull()) {
 				throw CatalogException("Could not read snapshot publication query for '%s'", vn);
@@ -1389,6 +1396,12 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			set_archived_program();
 			data_may_be_committed = true;
 			SqlUtils::QueryOrThrow(exec_con, publish_sql, "Could not advance snapshot publication for '%s': %s", vn);
+		}
+		if (publish_tx) {
+			exec_con.Commit();
+			tx_open = false;
+		}
+		if (!publish_sql.empty()) {
 			profiler.AddStep("publish_snapshot", publication_start, "no physical publication copy");
 		}
 		if (cross_system && !meta_post_sql.empty()) {
