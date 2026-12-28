@@ -493,8 +493,8 @@ CREATE MATERIALIZED VIEW dl.too_wide AS SELECT j0.k, s32.v FROM dl.j0 JOIN dl.j1
 ----
 it joins 33 tables, and incremental maintenance supports at most 32 tables per join
 
-# A key scoped LEFT JOIN must filter the published parent rather than
-# reading the unpinned maintenance table or filtering after both joins.
+# Push the changed keys into a published parent before either join.
+# Its current table is safe to use when the publication is still current.
 statement ok
 CREATE MATERIALIZED VIEW dl.driver AS SELECT k, v FROM dl.j0;
 
@@ -532,10 +532,32 @@ SELECT (SELECT count(*) FROM (FROM dl.repair EXCEPT ALL FROM expected)),
 0	0
 
 query I
+SELECT contains(content, 'openivm_data___openivm_mv_646c_6d61696e_647269766572_ openivm_lj_src INNER JOIN openivm_affected')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_726570616972_.sql');
+----
+true
+
+# The same join must still read the pinned view if its backing contents
+# changed since publication. Include an unpublished row in an existing key.
+statement ok
+INSERT INTO dl.openivm_data___openivm_mv_646c_6d61696e_647269766572_ VALUES (1, 900);
+
+statement ok
+UPDATE dl.j2 SET v=44 WHERE k=1;
+
+statement ok
+PRAGMA refresh('repair');
+
+query I
 SELECT contains(content, 'openivm_visible___openivm_mv_646c_6d61696e_647269766572_ openivm_lj_src INNER JOIN openivm_affected')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_726570616972_.sql');
 ----
 true
+
+query I
+SELECT count(*) FROM dl.repair WHERE v=900;
+----
+0
 
 # A ranked lookup can appear on the left of an inner join, or under a
 # filtered join whose other lookup uses a different key.
