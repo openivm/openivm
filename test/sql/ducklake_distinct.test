@@ -449,6 +449,19 @@ SELECT (SELECT count(*) FROM (FROM dl.ranked_set EXCEPT ALL FROM expected_ranked
 ----
 0	0
 
+# Both labels gain one copy. Only the second is a new distinct value.
+statement ok
+INSERT INTO dl.value_history VALUES (8, 'a'), (9, 'new');
+
+statement ok
+PRAGMA refresh('ranked_set');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_set EXCEPT ALL FROM expected_ranked_set)),
+       (SELECT count(*) FROM (FROM expected_ranked_set EXCEPT ALL FROM dl.ranked_set));
+----
+0	0
+
 # A fully ordered rank-one picks one row per key. A rank without the
 # rank-one filter must still publish duplicates.
 statement ok

@@ -1666,11 +1666,13 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 	}
 	// A count of zero means the last copy left. A count equal to the net
 	// increase means the first copy arrived. Both change the distinct set.
-	auto sql = "WITH d AS (SELECT " + key + " AS k, sum(" + weight + ") AS n FROM " + delta +
+	// Number the changed keys once so the count over all matching copies
+	// groups by an integer. Each group has a single net change n.
+	auto sql = "WITH d AS (SELECT " + key + " AS k, sum(" + weight + ") AS n, row_number() OVER () AS g FROM " + delta +
 	           " GROUP BY 1 HAVING sum(" + weight + ") <> 0), s AS (SELECT " + key + " AS k, 1 AS present FROM " +
-	           table + " AT (VERSION => " + to_string(source.current_snapshot_id) + ")) " +
-	           "SELECT 1 FROM d LEFT JOIN s ON d.k IS NOT DISTINCT FROM s.k GROUP BY d.k, d.n " +
-	           "HAVING count(s.present) = 0 OR count(s.present) <= d.n LIMIT 1";
+	           table + " AT (VERSION => " + to_string(source.current_snapshot_id) +
+	           ")) SELECT 1 FROM d LEFT JOIN s ON d.k IS NOT DISTINCT FROM s.k GROUP BY d.g " +
+	           "HAVING count(s.present) = 0 OR count(s.present) <= max(d.n) LIMIT 1";
 	auto result = con.Query(sql);
 	return !result->HasError() && result->RowCount() == 0;
 }
