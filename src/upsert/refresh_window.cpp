@@ -1012,7 +1012,7 @@ static string DuckLakeKeyFilter(Connection &con, const string &query, const Qual
 // arrivals still go through the ordinary affected-partition program.
 static string AppendedWinners(Connection &con, const string &query, const string &table, const string &incoming,
                               const string &stored, const WindowOutput &output, const string &partition,
-                              const string &transform) {
+                              const string &transform, const string &result_key = "") {
 	if (incoming.empty() || !output.cascade_delta.empty() || output.dialect != SqlDialect::DUCKDB ||
 	    !output.default_collation.empty() || query.find('*') != string::npos) {
 		return "";
@@ -1033,14 +1033,22 @@ static string AppendedWinners(Connection &con, const string &query, const string
 	             ") SELECT count(*) = 0 OR (count(*) = count(" + order + ") AND min(" + order + ") > (SELECT max(" +
 	             order + ") FROM " + stored + " HAVING count(*) = count(" + order + "))";
 	if (!transform.empty()) {
-		// Lowercasing and trimming can collapse different raw partitions into
-		// one output key. Keep all of them unless every such partition arrived.
-		auto visible = [&](const string &alias) {
+		// Different raw partitions can share a normalized key. There was one
+		// stored winner per raw partition. Match those winners as a bag against
+		// incoming partitions with a prior row (current count > insert count).
+		// Only normalize the changed keys, not every row in the history.
+		if (output.KeyCollation(result_key) != "binary") {
+			return "";
+		}
+		auto visible = SqlUtils::QuoteIdentifier(result_key);
+		auto normalized = [&](const string &alias) {
 			return BuildLineageColumnExpr(partition, transform, alias);
 		};
-		sql += " AND NOT EXISTS (SELECT 1 FROM (SELECT " + key + " FROM " + table + filter +
-		       ") p SEMI JOIN arrivals a ON " + visible("p") + " IS NOT DISTINCT FROM " + visible("a") +
-		       " ANTI JOIN arrivals b ON p." + key + " IS NOT DISTINCT FROM b." + key + ")";
+		sql += " AND NOT EXISTS (SELECT v." + visible + " FROM " + stored + " v SEMI JOIN arrivals a ON v." + visible +
+		       " IS NOT DISTINCT FROM " + normalized("a") + " EXCEPT ALL SELECT " + normalized("p") + " FROM (SELECT " +
+		       key + " FROM " + table + filter + ") p JOIN (SELECT " + key +
+		       ", count(*) FROM arrivals GROUP BY 1) i(k,n) ON p." + key + " IS NOT DISTINCT FROM i.k GROUP BY p." +
+		       key + " HAVING count(*) > max(i.n))";
 	}
 	auto proof = con.Query(sql + ") FROM arrivals");
 	if (proof->HasError() || proof->RowCount() != 1) {
@@ -1151,7 +1159,7 @@ static bool BuildDerivedKeyScope(Connection &con, RefreshMetadata &metadata, con
 		if (inserted && keys.size() == 1) {
 			auto &key = keys.front();
 			auto winners = AppendedWinners(con, view_query_sql, base_table, delta_table, data_table, output,
-			                               key.source_col, key.source_cast);
+			                               key.source_col, key.source_cast, key.output_col);
 			if (!winners.empty()) {
 				affected_keys_sql = std::move(winners);
 				scoped_query = [](const string &name) {

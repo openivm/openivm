@@ -575,7 +575,9 @@ WITH ranked AS (
 SELECT raw_id, started, v FROM ranked WHERE rn = 1;
 
 # New, overlapping normalized keys, order tie, late arrival, NULL, retraction.
-foreach step 1 2 3 4 5 6
+# Step 7 updates only one spelling. Step 8 covers both previous spellings,
+# a new spelling and the NULL partition. Duplicate arrivals count only once.
+foreach step 1 2 3 4 5 6 7 8
 
 statement ok
 INSERT INTO dl.versions
@@ -583,7 +585,10 @@ SELECT raw_id, started::TIMESTAMP, v, active FROM (VALUES
   (1,'A','2020-02-01',3,true), (1,'A','2020-02-01',4,true),
   (1,'B','2020-02-01',5,false), (1,NULL,'2020-02-01',6,true),
   (2,' a ','2020-03-01',7,true), (3,'A','2020-02-01',0,true),
-  (4,'B','2019-01-01',8,true), (5,'B',NULL,9,true)
+  (4,'B','2019-01-01',8,true), (5,'B',NULL,9,true),
+  (7,'A','2020-04-01',10,true), (7,'A','2020-04-01',11,true),
+  (8,'A','2020-05-01',12,true), (8,' a ','2020-05-01',13,true),
+  (8,'a','2020-05-01',14,true), (8,NULL,'2020-05-01',15,true)
 ) t(seq, raw_id, started, v, active) WHERE seq = {step};
 DELETE FROM dl.versions WHERE {step} = 6 AND v = 4;
 
@@ -601,7 +606,7 @@ SELECT (SELECT count(*) FROM (FROM dl.latest EXCEPT ALL FROM expected)),
 0	0
 
 query I
-SELECT contains(content,'SELECT * FROM ducklake_table_insertions(') = ({step} = 1)
+SELECT contains(content,'SELECT * FROM ducklake_table_insertions(') = ({step} IN (1, 8))
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6c6174657374_.sql');
 ----
 true
@@ -620,7 +625,7 @@ SELECT (SELECT count(*) FROM (FROM dl.direct_latest EXCEPT ALL FROM expected)),
 0	0
 
 query I
-SELECT contains(content,'SELECT * FROM ducklake_table_insertions(') = ({step} IN (1, 2))
+SELECT contains(content,'SELECT * FROM ducklake_table_insertions(') = ({step} IN (1, 2, 7, 8))
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6469726563745f6c6174657374_.sql');
 ----
 true
