@@ -1044,7 +1044,8 @@ SELECT (SELECT count(*) FROM (FROM dl.mv_account_keys EXCEPT ALL FROM expected))
 0	0
 
 # Two changing lookups probe account_id. A third probes event_id of the same
-# driver. Read the driver once per distinct probe key but preserve every match.
+# driver. Read each driver once per probe key. The event probe retains its
+# own account join, while both customer lookups share the other account scan.
 statement ok
 INSERT INTO dl.star_dim7 VALUES (1000, 25);
 
@@ -1078,12 +1079,13 @@ SELECT (SELECT count(*) FROM (FROM dl.probes EXCEPT ALL FROM expected)),
 ----
 0	0
 
-query I
-SELECT len(regexp_extract_all(split_part(content, 'INSERT INTO openivm_refresh_delta_', 1),
-                              'FROM\s+dl\.main\.star_events\b'))
-FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_70726f626573_.sql');
+query II
+SELECT len(regexp_extract_all(keys, 'FROM\s+dl\.main\.star_events\b')),
+       len(regexp_extract_all(keys, 'FROM\s+dl\.main\.star_accounts\b'))
+FROM (SELECT split_part(content, 'INSERT INTO openivm_refresh_delta_', 1) AS keys
+      FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_70726f626573_.sql'));
 ----
-2
+2	2
 
 statement ok
 DELETE FROM dl.star_dim6 WHERE event_id = 1000;

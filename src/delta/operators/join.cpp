@@ -2557,7 +2557,7 @@ static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &term, const vector<i
 // one driver scan A, (A SEMI B) UNION (A SEMI C) = A SEMI (B UNION ALL C)
 // as sets. This does not hold for a signed or multiplicity-bearing delta.
 static void CombineScopeProbes(vector<unique_ptr<LogicalOperator>> &terms, const vector<JoinLeafInfo> &leaves,
-                               Binder &binder) {
+                               Binder &binder, bool nested = false) {
 	struct Probe {
 		idx_t index;
 		LogicalComparisonJoin *join;
@@ -2567,7 +2567,8 @@ static void CombineScopeProbes(vector<unique_ptr<LogicalOperator>> &terms, const
 	if (terms.size() < 2) {
 		return;
 	}
-	std::map<std::pair<idx_t, string>, vector<Probe>> groups;
+	using Signature = std::tuple<idx_t, idx_t, idx_t>;
+	std::map<Signature, vector<Probe>> groups;
 	for (idx_t i = 0; i < terms.size(); i++) {
 		auto *node = terms[i].get();
 		while (node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
@@ -2592,12 +2593,21 @@ static void CombineScopeProbes(vector<unique_ptr<LogicalOperator>> &terms, const
 		auto &get = input->Cast<LogicalGet>();
 		auto &info = get.function.function_info->Cast<DuckLakeFunctionInfo>();
 		auto table = get.GetTable();
-		string key;
+		// LogicalGet bindings already index column_ids, even if a filter
+		// pruned the scan. Applying projection_ids again changes the key.
+		auto scan_column = [&](ColumnBinding ref) {
+			auto &ids = get.GetColumnIds();
+			if (ref.table_index != get.table_index || ref.column_index >= ids.size() ||
+			    ids[ref.column_index].IsVirtualColumn() || ids[ref.column_index].HasChildren()) {
+				return DConstants::INVALID_INDEX;
+			}
+			return ids[ref.column_index].GetPrimaryIndex();
+		};
+		auto key = scan_column(binding);
 		// All terms are copies of one join. Only its unique occurrence of
 		// a current scan has identical row filters and driver expressions.
 		if (!table || info.scan_type != DuckLakeScanType::SCAN_TABLE || !info.include_local_changes ||
-		    get.table_index != binding.table_index || !ScanColumnName(get, binding.column_index.GetIndex(), key) ||
-		    kept.GetReturnType() != lookup.GetReturnType()) {
+		    key == DConstants::INVALID_INDEX || kept.GetReturnType() != lookup.GetReturnType()) {
 			continue;
 		}
 		auto reads_driver = [&](const JoinLeafInfo &leaf) {
@@ -2608,7 +2618,21 @@ static void CombineScopeProbes(vector<unique_ptr<LogicalOperator>> &terms, const
 		if (driver == leaves.end() || std::any_of(driver + 1, leaves.end(), reads_driver)) {
 			continue;
 		}
-		groups[{idx_t(driver - leaves.begin()), key}].push_back(
+		auto output = DConstants::INVALID_INDEX;
+		if (nested) {
+			// A second hop in a chain also needs identical output keys. Follow
+			// the projected key to the same scan, without casts or expressions.
+			auto result = terms[i]->GetColumnBindings().front();
+			if (TraceKeyInput(terms[i].get(), result) != node ||
+			    TraceKeyInput(join.children[1 - side].get(), result) != input) {
+				continue;
+			}
+			output = scan_column(result);
+			if (output == DConstants::INVALID_INDEX) {
+				continue;
+			}
+		}
+		groups[{idx_t(driver - leaves.begin()), key, output}].push_back(
 		    {i, &join, side, &lookup.Cast<BoundColumnRefExpression>()});
 	}
 	for (auto &entry : groups) {
@@ -2628,6 +2652,9 @@ static void CombineScopeProbes(vector<unique_ptr<LogicalOperator>> &terms, const
 			if (probe.index != first.index) {
 				terms[probe.index].reset();
 			}
+		}
+		if (!nested) {
+			CombineScopeProbes(keys, leaves, binder, true);
 		}
 		auto &input = first.join->children[first.side];
 		input = AssembleJoinUnionAll(keys, {first.column->GetReturnType()}, binder);
