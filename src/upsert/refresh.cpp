@@ -813,6 +813,11 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		profiler.AddStep("check_empty_delta", delta_check_start);
 		if (!delta_activity.active_delta_table_names.empty() || delta_activity.requires_full_refresh) {
 			precomputed_delta_activity = &delta_activity;
+			if (view_record && !delta_activity.current_source_query.empty()) {
+				// ComputeDelta binds through the same attempt-local record as the
+				// data program. Never persist this resolution for a later attempt.
+				view_record->view["sql_string"] = Value(delta_activity.current_source_query);
+			}
 		}
 	}
 	const bool archive_enabled = CompiledSQLArchiveEnabled(context);
@@ -1630,12 +1635,12 @@ static AuxCatalogTarget ResolveAuxCatalogTarget(RefreshMetadata &metadata, Conne
 // Check the projection as a bag unless every occurrence feeds a deduplication.
 static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata &metadata, Connection &con,
                                          const string &view, const DeltaActivityResult::Source &source,
-                                         bool &distinct) {
+                                         const string &current_query, bool &distinct) {
 	if (!source.ok || source.backfill_source_table_id || source.last_snapshot_id < 0 ||
 	    source.current_snapshot_id <= source.last_snapshot_id) {
 		return false;
 	}
-	auto query = metadata.GetViewQuery(view);
+	auto query = current_query.empty() ? metadata.GetViewQuery(view) : current_query;
 	auto table = SqlUtils::FullName(source.catalog_name, source.schema_name, source.source_table_name);
 	string key;
 	try {
@@ -1686,7 +1691,8 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
 		return false;
 	}
-	const bool full_refresh = metadata.GetViewType(view_name) == RefreshType::FULL_REFRESH;
+	auto type = metadata.GetViewType(view_name);
+	const bool full_refresh = type == RefreshType::FULL_REFRESH;
 	if (full_refresh) {
 		if (!full_refresh_plan) {
 			return false;
@@ -1700,9 +1706,17 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 	}
 
 	auto delta_tables = metadata.GetDeltaTables(view_name);
-	auto activity = BuildDeltaActivityResult(metadata, con, target, delta_tables);
+	// Rebinding to physical scans can also change the chosen aggregate
+	// or single-join repair strategy. Only use it on the scoped plans.
+	bool use_publications = active_activity && target.cross_system &&
+	                        (type == RefreshType::WINDOW_PARTITION || type == RefreshType::SIMPLE_PROJECTION);
+	if (use_publications && type == RefreshType::SIMPLE_PROJECTION && metadata.HasLeftJoin(view_name)) {
+		RefreshMetadata::LeftJoinKeySource key;
+		use_publications = metadata.GetLeftJoinKeySource(view_name, key) && !key.cardinality_transition_check_safe;
+	}
+	auto activity = BuildDeltaActivityResult(metadata, con, target, delta_tables, use_publications);
 	if (active_activity && activity.all_ducklake && !activity.requires_full_refresh && activity.tables_with_changes &&
-	    metadata.GetViewType(view_name) == RefreshType::WINDOW_PARTITION) {
+	    type == RefreshType::WINDOW_PARTITION) {
 		RefreshMetadata::WindowPartitionLineage lineage;
 		metadata.GetWindowPartitionLineage(view_name, lineage);
 		auto unscoped =
@@ -1722,7 +1736,8 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 				continue;
 			}
 			bool distinct = false;
-			if (!UnchangedDuckLakeWindowInput(context, metadata, con, view_name, source, distinct)) {
+			if (!UnchangedDuckLakeWindowInput(context, metadata, con, view_name, source, activity.current_source_query,
+			                                  distinct)) {
 				continue;
 			}
 			source.unchanged_projection = !distinct;

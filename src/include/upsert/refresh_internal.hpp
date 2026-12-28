@@ -154,6 +154,8 @@ struct DuckLakeSnapshotAdvance {
 };
 
 struct DeltaActivityResult {
+	// Attempt-local equivalent of the stored query, after proving the publication pins are current.
+	string current_source_query;
 	bool has_join = false;
 	idx_t tables_with_changes = 0;
 	bool any_has_deletes = false;
@@ -339,7 +341,8 @@ DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMeta
                                              const DeltaActivityResult *precomputed_delta_activity = nullptr,
                                              const openivm::CompileFacts *facts = nullptr);
 DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
-                                             const vector<string> &delta_table_names);
+                                             const vector<string> &delta_table_names,
+                                             bool resolve_publications = false);
 DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, Connection &con, const string &view_name,
                                                     const string &table_name, const string &catalog_name,
                                                     const string &schema_name, int64_t last_snapshot_id,

@@ -815,3 +815,63 @@ SELECT contains(content, 'openivm_current_')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_73756d6d617279_.sql');
 ----
 true
+
+# A child can read the current backing table only while its contents
+# match the public snapshot. The stored query retains the view dependency.
+statement ok
+CREATE TABLE dl.items(id INTEGER, x INTEGER);
+
+statement ok
+INSERT INTO dl.items VALUES (1,5),(2,8);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ready AS SELECT id, x FROM dl.items;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.winners AS
+SELECT id, x FROM (
+  SELECT id, x, row_number() OVER (PARTITION BY id ORDER BY x DESC) r FROM dl.ready
+) WHERE r = 1;
+
+statement ok
+SET openivm_profile_refresh = true;
+
+statement ok
+INSERT INTO dl.items VALUES (1,10);
+
+statement ok
+PRAGMA refresh('ready');
+
+statement ok
+PRAGMA refresh('winners');
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE step_name = 'generate_refresh_sql.delta_fast_paths' AND contains(detail, 'current_publication=true');
+----
+1
+
+query II
+SELECT * FROM dl.winners ORDER BY id;
+----
+1	10
+2	8
+
+# Simulate a committed change which has not been published.
+statement ok
+INSERT INTO dl.openivm_data___openivm_mv_646c_6d61696e_7265616479_ VALUES (2,99);
+
+statement ok
+PRAGMA refresh('winners');
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE step_name = 'generate_refresh_sql.delta_fast_paths' AND contains(detail, 'current_publication=true');
+----
+1
+
+query II
+SELECT * FROM dl.winners ORDER BY id;
+----
+1	10
+2	8

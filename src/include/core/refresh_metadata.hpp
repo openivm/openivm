@@ -397,6 +397,7 @@ public:
 	struct DuckLakeSourceIdentity {
 		int64_t stored_table_id = -1;
 		int64_t current_table_id = -1;
+		int64_t begin_snapshot = -1;
 		bool resolved = false;
 		bool changed = false;
 	};

@@ -2,12 +2,20 @@
 
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
+#include "core/published_view.hpp"
 #include "core/sql_utils.hpp"
+#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
 
 namespace duckdb {
 
-static string SnapshotChecks(const string &ids, bool single, const string &watermark, const string &current) {
+static string SnapshotChecks(const string &ids, bool single, const string &watermark, const string &current,
+                             const string &pin = "") {
 	auto contains = [&](const string &key) {
 		auto function = single ? "list_contains" : "list_has_any";
 		return "COALESCE(system.main." + string(function) + "(changes['" + key + "'], " + ids + "), false)";
@@ -17,13 +25,21 @@ static string SnapshotChecks(const string &ids, bool single, const string &water
 	auto structural_expr = contains("tables_altered") + " OR " + contains("tables_dropped");
 	// An expired watermark or intermediate snapshot invalidates row deltas.
 	auto pending = " FILTER (WHERE snapshot_id > " + watermark + "), false)";
-	return "COALESCE(bool_or(" + insert_expr + ")" + pending + ", COALESCE(bool_or(" + delete_expr + ")" + pending +
-	       ", COALESCE(bool_or(" + structural_expr + ")" + pending + ", COUNT(snapshot_id) - 1 = " + current + " - " +
-	       watermark;
+	auto counts = [&](const string &lower) {
+		return "COUNT(snapshot_id) FILTER (WHERE snapshot_id >= " + lower + ") - 1 = " + current + " - " + lower;
+	};
+	auto checks = "COALESCE(bool_or(" + insert_expr + ")" + pending + ", COALESCE(bool_or(" + delete_expr + ")" +
+	              pending + ", COALESCE(bool_or(" + structural_expr + ")" + pending + ", " + counts(watermark);
+	if (!pin.empty()) {
+		checks += ", " + counts(pin) + " AND NOT COALESCE(bool_or(" + insert_expr + " OR " + delete_expr + " OR " +
+		          structural_expr + ") FILTER (WHERE snapshot_id > " + pin + "), false)";
+	}
+	return checks;
 }
 
 static string BuildDuckLakeSnapshotActivitySQL(const string &catalog_name, const vector<int64_t> &table_ids,
-                                               int64_t last_snapshot_id, int64_t current_snapshot_id) {
+                                               int64_t last_snapshot_id, int64_t current_snapshot_id,
+                                               int64_t publication = -1) {
 	D_ASSERT(!table_ids.empty());
 	vector<string> ids;
 	for (auto id : table_ids) {
@@ -33,15 +49,160 @@ static string BuildDuckLakeSnapshotActivitySQL(const string &catalog_name, const
 	auto values = single ? ids.front() : "[" + StringUtil::Join(ids, ",") + "]";
 	auto first = to_string(last_snapshot_id);
 	auto last = to_string(current_snapshot_id);
-	return "SELECT " + SnapshotChecks(values, single, first, last) + " FROM ducklake_snapshots('" +
-	       SqlUtils::EscapeValue(catalog_name) + "') WHERE snapshot_id BETWEEN " + first + " AND " + last;
+	auto pin = publication < 0 ? "" : to_string(publication);
+	auto lower = publication < 0 || publication >= last_snapshot_id ? first : pin;
+	return "SELECT " + SnapshotChecks(values, single, first, last, pin) + " FROM ducklake_snapshots('" +
+	       SqlUtils::EscapeValue(catalog_name) + "') WHERE snapshot_id BETWEEN " + lower + " AND " + last;
+}
+
+// A published parent is pinned to the snapshot in which its maintenance
+// committed. Loading the schema of each historical snapshot can cost more
+// than reading the changed rows. A child may bind the current table instead
+// only after checking BOTH the publication and the intervening history.
+struct PublicationScan {
+	int64_t snapshot = -1;
+	bool current = false;
+	string projection;
+	vector<pair<BaseTableRef *, bool>> refs;
+};
+
+static optional_ptr<SelectNode> PublicationSelect(ClientContext &context, const DuckLakeSourceLocation &loc,
+                                                  const string &view) {
+	auto entry = SqlUtils::TryGetEntry(context, CatalogType::VIEW_ENTRY, loc.catalog_name, loc.schema_name, view);
+	if (!entry || entry->type != CatalogType::VIEW_ENTRY) {
+		return nullptr;
+	}
+	auto &catalog_view = entry->Cast<ViewCatalogEntry>();
+	auto &node = *catalog_view.GetQuery().node;
+	if (!catalog_view.aliases.empty() || catalog_view.security_type != ViewSecurityType::REGULAR_VIEW ||
+	    node.type != QueryNodeType::SELECT_NODE) {
+		return nullptr;
+	}
+	auto &select = node.Cast<SelectNode>();
+	return select.from_table && select.from_table->type == TableReferenceType::BASE_TABLE ? &select : nullptr;
+}
+
+// Check the catalog definitions, not just the names. In particular a public
+// view can be replaced, and published aggregates can have a HAVING filter.
+static void FindPublicationScans(ClientContext &context, SelectStatement &query,
+                                 const vector<DuckLakeSourceSpec> &sources, vector<PublicationScan> &publications) {
+	const string ordinal = openivm::PUBLISHED_ORDINAL_COL;
+	SqlUtils::VisitSourceReferences(query, [&](BaseTableRef &ref) {
+		auto &name = ref.GetQualifiedName();
+		if (ref.at_clause || ref.sample || !ref.column_name_alias.empty() || name.Catalog().empty() ||
+		    name.Schema().empty()) {
+			return;
+		}
+		auto &table = name.Name().GetIdentifierName();
+		for (idx_t i = 0; i < sources.size(); i++) {
+			auto &loc = sources[i].loc;
+			if (!StringUtil::StartsWith(loc.table_name, openivm::DATA_TABLE_PREFIX) ||
+			    name.Catalog().GetIdentifierName() != loc.catalog_name ||
+			    name.Schema().GetIdentifierName() != loc.schema_name) {
+				continue;
+			}
+			auto hidden = PublishedViewName(PublishedSourceViewName(loc.table_name));
+			auto schema = SqlUtils::QuoteIdentifier(loc.schema_name) + ".";
+			bool public_view = table != hidden;
+			if (public_view) {
+				auto view = PublicationSelect(context, loc, table);
+				if (!view || view->ToString() != "SELECT * EXCLUDE (" + ordinal + ") FROM " + schema +
+				                                     SqlUtils::QuoteIdentifier(hidden)) {
+					continue;
+				}
+			}
+			auto &pub = publications[i];
+			if (pub.snapshot < 0) {
+				auto view = PublicationSelect(context, loc, hidden);
+				if (!view || view->select_list.size() != 2 ||
+				    view->select_list[0]->GetExpressionClass() != ExpressionClass::STAR) {
+					return;
+				}
+				auto &star = view->select_list[0]->Cast<StarExpression>();
+				auto &base = view->from_table->Cast<BaseTableRef>();
+				if (!base.at_clause || !StringUtil::CIEquals(base.at_clause->Unit().GetIdentifierName(), "version") ||
+				    base.at_clause->Expression()->GetExpressionClass() != ExpressionClass::CONSTANT ||
+				    !star.ReplaceList().empty() || !star.RenameList().empty() || star.Expression() ||
+				    star.IsColumns()) {
+					return;
+				}
+				auto value = base.at_clause->Expression()->Cast<ConstantExpression>().GetLiteral().ToValue();
+				if (value.IsNull() ||
+				    (value.type().id() != LogicalTypeId::INTEGER && value.type().id() != LogicalTypeId::BIGINT)) {
+					return;
+				}
+				auto snapshot = value.GetValue<int64_t>();
+				auto expected = "SELECT " + star.ToString() + ", CAST(0 AS BIGINT) AS " + ordinal + " FROM " + schema +
+				                SqlUtils::QuoteIdentifier(loc.table_name) + " AT (VERSION => " + to_string(snapshot) +
+				                ")";
+				if (snapshot < 0 || snapshot > sources[i].current_snap || view->ToString() != expected) {
+					return;
+				}
+				pub.projection = star.ToString();
+				pub.snapshot = snapshot;
+			}
+			pub.refs.emplace_back(&ref, public_view);
+			return;
+		}
+	});
+}
+
+static string BindCurrentPublications(SelectStatement &query, const vector<DuckLakeSourceSpec> &sources,
+                                      const vector<PublicationScan> &publications) {
+	bool changed = false;
+	auto lower = StringUtil::Lower(query.ToString());
+	SqlUtils::RewriteSourceReferences(query, [&](unique_ptr<TableRef> &ref) {
+		for (idx_t i = 0; i < publications.size(); i++) {
+			auto &pub = publications[i];
+			if (!pub.current) {
+				continue;
+			}
+			for (auto &entry : pub.refs) {
+				if (ref.get() != entry.first) {
+					continue;
+				}
+				auto &loc = sources[i].loc;
+				auto &base = ref->Cast<BaseTableRef>();
+				// Keep the original table qualifier. A schema-qualified column
+				// cannot bind through a table alias.
+				if (base.alias.empty()) {
+					if (StringUtil::Contains(
+					        lower, "." +
+					                   StringUtil::Lower(SqlUtils::QuoteIdentifier(base.Table().GetIdentifierName())) +
+					                   ".")) {
+						return;
+					}
+					base.alias = base.Table();
+				}
+				if (entry.second && pub.projection == "*") {
+					base.SetTable(Identifier(loc.table_name));
+				} else {
+					auto columns = pub.projection;
+					if (!entry.second) {
+						columns += ", CAST(0 AS BIGINT) AS " + string(openivm::PUBLISHED_ORDINAL_COL);
+					}
+					auto projection =
+					    SqlUtils::TryParseSelect("SELECT " + columns + " FROM " +
+					                             SqlUtils::FullName(loc.catalog_name, loc.schema_name, loc.table_name));
+					if (!projection) {
+						return;
+					}
+					ref = make_uniq<SubqueryRef>(std::move(projection), base.alias);
+				}
+				changed = true;
+				return;
+			}
+		}
+	});
+	return changed ? query.ToString() : "";
 }
 
 // A wide join can read the same DuckLake manifest many times. Resolve each table
 // at its own watermark, then check all outstanding ranges in one scan per catalog.
 static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metadata, Connection &con,
                                                           const string &view_name,
-                                                          const vector<DuckLakeSourceSpec> &sources) {
+                                                          const vector<DuckLakeSourceSpec> &sources,
+                                                          vector<PublicationScan> &publications) {
 	vector<DuckLakeTableActivity> results(sources.size());
 	struct Pending {
 		idx_t index;
@@ -72,30 +233,37 @@ static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metad
 		if (identity.stored_table_id < 0) {
 			activity.source_table_id_to_backfill = identity.current_table_id;
 		}
+		if (identity.begin_snapshot < 0 || identity.begin_snapshot > publications[i].snapshot) {
+			publications[i].snapshot = -1;
+		}
 		probes[source.loc.catalog_name].push_back({i, identity.current_table_id});
 	}
 	for (auto &entry : probes) {
 		auto &pending = entry.second;
 		string sql;
+		bool check_pins = std::any_of(pending.begin(), pending.end(),
+		                              [&](const Pending &p) { return publications[p.index].snapshot >= 0; });
 		if (pending.size() == 1) {
-			auto &source = sources[pending.front().index];
-			sql = BuildDuckLakeSnapshotActivitySQL(entry.first, {pending.front().table}, source.old_snap,
-			                                       source.current_snap);
+			auto &probe = pending.front();
+			auto &source = sources[probe.index];
+			sql = BuildDuckLakeSnapshotActivitySQL(entry.first, {probe.table}, source.old_snap, source.current_snap,
+			                                       publications[probe.index].snapshot);
 		} else {
 			vector<string> rows;
 			for (auto &probe : pending) {
 				auto &source = sources[probe.index];
+				auto pin = publications[probe.index].snapshot;
 				rows.push_back("(" + to_string(probe.index) + ", '" + to_string(probe.table) + "', " +
 				               to_string(source.old_snap) + "::BIGINT, " + to_string(source.current_snap) +
-				               "::BIGINT)");
+				               "::BIGINT, " + to_string(pin < 0 ? source.old_snap : pin) + "::BIGINT)");
 			}
 			// A LEFT JOIN preserves a probe with no manifest records. COUNT(snapshot_id)
 			// then reports missing history rather than an unchanged source.
-			sql = "SELECT " + SnapshotChecks("p.tid", true, "p.lo", "p.hi") + " FROM (VALUES " +
-			      StringUtil::Join(rows, ",") + ") p(idx,tid,lo,hi) LEFT JOIN ducklake_snapshots('" +
-			      SqlUtils::EscapeValue(entry.first) +
-			      "') ON snapshot_id BETWEEN p.lo AND p.hi"
-			      " GROUP BY p.idx, p.lo, p.hi ORDER BY p.idx ASC";
+			sql = "SELECT " + SnapshotChecks("p.tid", true, "p.lo", "p.hi", check_pins ? "p.published" : "") +
+			      " FROM (VALUES " + StringUtil::Join(rows, ",") +
+			      ") p(idx,tid,lo,hi,published) LEFT JOIN ducklake_snapshots('" + SqlUtils::EscapeValue(entry.first) +
+			      "') ON snapshot_id BETWEEN least(p.lo,p.published) AND p.hi"
+			      " GROUP BY p.idx, p.lo, p.hi, p.published ORDER BY p.idx ASC";
 		}
 		auto result = con.Query(sql);
 		if (result->HasError() || result->RowCount() != pending.size()) {
@@ -112,6 +280,8 @@ static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metad
 			activity.requires_full_refresh = flag(2) || !flag(3);
 			activity.has_deletes = flag(1) || activity.requires_full_refresh;
 			activity.has_changes = flag(0) || activity.has_deletes;
+			auto &pub = publications[pending[i].index];
+			pub.current = pub.snapshot >= 0 && !activity.requires_full_refresh && flag(4);
 		}
 	}
 	return results;
@@ -123,7 +293,8 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, C
                                                     int64_t current_snapshot_id) {
 	DuckLakeSourceSpec source {
 	    table_name, {catalog_name, schema_name, table_name}, last_snapshot_id, current_snapshot_id};
-	return ProbeDuckLakeSources(metadata, con, view_name, {source}).front();
+	vector<PublicationScan> publications(1);
+	return ProbeDuckLakeSources(metadata, con, view_name, {source}, publications).front();
 }
 
 DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeSourceLocation &loc,
@@ -251,7 +422,7 @@ static bool IsInsertOnlyDeltaSummary(const DeltaActivityResult &summary, const v
 }
 
 DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
-                                             const vector<string> &delta_table_names) {
+                                             const vector<string> &delta_table_names, bool resolve_publications) {
 	const auto &view_name = target.view_name;
 	DeltaActivityResult summary;
 	summary.has_join = metadata.HasJoin(view_name);
@@ -274,7 +445,19 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 		}
 	}
 	auto standard_stats = metadata.GetStandardDeltaChangeStats(standard_deltas);
-	auto lake_stats = ProbeDuckLakeSources(metadata, con, view_name, lake_sources);
+	vector<PublicationScan> publications(lake_sources.size());
+	unique_ptr<SelectStatement> query;
+	if (resolve_publications && summary.all_ducklake &&
+	    std::any_of(lake_sources.begin(), lake_sources.end(), [](const DuckLakeSourceSpec &s) {
+		    return StringUtil::StartsWith(s.loc.table_name, openivm::DATA_TABLE_PREFIX);
+	    })) {
+		query = SqlUtils::TryParseSelect(metadata.GetViewQuery(view_name));
+		if (query) {
+			con.context->RunFunctionInTransaction(
+			    [&]() { FindPublicationScans(*con.context, *query, lake_sources, publications); });
+		}
+	}
+	auto lake_stats = ProbeDuckLakeSources(metadata, con, view_name, lake_sources, publications);
 	idx_t standard_index = 0, lake_index = 0;
 	for (auto &dt : delta_table_names) {
 		if (lake_index < lake_sources.size() && lake_sources[lake_index].metadata_key == dt) {
@@ -286,6 +469,9 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 		auto &source = standard_sources[standard_index];
 		ApplyChangeStats(source, standard_stats[standard_index++]);
 		AddDeltaSource(summary, std::move(source));
+	}
+	if (query && summary.all_ducklake && summary.tables_with_changes && !summary.requires_full_refresh) {
+		summary.current_source_query = BindCurrentPublications(*query, lake_sources, publications);
 	}
 	OPENIVM_DEBUG_PRINT("[UPSERT] Delta activity of %s: %zu of %zu sources changed\n", view_name.c_str(),
 	                    summary.active_delta_table_names.size(), delta_table_names.size());

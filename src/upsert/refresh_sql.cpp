@@ -1592,7 +1592,10 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	                 "insert_only=" + string(fast_paths.insert_only ? "true" : "false") +
 	                     "; skip_agg_delete=" + string(fast_paths.skip_agg_delete ? "true" : "false") +
 	                     "; skip_proj_delete=" + string(fast_paths.skip_proj_delete ? "true" : "false") +
-	                     "; minmax_incremental=" + string(fast_paths.minmax_incremental ? "true" : "false"));
+	                     "; minmax_incremental=" + string(fast_paths.minmax_incremental ? "true" : "false") +
+	                     (refresh_delta_activity && !refresh_delta_activity->current_source_query.empty()
+	                          ? "; current_publication=true"
+	                          : ""));
 	bool insert_only = fast_paths.insert_only;
 	bool skip_agg_delete = fast_paths.skip_agg_delete;
 	bool use_transient_mv_delta = target_is_ducklake && !has_downstream && !insert_only && has_left_join &&

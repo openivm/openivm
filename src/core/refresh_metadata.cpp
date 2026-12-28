@@ -2333,6 +2333,7 @@ RefreshMetadata::ResolveDuckLakeSourceIdentity(const string &view_name, const st
 	auto source_name = SourceTableName(table_name, catalog_name, schema_name);
 	auto current = ReadDuckLakeTableAt(catalog_name, schema_name, source_name, current_snapshot_id);
 	identity.current_table_id = current.table_id;
+	identity.begin_snapshot = current.begin_snapshot;
 	identity.resolved = identity.current_table_id >= 0;
 	if (identity.resolved) {
 		auto previous_id = identity.stored_table_id;
