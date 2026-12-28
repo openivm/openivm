@@ -20,6 +20,7 @@
 #include "core/transaction_program.hpp"
 #include "core/scoped_optimizer_settings.hpp"
 #include "duckdb/main/client_data.hpp"
+#include "duckdb/main/prepared_statement_data.hpp"
 #include "upsert/refresh_compiler.hpp"
 #include "upsert/refresh_cost_model.hpp"
 #include "upsert/refresh_internal.hpp"
@@ -37,6 +38,8 @@
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_error_context.hpp"
 #include "duckdb/parser/statement/call_statement.hpp"
+#include "duckdb/parser/statement/execute_statement.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/statement/set_statement.hpp"
@@ -514,9 +517,26 @@ struct SessionChanges {
 // Adds what a statement can change about the session for the rest of its hook, and for the hooks after that. In
 // autocommit those get the caller's settings, variables and search path again. `bound` is null for a statement that
 // does not bind yet.
-static void AddSessionChanges(const SQLStatement &statement, optional_ptr<const StatementProperties> bound,
-                              SessionChanges &hook, SessionChanges &later_hooks) {
+static void AddSessionChanges(ClientContext &context, const SQLStatement &statement,
+                              optional_ptr<const StatementProperties> bound, SessionChanges &hook,
+                              SessionChanges &later_hooks) {
 	switch (statement.type) {
+	case StatementType::EXPLAIN_STATEMENT: {
+		auto &explain = statement.Cast<ExplainStatement>();
+		if (explain.explain_type == ExplainType::EXPLAIN_ANALYZE) {
+			AddSessionChanges(context, *explain.stmt, bound, hook, later_hooks);
+		}
+		return;
+	}
+	case StatementType::EXECUTE_STATEMENT: {
+		auto &prepared = ClientData::Get(context).prepared_statements;
+		auto entry = prepared.find(statement.Cast<ExecuteStatement>().name);
+		if (hook.any || entry == prepared.end()) {
+			break; // An earlier statement can have prepared another one.
+		}
+		AddSessionChanges(context, *entry->second->unbound_statement, bound, hook, later_hooks);
+		return;
+	}
 	case StatementType::SELECT_STATEMENT:
 	case StatementType::INSERT_STATEMENT:
 	case StatementType::UPDATE_STATEMENT:
@@ -604,26 +624,37 @@ static string NamedDatabase(ClientContext &context, const SQLStatement &statemen
 	return arguments[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
 }
 
-// Whether a hook writes to another database than the view, so that it must commit apart from the refresh. Only a
-// statement that binds before the refresh and certainly writes there proves that. Any other one, for example over a
-// table an earlier statement creates, runs when its turn comes; if it then may write to another database, DuckDB
-// refuses and the refresh rolls back. Before the refresh a statement binds in the caller's session. Once an earlier
-// statement can have changed that session, it proves something only by naming the database itself. `changes` has what
-// the hooks before this one can have changed, and is updated for the next one.
-static bool HookNeedsStaging(ClientContext &context, const string &hook_sql, const string &view_catalog,
-                             SessionChanges &changes) {
+// What is known of a hook before the refresh starts.
+struct HookPreview {
+	// It certainly writes to another database than the view, so that it must commit apart from the refresh.
+	bool writes_other_database = false;
+	// It may write rows or change definitions that a later view of the refresh depends on.
+	bool may_change_sources = false;
+	// What the hooks up to this one can have changed about the session for the next one.
+	SessionChanges changes;
+};
+
+// Only a statement that binds before the refresh and certainly writes to another database proves that a hook does. Any
+// other one, for example over a table an earlier statement creates, runs when its turn comes; if it then may write to
+// another database, DuckDB refuses and the refresh rolls back. Before the refresh a statement binds in the caller's
+// session. Once an earlier statement can have changed that session, it proves something only by naming the database
+// itself. `changes` has what the hooks before this one can have changed.
+static HookPreview PreviewHook(ClientContext &context, const string &hook_sql, const string &view_catalog,
+                               const SessionChanges &changes) {
 	SessionConnection con(context);
 	auto catalog = view_catalog;
 	if (catalog.empty()) {
 		catalog = SqlUtils::RequireCurrentDatabase(con, "Cannot resolve after-hook catalog: %s");
 	}
+	HookPreview hook;
+	hook.changes = changes;
 	auto hook_changes = changes;
 	for (auto &statement : con.ExtractStatements(hook_sql)) {
 		// Planning a CREATE MATERIALIZED VIEW in autocommit commits its source delta. A transaction of its own for each
 		// statement leaves nothing behind, and an error in one does not affect the next.
 		con.BeginTransaction();
-		bool other_database = false;
 		auto next_changes = hook_changes;
+		bool harmless = true;
 		try {
 			auto &session = *con.context;
 			session.RunFunctionInTransaction([&]() {
@@ -631,25 +662,29 @@ static bool HookNeedsStaging(ClientContext &context, const string &hook_sql, con
 				for (auto &part : expanded.statements) {
 					PlannedStatement planned(session, std::move(part), true);
 					for (auto &written : LakeTransaction::CertainWrites(session)) {
-						other_database |=
+						hook.writes_other_database |=
 						    !StringUtil::CIEquals(written, catalog) &&
 						    (!hook_changes.any ||
 						     StringUtil::CIEquals(written, NamedDatabase(session, *statement, hook_changes.names)));
 					}
-					AddSessionChanges(*statement, planned.planner.properties, next_changes, changes);
+					harmless &= !LakeTransaction::MayWrite(session);
+					AddSessionChanges(session, *statement, planned.planner.properties, next_changes, hook.changes);
 				}
 			});
 		} catch (const std::exception &ex) {
 			OPENIVM_DEBUG_PRINT("[HOOK] A statement does not bind before the refresh: %s\n", ex.what());
-			AddSessionChanges(*statement, nullptr, next_changes, changes);
+			AddSessionChanges(*con.context, *statement, nullptr, next_changes, hook.changes);
+			harmless = false;
 		}
 		con.Rollback();
 		hook_changes = next_changes;
-		if (other_database) {
-			return true;
+		// With other names, what this statement or a later one writes is not known.
+		hook.may_change_sources |= !harmless || hook_changes.names;
+		if (hook.writes_other_database) {
+			break;
 		}
 	}
-	return false;
+	return hook;
 }
 
 // Refreshes one view as a program in a transaction of its own.
@@ -700,9 +735,9 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	const bool pending_after_hook = view_record && OwesAfterHook(hook, *view_record);
 	// A repaired hook can change its target catalog while a committed
 	// refresh still needs delivery. Preserve that already-staged boundary.
-	SessionChanges changes;
-	const bool staged_hook = hook.Exists() && (pending_after_hook || target.cross_system ||
-	                                           HookNeedsStaging(context, hook.sql, target.view_catalog_name, changes));
+	const bool staged_hook =
+	    hook.Exists() && (pending_after_hook || target.cross_system ||
+	                      PreviewHook(context, hook.sql, target.view_catalog_name, {}).writes_other_database);
 	if (!staged_hook) {
 		RefreshInOwnTransaction(context, target, true);
 		return;
@@ -1160,11 +1195,17 @@ class SkippedNodes {
 public:
 	SkippedNodes(ClientContext &context, Connection &metadata_con, const vector<RefreshTarget> &nodes,
 	             unordered_map<string, RefreshHook> &hooks)
-	    : context(context), metadata_con(metadata_con), nodes(nodes), hooks(hooks), skipped(nodes.size()) {
+	    : context(context), metadata_con(metadata_con), nodes(nodes), hooks(hooks), skipped(nodes.size()),
+	      may_change_sources(nodes.size()) {
+	}
+
+	// Must have been called for the hooks of all earlier views before asking about a view.
+	void AddHook(idx_t index, const HookPreview &hook) {
+		may_change_sources[index] = hook.may_change_sources;
 	}
 
 	// False when it is not certain: only what runs before a view can give it changes, so none of its sources may
-	// refresh before it, and no hook may run.
+	// refresh before it, and no hook may run that can change one.
 	bool Contains(idx_t index) {
 		auto &known = skipped[index];
 		if (known) {
@@ -1188,7 +1229,7 @@ private:
 		for (idx_t earlier = 0; earlier < index; earlier++) {
 			auto &view_name = nodes[earlier].view_name;
 			const bool matters =
-			    hooks[view_name].Exists() ||
+			    may_change_sources[earlier] ||
 			    std::any_of(activity.sources.begin(), activity.sources.end(), [&](const auto &source) {
 				    return StringUtil::CIEquals(PublishedSourceViewName(source.delta_table_name), view_name);
 			    });
@@ -1204,6 +1245,7 @@ private:
 	const vector<RefreshTarget> &nodes;
 	unordered_map<string, RefreshHook> &hooks;
 	vector<optional<bool>> skipped;
+	vector<bool> may_change_sources;
 };
 
 // What the steps of one view's refresh share to record its profile and history.
@@ -1752,16 +1794,16 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 			if (!run_hook || !hook.Exists()) {
 				continue;
 			}
-			auto changed = changes;
-			const bool other_database = HookNeedsStaging(context, hook.sql, node.view_catalog_name, changed);
-			if ((!other_database && changed == changes) || skipped.Contains(i)) {
+			auto preview = PreviewHook(context, hook.sql, node.view_catalog_name, changes);
+			skipped.AddHook(i, preview);
+			if ((!preview.writes_other_database && preview.changes == changes) || skipped.Contains(i)) {
 				continue;
 			}
-			if (other_database) {
+			if (preview.writes_other_database) {
 				return RefreshStaged(context, metadata_con, nodes, arguments, pipeline,
 				                     "a refresh hook writes to another database");
 			}
-			changes = changed;
+			changes = preview.changes;
 		}
 	}
 

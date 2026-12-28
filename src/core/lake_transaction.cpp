@@ -515,6 +515,10 @@ set<string> LakeTransaction::CertainWrites(ClientContext &caller) {
 	return certain;
 }
 
+bool LakeTransaction::MayWrite(ClientContext &caller) {
+	return Get(caller).planned_writes.Any();
+}
+
 void LakeTransaction::RejectWrites(ClientContext &context, LogicalOperator &plan) {
 	auto lakes = FindUndeclaredWrites(context, plan);
 	if (!lakes.empty()) {

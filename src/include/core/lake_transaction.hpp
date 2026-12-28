@@ -61,6 +61,8 @@ public:
 	static void RecordPlanned(ClientContext &caller, StatementProperties &properties);
 	// The databases that the statement `caller` planned last writes whenever it runs. It may write others too.
 	static set<string> CertainWrites(ClientContext &caller);
+	// Whether that statement may write anything but temporary tables.
+	static bool MayWrite(ClientContext &caller);
 	// The object that a statement creates, changes or writes rows to, as the statement names it.
 	static QualifiedName WrittenObject(const SQLStatement &statement);
 	// Throws when the query of a view, or a statement that contains it, calls a function that writes to a lake.
