@@ -119,6 +119,8 @@ struct DuckLakeSourceSpec {
 	DuckLakeSourceLocation loc;
 	int64_t old_snap = -1;
 	int64_t current_snap = -1;
+	// Verified insert-only ranges need no deletion branch when projecting changed keys.
+	string insertions = {};
 };
 
 string StripOpenIVMDataPrefix(const string &name);

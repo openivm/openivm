@@ -375,6 +375,7 @@ SELECT (SELECT count(*) FROM (FROM dl.peer_pick EXCEPT ALL FROM expected)),
 
 query I
 SELECT contains(content, 'openivm_window_source_key') AND contains(content, 'SEMI JOIN')
+       AND contains(content, 'ducklake_table_insertions') AND NOT contains(content, 'ducklake_table_deletions')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_706565725f7069636b_.sql');
 ----
 true
@@ -396,7 +397,7 @@ SELECT (SELECT count(*) FROM (FROM dl.peer_pick EXCEPT ALL FROM expected)),
 0	0
 
 query I
-SELECT contains(content, 'openivm_window_source_key')
+SELECT contains(content, 'openivm_window_source_key') AND contains(content, 'ducklake_table_deletions')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_706565725f7069636b_.sql');
 ----
 true

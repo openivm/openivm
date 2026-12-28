@@ -626,10 +626,13 @@ bool CanRepairDuckLakeGroups(Connection &con, const DuckLakeSourceSpec &source, 
 string BuildDuckLakeChangedValuesSQL(const DuckLakeSourceSpec &spec, const string &source_col,
                                      const string &source_cast, const string &output_col) {
 	string source_expr = SqlUtils::ApplyCastSpec(SqlUtils::QuoteIdentifier(source_col), source_cast);
+	auto projection = source_expr + " AS " + SqlUtils::QuoteIdentifier(output_col);
+	if (!spec.insertions.empty()) {
+		return "(SELECT " + projection + " FROM " + spec.insertions + ")";
+	}
 	return "(" +
-	       SqlUtils::DuckLakeChangesSQL(source_expr + " AS " + SqlUtils::QuoteIdentifier(output_col),
-	                                    spec.loc.catalog_name, spec.loc.schema_name, spec.loc.table_name, spec.old_snap,
-	                                    spec.current_snap) +
+	       SqlUtils::DuckLakeChangesSQL(projection, spec.loc.catalog_name, spec.loc.schema_name, spec.loc.table_name,
+	                                    spec.old_snap, spec.current_snap) +
 	       ")";
 }
 

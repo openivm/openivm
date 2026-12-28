@@ -854,6 +854,7 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 	vector<string> required_sources;
 	for (auto &spec : specs) {
 		auto source = witnessed(spec);
+		spec.insertions = WindowInsertions(activity, spec);
 		if (!source || (source->has_changes && !source->unchanged_projection)) {
 			required_sources.push_back(spec.metadata_key);
 		}
