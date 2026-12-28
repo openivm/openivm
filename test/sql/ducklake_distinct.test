@@ -521,3 +521,71 @@ SELECT (SELECT count(*) FROM (FROM dl.ranked_pair EXCEPT ALL FROM expected_ranke
        (SELECT count(*) FROM (FROM expected_ranked_pair EXCEPT ALL FROM dl.ranked_pair));
 ----
 0	0
+
+# Over several publications, an insertion and a deletion for the same key
+# do not imply that the key was present at both endpoints.
+statement ok
+CREATE TABLE dl.items(id INTEGER, x INTEGER);
+
+statement ok
+INSERT INTO dl.items VALUES (1,5),(2,8);
+
+statement ok
+SET openivm_snapshot_publication = true;
+
+statement ok
+SET openivm_profile_refresh = true;
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+DELETE FROM openivm_refresh_profile;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ready AS SELECT id, x FROM dl.items;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ranked_values AS
+SELECT row_number() OVER (ORDER BY x) AS pos, x FROM (SELECT DISTINCT x FROM dl.ready);
+
+statement ok
+INSERT INTO dl.items VALUES (3,11),(4,11);
+
+statement ok
+PRAGMA refresh('ready');
+
+statement ok
+DELETE FROM dl.items WHERE id=4;
+
+statement ok
+PRAGMA refresh('ready');
+
+statement ok
+PRAGMA refresh('ranked_values');
+
+query II
+SELECT * FROM dl.ranked_values ORDER BY pos;
+----
+1	5
+2	8
+3	11
+
+# In one publication both 8 and 11 are replaced and 8 gains a copy.
+statement ok
+UPDATE dl.items SET x=19-x WHERE id IN (2,3);
+
+statement ok
+INSERT INTO dl.items VALUES (4,8);
+
+statement ok
+PRAGMA refresh('ready');
+
+statement ok
+PRAGMA refresh('ranked_values');
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE step_name='check_empty_delta' AND detail='unchanged distinct input';
+----
+1

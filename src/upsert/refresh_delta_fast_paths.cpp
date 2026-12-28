@@ -15,7 +15,7 @@
 namespace duckdb {
 
 static string SnapshotChecks(const string &ids, bool single, const string &watermark, const string &current,
-                             const string &pin = "") {
+                             const string &pin = "", bool single_source_probe = false) {
 	auto contains = [&](const string &key) {
 		auto function = single ? "list_contains" : "list_has_any";
 		return "COALESCE(system.main." + string(function) + "(changes['" + key + "'], " + ids + "), false)";
@@ -33,6 +33,10 @@ static string SnapshotChecks(const string &ids, bool single, const string &water
 	if (!pin.empty()) {
 		checks += ", " + counts(pin) + " AND NOT COALESCE(bool_or(" + insert_expr + " OR " + delete_expr + " OR " +
 		          structural_expr + ") FILTER (WHERE snapshot_id > " + pin + "), false)";
+		if (single_source_probe) {
+			checks += ", COUNT(*) FILTER (WHERE snapshot_id > " + watermark + " AND (" + insert_expr + " OR " +
+			          delete_expr + ")) = 1";
+		}
 	}
 	return checks;
 }
@@ -51,7 +55,7 @@ static string BuildDuckLakeSnapshotActivitySQL(const string &catalog_name, const
 	auto last = to_string(current_snapshot_id);
 	auto pin = publication < 0 ? "" : to_string(publication);
 	auto lower = publication < 0 || publication >= last_snapshot_id ? first : pin;
-	return "SELECT " + SnapshotChecks(values, single, first, last, pin) + " FROM ducklake_snapshots('" +
+	return "SELECT " + SnapshotChecks(values, single, first, last, pin, true) + " FROM ducklake_snapshots('" +
 	       SqlUtils::EscapeValue(catalog_name) + "') WHERE snapshot_id BETWEEN " + lower + " AND " + last;
 }
 
@@ -282,6 +286,7 @@ static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metad
 			activity.has_changes = flag(0) || activity.has_deletes;
 			auto &pub = publications[pending[i].index];
 			pub.current = pub.snapshot >= 0 && !activity.requires_full_refresh && flag(4);
+			activity.single_commit = pending.size() == 1 && pub.current && flag(5);
 		}
 	}
 	return results;
@@ -384,6 +389,7 @@ static void AccumulateDuckLakeDeltaSummary(DeltaActivityResult &summary, Refresh
 		source.has_changes = metadata_activity.has_changes;
 		source.has_deletes = metadata_activity.has_deletes;
 		source.requires_full_refresh = metadata_activity.requires_full_refresh;
+		source.single_commit = metadata_activity.single_commit;
 	} else {
 		ApplyChangeStats(source, GetDuckLakeDeltaChangeStats(metadata, loc, last_snap, cur_snap));
 	}

@@ -1673,9 +1673,16 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 	// increase means the first copy arrived. Both change the distinct set.
 	// Number the changed keys once so the count over all matching copies
 	// groups by an integer. Each group has a single net change n.
+	// A delete and an insert for the same key in one commit prove that the
+	// key was present on both sides, even if its multiplicity changed. This
+	// is not true over several commits: a key can appear and disappear.
+	auto changed = "sum(" + weight + ") <> 0";
+	if (source.single_commit && source.has_deletes) {
+		changed += " AND min(" + weight + ") = max(" + weight + ")";
+	}
 	auto sql = "WITH d AS (SELECT " + key + " AS k, sum(" + weight + ") AS n, row_number() OVER () AS g FROM " + delta +
-	           " GROUP BY 1 HAVING sum(" + weight + ") <> 0), s AS (SELECT " + key + " AS k, 1 AS present FROM " +
-	           table + " AT (VERSION => " + to_string(source.current_snapshot_id) +
+	           " GROUP BY 1 HAVING " + changed + "), s AS (SELECT " + key + " AS k, 1 AS present FROM " + table +
+	           " AT (VERSION => " + to_string(source.current_snapshot_id) +
 	           ")) SELECT 1 FROM d LEFT JOIN s ON d.k IS NOT DISTINCT FROM s.k GROUP BY d.g " +
 	           "HAVING count(s.present) = 0 OR count(s.present) <= max(d.n) LIMIT 1";
 	auto result = con.Query(sql);
