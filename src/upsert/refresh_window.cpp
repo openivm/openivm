@@ -895,12 +895,13 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 			auto *lookup_spec = FindDuckLakeSourceSpec(specs, op.lookup);
 			if (lookup_spec) {
 				auto lookup = witnessed(*lookup_spec);
-				// For a ranked group with a self-lookup, every old owner is still present or its
-				// key is in the linear arm's deletion feed. Only surviving peers need a lookup.
+				// With a self-lookup, each old owner survives or its exact key is already
+				// in the deletion feed. Only surviving peers need a lookup.
 				bool removed_keys_covered =
 				    source_spec == lookup_spec && op.lookup_out_cast.empty() &&
 				    std::any_of(lineage.ops.begin(), lineage.ops.end(), [&](const auto &direct) {
-					    return direct.kind == WindowLineageKind::LINEAR && direct.source_cast.empty() &&
+					    return (direct.kind == WindowLineageKind::DIRECT || direct.kind == WindowLineageKind::LINEAR) &&
+					           direct.source_cast.empty() &&
 					           StringUtil::CIEquals(direct.output_col, proof_col) &&
 					           StringUtil::CIEquals(direct.source_col, op.lookup_out) &&
 					           StringUtil::CIEquals(direct.source, op.source);
