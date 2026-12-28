@@ -1042,3 +1042,66 @@ SELECT (SELECT count(*) FROM (FROM dl.mv_account_keys EXCEPT ALL FROM expected))
        (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.mv_account_keys));
 ----
 0	0
+
+# Two changing lookups probe account_id. A third probes event_id of the same
+# driver. Read the driver once per distinct probe key but preserve every match.
+statement ok
+INSERT INTO dl.star_dim7 VALUES (1000, 25);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.probes AS
+SELECT e.event_id, e.account_id, a.dim6_key, b.dim7_key, c.dim8_key
+  FROM dl.star_events e
+  JOIN dl.star_accounts r ON e.account_id = r.account_id
+  LEFT JOIN dl.star_dim6 a ON r.customer_key = a.event_id
+  LEFT JOIN dl.star_dim7 b ON r.customer_key = b.event_id
+  LEFT JOIN dl.star_dim8 c ON e.event_id = c.event_id;
+
+statement ok
+DELETE FROM dl.star_dim7 WHERE dim7_key = 25;
+INSERT INTO dl.star_dim6 VALUES (1000, 88), (1000, 88), (NULL, 4);
+INSERT INTO dl.star_dim7 VALUES (1100, 11), (1000, 99);
+INSERT INTO dl.star_dim8 VALUES (602, 31), (NULL, 3);
+
+statement ok
+PRAGMA refresh('probes');
+
+query II
+WITH expected AS (SELECT e.event_id, e.account_id, a.dim6_key, b.dim7_key, c.dim8_key
+  FROM dl.star_events e
+  JOIN dl.star_accounts r ON e.account_id = r.account_id
+  LEFT JOIN dl.star_dim6 a ON r.customer_key = a.event_id
+  LEFT JOIN dl.star_dim7 b ON r.customer_key = b.event_id
+  LEFT JOIN dl.star_dim8 c ON e.event_id = c.event_id)
+SELECT (SELECT count(*) FROM (FROM dl.probes EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.probes));
+----
+0	0
+
+query I
+SELECT len(regexp_extract_all(split_part(content, 'INSERT INTO openivm_refresh_delta_', 1),
+                              'FROM\s+dl\.main\.star_events\b'))
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_70726f626573_.sql');
+----
+2
+
+statement ok
+DELETE FROM dl.star_dim6 WHERE event_id = 1000;
+UPDATE dl.star_dim7 SET event_id = 1000 WHERE event_id = 1100;
+DELETE FROM dl.star_dim8 WHERE event_id = 602;
+DELETE FROM dl.star_events WHERE event_id = 602;
+
+statement ok
+PRAGMA refresh('probes');
+
+query II
+WITH expected AS (SELECT e.event_id, e.account_id, a.dim6_key, b.dim7_key, c.dim8_key
+  FROM dl.star_events e
+  JOIN dl.star_accounts r ON e.account_id = r.account_id
+  LEFT JOIN dl.star_dim6 a ON r.customer_key = a.event_id
+  LEFT JOIN dl.star_dim7 b ON r.customer_key = b.event_id
+  LEFT JOIN dl.star_dim8 c ON e.event_id = c.event_id)
+SELECT (SELECT count(*) FROM (FROM dl.probes EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.probes));
+----
+0	0

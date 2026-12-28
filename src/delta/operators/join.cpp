@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <bitset>
+#include <map>
 #include <tuple>
 
 namespace duckdb {
@@ -2322,6 +2323,23 @@ static bool IsKeyEquality(const LogicalComparisonJoin &join) {
 	       condition.GetRHS().GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
 }
 
+static LogicalOperator *TraceKeyInput(LogicalOperator *input, ColumnBinding &binding) {
+	while (input->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &projection = input->Cast<LogicalProjection>();
+		if (binding.table_index != projection.table_index ||
+		    binding.column_index.GetIndex() >= projection.expressions.size()) {
+			return nullptr;
+		}
+		auto &column = projection.expressions[binding.column_index.GetIndex()];
+		if (column->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return nullptr;
+		}
+		binding = column->Cast<BoundColumnRefExpression>().Binding();
+		input = input->children[0].get();
+	}
+	return input;
+}
+
 // Test membership before the fact join, e.g. A JOIN (B SEMI JOIN delta_C ON B.k = C.k).
 // A direct key can also cross an outer join on its preserved side.
 static bool PushKeyExistenceProbe(unique_ptr<LogicalOperator> &node, idx_t kept) {
@@ -2330,21 +2348,8 @@ static bool PushKeyExistenceProbe(unique_ptr<LogicalOperator> &node, idx_t kept)
 	auto &expr = kept == 0 ? condition.GetLHS() : condition.GetRHS();
 	auto &ref = expr.Cast<BoundColumnRefExpression>();
 	auto binding = ref.Binding();
-	auto *input = node->children[kept].get();
-	while (input->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		auto &projection = input->Cast<LogicalProjection>();
-		if (binding.table_index != projection.table_index ||
-		    binding.column_index.GetIndex() >= projection.expressions.size()) {
-			return false;
-		}
-		auto &column = projection.expressions[binding.column_index.GetIndex()];
-		if (column->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-			return false;
-		}
-		binding = column->Cast<BoundColumnRefExpression>().Binding();
-		input = input->children[0].get();
-	}
-	if (input->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+	auto *input = TraceKeyInput(node->children[kept].get(), binding);
+	if (!input || input->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		return false;
 	}
 	auto type = input->Cast<LogicalComparisonJoin>().join_type;
@@ -2523,6 +2528,91 @@ static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &term, const vector<i
 		KeepInsertedScopeKeys(term);
 		term->ResolveOperatorTypes();
 	}
+}
+
+// A lookup-only change contributes a set of driver keys. In a star of
+// LEFT joins several such terms can probe the same fact column. For that
+// one driver scan A, (A SEMI B) UNION (A SEMI C) = A SEMI (B UNION ALL C)
+// as sets. This does not hold for a signed or multiplicity-bearing delta.
+static void CombineScopeProbes(vector<unique_ptr<LogicalOperator>> &terms, const vector<JoinLeafInfo> &leaves,
+                               Binder &binder) {
+	struct Probe {
+		idx_t index;
+		LogicalComparisonJoin *join;
+		idx_t side;
+		BoundColumnRefExpression *column;
+	};
+	if (terms.size() < 2) {
+		return;
+	}
+	std::map<std::pair<idx_t, string>, vector<Probe>> groups;
+	for (idx_t i = 0; i < terms.size(); i++) {
+		auto *node = terms[i].get();
+		while (node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			node = node->children[0].get();
+		}
+		if (node->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+			continue;
+		}
+		auto &join = node->Cast<LogicalComparisonJoin>();
+		if ((join.join_type != JoinType::SEMI && join.join_type != JoinType::RIGHT_SEMI) || !IsKeyEquality(join)) {
+			continue;
+		}
+		idx_t side = join.join_type == JoinType::SEMI ? 1 : 0;
+		auto &condition = join.conditions.front();
+		auto &kept = side ? condition.GetLHS() : condition.GetRHS();
+		auto &lookup = side ? condition.GetRHS() : condition.GetLHS();
+		auto binding = kept.Cast<BoundColumnRefExpression>().Binding();
+		auto *input = TraceKeyInput(join.children[1 - side].get(), binding);
+		if (!input || !IsDuckLakeScan(*input)) {
+			continue;
+		}
+		auto &get = input->Cast<LogicalGet>();
+		auto &info = get.function.function_info->Cast<DuckLakeFunctionInfo>();
+		auto table = get.GetTable();
+		string key;
+		// All terms are copies of one join. Only its unique occurrence of
+		// a current scan has identical row filters and driver expressions.
+		if (!table || info.scan_type != DuckLakeScanType::SCAN_TABLE || !info.include_local_changes ||
+		    get.table_index != binding.table_index || !ScanColumnName(get, binding.column_index.GetIndex(), key) ||
+		    kept.GetReturnType() != lookup.GetReturnType()) {
+			continue;
+		}
+		auto reads_driver = [&](const JoinLeafInfo &leaf) {
+			auto scan = GetLeafScan(leaf);
+			return scan && scan->GetTable().get() == table.get();
+		};
+		auto driver = std::find_if(leaves.begin(), leaves.end(), reads_driver);
+		if (driver == leaves.end() || std::any_of(driver + 1, leaves.end(), reads_driver)) {
+			continue;
+		}
+		groups[{idx_t(driver - leaves.begin()), key}].push_back(
+		    {i, &join, side, &lookup.Cast<BoundColumnRefExpression>()});
+	}
+	for (auto &entry : groups) {
+		auto &group = entry.second;
+		if (group.size() < 2) {
+			continue;
+		}
+		auto &first = group.front();
+		vector<unique_ptr<LogicalOperator>> keys;
+		for (auto &probe : group) {
+			vector<unique_ptr<Expression>> columns;
+			columns.push_back(probe.column->Copy());
+			auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(columns));
+			projection->children.push_back(std::move(probe.join->children[probe.side]));
+			projection->ResolveOperatorTypes();
+			keys.push_back(std::move(projection));
+			if (probe.index != first.index) {
+				terms[probe.index].reset();
+			}
+		}
+		auto &input = first.join->children[first.side];
+		input = AssembleJoinUnionAll(keys, {first.column->GetReturnType()}, binder);
+		first.column->BindingMutable() = input->GetColumnBindings().front();
+		terms[first.index]->ResolveOperatorTypes();
+	}
+	terms.erase(std::remove(terms.begin(), terms.end(), nullptr), terms.end());
 }
 
 // The positions of the group's output that a scope-key delta's consumer reads, when the refresh reads only scope keys
@@ -2948,6 +3038,7 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 			for (auto &term : terms) {
 				EmptyUnreadLookups(term, scope_key_positions);
 			}
+			CombineScopeProbes(terms, leaves, binder);
 		}
 	} else if (regular_nterm) {
 		terms = BuildRegularJoinTerms(input, context, binder, leaves, unchanged_mask, has_left_join,
