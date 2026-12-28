@@ -626,3 +626,57 @@ FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_646
 true
 
 endloop
+
+# The order tuple is not part of the view. A replacement which changes
+# only the sort time must not publish the same winning rows to consumers.
+statement ok
+CREATE TABLE dl.signals(k INTEGER, v INTEGER, ts INTEGER, id INTEGER);
+INSERT INTO dl.signals VALUES (1,10,1,1),(1,20,2,2),(1,30,2,3),(NULL,40,1,4),(NULL,50,2,5);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.signals_projected AS SELECT k, v, ts, id FROM dl.signals;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.pick AS
+SELECT k, v FROM dl.signals_projected
+QUALIFY row_number() OVER (PARTITION BY k ORDER BY ts DESC, id DESC) = 1;
+
+statement ok
+CREATE VIEW expected_pick AS
+SELECT k, v FROM dl.signals
+QUALIFY row_number() OVER (PARTITION BY k ORDER BY ts DESC, id DESC) = 1;
+
+foreach step 1 2 3
+
+statement ok
+UPDATE dl.signals SET ts=3 WHERE {step}=1 AND id IN (3,5);
+UPDATE dl.signals SET v=NULL WHERE {step}=2 AND id IN (3,5);
+DELETE FROM dl.signals WHERE {step}=3 AND id IN (3,5);
+
+statement ok
+PRAGMA refresh('signals_projected');
+
+statement ok
+SET VARIABLE pick_version = (SELECT id FROM dl.current_snapshot());
+
+statement ok
+PRAGMA refresh('pick');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.pick EXCEPT ALL FROM expected_pick)),
+       (SELECT count(*) FROM (FROM expected_pick EXCEPT ALL FROM dl.pick));
+----
+0	0
+
+query I
+SELECT (id=getvariable('pick_version')) = ({step}=1) FROM dl.current_snapshot();
+----
+true
+
+query I
+SELECT contains(content,'openivm_window_changed_')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_7069636b_.sql');
+----
+true
+
+endloop

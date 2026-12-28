@@ -1243,14 +1243,20 @@ static string BuildSingleSourceDuckLakeWindowRefresh(Connection &con, RefreshMet
 		return ProjectWindowKey(SqlUtils::QuoteIdentifier(parsed.second), parsed.first,
 		                        output.KeyCollation(parsed.first));
 	});
-	auto insertions = WindowInsertions(activity, {base_name, loc, old_snap, current_snap});
+	DuckLakeSourceSpec spec {base_name, loc, old_snap, current_snap};
+	auto insertions = WindowInsertions(activity, spec);
+	auto parent = WindowSourceActivity(activity, spec);
+	// A parent replacement may only change a hidden sort column. The row diff
+	// can pair duplicates by partition alone and compare every visible value.
+	const bool paired_parent = direct_key && parent && parent->has_deletes && !parent->single_change.empty() &&
+	                           output.dialect == SqlDialect::DUCKDB && partition_cols.size() == 1;
 	auto changes = insertions.empty() ? SqlUtils::DuckLakeChangesSQL(affected_select, loc.catalog_name, loc.schema_name,
 	                                                                 loc.table_name, old_snap, current_snap)
 	                                  : "SELECT " + affected_select + " FROM " + insertions;
 	string affected_keys = ChangedPartitionKeysSQL(affected_cols, {"(" + changes + ")"});
 	// The compact row diff applies changes without a view delta, so cascading uses the partition snapshot.
 	optional<string> filtered_query;
-	if (!order_cols.empty() && output.cascade_delta.empty()) {
+	if ((!order_cols.empty() || paired_parent) && output.cascade_delta.empty()) {
 		if (direct_key && output.dialect == SqlDialect::DUCKDB && partition_cols.size() == 1) {
 			auto key = RefreshMetadata::ParseWindowColumn(partition_cols.front());
 			auto source =
@@ -1277,9 +1283,15 @@ static string BuildSingleSourceDuckLakeWindowRefresh(Connection &con, RefreshMet
 			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION %s source partition filter for '%s'\n",
 			                    filtered_query ? "added" : "skipped", view_name.c_str());
 		}
-		auto compact_diff = BuildDuckLakeWindowRowDiffRefreshSQL(
-		    view_name, data_table, filtered_query ? *filtered_query : view_query_sql, affected_keys, partition_cols,
-		    order_cols, output, filtered_query.has_value(), publication_scope);
+		auto diff = [&](const vector<string> &keys) {
+			return BuildDuckLakeWindowRowDiffRefreshSQL(
+			    view_name, data_table, filtered_query ? *filtered_query : view_query_sql, affected_keys, partition_cols,
+			    keys, output, filtered_query.has_value(), publication_scope);
+		};
+		auto compact_diff = diff(order_cols);
+		if (compact_diff.empty() && paired_parent && !order_cols.empty()) {
+			compact_diff = diff({});
+		}
 		if (!compact_diff.empty()) {
 			return compact_diff;
 		}
