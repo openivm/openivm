@@ -172,8 +172,11 @@ SELECT (SELECT count(*) FROM (FROM dl.ranked_events EXCEPT ALL FROM expected)),
 ----
 0	0
 
+# The deleted group keys come directly from the feed. Surviving peers
+# need one lookup, even when the deleted winner had a different key.
 query I
 SELECT contains(content, 'openivm_ranked_groups')
+   AND len(regexp_extract_all(content, 'events AS l AT')) = 1
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b65645f6576656e7473_.sql');
 ----
 true
