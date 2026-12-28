@@ -650,3 +650,35 @@ WHERE step_name='check_empty_delta' AND detail='unchanged distinct input';
 true
 
 endloop
+
+# Both values already exist, but the added copies cannot all fit in
+# one row group. The bounded check must defer to the full proof.
+statement ok
+DELETE FROM openivm_refresh_profile;
+
+statement ok
+INSERT INTO dl.items SELECT 200 + i, IF(i = 0, 5, 8) FROM range(130000) t(i);
+
+statement ok
+PRAGMA refresh('ready');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ready EXCEPT ALL FROM dl.items)),
+       (SELECT count(*) FROM (FROM dl.items EXCEPT ALL FROM dl.ready));
+----
+0	0
+
+statement ok
+PRAGMA refresh('ranked_values');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_values EXCEPT ALL FROM expected_ranked_values)),
+       (SELECT count(*) FROM (FROM expected_ranked_values EXCEPT ALL FROM dl.ranked_values));
+----
+0	0
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE step_name='check_empty_delta' AND detail='unchanged distinct input';
+----
+1

@@ -47,6 +47,7 @@
 #include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
+#include "duckdb/storage/storage_info.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
@@ -1816,12 +1817,20 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 		                         " + 1)) copies HAVING count(*) > " + threshold);
 		return !witness->HasError() && witness->RowCount() != 0;
 	}
-	auto sql = "WITH d AS (SELECT *, row_number() OVER () AS g FROM " + stage + "), s AS (SELECT " + key +
-	           " AS k, 1 AS present FROM " + current +
-	           ") SELECT 1 FROM d LEFT JOIN s ON d.k IS NOT DISTINCT FROM s.k GROUP BY d.g " +
-	           "HAVING count(s.present) = 0 OR count(s.present) <= max(d.n) LIMIT 1";
-	auto result = con.Query(sql);
-	return !result->HasError() && result->RowCount() == 0;
+	// Any subset with enough copies proves presence. Try one row group of
+	// matches first, then the whole snapshot if a key has too few witnesses.
+	auto witnessed = [&](const string &limit) {
+		auto result = con.Query("WITH d AS (SELECT *, row_number() OVER () AS g FROM " + stage +
+		                        "), matches AS (SELECT d.g, d.n FROM (SELECT " + key + " AS k FROM " + current +
+		                        ") s JOIN d ON s.k IS NOT DISTINCT FROM d.k" + limit +
+		                        ") SELECT 1 FROM (SELECT g FROM matches GROUP BY g HAVING count(*) > max(n)) witnessed "
+		                        "HAVING count(*) = " +
+		                        to_string(groups));
+		return !result->HasError() && result->RowCount() == 1;
+	};
+	return (static_cast<idx_t>(groups) <= DEFAULT_ROW_GROUP_SIZE &&
+	        witnessed(" LIMIT " + to_string(DEFAULT_ROW_GROUP_SIZE))) ||
+	       witnessed("");
 }
 
 static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadata, Connection &con,
