@@ -29,6 +29,7 @@
 #include "core/parser.hpp"
 #include "core/parser_plan_helpers.hpp"
 #include "core/parser_ddl.hpp"
+#include "core/session_connection.hpp"
 #include "rules/refresh_insert_rule.hpp"
 #include "rules/write_evidence_rule.hpp"
 #include "core/openivm_debug.hpp"
@@ -313,6 +314,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	PlannerExtension capture;
 	capture.post_bind_function = RefreshInsertRule::PostBind;
 	PlannerExtension::Register(db_config, std::move(capture));
+	PlannerExtension prepared_bindings;
+	prepared_bindings.post_bind_function = SessionConnection::PostBind;
+	PlannerExtension::Register(db_config, std::move(prepared_bindings));
 	OptimizerExtension::Register(db_config, RefreshInsertRule());
 	OptimizerExtension::Register(db_config, WriteEvidenceRule());
 

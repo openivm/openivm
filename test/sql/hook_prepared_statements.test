@@ -1,0 +1,154 @@
+# name: test/sql/hook_prepared_statements.test
+# description: EXECUTE in a hook writes to the table that the statement was prepared for, on whichever connection the hook runs
+# group: [sql]
+
+require openivm
+
+# Schema logs.other has a table of the same name too, so comparing databases is not enough.
+statement ok
+SET openivm_disable_daemon = true;
+ATTACH '{TEST_DIR}/hook_prepared.db' AS logs;
+CREATE SCHEMA logs.other;
+CREATE TABLE logs.main.audit(i INT);
+CREATE TABLE logs.other.audit(i INT);
+CREATE TABLE memory.main.audit(i INT);
+CREATE TABLE memory.main.t(i INT);
+INSERT INTO memory.main.t VALUES (1);
+CREATE MATERIALIZED VIEW memory.main.a AS SELECT count(*) AS n FROM memory.main.t;
+INSERT INTO memory.main.openivm_refresh_hooks SELECT view_name, '', 'after' FROM memory.main.openivm_views;
+CREATE MACRO memory.main.state() AS TABLE
+SELECT (SELECT n FROM memory.main.a), (SELECT list(i ORDER BY i) FROM memory.main.audit), (SELECT list(i ORDER BY i) FROM logs.main.audit),
+       (SELECT list(i ORDER BY i) FROM logs.other.audit), (SELECT coalesce(pending_after_hook, false) FROM memory.main.openivm_views);
+
+# Prepared for the view's database, so the hook is part of the refresh, wherever the session is by now.
+statement ok
+PREPARE q AS INSERT INTO audit VALUES (9);
+PREPARE other AS INSERT INTO logs.other.audit VALUES ($1::INT);
+USE logs;
+UPDATE memory.main.openivm_refresh_hooks SET hook_sql = 'EXECUTE q; SELECT error(''stop'')';
+INSERT INTO memory.main.t VALUES (2);
+
+statement error
+PRAGMA refresh('memory.main.a');
+----
+stop
+
+query IIIII
+SELECT * FROM memory.main.state();
+----
+1	NULL	NULL	NULL	false
+
+statement ok
+UPDATE memory.main.openivm_refresh_hooks SET hook_sql = 'EXECUTE q';
+PRAGMA refresh('memory.main.a');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+----
+0
+
+query IIIII
+SELECT * FROM memory.main.state();
+----
+2	[9]	NULL	NULL	false
+
+# Prepared for another schema of the other database. The hook commits apart from the refresh, and its own USE does not
+# change the target either. A value of another type makes DuckDB bind the statement again, as it does for the caller.
+statement ok
+USE logs.other;
+PREPARE q AS INSERT INTO audit VALUES ($1::INT);
+USE memory;
+UPDATE memory.main.openivm_refresh_hooks SET hook_sql = 'EXECUTE q(1); INSERT INTO logs.main.audit VALUES (2); USE logs; EXECUTE q(3); EXECUTE other(4); EXECUTE q(''5'')';
+INSERT INTO memory.main.t VALUES (3);
+PRAGMA refresh('memory.main.a');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+----
+0
+
+query IIIII
+SELECT * FROM memory.main.state();
+----
+3	[9]	[2, 5]	[1, 3, 4]	false
+
+# What the hook prepares keeps its target for the caller. What it does not touch stays as it was.
+statement ok
+UPDATE memory.main.openivm_refresh_hooks SET hook_sql = 'INSERT INTO logs.main.audit VALUES (6); USE logs; PREPARE mine AS INSERT INTO audit VALUES (7); DEALLOCATE other';
+INSERT INTO memory.main.t VALUES (4);
+PRAGMA refresh('memory.main.a');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+----
+0
+
+statement ok
+EXECUTE mine;
+EXECUTE mine;
+EXECUTE q(8);
+
+statement error
+EXECUTE other(1);
+----
+does not exist
+
+query IIIII
+SELECT * FROM memory.main.state();
+----
+4	[9]	[2, 5, 6, 7, 7]	[1, 3, 4, 8]	false
+
+# After a change of its catalog DuckDB binds the statement again, under the search path of that moment.
+statement ok
+CREATE TABLE logs.main.unrelated(i INT);
+UPDATE memory.main.openivm_refresh_hooks SET hook_sql = 'INSERT INTO logs.main.audit VALUES (10); USE logs; EXECUTE q(11)';
+INSERT INTO memory.main.t VALUES (5);
+PRAGMA refresh('memory.main.a');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+----
+0
+
+query IIIII
+SELECT * FROM memory.main.state();
+----
+5	[9]	[2, 5, 6, 7, 7, 10, 11]	[1, 3, 4, 8]	false
+
+# A temporary table created since the PREPARE hides the table that the statement writes. DuckDB keeps writing to that
+# one. The hook, on its own connection, cannot, and refuses instead of writing to the temporary table.
+statement ok
+USE logs;
+PREPARE q AS INSERT INTO audit VALUES ($1::INT);
+UPDATE memory.main.openivm_refresh_hooks SET hook_sql = 'INSERT INTO logs.main.audit VALUES (12); CREATE TEMP TABLE audit(i INT); EXECUTE q(13)';
+INSERT INTO memory.main.t VALUES (6);
+
+statement error
+PRAGMA refresh('memory.main.a');
+----
+refer to other tables since it was prepared
+
+query IIIII
+SELECT * FROM memory.main.state();
+----
+6	[9]	[2, 5, 6, 7, 7, 10, 11]	[1, 3, 4, 8]	true
+
+statement ok
+EXECUTE q(14);
+PREPARE q AS INSERT INTO logs.main.audit VALUES ($1::INT);
+PRAGMA refresh('memory.main.a');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+----
+0
+
+query IIIII
+SELECT * FROM memory.main.state();
+----
+6	[9]	[2, 5, 6, 7, 7, 10, 11, 12, 13, 14]	[1, 3, 4, 8]	false
+
+query I
+SELECT count(*) FROM temp.main.audit;
+----
+0

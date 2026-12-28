@@ -3,6 +3,7 @@
 
 #include "core/refresh_locks.hpp"
 #include "duckdb/common/identifier.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 
 namespace duckdb {
 
@@ -19,6 +20,8 @@ public:
 	explicit SessionConnection(ClientContext &caller);
 	// Prepares for the caller what was prepared here, and forgets what was deallocated.
 	void ReturnPrepared();
+	// Remembers under which search path a PREPARE binds its statement, for the copies.
+	static void PostBind(PlannerExtensionInput &input, BoundStatement &statement);
 
 private:
 	ClientContext &caller;

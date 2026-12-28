@@ -44,21 +44,6 @@ static void AlterDeltaInCallerTransaction(ClientContext &context, AlterTableInfo
 }
 
 // The target table of a source DML operator, or null for any other operator.
-static optional_ptr<TableCatalogEntry> GetDMLTarget(LogicalOperator &dml) {
-	switch (dml.type) {
-	case LogicalOperatorType::LOGICAL_INSERT:
-		return &dml.Cast<LogicalInsert>().table;
-	case LogicalOperatorType::LOGICAL_DELETE:
-		return &dml.Cast<LogicalDelete>().table;
-	case LogicalOperatorType::LOGICAL_UPDATE:
-		return &dml.Cast<LogicalUpdate>().table;
-	case LogicalOperatorType::LOGICAL_MERGE_INTO:
-		return &dml.Cast<LogicalMergeInto>().table;
-	default:
-		return nullptr;
-	}
-}
-
 // Wrap the operator in slot with wrapper, returning the wrapper.
 template <class T>
 static T &WrapOperator(unique_ptr<LogicalOperator> &slot, unique_ptr<T> wrapper) {
@@ -70,7 +55,7 @@ static T &WrapOperator(unique_ptr<LogicalOperator> &slot, unique_ptr<T> wrapper)
 
 // Registry writes anywhere in a plan, not only the statement's top-level DML.
 static void MarkOwnershipRegistryWrites(ClientContext &context, LogicalOperator &op) {
-	auto target = GetDMLTarget(op);
+	auto target = RefreshInsertRule::GetDMLTarget(op);
 	if (target && TransactionalMVLockState::IsOwnershipRegistry(target->name.GetIdentifierName())) {
 		TransactionalMVLockState::Get(context).MarkOwnershipMetadataWrite();
 	}
@@ -80,7 +65,7 @@ static void MarkOwnershipRegistryWrites(ClientContext &context, LogicalOperator 
 }
 
 static optional_ptr<TableCatalogEntry> GetNativeDMLTable(LogicalOperator &dml) {
-	auto table = GetDMLTarget(dml);
+	auto table = RefreshInsertRule::GetDMLTarget(dml);
 	if (table->name.GetIdentifierName().empty() ||
 	    IncrementalTableNames::IsMaintenanceTable(table->name.GetIdentifierName()) || !table->catalog.IsDuckCatalog()) {
 		return nullptr;
@@ -566,7 +551,7 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 
 	auto dml_owner = &plan;
 	auto dml = dml_owner->get();
-	while (!GetDMLTarget(*dml)) {
+	while (!RefreshInsertRule::GetDMLTarget(*dml)) {
 		if (dml->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && dml->children.size() == 2) {
 			// WITH ... AS MATERIALIZED: the statement's DML is in the consumer side.
 			dml_owner = &dml->children[1];
@@ -661,6 +646,21 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 	// Put the execution marker in the DML input pipeline, before its native sink.
 	// Plain EXPLAIN builds this operator but never initializes its runtime state.
 	WrapOperator(dml->children[0], make_uniq<LogicalSourceWriteExecution>(*table, delta_table));
+}
+
+optional_ptr<TableCatalogEntry> RefreshInsertRule::GetDMLTarget(LogicalOperator &dml) {
+	switch (dml.type) {
+	case LogicalOperatorType::LOGICAL_INSERT:
+		return &dml.Cast<LogicalInsert>().table;
+	case LogicalOperatorType::LOGICAL_DELETE:
+		return &dml.Cast<LogicalDelete>().table;
+	case LogicalOperatorType::LOGICAL_UPDATE:
+		return &dml.Cast<LogicalUpdate>().table;
+	case LogicalOperatorType::LOGICAL_MERGE_INTO:
+		return &dml.Cast<LogicalMergeInto>().table;
+	default:
+		return nullptr;
+	}
 }
 
 void RefreshInsertRule::PostBind(PlannerExtensionInput &input, BoundStatement &statement) {

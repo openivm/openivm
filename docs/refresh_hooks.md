@@ -62,6 +62,10 @@ The examples below register hooks by selecting the key this way. A hook row whos
   `SET VARIABLE` in a hook ends with that hook; inside an explicit transaction it changes the
   caller's session. A temporary table or statement that a hook creates or prepares stays in the
   session. If the commit fails, what the hooks wrote to temporary tables is undone too.
+  `EXECUTE` writes to the table that the statement was prepared for, also after a `USE`, until DuckDB
+  has to bind the statement again, for example after a change of that table's catalog.
+  In a hook that commits by itself, `EXECUTE` raises an error if a table created since the `PREPARE`
+  hides the original one. Tables named with database and schema are not affected.
 - **Hooks that write to another database:** DuckDB cannot write two databases in one transaction.
   A function of DuckLake that writes, such as `ducklake_add_data_files`, counts as a write to its lake.
   If a hook statement binds before the refresh starts and certainly writes to another database than
