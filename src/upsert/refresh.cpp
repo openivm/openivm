@@ -205,7 +205,7 @@ static DuckLakeSourcePins PinDuckLakeSources(Connection &con, RefreshMetadata &m
 	}
 	// Watermark placeholders may name any attached DuckLake catalog, so pin all of them.
 	for (auto &catalog : MetadataLocator::AttachedCatalogs(*con.context->db, "ducklake")) {
-		pins.snapshots[catalog.name] = metadata.GetCurrentDuckLakeSnapshot(catalog.name);
+		pins.snapshots[catalog.name] = ReadDuckLakeRefreshSnapshot(con, catalog.name);
 	}
 	// Resolved after the snapshots, so a drop or recreate after the pin shows up as a change.
 	if (pins.sources.size() > 1) {
@@ -265,7 +265,7 @@ static unordered_map<string, int64_t> RequireUnchangedSources(ClientContext &con
                                                               const string &display_name,
                                                               optional_ptr<Connection> snapshot_reader = nullptr) {
 	Connection con(*context.db.get());
-	RefreshMetadata metadata(snapshot_reader ? *snapshot_reader : con);
+	auto &reader = snapshot_reader ? *snapshot_reader : con;
 	unordered_map<string, int64_t> current;
 	unordered_set<string> unchanged;
 	for (auto &source : pins.sources) {
@@ -279,7 +279,7 @@ static unordered_map<string, int64_t> RequireUnchangedSources(ClientContext &con
 		if (verified) {
 			auto now = current.find(loc.catalog_name);
 			if (now == current.end()) {
-				now = current.emplace(loc.catalog_name, metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name)).first;
+				now = current.emplace(loc.catalog_name, ReadDuckLakeRefreshSnapshot(reader, loc.catalog_name)).first;
 				if (UnchangedCatalogInputs(con, pins, loc, pinned->second, now->second)) {
 					unchanged.insert(loc.catalog_name);
 					continue;
@@ -1439,10 +1439,9 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			}
 			auto prefix = SqlUtils::QualifiedPrefix(view_catalog_name, internal_schema_name);
 			auto data = prefix + SqlUtils::QuoteIdentifier(backing);
-			int64_t version = -1;
-			publish_sql = BuildSnapshotPublicationSQL(exec_con, view_catalog_name,
-			                                          prefix + SqlUtils::QuoteIdentifier(PublishedViewName(vn)), data,
-			                                          publication.ToString(), &version);
+			auto version = ReadDuckLakeRefreshSnapshot(exec_con, view_catalog_name, true);
+			publish_sql = BuildSnapshotPublicationSQL(prefix + SqlUtils::QuoteIdentifier(PublishedViewName(vn)), data,
+			                                          publication.ToString(), version);
 			if (standalone_ducklake && version >= 0 && (kept_ranks || (inserted >= 0 && deleted > 0))) {
 				auto oid = Catalog::GetCatalog(*exec_con.context, Identifier(view_catalog_name)).GetOid();
 				auto change = DuckLakePublicationKey(oid, data, version);

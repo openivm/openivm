@@ -2195,10 +2195,11 @@ bool RefreshMetadata::IsNativeCatalog(const string &catalog_name) {
 
 // Bind and read DuckLake's snapshot function directly so the query pragma can use
 // the caller's transaction without re-entering the locked SQL query interface.
-static int64_t GetTransactionalDuckLakeSnapshot(ClientContext &context, const string &catalog_name) {
+static int64_t GetTransactionalDuckLakeSnapshot(ClientContext &context, const string &catalog_name,
+                                               const char *function_name = "ducklake_current_snapshot") {
 	auto &entry = Catalog::GetEntry<TableFunctionCatalogEntry>(
 	    context,
-	    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier("ducklake_current_snapshot")));
+	    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(function_name)));
 	BoundTableFunction function(*entry.functions.GetFunctionByOffset(0));
 	vector<Value> arguments {Value(catalog_name)};
 	named_argument_map_t named_arguments;
@@ -2215,6 +2216,21 @@ static int64_t GetTransactionalDuckLakeSnapshot(ClientContext &context, const st
 	result.Initialize(Allocator::Get(context), result_types);
 	function.function(context, scan_input, result);
 	return result.size() == 0 || result.GetValue(0, 0).IsNull() ? -1 : result.GetValue(0, 0).GetValue<int64_t>();
+}
+
+int64_t ReadDuckLakeRefreshSnapshot(Connection &con, const string &catalog_name, bool prefer_committed) {
+	// Bind directly on the same connection as the SQL form. Every check needs its
+	// own read, including the check for concurrent writes after the refresh.
+	int64_t snapshot = -1;
+	con.context->RunFunctionInTransaction([&] {
+		if (prefer_committed) {
+			snapshot = GetTransactionalDuckLakeSnapshot(*con.context, catalog_name, "ducklake_last_committed_snapshot");
+		}
+		if (snapshot < 0) {
+			snapshot = GetTransactionalDuckLakeSnapshot(*con.context, catalog_name);
+		}
+	});
+	return snapshot;
 }
 
 int64_t RefreshMetadata::GetDuckLakeSourceSnapshot(const string &catalog_name) {
