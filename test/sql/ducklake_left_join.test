@@ -1003,8 +1003,31 @@ FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d7
 ----
 true
 
+# Inserted driver rows cover their own repair keys, including unmatched and
+# duplicate rows. The lookup change still needs to discover its matches.
 statement ok
+INSERT INTO dl.star_events VALUES (601, 10, 'a', 'linux', 'a', 1, 7),
+  (602, 110, 'a', 'linux', 'a', 1, 8), (602, 110, 'a', 'linux', 'a', 1, 8),
+  (603, NULL, 'b', 'linux', 'a', 1, 9);
 DELETE FROM dl.star_dim6 WHERE event_id = 1000;
+
+statement ok
+PRAGMA refresh('mv_account_keys');
+
+query II
+WITH expected AS (SELECT e.event_id, a.customer_key, o.operating_system_key, d.dim6_key
+  FROM dl.star_events e
+  JOIN dl.star_accounts a ON e.account_id = a.account_id
+  LEFT JOIN dl.star_os o ON e.os_name = o.os_type
+  LEFT JOIN dl.star_dim6 d ON a.customer_key = d.event_id)
+SELECT (SELECT count(*) FROM (FROM dl.mv_account_keys EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.mv_account_keys));
+----
+0	0
+
+# A later account must produce both previously unmatched events.
+statement ok
+INSERT INTO dl.star_accounts VALUES (110, 1100);
 
 statement ok
 PRAGMA refresh('mv_account_keys');

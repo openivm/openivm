@@ -30,6 +30,7 @@
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
+#include "storage/ducklake_scan.hpp"
 
 #include <algorithm>
 #include <bitset>
@@ -2369,6 +2370,38 @@ static bool PushKeyExistenceProbe(unique_ptr<LogicalOperator> &node, idx_t kept)
 	return false;
 }
 
+// A key-only term need only cover the changed keys. If all it does is test the driver
+// insertions against a lookup, emit their keys directly. The scoped re-insert still
+// applies the original joins. An unmatched insertion cannot add an output row, and
+// even a colliding key is repaired as a whole. Never do this for a changed lookup:
+// dropping its probe would select the entire preserved input.
+static void KeepInsertedScopeKeys(unique_ptr<LogicalOperator> &term) {
+	auto *slot = &term;
+	while ((*slot)->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		slot = &(*slot)->children[0];
+	}
+	if ((*slot)->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		return;
+	}
+	auto &join = (*slot)->Cast<LogicalComparisonJoin>();
+	if ((join.join_type != JoinType::SEMI && join.join_type != JoinType::RIGHT_SEMI) || !IsKeyEquality(join)) {
+		return;
+	}
+	auto &kept = join.children[join.join_type == JoinType::SEMI ? 0 : 1];
+	auto *source = kept.get();
+	while (source->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		source = source->children[0].get();
+	}
+	if (!IsDuckLakeScan(*source)) {
+		return;
+	}
+	auto &info = source->Cast<LogicalGet>().function.function_info->Cast<DuckLakeFunctionInfo>();
+	if (info.scan_type == DuckLakeScanType::SCAN_INSERTIONS) {
+		auto inserted = std::move(kept);
+		*slot = std::move(inserted);
+	}
+}
+
 // Empties, inside the term's `current` leaves (nested subtrees read in their current state), every LEFT JOIN lookup
 // that feeds no binding read above it. `needed` holds the bindings read above `node`.
 static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &node, column_binding_set_t &needed, vector<size_t> &path,
@@ -2487,6 +2520,7 @@ static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &term, const vector<i
 	// With no leaf restriction the whole term is eligible, starting at its root.
 	EmptyUnreadLookups(term, needed, path, leaves, current, leaves.empty());
 	if (leaves.empty()) {
+		KeepInsertedScopeKeys(term);
 		term->ResolveOperatorTypes();
 	}
 }
