@@ -1105,3 +1105,73 @@ SELECT (SELECT count(*) FROM (FROM dl.probes EXCEPT ALL FROM expected)),
        (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.probes));
 ----
 0	0
+
+# Group lookup probes on the same driver column, even across a normalized key.
+# Check both NULL keys and duplicate matches after changes on either side.
+statement ok
+CREATE TABLE dl.tag_accounts (account_id INTEGER, customer_key INTEGER, code VARCHAR);
+INSERT INTO dl.tag_accounts VALUES (110, 1100, 'First'), (110, 1100, NULL);
+CREATE TABLE dl.tags (k INTEGER, tag VARCHAR);
+CREATE TABLE dl.tag_prices (slug VARCHAR, amount INTEGER);
+INSERT INTO dl.tags VALUES (1100, 'First'), (1100, NULL);
+INSERT INTO dl.tag_prices VALUES ('first', 2), ('missing', 4);
+INSERT INTO dl.star_events VALUES (901, 110, 'a', 'linux', 'a', 1, 8);
+
+statement ok
+CREATE VIEW expected_tags AS
+SELECT a.event_id, a.account_id, a.tag, b.amount
+FROM (
+  SELECT e.event_id, e.account_id, s.tag, lower(coalesce(r.code, 'MISSING')) AS slug
+  FROM dl.star_events e
+  JOIN dl.tag_accounts r ON e.account_id = r.account_id
+  LEFT JOIN dl.tags s ON r.customer_key = s.k
+) a LEFT JOIN dl.tag_prices b ON a.slug = b.slug;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.tagged AS
+SELECT a.event_id, a.account_id, a.tag, b.amount
+FROM (
+  SELECT e.event_id, e.account_id, s.tag, lower(coalesce(r.code, 'MISSING')) AS slug
+  FROM dl.star_events e
+  JOIN dl.tag_accounts r ON e.account_id = r.account_id
+  LEFT JOIN dl.tags s ON r.customer_key = s.k
+) a LEFT JOIN dl.tag_prices b ON a.slug = b.slug;
+
+statement ok
+DELETE FROM dl.tag_prices WHERE amount = 2;
+INSERT INTO dl.star_events VALUES (902, 120, 'a', 'linux', 'a', 1, 9);
+INSERT INTO dl.tag_accounts VALUES (120, 1200, 'SECOND'), (110, 1100, NULL);
+INSERT INTO dl.tags VALUES (1200, 'SECOND');
+INSERT INTO dl.tag_prices VALUES ('second', 6), ('second', 6), ('first', 3), ('missing', 1);
+
+statement ok
+PRAGMA refresh('tagged');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.tagged EXCEPT ALL FROM expected_tags)),
+       (SELECT count(*) FROM (FROM expected_tags EXCEPT ALL FROM dl.tagged));
+----
+0	0
+
+query I
+SELECT len(regexp_extract_all(split_part(content, 'INSERT INTO openivm_refresh_delta_', 1),
+                              'FROM\s+dl\.main\.star_events\b'))
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_746167676564_.sql');
+----
+1
+
+statement ok
+DELETE FROM dl.tags WHERE k = 1200;
+UPDATE dl.tag_accounts SET code = NULL WHERE account_id = 120;
+DELETE FROM dl.tag_accounts WHERE account_id = 110;
+DELETE FROM dl.tag_prices WHERE amount = 6;
+INSERT INTO dl.tag_prices VALUES ('missing', 11);
+
+statement ok
+PRAGMA refresh('tagged');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.tagged EXCEPT ALL FROM expected_tags)),
+       (SELECT count(*) FROM (FROM expected_tags EXCEPT ALL FROM dl.tagged));
+----
+0	0

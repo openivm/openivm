@@ -2215,6 +2215,20 @@ static bool IsEmptiedLeaf(const LogicalOperator &node) {
 	       node.expressions[0]->Cast<BoundConstantExpression>().GetValue() == Value::BOOLEAN(false);
 }
 
+static void TraceScopeProjection(LogicalProjection &projection, column_binding_set_t &needed, bool trim = false) {
+	for (idx_t i = 0; i < projection.expressions.size(); i++) {
+		if (needed.count(ColumnBinding(projection.table_index, ProjectionIndex(i)))) {
+			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+			    *projection.expressions[i], [&](const BoundColumnRefExpression &ref) { needed.insert(ref.Binding()); });
+		} else if (trim) {
+			// Finalized DuckLake terms expose only their keys to the consumer. Preserve
+			// the union schema without binding payload columns of a removed lookup.
+			projection.expressions[i] =
+			    make_uniq<BoundConstantExpression>(Value(projection.expressions[i]->GetReturnType()));
+		}
+	}
+}
+
 // A scope-key delta only has to name the preserved rows whose output changed. With E the plan without the LEFT JOIN
 // lookups that feed neither the scope key nor a kept join's condition, those rows are the changed rows of E plus the
 // current rows of E that match a changed row of a dropped lookup. So an unchanged dropped lookup can be empty in
@@ -2266,14 +2280,7 @@ struct ScopeKeyWalk {
 		}
 		switch (node.type) {
 		case LogicalOperatorType::LOGICAL_PROJECTION: {
-			auto &projection = node.Cast<LogicalProjection>();
-			for (idx_t i = 0; i < projection.expressions.size(); i++) {
-				if (needed.count(ColumnBinding(projection.table_index, ProjectionIndex(i)))) {
-					ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
-					    *projection.expressions[i],
-					    [&](const BoundColumnRefExpression &ref) { needed.insert(ref.Binding()); });
-				}
-			}
+			TraceScopeProjection(node.Cast<LogicalProjection>(), needed);
 			return Child(node, 0);
 		}
 		case LogicalOperatorType::LOGICAL_FILTER:
@@ -2323,7 +2330,8 @@ static bool IsKeyEquality(const LogicalComparisonJoin &join) {
 	       condition.GetRHS().GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
 }
 
-static LogicalOperator *TraceKeyInput(LogicalOperator *input, ColumnBinding &binding) {
+static LogicalOperator *TraceKeyInput(LogicalOperator *input, ColumnBinding &binding,
+                                      optional_ptr<unique_ptr<Expression>> computed = nullptr) {
 	while (input->type == LogicalOperatorType::LOGICAL_PROJECTION) {
 		auto &projection = input->Cast<LogicalProjection>();
 		if (binding.table_index != projection.table_index ||
@@ -2331,10 +2339,26 @@ static LogicalOperator *TraceKeyInput(LogicalOperator *input, ColumnBinding &bin
 			return nullptr;
 		}
 		auto &column = projection.expressions[binding.column_index.GetIndex()];
-		if (column->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-			return nullptr;
+		if (column->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			binding = column->Cast<BoundColumnRefExpression>().Binding();
+		} else {
+			// A normalized lookup key may be computed above the fact join.
+			// It must depend on just one column and be safe on unmatched inputs.
+			if (!computed || *computed || column->HasSubquery() || !column->IsConsistent() || column->IsVolatile() ||
+			    column->CanThrow()) {
+				return nullptr;
+			}
+			idx_t refs = 0;
+			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(*column,
+			                                                              [&](const BoundColumnRefExpression &ref) {
+				                                                              binding = ref.Binding();
+				                                                              refs++;
+			                                                              });
+			if (refs != 1) {
+				return nullptr;
+			}
+			*computed = column->Copy();
 		}
-		binding = column->Cast<BoundColumnRefExpression>().Binding();
 		input = input->children[0].get();
 	}
 	return input;
@@ -2342,13 +2366,18 @@ static LogicalOperator *TraceKeyInput(LogicalOperator *input, ColumnBinding &bin
 
 // Test membership before the fact join, e.g. A JOIN (B SEMI JOIN delta_C ON B.k = C.k).
 // A direct key can also cross an outer join on its preserved side.
-static bool PushKeyExistenceProbe(unique_ptr<LogicalOperator> &node, idx_t kept) {
+static bool PushKeyExistenceProbe(unique_ptr<LogicalOperator> &node, idx_t kept,
+                                  optional_ptr<BoundColumnRefExpression> key = nullptr) {
 	auto &join = node->Cast<LogicalComparisonJoin>();
 	auto &condition = join.conditions.front();
-	auto &expr = kept == 0 ? condition.GetLHS() : condition.GetRHS();
-	auto &ref = expr.Cast<BoundColumnRefExpression>();
-	auto binding = ref.Binding();
-	auto *input = TraceKeyInput(node->children[kept].get(), binding);
+	auto &expr = kept == 0 ? condition.LeftReference() : condition.RightReference();
+	if (!key) {
+		key = &expr->Cast<BoundColumnRefExpression>();
+	}
+	auto binding = key->Binding();
+	unique_ptr<Expression> computed;
+	auto *input = TraceKeyInput(node->children[kept].get(), binding,
+	                            expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF ? &computed : nullptr);
 	if (!input || input->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		return false;
 	}
@@ -2362,13 +2391,18 @@ static bool PushKeyExistenceProbe(unique_ptr<LogicalOperator> &node, idx_t kept)
 		if (std::find(bindings.begin(), bindings.end(), binding) == bindings.end()) {
 			continue;
 		}
-		ref.BindingMutable() = binding;
+		if (computed) {
+			expr = std::move(computed);
+			ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(
+			    expr, [&](BoundColumnRefExpression &column, unique_ptr<Expression> &) { key = &column; });
+		}
+		key->BindingMutable() = binding;
 		join.left_projection_map.clear();
 		join.right_projection_map.clear();
 		auto result = std::move(node->children[kept]);
 		node->children[kept] = std::move(side);
 		side = std::move(node);
-		PushKeyExistenceProbe(side, kept);
+		PushKeyExistenceProbe(side, kept, key);
 		node = std::move(result);
 		return true;
 	}
@@ -2433,19 +2467,7 @@ static void EmptyUnreadLookups(unique_ptr<LogicalOperator> &node, column_binding
 	};
 	switch (node->type) {
 	case LogicalOperatorType::LOGICAL_PROJECTION: {
-		auto &projection = node->Cast<LogicalProjection>();
-		for (idx_t i = 0; i < projection.expressions.size(); i++) {
-			if (needed.count(ColumnBinding(projection.table_index, ProjectionIndex(i)))) {
-				ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
-				    *projection.expressions[i],
-				    [&](const BoundColumnRefExpression &ref) { needed.insert(ref.Binding()); });
-			} else if (leaves.empty()) {
-				// Finalized DuckLake terms expose only their keys to the consumer. Preserve
-				// the union schema without binding payload columns of a removed lookup.
-				projection.expressions[i] =
-				    make_uniq<BoundConstantExpression>(Value(projection.expressions[i]->GetReturnType()));
-			}
-		}
+		TraceScopeProjection(node->Cast<LogicalProjection>(), needed, leaves.empty());
 		child(0);
 		return;
 	}
@@ -2943,7 +2965,7 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	// Lookup changes then see the current driver. A driver change needs no old
 	// copies of unread lookups because the term contributes only repair keys.
 	if (all_ducklake && has_left_join && scope_keys_only && join_facts.only_inner_or_one_sided_outer_joins) {
-		std::stable_partition(leaves.begin(), leaves.end(), [&](const JoinLeafInfo &leaf) {
+		auto lookups = std::stable_partition(leaves.begin(), leaves.end(), [&](const JoinLeafInfo &leaf) {
 			auto node = input.plan.get();
 			for (auto side : leaf.path) {
 				if (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
@@ -2955,6 +2977,22 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 				node = node->children[side].get();
 			}
 			return true;
+		});
+		// In the preserved inner joins put the scope-key owner first. Changes
+		// on every lookup can then use the same current driver snapshot.
+		std::stable_partition(leaves.begin(), lookups, [&](const JoinLeafInfo &leaf) {
+			column_binding_set_t drivers;
+			for (auto pos : scope_key_positions) {
+				drivers.insert(all_original_bindings.at(pos));
+			}
+			auto node = input.plan.get();
+			for (auto side : leaf.path) {
+				if (node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+					TraceScopeProjection(node->Cast<LogicalProjection>(), drivers);
+				}
+				node = node->children[side].get();
+			}
+			return ExposesNeeded(*node, drivers);
 		});
 	}
 	auto unchanged_mask = ComputeFactsUnchangedMask(compile_facts, leaves);
