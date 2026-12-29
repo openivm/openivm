@@ -40,6 +40,8 @@ The `RefreshInsertRule` optimizer extension intercepts `LOGICAL_ALTER` nodes. Fo
 4. For RENAME: rewrites dependent MV metadata, then syncs the delta table schema
 5. For ADD: syncs the delta table schema
 
+These changes come before the `ALTER` itself. If it then fails, the transaction is invalid and `COMMIT` rolls it back.
+
 ## Column ordering
 
 Delta tables store base table columns first, followed by `openivm_multiplicity` and `openivm_timestamp`. After `ALTER TABLE ADD COLUMN`, DuckDB appends the new column at the end of the delta table (after the metadata columns). Delta capture maps delta columns to base columns by name, so the column ordering mismatch is handled correctly.

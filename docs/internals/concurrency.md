@@ -39,7 +39,9 @@ not tell the two apart. `RefreshStaged` in `src/upsert/refresh.cpp` is the only 
 It checks all selected locations for hooks and pending deliveries before any upgrade or publication.
 Only generated work runs on the per-view helpers. In a single transaction, hooks run on the caller.
 `RegisterProgramWrite` checks the attached database of each write against the active hook's owner,
-including in nested programs and direct catalog changes. Before scheduling a program,
+including in nested programs and direct catalog changes. If a statement fails after such a write, it invalidates the
+transaction, also when the write came from planning an `ALTER TABLE`: `COMMIT` cannot keep half of a change. Before
+scheduling a program,
 OpenIVM checks the physical operators for transaction control and checkpoints, following
 the child plans of prepared statements and `EXPLAIN ANALYZE`.
 

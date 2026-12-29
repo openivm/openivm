@@ -122,7 +122,8 @@ struct ProgramStatementState : public ClientContextState {
 	mutex claims_lock;
 	vector<ProgramParent> claims;
 	//! Shared until StatementEnd. A nested program may succeed before its parent or the enclosing query fails.
-	//! Once a program writes, even a later binder error must prevent COMMIT from keeping a partial result.
+	//! Once OpenIVM writes, in a program or while it plans the statement, even a later binder error must prevent
+	//! COMMIT from keeping a partial result.
 	atomic<bool> wrote {false};
 	vector<unique_ptr<PhysicalPlan>> plans;
 	//! Replaces the error of the statement: the executor reports the first error a task raised, not the one the
@@ -596,14 +597,12 @@ unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex ta
 }
 
 void RegisterProgramWrite(ClientContext &context, AttachedDatabase &database, DatabaseModificationType modifications) {
-	auto statement = context.registered_state->Get<ProgramStatementState>(PROGRAM_STATE);
-	if (statement && statement->running) {
-		CheckHookDestination(statement->running->hook_owner, database);
+	auto &statement = GetStatementState(context);
+	if (statement.running) {
+		CheckHookDestination(statement.running->hook_owner, database);
 	}
 	MetaTransaction::Get(context).ModifyDatabase(database, modifications);
-	if (statement && statement->running) {
-		statement->wrote = true;
-	}
+	statement.wrote = true;
 }
 
 bool OwnsTransaction(ClientContext &context) {
