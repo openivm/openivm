@@ -24,6 +24,18 @@ WITH s1 AS (SELECT DISTINCT id, g, d, min(ts) OVER (PARTITION BY id) AS first_ts
             FROM sbil_src)
 SELECT * FROM s1;
 
+# A top-level DISTINCT can lower directly to an aggregate without a final
+# projection. Both the window alias and the hidden count aliases must survive.
+statement ok
+CREATE MATERIALIZED VIEW sbil_total AS
+SELECT DISTINCT g, SUM(d) OVER (PARTITION BY g) AS units FROM sbil_src;
+
+query TT
+SELECT column_name, data_type FROM duckdb_columns() WHERE table_name = 'sbil_total' ORDER BY column_index;
+----
+g	INTEGER
+units	DOUBLE
+
 statement ok
 CREATE MATERIALIZED VIEW sbil_dist AS SELECT DISTINCT g, d FROM sbil_src;
 
@@ -72,6 +84,7 @@ sbil_dwin	true	true	true	false
 sbil_nested	true	false	true	false
 sbil_plain	true	false	false	true
 sbil_sel	true	false	true	false
+sbil_total	true	true	true	false
 
 query I
 SELECT regexp_matches(query, 'FROM\s+\S+_selected\b') FROM sbil_initial_load WHERE view = 'sbil_sel';
@@ -99,9 +112,11 @@ sbil_sel	openivm_count_star	BIGINT
 sbil_sel	openivm_group_neg_zero_count_0	BIGINT
 sbil_sel	openivm_group_pos_zero_count_0	BIGINT
 sbil_sel	openivm_nonnull_sum_count_1	BIGINT
+sbil_total	openivm_distinct_count	BIGINT
+sbil_total	openivm_group_sign_count_1	BIGINT
 
 # The Spark programs of these views compile and carry no DuckDB-only state either.
-foreach view agg dist dwin nested plain sel
+foreach view agg dist dwin nested plain sel total
 
 query I
 SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, 'openivm_neg_sign|openivm_zero_'))
