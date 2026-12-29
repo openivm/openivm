@@ -1325,6 +1325,13 @@ CREATE TABLE dl.lk_registry AS SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c'
 CREATE TABLE dl.lk_flags AS SELECT 1 AS i, 9 AS x;
 CREATE TABLE dl.lk_left AS SELECT * FROM (VALUES ('a', 1), ('a', 1), ('b', 2), (NULL, 4)) t(k, a);
 CREATE TABLE dl.lk_right AS SELECT * FROM (VALUES ('a', 11), ('c', 13), ('c', 13), (NULL, 14)) t(k, b);
+
+# Only sparse keys match across the lookup row groups. The packed matches
+# fit in one block even if the parallel scan returns many partial vectors.
+statement ok
+INSERT INTO dl.lk_registry SELECT i+10, 'extra-' || repeat('x', 1700) || i FROM range(100) r(i);
+INSERT INTO dl.lk_left
+SELECT IF(i%5200=0, 'extra-' || repeat('x', 1700) || (i//5200), 'unused'), i FROM range(520000) r(i);
 CREATE MATERIALIZED VIEW dl.lk_reg AS SELECT * FROM dl.lk_registry;
 CREATE MATERIALIZED VIEW dl.lk_a AS SELECT * FROM dl.lk_left;
 CREATE MATERIALIZED VIEW dl.lk_b AS SELECT * FROM dl.lk_right;
@@ -1348,7 +1355,7 @@ LEFT JOIN dl.lk_left a ON r.k = a.k
 LEFT JOIN dl.lk_right b ON r.k = b.k;
 
 statement ok
-INSERT INTO dl.lk_events VALUES (1, 10), (3, 30), (4, 40);
+INSERT INTO dl.lk_events VALUES (1, 10), (3, 30), (4, 40), (10, 100);
 UPDATE dl.lk_left SET a = 6 WHERE k = 'a';
 PRAGMA refresh('lk_a');
 

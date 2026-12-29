@@ -1772,11 +1772,30 @@ struct SharedLookupRows : public ClientContextState {
 	vector<string> identity;
 	vector<shared_ptr<ColumnDataCollection>> rows;
 
-	static bool Fits(QueryResult &rows) {
+	static unique_ptr<ColumnDataCollection> SmallRows(QueryResult &rows) {
 		if (rows.HasError()) {
 			rows.ThrowError();
 		}
-		return rows.RowCount() <= STANDARD_VECTOR_SIZE && rows.Collection().SizeInBytes() <= DEFAULT_BLOCK_ALLOC_SIZE;
+		if (rows.RowCount() > STANDARD_VECTOR_SIZE) {
+			return nullptr;
+		}
+		auto data = rows.TakeCollection();
+		auto bytes = data->SizeInBytes();
+		if (bytes <= DEFAULT_BLOCK_ALLOC_SIZE) {
+			return data;
+		}
+		// A parallel scan may allocate one nearly empty vector per worker.
+		// Allow one block per input chunk during compaction, but keep only
+		// one packed vector, including its string heap.
+		if (bytes > data->ChunkCount() * DEFAULT_BLOCK_ALLOC_SIZE) {
+			return nullptr;
+		}
+		auto packed = make_uniq<ColumnDataCollection>(data->GetAllocator(), data->Types());
+		packed->Append(*data);
+		if (packed->SizeInBytes() > DEFAULT_BLOCK_ALLOC_SIZE) {
+			return nullptr;
+		}
+		return packed;
 	}
 
 	bool Load(Connection &con, const PublishedLookup &domain, const PublishedLookup (&lookups)[2],
@@ -1810,14 +1829,14 @@ struct SharedLookupRows : public ClientContextState {
 		}
 		auto limit = " LIMIT " + to_string(STANDARD_VECTOR_SIZE + 1);
 		auto key = SqlUtils::QuoteIdentifier(domain.key);
-		auto keys =
-		    con.Query("SELECT DISTINCT " + key + " FROM " + domain.table + " WHERE " + key + " IS NOT NULL" + limit);
-		if (!Fits(*keys)) {
+		auto keys = SmallRows(
+		    *con.Query("SELECT DISTINCT " + key + " FROM " + domain.table + " WHERE " + key + " IS NOT NULL" + limit));
+		if (!keys) {
 			return false;
 		}
 		vector<Value> values;
-		for (idx_t row = 0; row < keys->RowCount(); row++) {
-			values.push_back(keys->Collection().GetValue(0, row));
+		for (idx_t row = 0; row < keys->Count(); row++) {
+			values.push_back(keys->GetValue(0, row));
 		}
 		auto list = Value::LIST(LogicalType::VARCHAR, std::move(values));
 		vector<shared_ptr<ColumnDataCollection>> replacement;
@@ -1825,10 +1844,11 @@ struct SharedLookupRows : public ClientContextState {
 			auto data = con.Query("SELECT " + lookup.projection + " FROM " + lookup.table + " WHERE " +
 			                          SqlUtils::QuoteIdentifier(lookup.key) + " IN (SELECT unnest($1))" + limit,
 			                      list);
-			if (!Fits(*data)) {
+			auto small = SmallRows(*data);
+			if (!small) {
 				return false;
 			}
-			replacement.emplace_back(data->TakeCollection());
+			replacement.emplace_back(std::move(small));
 		}
 		rows = std::move(replacement);
 		identity = std::move(requested);
