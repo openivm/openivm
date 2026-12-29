@@ -52,8 +52,11 @@ has yet to run an OpenIVM program, the write is remembered until one starts. Thi
 covers a flush bound before an explicit transaction's first refresh.
 
 The mutation gate prevents another tracked writer or refresh
-from changing OpenIVM state while the refresh is active. It is taken before the
-transaction first touches the database, so a refresh that waited sees what it waited for.
+from changing OpenIVM state while the refresh is active. A refresh and a DROP take it before their
+own statement first touches the database, so one that waited sees what it waited for. A transaction
+that read a lake earlier does not, nor does an explicit one that refreshes with the lake as its default
+database, where DuckDB looks up the `PRAGMA` first: see
+[metadata inside a lake](metadata-placement.md#metadata-inside-a-lake).
 When refresh runs in the caller's transaction, DuckDB snapshot isolation ensures:
 
 - The refresh reads a consistent snapshot of base tables and delta tables

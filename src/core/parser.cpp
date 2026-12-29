@@ -2851,8 +2851,6 @@ static TrackedDropProgram UntrackedDrop(const DropInfo &drop_info) {
 // cleanup program before any physical drop, so shared source deltas are tested
 // against the complete set of removed consumers across metadata catalogs.
 static TrackedDropProgram BuildSourceDropProgram(ClientContext &context, DropInfo &drop_info) {
-	TransactionalMVLockState::Get(context).AcquireMutationLock();
-
 	const bool schema_drop = drop_info.type == CatalogType::SCHEMA_ENTRY;
 	auto drop_statement = [&]() {
 		return UntrackedDrop(drop_info);
@@ -3003,6 +3001,7 @@ static TrackedDropProgram BuildSourceDropProgram(ClientContext &context, DropInf
 	return program;
 }
 
+// Requires the mutation gate (AdmitMaterializedViewLifecycle).
 static TrackedDropProgram BuildMaterializedViewDropProgram(ClientContext &context, DropInfo &drop_info) {
 	if (drop_info.type == CatalogType::SCHEMA_ENTRY) {
 		return BuildSourceDropProgram(context, drop_info);
@@ -3014,10 +3013,6 @@ static TrackedDropProgram BuildMaterializedViewDropProgram(ClientContext &contex
 	if (drop_info.type != CatalogType::VIEW_ENTRY) {
 		throw InternalException("OpenIVM DROP rewrite expected DROP VIEW");
 	}
-	// Resolve ownership and shared-delta consumers under the same gate as CREATE.
-	// Retain it until the transaction ends.
-	TransactionalMVLockState::Get(context).AcquireMutationLock();
-
 	string catalog_name = drop_info.GetQualifiedName().Catalog().GetIdentifierName();
 	string schema_name = drop_info.GetQualifiedName().Schema().GetIdentifierName();
 	auto view_entry = SqlUtils::TryGetEntry(context, CatalogType::VIEW_ENTRY, catalog_name, schema_name,
@@ -3191,6 +3186,16 @@ static void BindLifecycle(PlannerExtensionInput &input, BoundStatement &statemen
 	// An explicit transaction keeps its own writes and DuckDB's error for a second database.
 	statement.plan = BindLifecycleProgram(input.binder, std::move(program.programs),
 	                                      program.staged && OwnsTransaction(input.context));
+}
+
+// Resolve ownership and shared-delta consumers of a DROP under the same gate as CREATE. Take it before DuckDB binds the
+// names, which fixes the snapshot of a lake, so that the DROP sees all that it waited for. Retain it until the
+// transaction ends.
+void AdmitMaterializedViewLifecycle(PlannerExtensionInput &input, SQLStatement &statement) {
+	if (statement.type == StatementType::DROP_STATEMENT &&
+	    HasDropExecutor(statement.Cast<DropStatement>().info->type)) {
+		TransactionalMVLockState::Get(input.context).AcquireMutationLock();
+	}
 }
 
 void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement &statement) {

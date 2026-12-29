@@ -16,6 +16,7 @@ day to day. For the mechanics behind this (the mutation gate, cursor bookkeeping
 | Writing to a table no MV depends on | Not affected by OpenIVM. |
 | Two sessions creating the same MV | Exactly one succeeds and metadata stays consistent; the other fails with a write-write conflict naming an internal table ([#91](https://github.com/ila/openivm/issues/91)). |
 | `DROP VIEW` or `ALTER TABLE` during a refresh | Waits for the refresh to finish, then runs. |
+| A transaction reads a DuckLake, then another one refreshes, creates or drops a view of that lake, and then the first one does the same | The first one can fail, and then nothing of it remains: at its `COMMIT` with `Another transaction changed the OpenIVM metadata of this lake`, or at the statement with a DuckDB conflict, for example when both refresh the same view. Run it again, starting with the refresh. It then waits for the others, unless the lake is the default database (`USE`), where DuckDB looks up the `PRAGMA` first. |
 | Writers outside this DuckDB process (e.g. other DuckLake clients) | Not blocked by OpenIVM. A change committed before a refresh starts is applied by it; one committed while it runs is applied by it or by the next refresh, never lost or applied twice (see [below](#ducklake-sources-changing-during-a-refresh)). |
 | Refresh with metadata in another database (`openivm_metadata_catalog`) | Committed in three autocommit steps; a crash between them makes the next refresh a full recompute. Rejected inside explicit transactions. See [metadata placement](internals/metadata-placement.md). |
 | Two processes refreshing one view through shared PostgreSQL metadata | Serialized by a refresh lease; the second fails with `locked by another OpenIVM client` and can retry. |
@@ -41,8 +42,9 @@ Two consequences matter in practice:
 - **Tracked writers serialize with each other**, not only with refreshes. Two sessions inserting into two different
   tracked tables take turns. For write-heavy workloads, batch changes into fewer, larger transactions.
 - **An open transaction can hold the gate indefinitely.** An explicit transaction holds the gate from its first
-  write to a tracked table until commit or rollback. The wait honors query cancellation and DuckDB's
-  `max_execution_time` setting. Release the holder by committing or rolling back its transaction.
+  write to a tracked table, refresh, `DROP` or change of a view until commit or rollback, even if that
+  statement fails. The wait honors query cancellation and DuckDB's `max_execution_time` setting. Release
+  the holder by committing or rolling back its transaction.
 
 Keep transactions that touch tracked tables short, and commit before doing slow work in the same session.
 

@@ -308,6 +308,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          MaterializedViewParserExtension(MaterializedViewParserExtension::ParseAlterFunction,
 	                                                          MaterializedViewParserExtension::PlanAlterFunction));
 	PlannerExtension mv_lifecycle;
+	mv_lifecycle.pre_bind_function = AdmitMaterializedViewLifecycle;
 	mv_lifecycle.post_bind_function = BindMaterializedViewLifecycle;
 	PlannerExtension::Register(db_config, std::move(mv_lifecycle));
 	PlannerExtension capture;

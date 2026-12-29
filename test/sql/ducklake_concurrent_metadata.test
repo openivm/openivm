@@ -1,0 +1,145 @@
+# name: test/sql/ducklake_concurrent_metadata.test
+# description: A lake transaction that began to read before another one changed the OpenIVM metadata cannot undo that change
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+SET GLOBAL openivm_disable_daemon = true;
+ATTACH '{TEST_DIR}/ducklake_concurrent_metadata.db' AS dl (TYPE ducklake, DATA_PATH '{TEST_DIR}/ducklake_concurrent_metadata_files');
+CREATE TABLE dl.t(i INT);
+CREATE TABLE dl.u(i INT);
+CREATE TABLE dl.log(v VARCHAR);
+INSERT INTO dl.u VALUES (1);
+CREATE MATERIALIZED VIEW dl.a AS SELECT count(*) AS n FROM dl.t;
+CREATE MATERIALIZED VIEW dl.c AS SELECT count(*) AS n FROM dl.u;
+INSERT INTO dl.u VALUES (2);
+
+# The other transaction refreshes a view. With the watermark from before, the next refresh would apply its row again.
+statement ok con1
+BEGIN;
+FROM dl.u;
+
+statement ok con2
+INSERT INTO dl.t VALUES (1);
+PRAGMA refresh('dl.a');
+
+query I con2
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
+----
+
+statement ok con1
+PRAGMA refresh('dl.c');
+
+query I con1
+(FROM dl.c EXCEPT ALL SELECT count(*) FROM dl.u) UNION ALL (SELECT count(*) FROM dl.u EXCEPT ALL FROM dl.c);
+----
+
+statement error con1
+COMMIT;
+----
+Another transaction changed the OpenIVM metadata of this lake after this transaction started to read it
+
+statement ok
+PRAGMA refresh('dl.a');
+
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
+----
+
+# The other transaction registers one view and drops another.
+statement ok
+CREATE MATERIALIZED VIEW dl.old AS SELECT count(*) AS n FROM dl.t;
+
+statement ok con1
+BEGIN;
+INSERT INTO dl.u VALUES (3);
+
+statement ok con2
+CREATE MATERIALIZED VIEW dl.x AS SELECT count(*) AS n FROM dl.t;
+DROP MATERIALIZED VIEW dl.old;
+
+statement ok con1
+PRAGMA refresh('dl.c');
+
+query I con1
+(FROM dl.c EXCEPT ALL SELECT count(*) FROM dl.u) UNION ALL (SELECT count(*) FROM dl.u EXCEPT ALL FROM dl.c);
+----
+
+statement error con1
+COMMIT;
+----
+Another transaction changed the OpenIVM metadata of this lake after this transaction started to read it
+
+query I
+SELECT view_sql_name FROM __ducklake_metadata_dl.openivm.openivm_views ORDER BY ALL;
+----
+a
+c
+x
+
+# The refused transaction left nothing of its own.
+query I
+FROM dl.u ORDER BY ALL;
+----
+1
+2
+
+# A hook that a user registers does not take the mutation gate, so it can also come after the first OpenIVM statement.
+statement ok con1
+BEGIN;
+DROP MATERIALIZED VIEW dl.x;
+
+statement ok con2
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO dl.log VALUES (''a'')',
+    'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+INSERT INTO dl.log VALUES ('unrelated commit');
+
+statement error con1
+COMMIT;
+----
+Another transaction changed the OpenIVM metadata of this lake after this transaction started to read it
+
+# A commit that DuckLake repeats after a change to the lake alone keeps the metadata of both.
+statement ok con1
+BEGIN;
+DROP MATERIALIZED VIEW dl.x;
+
+statement ok con2
+INSERT INTO dl.log VALUES ('unrelated commit');
+
+statement ok con1
+COMMIT;
+
+statement ok
+DETACH dl;
+ATTACH '{TEST_DIR}/ducklake_concurrent_metadata.db' AS dl (TYPE ducklake);
+INSERT INTO dl.t VALUES (2);
+
+statement ok
+PRAGMA refresh('dl.a');
+
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
+----
+
+statement ok
+PRAGMA refresh('dl.c');
+
+query I
+(FROM dl.c EXCEPT ALL SELECT count(*) FROM dl.u) UNION ALL (SELECT count(*) FROM dl.u EXCEPT ALL FROM dl.c);
+----
+
+query II
+SELECT (SELECT string_agg(view_sql_name, ',' ORDER BY view_sql_name) FROM __ducklake_metadata_dl.openivm.openivm_views),
+    (SELECT count(*) FROM dl.log WHERE v = 'a');
+----
+a,c	1

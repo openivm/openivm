@@ -369,13 +369,14 @@ void LakeTransaction::RecordWrite(ClientContext &caller, ClientContext &lake, co
 	if (&lake == &caller) {
 		return;
 	}
-	auto &images = Get(lake).images;
-	auto image = std::find_if(images.begin(), images.end(), [&](const TableImage &it) { return it.name == table; });
-	if (image == images.end()) {
-		image = images.emplace(image);
-		image->name = table;
+	auto &tables = Get(lake).written_tables;
+	auto written = std::find_if(tables.begin(), tables.end(), [&](const WrittenTable &it) { return it.name == table; });
+	if (written == tables.end()) {
+		written = tables.emplace(written);
+		written->name = table;
+		written->before = ReadTable(lake, table);
 	}
-	image->complete = false;
+	written->complete = false;
 	Get(caller).written_lakes[&lake] = lake.shared_from_this();
 	// DuckLake commits this with the lake, so it is a write to the lake. DuckDB refuses one elsewhere, before or after.
 	auto name = table.Catalog().GetIdentifierName().substr(strlen(METADATA_PREFIX));
@@ -612,7 +613,7 @@ void LakeTransaction::TransactionBegin(MetaTransaction &transaction, ClientConte
 		LakeConnections::Get(context).Add(caller.GetValue<idx_t>(), path.GetCatalog().GetIdentifierName(), context);
 	}
 	// DuckLake uses a connection for one lake transaction, so another one repeats a commit that failed.
-	retried = !images.empty();
+	retried = !written_tables.empty();
 	recorded = false;
 }
 
@@ -776,61 +777,74 @@ void LakeTransaction::RecordOwnChanges(ClientContext &context, const Value &snap
 	}
 }
 
+LakeTransaction::TableImage LakeTransaction::ReadTable(ClientContext &context, const QualifiedName &name) {
+	TableImage image;
+	if (auto table = FindTable(context, name)) {
+		image.info = table->GetInfo();
+		vector<string> columns;
+		for (auto &column : table->GetColumns().Physical()) {
+			columns.push_back(column.Name().GetIdentifierName());
+		}
+		image.rows = make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator(), table->GetTypes());
+		ScanNativeTable(context, *table, columns, nullptr, [&](DataChunk &rows) { image.rows->Append(rows); });
+	}
+	return image;
+}
+
 void LakeTransaction::CompleteImages(ClientContext &context) {
-	for (auto &image : images) {
-		if (image.complete) {
-			continue;
+	for (auto &written : written_tables) {
+		if (!written.complete) {
+			written.after = ReadTable(context, written.name);
+			written.complete = true;
 		}
-		image.info.reset();
-		image.rows.reset();
-		if (auto table = FindTable(context, image.name)) {
-			image.info = table->GetInfo();
-			vector<string> columns;
-			for (auto &column : table->GetColumns().Physical()) {
-				columns.push_back(column.Name().GetIdentifierName());
-			}
-			image.rows = make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator(), table->GetTypes());
-			ScanNativeTable(context, *table, columns, nullptr, [&](DataChunk &rows) { image.rows->Append(rows); });
-		}
-		image.complete = true;
 	}
 }
 
-// Replaces whole tables: only OpenIVM writes them, and it still holds the mutation gate, so no other transaction can
-// have changed them since. DuckDB runs no statement inside this callback, hence the catalog and storage calls.
+// Replaces whole tables, so each one must still be what this transaction read before it wrote. The mutation gate does
+// not ensure that: the lake snapshot can be older than the gate, and users register hooks without it. DuckDB runs no
+// statement inside this callback, hence the catalog and storage calls.
 void LakeTransaction::Restore(ClientContext &context) {
-	if (std::any_of(images.begin(), images.end(), [](const TableImage &image) { return !image.complete; })) {
+	if (std::any_of(written_tables.begin(), written_tables.end(),
+	                [](const WrittenTable &written) { return !written.complete; })) {
 		throw TransactionException("DuckLake undid the OpenIVM metadata of this transaction before OpenIVM could keep "
 		                           "a copy; run the statement again");
 	}
-	for (auto &image : images) {
-		auto &catalog = Catalog::GetCatalog(context, image.name.Catalog());
+	for (auto &written : written_tables) {
+		auto &before = written.before;
+		auto current = ReadTable(context, written.name);
+		string difference;
+		if (!current.rows != !before.rows ||
+		    (current.rows && !ColumnDataCollection::ResultEquals(*current.rows, *before.rows, difference, true))) {
+			throw TransactionException("Another transaction changed the OpenIVM metadata of this lake after this "
+			                           "transaction started to read it; run the transaction again");
+		}
+		auto &catalog = Catalog::GetCatalog(context, written.name.Catalog());
 		MetaTransaction::Get(context).ModifyDatabase(
 		    catalog.GetAttached(), DatabaseModificationType::CREATE_CATALOG_ENTRY |
 		                               DatabaseModificationType::DROP_CATALOG_ENTRY |
 		                               DatabaseModificationType::INSERT_DATA | DatabaseModificationType::UPDATE_DATA);
-		if (TransactionalMVLockState::IsOwnershipRegistry(image.name.Name().GetIdentifierName())) {
+		if (TransactionalMVLockState::IsOwnershipRegistry(written.name.Name().GetIdentifierName())) {
 			TransactionalMVLockState::Get(context).MarkOwnershipMetadataWrite();
 		}
-		if (FindTable(context, image.name)) {
+		if (before.info) {
 			DropInfo drop;
 			drop.type = CatalogType::TABLE_ENTRY;
-			drop.SetQualifiedName(image.name);
+			drop.SetQualifiedName(written.name);
 			catalog.DropEntry(context, drop);
 		}
-		if (!image.info) {
+		if (!written.after.info) {
 			continue;
 		}
 		CreateSchemaInfo schema;
-		schema.SetQualifiedName(QualifiedName(image.name.Catalog(), image.name.Schema(), Identifier()));
+		schema.SetQualifiedName(QualifiedName(written.name.Catalog(), written.name.Schema(), Identifier()));
 		schema.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
 		catalog.CreateSchema(context, schema);
-		catalog.CreateTable(context, unique_ptr_cast<CreateInfo, CreateTableInfo>(image.info->Copy()));
-		auto &table = FindTable(context, image.name)->Cast<DuckTableEntry>();
+		catalog.CreateTable(context, unique_ptr_cast<CreateInfo, CreateTableInfo>(written.after.info->Copy()));
+		auto &table = FindTable(context, written.name)->Cast<DuckTableEntry>();
 		auto constraints = Binder::CreateBinder(context)->BindConstraints(table);
-		table.GetStorage().LocalAppend(table, context, *image.rows, constraints, nullptr);
+		table.GetStorage().LocalAppend(table, context, *written.after.rows, constraints, nullptr);
 	}
-	OPENIVM_DEBUG_PRINT("[LAKE] Restored %zu metadata tables after a concurrent lake commit\n", images.size());
+	OPENIVM_DEBUG_PRINT("[LAKE] Restored %zu metadata tables after a concurrent lake commit\n", written_tables.size());
 }
 
 } // namespace duckdb

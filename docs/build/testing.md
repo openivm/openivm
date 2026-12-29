@@ -45,9 +45,11 @@ make test_concurrency
 ```
 
 The C++ harness covers writer/refresh ordering, transaction rollback, expanding
-write sets, and parent/child publication. It releases the owning transaction only
-after the competing connection is observed waiting on the mutation gate. The
-shared test helper also serves the source-publication integration tests.
+write sets, parent/child publication, and statements on a DuckLake that wait for a
+refresh. The lake cases need the DuckLake extension in `build/release/repository`.
+The harness releases the owning transaction only after the competing connection is
+observed waiting on the mutation gate. The shared test helper also serves the
+source-publication integration tests.
 
 The scheduled-hook test polls committed hook completion with a bounded deadline;
 it does not assume the daemon finishes within a fixed sleep. Every refreshed MV

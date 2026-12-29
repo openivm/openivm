@@ -327,8 +327,14 @@ view that was refreshed before it gets the new snapshot as its watermark. Any ot
 so that its next refresh recomputes it. An error fails the commit.
 
 When another commit takes the snapshot id first, DuckLake rolls back and tries again with the data files it already
-wrote. OpenIVM keeps a copy of every metadata table it wrote in the transaction, taken when the statement that wrote it
-finished. It puts the copies back before the next attempt, which then gets its own snapshot recorded.
+wrote. OpenIVM keeps two copies of every metadata table it writes in the transaction: from before the first write, and
+from when the last statement that wrote it finished. It puts the second copies back before the next attempt, which then
+gets its own snapshot recorded.
+
+First it compares the tables with the copies from before. A difference means that another transaction changed the
+metadata after this one fixed its snapshot of the lake. The mutation gate cannot prevent that: a transaction can read
+the lake long before its first refresh takes the gate, and a hook is registered without the gate. The decisions of this
+transaction rest on the old metadata, so OpenIVM fails its commit instead of merging the two.
 
 In autocommit mode, DuckLake also commits its metadata transaction before it compacts files, when the lake has no
 changes yet. For a hook that compacts, that is too early: the refresh can still fail. DuckLake does not do so inside an
@@ -357,6 +363,7 @@ continue to cover incremental query semantics.
 | Crash before/after data commit, partial data writes, clean failure, chained recovery and native-source cleanup | `test/sql/metadata_location.test`, `test/sql/ducklake_chained_recovery.test` |
 | Move of a lake's metadata from the place of older versions | `test/sql/ducklake_metadata_move.test` |
 | Metadata in the lake's own commit, its failure and its retry | `test/sql/ducklake_transaction.test`, `test/sql/ducklake_commit_metadata.test` |
+| Metadata of a lake that two transactions change | `test/sql/ducklake_concurrent_metadata.test`, `test/integration/concurrency_test.cpp` |
 | Source changes committed during refresh, snapshot watermarks and retry | `test/sql/ducklake_concurrent_source_commit.test` |
 | Ordered SQL archive, controls, retention, failure, commit/rollback and migration | `test/sql/metadata.test`, `test/sql/metadata_schema.test` |
 | Scheduler discovery and schema synchronization with an unrelated locked catalog | `test/integration/scheduler_catalog_test.cpp` |

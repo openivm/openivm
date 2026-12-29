@@ -289,8 +289,36 @@ static void TestInterruptedRefresh(const string &path, idx_t threads, const stri
 	CheckBag(con, "mv", "SELECT count(*) FROM source");
 }
 
+// A statement on a lake waits until the refresh of another view commits, and only then fixes its snapshot. With an
+// older one it would work on metadata from before that refresh, and DuckLake would have to refuse its commit.
+static void TestLakeSnapshotAfterWait(const string &path, const string &ducklake, const string &sql, idx_t views) {
+	static idx_t lakes = 0;
+	std::cerr << "CASE lake refresh blocks " << sql << std::endl;
+	DBConfig config;
+	config.SetOptionByName("allow_unsigned_extensions", true);
+	DuckDB db(nullptr, &config);
+	Connection owner(db), waiter(db);
+	Configure(owner, path);
+	const auto lake = path + "/lake" + to_string(lakes++);
+	Execute(owner, "LOAD " + Value(ducklake).ToSQLString() + "; ATTACH " + Value("ducklake:" + lake).ToSQLString() +
+	                   " AS dl (DATA_PATH " + Value(lake + "_files").ToSQLString() +
+	                   "); CREATE SCHEMA dl.s; CREATE TABLE dl.t(i INTEGER); CREATE TABLE dl.s.u(i INTEGER); "
+	                   "CREATE MATERIALIZED VIEW dl.a AS SELECT count(*) n FROM dl.t; "
+	                   "CREATE MATERIALIZED VIEW dl.s.c AS SELECT count(*) n FROM dl.s.u; "
+	                   "INSERT INTO dl.t VALUES (1); INSERT INTO dl.s.u VALUES (1);");
+	Execute(owner, "BEGIN;");
+	Execute(owner, "PRAGMA refresh('dl.a');");
+	CheckBag(owner, "dl.a", "SELECT count(*) FROM dl.t");
+	RunBlockedMutation(owner, waiter, sql, "COMMIT;");
+	// Had the statement put back the old metadata, this refresh would apply the same row again.
+	Execute(owner, "PRAGMA refresh('dl.a');");
+	CheckBag(owner, "dl.a", "SELECT count(*) FROM dl.t");
+	CheckBag(owner, "(SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views)",
+	         "SELECT " + to_string(views));
+}
+
 int main(int argc, char **argv) {
-	if (argc != 2) {
+	if (argc != 2 && argc != 3) {
 		return 2;
 	}
 	try {
@@ -311,6 +339,19 @@ int main(int argc, char **argv) {
 			TestInterruptedPublication(argv[1], timeout);
 		}
 		TestDaemonHook(argv[1]);
+		if (argc == 3) {
+			for (auto sql :
+			     {"DROP MATERIALIZED VIEW dl.s.c;", "DROP VIEW IF EXISTS dl.s.c;", "DROP TABLE dl.s.u CASCADE;",
+			      "DROP SCHEMA dl.s CASCADE;", "BEGIN; DROP MATERIALIZED VIEW dl.s.c; COMMIT;"}) {
+				TestLakeSnapshotAfterWait(argv[1], argv[2], sql, 1);
+			}
+			for (auto sql : {"PRAGMA refresh('dl.s.c');", "ALTER MATERIALIZED VIEW dl.s.c SET REFRESH EVERY '1 hour';",
+			                 "CREATE OR REPLACE MATERIALIZED VIEW dl.s.c AS SELECT sum(i) n FROM dl.s.u;"}) {
+				TestLakeSnapshotAfterWait(argv[1], argv[2], sql, 2);
+			}
+			TestLakeSnapshotAfterWait(argv[1], argv[2], "CREATE MATERIALIZED VIEW dl.b AS SELECT sum(i) n FROM dl.t;",
+			                          3);
+		}
 		std::cout << "PASS" << std::endl;
 	} catch (const std::exception &ex) {
 		std::cerr << ex.what() << std::endl;

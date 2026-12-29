@@ -79,15 +79,21 @@ public:
 	                                  PreparedStatementMode mode) override;
 
 private:
-	// A metadata table that OpenIVM wrote, as the last finished statement of the caller left it: when that dropped it,
-	// without `info`. Not `complete` until that statement finishes.
+	// A metadata table as one transaction sees it, without `info` when it does not exist.
 	struct TableImage {
-		QualifiedName name;
 		unique_ptr<CreateInfo> info;
 		unique_ptr<ColumnDataCollection> rows;
+	};
+	// A metadata table that OpenIVM writes: before its first write in the lake transaction, and as the last finished
+	// statement of the caller left it. The latter is not `complete` until that statement finishes.
+	struct WrittenTable {
+		QualifiedName name;
+		TableImage before;
+		TableImage after;
 		bool complete = false;
 	};
 	static LakeTransaction &Get(ClientContext &context);
+	static TableImage ReadTable(ClientContext &context, const QualifiedName &name);
 	void CompleteImages(ClientContext &context);
 	void Restore(ClientContext &context);
 	void ReadOwnCommit(ClientContext &context);
@@ -95,7 +101,7 @@ private:
 
 	// About the transaction of a connection that DuckLake opened: the tables that OpenIVM wrote in it and the views it
 	// refreshed, in order. Both outlive a failed commit attempt.
-	vector<TableImage> images;
+	vector<WrittenTable> written_tables;
 	vector<pair<MetadataLocation, string>> refreshed;
 	// About one attempt to commit it: whether the images must be put back first, and whether the metadata has the
 	// changes that the attempt commits.
