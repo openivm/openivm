@@ -1,0 +1,52 @@
+# name: test/sql/transactional_cte_capture.test
+# description: Capture both sides of a modifying CTE exactly once, including prepared execution
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+
+foreach setting enable_optimizer disable_optimizer
+
+statement ok
+PRAGMA {setting};
+CREATE TABLE t(i INT);
+CREATE TABLE u(i INT);
+CREATE MATERIALIZED VIEW a AS SELECT count(*) n FROM t;
+CREATE MATERIALIZED VIEW b AS SELECT count(*) n FROM u;
+PREPARE c AS WITH w AS (INSERT INTO t VALUES (3) RETURNING *) INSERT INTO u FROM w;
+EXECUTE c;
+BEGIN;
+EXECUTE c;
+ROLLBACK;
+EXECUTE c;
+
+query IIII
+SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM u),
+       (SELECT count(*) FROM openivm_delta_t), (SELECT count(*) FROM openivm_delta_u);
+----
+2	2	2	2
+
+statement ok
+PRAGMA refresh('a');
+
+query I
+(FROM a EXCEPT ALL SELECT count(*) FROM t) UNION ALL (SELECT count(*) FROM t EXCEPT ALL FROM a);
+----
+
+statement ok
+PRAGMA refresh('b');
+
+query I
+(FROM b EXCEPT ALL SELECT count(*) FROM u) UNION ALL (SELECT count(*) FROM u EXCEPT ALL FROM b);
+----
+
+statement ok
+DEALLOCATE c;
+DROP MATERIALIZED VIEW a;
+DROP MATERIALIZED VIEW b;
+DROP TABLE t;
+DROP TABLE u;
+
+endloop

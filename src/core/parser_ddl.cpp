@@ -2,6 +2,7 @@
 #include "core/parser_ddl.hpp"
 
 #include "core/metadata_location.hpp"
+#include "core/lake_transaction.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/parser_create_mv_helpers.hpp"
@@ -327,7 +328,7 @@ Value ProgramCreationTimeZone(const vector<Value> &parameters) {
 static TransactionProgram CompileLifecycle(ClientContext &context, const vector<LifecycleProgram> &programs) {
 	TransactionProgram result;
 	for (auto &program : programs) {
-		if (!program.collation.IsNull()) {
+		if (program.creates_view) {
 			MetadataLocator::ConcurrentCommit(context, "concurrent_commit_before_create");
 		}
 		ProgramStep step;
@@ -336,8 +337,23 @@ static TransactionProgram CompileLifecycle(ClientContext &context, const vector<
 		step.collation = program.collation;
 		step.time_zone = program.time_zone;
 		result.steps.push_back(std::move(step));
+		if (!program.view_key.empty()) {
+			ProgramStep finish;
+			finish.expand = [key = program.view_key, location = program.location,
+			                 created = program.creates_view](ClientContext &client) {
+				LifecycleChanges::Get(client).Add(key);
+				if (created) {
+					LakeTransaction::RecordRefresh(client, location, key);
+				}
+				return vector<ProgramStep>();
+			};
+			result.steps.push_back(std::move(finish));
+		}
+		if (!program.location.catalog.empty() &&
+		    !MetadataLocator::SpansDatabases(program.location, program.view_catalog)) {
+			RefreshMetadata::AppendSchemaMove(context, result, program.location);
+		}
 	}
-	// Planning registered the statement's metadata with the transaction.
 	result.has_side_effects = true;
 	result.describe_error = DuplicateCreateMessage;
 	return result;
@@ -365,6 +381,12 @@ private:
 	vector<unique_ptr<SourceAdmissionGuard>> publication_locks;
 };
 
+// A dedicated session owns exactly one compiled program. Never accept SQL from
+// a table function argument as generated work: it may bind on a lake connection.
+struct PendingLifecycle : ClientContextState {
+	TransactionProgram program;
+};
+
 // Runs each program in a transaction of its own: no single one can write all their databases. A program that stops the
 // sequence leaves the earlier ones done, each of them complete.
 static void RunInOwnTransactions(ClientContext &context, const vector<LifecycleProgram> &programs) {
@@ -376,13 +398,10 @@ static void RunInOwnTransactions(ClientContext &context, const vector<LifecycleP
 		    program.separate == SeparateMetadata::Commit::NONE
 		        ? nullptr
 		        : SeparateMetadata::Attach(*con.context, program.view_catalog, program.view_key, program.separate);
-		vector<Value> arguments {Value(program.sql), program.collation, program.time_zone};
-		string call;
-		for (auto &argument : arguments) {
-			call += (call.empty() ? "" : ", ") + argument.ToSQLString();
-		}
-		SeparateMetadata::Run(con, separate,
-		                      "SELECT * FROM system.main." + string(EXECUTE_LIFECYCLE_FUNCTION) + "(" + call + ")");
+		auto pending = make_shared_ptr<PendingLifecycle>();
+		pending->program = CompileLifecycle(*con.context, {program});
+		con.context->registered_state->Insert(EXECUTE_LIFECYCLE_FUNCTION, pending);
+		SeparateMetadata::Run(con, separate, "FROM system.main." + string(EXECUTE_LIFECYCLE_FUNCTION) + "()");
 	}
 }
 
@@ -404,19 +423,20 @@ unique_ptr<LogicalOperator> BindLifecycleProgram(Binder &binder, vector<Lifecycl
 }
 
 TableFunction ExecuteLifecycleFunction() {
-	TableFunction function(EXECUTE_LIFECYCLE_FUNCTION,
-	                       {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, nullptr);
+	TableFunction function(EXECUTE_LIFECYCLE_FUNCTION, {}, nullptr);
 	function.bind_operator = [](ClientContext &context, TableFunctionBindInput &input, TableIndex bind_index,
 	                            vector<Identifier> &return_names) -> unique_ptr<LogicalOperator> {
 		return_names.emplace_back("Success");
-		LifecycleProgram lifecycle(input.inputs[0].GetValue<string>(), input.inputs[1], input.inputs[2]);
-		return BindTransactionProgram(*input.binder, bind_index, [lifecycle](ClientContext &client) {
-			auto separate = SeparateMetadata::TryGet(client);
-			auto program = CompileLifecycle(client, {lifecycle});
-			if (separate) {
-				separate->Wrap(client, program);
+		return BindTransactionProgram(*input.binder, bind_index, [](ClientContext &client) {
+			auto pending = client.registered_state->Get<PendingLifecycle>(EXECUTE_LIFECYCLE_FUNCTION);
+			if (!pending) {
+				throw InvalidInputException("openivm_execute_lifecycle requires a staged lifecycle program");
 			}
-			return program;
+			client.registered_state->Remove(EXECUTE_LIFECYCLE_FUNCTION);
+			if (auto separate = SeparateMetadata::TryGet(client)) {
+				separate->Wrap(client, pending->program);
+			}
+			return std::move(pending->program);
 		});
 	};
 	return function;

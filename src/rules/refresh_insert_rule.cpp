@@ -1,13 +1,8 @@
 #include "rules/refresh_insert_rule.hpp"
 #include "core/scoped_optimizer_settings.hpp"
-#include "compile_facts.hpp"
-#include "rules/schema_evolution.hpp"
-#include "core/metadata_location.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
-#include "core/parser_ddl.hpp"
 #include "core/parser_plan_helpers.hpp"
-#include "core/refresh_metadata.hpp"
 #include "core/transaction_program.hpp"
 #include "core/refresh_locks.hpp"
 #include "core/sql_utils.hpp"
@@ -15,11 +10,10 @@
 #include "rules/transactional_delta_capture.hpp"
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
-#include "duckdb/common/enums/database_modification_type.hpp"
-#include "duckdb/main/connection.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
@@ -31,17 +25,6 @@
 #include "duckdb/planner/operator/logical_update.hpp"
 
 namespace duckdb {
-
-// The physical delta may sit in an internal schema; metadata still keys it by its delta name.
-static void AlterDeltaInCallerTransaction(ClientContext &context, AlterTableInfo &source_alter,
-                                          const string &catalog_name, TableCatalogEntry &delta) {
-	auto delta_alter = source_alter.Copy();
-	delta_alter->SetQualifiedName(Identifier(catalog_name), Identifier(delta.schema.name.GetIdentifierName()),
-	                              Identifier(delta.name.GetIdentifierName()));
-	auto &catalog = Catalog::GetCatalog(context, Identifier(catalog_name));
-	RegisterProgramWrite(context, catalog.GetAttached(), DatabaseModificationType::ALTER_TABLE);
-	catalog.Alter(context, *delta_alter);
-}
 
 // The target table of a source DML operator, or null for any other operator.
 static optional_ptr<TableCatalogEntry> GetDMLTarget(LogicalOperator &dml) {
@@ -66,26 +49,6 @@ static T &WrapOperator(unique_ptr<LogicalOperator> &slot, unique_ptr<T> wrapper)
 	wrapper->children.push_back(std::move(slot));
 	slot = std::move(wrapper);
 	return result;
-}
-
-// Registry writes anywhere in a plan, not only the statement's top-level DML.
-static void MarkOwnershipRegistryWrites(ClientContext &context, LogicalOperator &op) {
-	auto target = GetDMLTarget(op);
-	if (target && TransactionalMVLockState::IsOwnershipRegistry(target->name.GetIdentifierName())) {
-		TransactionalMVLockState::Get(context).MarkOwnershipMetadataWrite();
-	}
-	for (auto &child : op.children) {
-		MarkOwnershipRegistryWrites(context, *child);
-	}
-}
-
-static optional_ptr<TableCatalogEntry> GetNativeDMLTable(LogicalOperator &dml) {
-	auto table = GetDMLTarget(dml);
-	if (table->name.GetIdentifierName().empty() ||
-	    IncrementalTableNames::IsMaintenanceTable(table->name.GetIdentifierName()) || !table->catalog.IsDuckCatalog()) {
-		return nullptr;
-	}
-	return table;
 }
 
 static void PreserveGroupRepresentatives(LogicalUpdate &update) {
@@ -402,190 +365,28 @@ static void ResolveUpdateDefaults(OptimizerExtensionInput &input, LogicalUpdate 
 	D_ASSERT(update.children[0]->GetColumnBindings().size() == row_id_output_index + 1);
 }
 
-void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input,
-                                                  duckdb::unique_ptr<LogicalOperator> &statement) {
-	auto &plan = ExecutedPlan(statement);
-	auto root = plan.get();
-
-	if (root->type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
-		auto &create = root->Cast<LogicalCreateTable>();
-		auto &catalog = create.schema.catalog;
-		if (!catalog.IsDuckCatalog() || create.info->Base().temporary) {
-			return;
-		}
-		auto &info = create.info->Base();
-		// MV lifecycle programs publish their own signed output changes. Their
-		// backing/publication rebuilds are not replacements of user sources.
-		auto table_name = info.GetQualifiedName().Name().GetIdentifierName();
-		if (IncrementalTableNames::IsMaintenanceTable(table_name)) {
-			return;
-		}
-		auto catalog_name = catalog.GetName().GetIdentifierName();
-		auto schema_name = create.schema.name.GetIdentifierName();
-		auto old_table = SqlUtils::TryGetTable(input.context, catalog_name, schema_name, table_name);
-		if (old_table && info.on_conflict != OnCreateConflict::REPLACE_ON_CONFLICT) {
-			return;
-		}
-		auto delta =
-		    TransactionalMVLockState::Get(input.context).FindSourceDeltaForWrite(catalog_name, schema_name, table_name);
-		if (delta) {
-			idx_t count = 0;
-			bool compatible = true;
-			for (auto &column : delta->GetColumns().Physical()) {
-				if (column.Name() == openivm::MULTIPLICITY_COL || column.Name() == openivm::TIMESTAMP_COL) {
-					continue;
-				}
-				count++;
-				compatible = compatible && info.columns.ColumnExists(column.Name()) &&
-				             info.columns.GetColumn(column.Name()).Type() == column.Type();
-			}
-			if (!compatible || count != info.columns.LogicalColumnCount()) {
-				throw BinderException("OpenIVM replacement schema is incompatible with retained deltas for source "
-				                      "'%s'; drop dependent materialized views before changing its schema",
-				                      table_name);
-			}
-		}
-		if (delta || !create.children.empty() || info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
-			WrapOperator(plan, make_uniq<LogicalSourceLifecycle>(old_table, delta));
-		}
+// A modifying CTE can run in any producer or consumer. Visit each original operator once,
+// before adding capture and admission operators of our own.
+static void CaptureMutations(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	auto dml = plan.get();
+	for (auto &child : dml->children) {
+		CaptureMutations(input, child);
+	}
+	auto table = GetDMLTarget(*dml);
+	if (!table) {
 		return;
 	}
-
-	// Handle ALTER TABLE: sync delta table schema or block if referenced column is affected
-	if (root->type == LogicalOperatorType::LOGICAL_ALTER) {
-		auto *alter_info = dynamic_cast<AlterTableInfo *>(root->Cast<LogicalAlter>().info.get());
-		if (!alter_info) {
-			return;
-		}
-
-		auto source = Catalog::GetEntry<TableCatalogEntry>(
-		    input.context,
-		    QualifiedName(Identifier(alter_info->GetQualifiedName().Catalog().GetIdentifierName()),
-		                  Identifier(alter_info->GetQualifiedName().Schema().GetIdentifierName()),
-		                  Identifier(alter_info->GetQualifiedName().Name().GetIdentifierName())),
-		    OnEntryNotFound::RETURN_NULL);
-		if (!source) {
-			return;
-		}
-		// SQL identifiers are case-insensitive; metadata stores the catalog spelling.
-		string table_name = source->name.GetIdentifierName();
-		auto source_locus = std::make_pair(source->ParentCatalog().GetName().GetIdentifierName(),
-		                                   source->schema.name.GetIdentifierName());
-
-		// Resolve only the source's delta table in the caller transaction. Scanning
-		// information_schema touches unrelated external catalogs and can silently
-		// skip schema synchronization when one of them is unavailable. Source
-		// admission keeps an untracked ALTER local; tracked ownership escalates to
-		// the mutation gate and is rechecked there.
-		auto delta_entry = TransactionalMVLockState::Get(input.context)
-		                       .FindSourceDeltaForWrite(source_locus.first, source_locus.second, table_name);
-		auto wrap_generation = [&]() {
-			if (source->catalog.IsDuckCatalog()) {
-				WrapOperator(plan, make_uniq<LogicalSourceLifecycle>(source, delta_entry));
-			}
-		};
-		if (!delta_entry) {
-			wrap_generation();
-			return;
-		}
-		// Schema evolution rewrites the delta: an ownership change until commit. The
-		// tracked lookup above already holds the gate, so this never waits.
+	auto &name = table->name.GetIdentifierName();
+	if (TransactionalMVLockState::IsOwnershipRegistry(name)) {
 		TransactionalMVLockState::Get(input.context).MarkOwnershipMetadataWrite();
-
-		// The hidden delta table already carries these columns; name the reservation instead of the clash.
-		string new_column;
-		if (alter_info->alter_table_type == AlterTableType::ADD_COLUMN) {
-			new_column = alter_info->Cast<AddColumnInfo>().new_column.Name().GetIdentifierName();
-		} else if (alter_info->alter_table_type == AlterTableType::RENAME_COLUMN) {
-			new_column = alter_info->Cast<RenameColumnInfo>().new_name.GetIdentifierName();
-		}
-		if (StringUtil::CIEquals(new_column, openivm::MULTIPLICITY_COL) ||
-		    StringUtil::CIEquals(new_column, openivm::TIMESTAMP_COL)) {
-			throw CatalogException("Cannot name a column '%s' on IVM-tracked source '%s': the name is reserved for "
-			                       "OpenIVM change tracking",
-			                       new_column, SqlUtils::FullName(source_locus.first, source_locus.second, table_name));
-		}
-		switch (alter_info->alter_table_type) {
-		case AlterTableType::RENAME_TABLE:
-		case AlterTableType::ALTER_COLUMN_TYPE:
-			throw CatalogException("Cannot %s on IVM-tracked source '%s': OpenIVM cannot preserve its delta capture "
-			                       "and dependent view definitions across this change. Drop its dependent "
-			                       "materialized views first, alter the source, then recreate the views.",
-			                       alter_info->alter_table_type == AlterTableType::RENAME_TABLE ? "rename table"
-			                                                                                    : "change column type",
-			                       SqlUtils::FullName(source_locus.first, source_locus.second, table_name));
-		case AlterTableType::ADD_COLUMN:
-			OPENIVM_DEBUG_PRINT("[INSERT RULE] ALTER TABLE ADD COLUMN '%s' — syncing delta table\n",
-			                    alter_info->Cast<AddColumnInfo>().new_column.Name().c_str());
-			AlterDeltaInCallerTransaction(input.context, *alter_info, source_locus.first, *delta_entry);
-			break;
-		case AlterTableType::REMOVE_COLUMN: {
-			string col_name = alter_info->Cast<RemoveColumnInfo>().removed_column.GetIdentifierName();
-			auto referencing_mv =
-			    FirstMVReferencingColumn(input.context, source_locus.first, source_locus.second, table_name, col_name);
-			if (!referencing_mv.empty()) {
-				throw CatalogException("Cannot drop column '" + col_name +
-				                       "': it is referenced by materialized view '" + referencing_mv +
-				                       "'. Drop the view first.");
-			}
-			OPENIVM_DEBUG_PRINT("[INSERT RULE] ALTER TABLE DROP COLUMN '%s' — syncing delta table\n", col_name.c_str());
-			AlterDeltaInCallerTransaction(input.context, *alter_info, source_locus.first, *delta_entry);
-			break;
-		}
-		case AlterTableType::RENAME_COLUMN: {
-			auto &rename_info = alter_info->Cast<RenameColumnInfo>();
-			string old_name = rename_info.old_name.GetIdentifierName();
-			string new_name = rename_info.new_name.GetIdentifierName();
-			RenameColumnInDependentViews(input.context, source_locus.first, source_locus.second, table_name, old_name,
-			                             new_name);
-			OPENIVM_DEBUG_PRINT("[INSERT RULE] ALTER TABLE RENAME COLUMN '%s' → '%s' — syncing delta table\n",
-			                    old_name.c_str(), new_name.c_str());
-			AlterDeltaInCallerTransaction(input.context, *alter_info, source_locus.first, *delta_entry);
-			break;
-		}
-		default:
-			break;
-		}
-		wrap_generation();
-		return;
 	}
-
-	// A cached EXECUTE has no logical child. A rebound EXECUTE does: capture
-	// its DML below just like a directly submitted statement.
-	if (root->type == LogicalOperatorType::LOGICAL_EXECUTE && root->children.empty()) {
-		auto &prepared = root->Cast<LogicalExecute>().prepared;
-		if (prepared && prepared->physical_plan) {
-			AdmitPlanMutations(input.context, prepared->physical_plan->Root());
-		}
-		return;
-	}
-
-	if (plan->children.empty()) {
-		return;
-	}
-	MarkOwnershipRegistryWrites(input.context, *plan);
-
-	auto dml_owner = &plan;
-	auto dml = dml_owner->get();
-	while (!GetDMLTarget(*dml)) {
-		if (dml->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && dml->children.size() == 2) {
-			// WITH ... AS MATERIALIZED: the statement's DML is in the consumer side.
-			dml_owner = &dml->children[1];
-			dml = dml_owner->get();
-			continue;
-		}
-		if (dml->children.size() != 1) {
-			return;
-		}
-		dml_owner = &dml->children[0];
-		dml = dml_owner->get();
-	}
-
 	if (dml->type == LogicalOperatorType::LOGICAL_UPDATE) {
 		PreserveGroupRepresentatives(dml->Cast<LogicalUpdate>());
 	}
-	auto table = GetNativeDMLTable(*dml);
-	if (!table) {
+	// The delta registry shares the delta prefix, but like the other registries
+	// its writers must participate in admission when the registry moves.
+	if (name.empty() || !table->catalog.IsDuckCatalog() ||
+	    (IncrementalTableNames::IsMaintenanceTable(name) && !StringUtil::CIEquals(name, openivm::DELTA_TABLES_TABLE))) {
 		return;
 	}
 	auto delta_table =
@@ -629,7 +430,7 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 			     }))) {
 				// Joins can update a row more than once, and DuckDB can skip SQL-equal
 				// writes. In both cases capture the postimage actually stored by the sink.
-				WrapOperator(*dml_owner, make_uniq<LogicalTransactionalActionDeltaCapture>(update.table, *delta_table));
+				WrapOperator(plan, make_uniq<LogicalTransactionalActionDeltaCapture>(update.table, *delta_table));
 				OPENIVM_DEBUG_PRINT("[INSERT RULE] native UPDATE postimage capture for '%s'\n", table->name.c_str());
 				break;
 			}
@@ -650,7 +451,7 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 		}
 		case LogicalOperatorType::LOGICAL_MERGE_INTO: {
 			auto &merge = dml->Cast<LogicalMergeInto>();
-			WrapOperator(*dml_owner, make_uniq<LogicalTransactionalActionDeltaCapture>(merge.table, *delta_table));
+			WrapOperator(plan, make_uniq<LogicalTransactionalActionDeltaCapture>(merge.table, *delta_table));
 			OPENIVM_DEBUG_PRINT("[INSERT RULE] transactional MERGE action delta capture for '%s'\n",
 			                    table->name.c_str());
 			break;
@@ -664,9 +465,98 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 	WrapOperator(dml->children[0], make_uniq<LogicalSourceWriteExecution>(*table, delta_table));
 }
 
+void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input,
+                                                  duckdb::unique_ptr<LogicalOperator> &statement) {
+	CaptureMutations(input, statement);
+	auto root = ExecutedPlan(statement).get();
+	// A cached EXECUTE has no logical child. Recheck admission for its physical plan.
+	if (root->type == LogicalOperatorType::LOGICAL_EXECUTE && root->children.empty()) {
+		auto &prepared = root->Cast<LogicalExecute>().prepared;
+		if (prepared && prepared->physical_plan) {
+			AdmitPlanMutations(input.context, prepared->physical_plan->Root());
+		}
+	}
+}
+
+// The API binds the inner statement before wrapping it in PREPARE or EXECUTE.
+// Attach lifecycle execution here once. An optimizer pass may see only the wrapper.
+static void BindSourceLifecycle(ClientContext &context, unique_ptr<LogicalOperator> &plan) {
+	auto root = plan.get();
+	if (root->type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
+		auto &create = root->Cast<LogicalCreateTable>();
+		auto &catalog = create.schema.catalog;
+		if (!catalog.IsDuckCatalog() || create.info->Base().temporary) {
+			return;
+		}
+		auto &info = create.info->Base();
+		// MV lifecycle programs publish their own signed output changes. Their
+		// backing/publication rebuilds are not replacements of user sources.
+		auto table_name = info.GetQualifiedName().Name().GetIdentifierName();
+		if (IncrementalTableNames::IsMaintenanceTable(table_name)) {
+			return;
+		}
+		auto catalog_name = catalog.GetName().GetIdentifierName();
+		auto schema_name = create.schema.name.GetIdentifierName();
+		auto old_table = SqlUtils::TryGetTable(context, catalog_name, schema_name, table_name);
+		if (old_table && info.on_conflict != OnCreateConflict::REPLACE_ON_CONFLICT) {
+			return;
+		}
+		auto delta =
+		    TransactionalMVLockState::Get(context).FindSourceDeltaForWrite(catalog_name, schema_name, table_name);
+		if (delta) {
+			idx_t count = 0;
+			bool compatible = true;
+			for (auto &column : delta->GetColumns().Physical()) {
+				if (column.Name() == openivm::MULTIPLICITY_COL || column.Name() == openivm::TIMESTAMP_COL) {
+					continue;
+				}
+				count++;
+				compatible = compatible && info.columns.ColumnExists(column.Name()) &&
+				             info.columns.GetColumn(column.Name()).Type() == column.Type();
+			}
+			if (!compatible || count != info.columns.LogicalColumnCount()) {
+				throw BinderException("OpenIVM replacement schema is incompatible with retained deltas for source "
+				                      "'%s'; drop dependent materialized views before changing its schema",
+				                      table_name);
+			}
+		}
+		if (delta || !create.children.empty() || info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
+			WrapOperator(plan, make_uniq<LogicalSourceLifecycle>(old_table, delta));
+		}
+		return;
+	}
+
+	// Planning may be discarded, even for EXPLAIN ANALYZE. Reserve the source here,
+	// but leave all schema and metadata changes to the executing lifecycle operator.
+	if (root->type == LogicalOperatorType::LOGICAL_ALTER) {
+		auto alter = dynamic_cast<AlterTableInfo *>(root->Cast<LogicalAlter>().info.get());
+		if (!alter) {
+			return;
+		}
+		auto source =
+		    Catalog::GetEntry<TableCatalogEntry>(context, alter->GetQualifiedName(), OnEntryNotFound::RETURN_NULL);
+		if (source && source->catalog.IsDuckCatalog()) {
+			auto delta = TransactionalMVLockState::Get(context).FindSourceDeltaForWrite(
+			    source->catalog.GetName().GetIdentifierName(), source->schema.name.GetIdentifierName(),
+			    source->name.GetIdentifierName());
+			WrapOperator(plan, make_uniq<LogicalSourceLifecycle>(source, delta));
+		}
+	}
+}
+
 void RefreshInsertRule::PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
-	if (!statement.plan || !Optimizer::OptimizerDisabled(input.context, OptimizerType::EXTENSION) ||
-	    ScopedViewCompilation::IsActive(input.context)) {
+	if (!statement.plan || ScopedViewCompilation::IsActive(input.context)) {
+		return;
+	}
+	auto &plan = ExecutedPlan(statement.plan);
+	auto root = plan.get();
+	BindSourceLifecycle(input.context, plan);
+	if (root != plan.get()) {
+		// Prepared DDL retains catalog entries. Its source may have acquired
+		// a consumer or been replaced by a previous execution of this handle.
+		input.binder.GetStatementProperties().always_require_rebind = true;
+	}
+	if (!Optimizer::OptimizerDisabled(input.context, OptimizerType::EXTENSION)) {
 		return;
 	}
 	// The statement inside a PREPARE or EXECUTE was planned, and got here, before them.

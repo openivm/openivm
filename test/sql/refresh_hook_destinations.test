@@ -169,7 +169,7 @@ SELECT (SELECT n FROM memory.v), (SELECT count(*) FROM memory.audit), pending_af
 ----
 2	1	false
 
-# Transaction control can be wrapped in EXPLAIN ANALYZE or passed to a nested lifecycle program.
+# Transaction control can be wrapped in EXPLAIN ANALYZE or attempted through the internal executor.
 # Even an attempted COMMIT after the error cannot keep the earlier writes.
 statement ok
 INSERT INTO memory.src VALUES (3);
@@ -178,7 +178,7 @@ INSERT INTO memory.commands VALUES
     ('begin_tx', 'EXPLAIN ANALYZE BEGIN'),
     ('commit_tx', 'EXPLAIN ANALYZE COMMIT'),
     ('rollback_tx', 'EXPLAIN ANALYZE ROLLBACK'),
-    ('nested', 'FROM system.main.openivm_execute_lifecycle(''COMMIT'', NULL, NULL)');
+    ('nested', 'FROM system.main.openivm_execute_lifecycle()');
 
 foreach command commit_tx rollback_tx nested
 
@@ -191,7 +191,7 @@ INSERT INTO memory.audit VALUES (9);
 statement error
 PRAGMA refresh('memory.v');
 ----
-cannot start or end a transaction
+<REGEX>:(?s).*(cannot start or end a transaction|requires a staged lifecycle program).*
 
 statement ok
 COMMIT;

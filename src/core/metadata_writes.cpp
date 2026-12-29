@@ -5,6 +5,10 @@
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/refresh_metadata.hpp"
+#include "core/refresh_locks.hpp"
+#include "duckdb/storage/table/append_state.hpp"
+#include "duckdb/storage/table/delete_state.hpp"
+#include "duckdb/transaction/local_storage.hpp"
 #include "core/transaction_program.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -161,6 +165,58 @@ vector<string> MetadataInsert::ReplaceSQL(const MetadataLocation &location, cons
 		return {"INSERT OR REPLACE" + insert.substr(string("INSERT").size())};
 	}
 	return {MetadataDelete {table, replaced}.ToSQL(), insert};
+}
+
+// Registry deletions must participate in the caller's snapshot, rollback and
+// local uniqueness bookkeeping, including DROP -> CREATE in one transaction.
+void DeleteRegistryRows(ClientContext &context, TableCatalogEntry &entry,
+                        const std::function<bool(DataChunk &, idx_t)> &matches) {
+	if (TransactionalMVLockState::IsOwnershipRegistry(entry.name.GetIdentifierName())) {
+		TransactionalMVLockState::Get(context).MarkOwnershipMetadataWrite();
+	}
+	auto &storage = entry.GetStorage();
+	auto &transaction = DuckTransaction::Get(context, entry.catalog);
+	vector<StorageIndex> columns;
+	auto types = entry.GetTypes();
+	for (idx_t i = 0; i < types.size(); i++) {
+		columns.emplace_back(i);
+	}
+	columns.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+	types.push_back(LogicalType::ROW_TYPE);
+	TableScanState scan;
+	storage.InitializeScan(context, transaction, scan, columns);
+	DataChunk rows;
+	rows.Initialize(Allocator::Get(context), types);
+	vector<unique_ptr<BoundConstraint>> constraints;
+	auto state = storage.InitializeDelete(entry, context, constraints);
+	while (true) {
+		rows.Reset();
+		storage.Scan(transaction, rows, scan);
+		if (!rows.size()) {
+			break;
+		}
+		Vector row_ids(LogicalType::ROW_TYPE);
+		DataChunk deleted;
+		deleted.Initialize(Allocator::Get(context), entry.GetTypes());
+		idx_t count = 0;
+		for (idx_t row = 0; row < rows.size(); row++) {
+			if (matches(rows, row)) {
+				row_ids.SetValue(count, rows.GetValue(types.size() - 1, row));
+				for (idx_t column = 0; column + 1 < types.size(); column++) {
+					deleted.data[column].SetValue(count, rows.GetValue(column, row));
+				}
+				count++;
+			}
+		}
+		if (count) {
+			RegisterProgramWrite(context, entry.catalog.GetAttached(), DatabaseModificationType::DELETE_DATA);
+			LocalAppendState append_state;
+			storage.InitializeLocalStorage(append_state, entry.Cast<DuckTableEntry>(), context, constraints);
+			deleted.SetCardinalityUnsafe(count);
+			LocalStorage::Get(context, entry.catalog).GetStorage(storage)->AppendToDeleteIndexes(row_ids, deleted);
+			storage.Delete(*state, context, entry.Cast<DuckTableEntry>(), row_ids, count);
+		}
+	}
 }
 
 } // namespace duckdb

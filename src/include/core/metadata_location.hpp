@@ -76,8 +76,8 @@ public:
 	// default catalog). Throws when the selected catalog is missing or unsupported,
 	// or when a durable marker contradicts the configured placement.
 	static MetadataLocation At(Connection &con, const string &catalog, const string &schema);
-	// Older versions kept the metadata of a lake outside it, where it stays until PrepareMetadataSchema moves it.
-	// `old_location` receives that place, and the result is then the one in the lake.
+	// Older versions kept the metadata of a lake outside it, where it stays until PRAGMA openivm_migrate_metadata moves
+	// it. `old_location` receives that place, and the result is then the one in the lake.
 	static MetadataLocation Resolve(ClientContext &context, Connection &con, const string &view_catalog,
 	                                optional_ptr<MetadataLocation> old_location = nullptr);
 	// The location that already has the views of `view_catalog`, whatever openivm_metadata_catalog selects.

@@ -61,10 +61,23 @@ def cases():
         ("direct-control", "COMMIT", "BEGIN;"),
         ("wrapped-commit", "EXPLAIN ANALYZE COMMIT", "BEGIN;"),
         ("wrapped-auto", "EXPLAIN ANALYZE BEGIN; EXPLAIN ANALYZE COMMIT", ""),
-        ("nested-program", "FROM system.main.openivm_execute_lifecycle('COMMIT', NULL, NULL)", "BEGIN;"),
     ]:
         setup = NATIVE + hook(f"INSERT INTO audit VALUES (7); {command}; SELECT error('late')")
         yield label, setup, begin + "\nPRAGMA refresh('v');", STATE, "1,0", "cannot start or end a transaction"
+
+    # Previously the metadata INSERT changed the connection on which the
+    # nested statement bound. Reopen the frontend and lake to check both.
+    setup = LAKES + "CREATE TABLE audit(i INT);\n"
+    body = """FROM system.main.openivm_execute_lifecycle($q$
+       INSERT INTO __ducklake_metadata_own.openivm.openivm_refresh_hooks
+       SELECT 'unknown','SELECT 1','after' FROM json_execute_serialized_sql(json_serialize_sql(
+       'WITH w AS (INSERT INTO test.main.audit VALUES (7) RETURNING i) SELECT i FROM w'))
+       $q$, NULL, NULL); SELECT error('late')"""
+    check = ATTACH + "SELECT (SELECT n FROM own.v), (SELECT count(*) FROM audit);"
+    for label, sql in [("nested-program", body), ("unowned-program", "FROM system.main.openivm_execute_lifecycle()")]:
+        yield label, setup + hook(sql, "__ducklake_metadata_own.openivm."), (
+            ATTACH + "PRAGMA refresh('own.v');"
+        ), check, "1,0", "openivm_execute_lifecycle"
 
     for label, command in [
         ("direct-flush", "CALL ducklake_flush_inlined_data('dl')"),

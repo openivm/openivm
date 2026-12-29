@@ -59,3 +59,67 @@ statement ok
 DROP VIEW main.lake_bootstrap;
 DELETE FROM dl.obs.readings WHERE sensor=4;
 SET openivm_internal_schema = '';
+
+# A local schema move shares the lake commit and keeps the original index.
+statement ok
+CREATE MATERIALIZED VIEW dl.obs.totals AS SELECT count(*) n FROM dl.obs.readings;
+CREATE INDEX lake_index ON __ducklake_metadata_dl.openivm.openivm_refresh_hooks(mode);
+INSERT INTO dl.obs.readings VALUES (6, 6);
+SET openivm_metadata_schema='alt';
+PRAGMA refresh('dl.obs.totals');
+DETACH dl;
+ATTACH '{TEST_DIR}/openivm_metadata_schema_ducklake.db' AS meta (TYPE duckdb);
+
+query TI
+SELECT schema_name, (SELECT count(*) FROM meta.alt.openivm_views) FROM duckdb_indexes WHERE index_name='lake_index';
+----
+alt	1
+
+statement ok
+DETACH meta;
+RESET openivm_metadata_schema;
+ATTACH '{TEST_DIR}/openivm_metadata_schema_ducklake.db' AS dl (TYPE ducklake);
+INSERT INTO dl.obs.readings VALUES (7, 7);
+PRAGMA refresh('dl.obs.totals');
+
+query I
+SELECT n = (SELECT count(*) FROM dl.obs.readings) FROM dl.obs.totals;
+----
+true
+
+# A schema move cannot be replayed as a row-only commit retry. Refuse it,
+# preserve the concurrent source commit and run the hook once on resubmission.
+statement ok
+CREATE TABLE dl.audit(i INT);
+INSERT INTO __ducklake_metadata_dl.alt.openivm_refresh_hooks
+SELECT view_name,'INSERT INTO dl.audit VALUES (1)','after' FROM __ducklake_metadata_dl.alt.openivm_views;
+INSERT INTO dl.obs.readings VALUES (8, 8);
+SET openivm_metadata_schema='moved';
+SET openivm_test_concurrent_sql='INSERT INTO dl.obs.readings SELECT 9, 9 WHERE NOT EXISTS (SELECT 1 FROM dl.obs.readings WHERE sensor=9)';
+SET openivm_test_fail_point='concurrent_commit_after_own_changes';
+
+statement error
+PRAGMA refresh('dl.obs.totals');
+----
+retry the transaction
+
+statement ok
+RESET openivm_test_fail_point;
+RESET openivm_test_concurrent_sql;
+DETACH dl;
+ATTACH '{TEST_DIR}/openivm_metadata_schema_ducklake.db' AS dl (TYPE ducklake);
+
+query III
+SELECT (SELECT count(*) FROM dl.obs.readings) - n, (SELECT count(*) FROM dl.audit),
+       (SELECT count(*) FROM __ducklake_metadata_dl.alt.openivm_refresh_hooks) FROM dl.obs.totals;
+----
+2	0	1
+
+statement ok
+PRAGMA refresh('dl.obs.totals');
+
+query III
+SELECT (SELECT count(*) FROM dl.obs.readings) - n, (SELECT count(*) FROM dl.audit),
+       (SELECT count(*) FROM __ducklake_metadata_dl.moved.openivm_refresh_hooks) FROM dl.obs.totals;
+----
+0	1	1

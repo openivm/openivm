@@ -1,5 +1,7 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "rules/transactional_delta_capture.hpp"
+#include "rules/schema_evolution.hpp"
+#include "duckdb/execution/operator/schema/physical_alter.hpp"
 
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
@@ -1118,6 +1120,10 @@ public:
 	}
 	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
 	                                 OperatorSourceInput &input) const override {
+		if (delta && create.type == PhysicalOperatorType::ALTER) {
+			auto &alter = create.Cast<PhysicalAlter>().info->Cast<AlterTableInfo>();
+			AlterSourceDelta(context.client, alter, catalog, schema, table, *delta);
+		}
 		return create.GetData(context, chunk, input);
 	}
 	string GetName() const override {

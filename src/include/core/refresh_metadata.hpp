@@ -14,6 +14,7 @@
 namespace duckdb {
 
 struct RefreshCostEstimate;
+struct TransactionProgram;
 class TableCatalogEntry;
 
 // Centralized access to IVM metadata stored in system tables.
@@ -115,9 +116,10 @@ public:
 	// Schemas of a native catalog that contain `table`, in name order.
 	static vector<string> FindMetadataSchemas(Connection &con, const string &catalog, const string &table);
 	static string ResolveMetadataSchema(Connection &con, const string &catalog, const string &preferred);
-	// In autocommit mode, move a catalog's metadata into the configured schema and, for a new
-	// materialized view, create that schema. Other metadata objects keep their placement.
-	static void PrepareMetadataSchema(ClientContext &context, const string &view_catalog, bool create_schema);
+	// Only the final step of a local program may move a live registry. A
+	// separate commit requires an explicit top-level administrative command.
+	static void AppendSchemaMove(ClientContext &context, TransactionProgram &program, const MetadataLocation &from);
+	static void MigrateMetadata(ClientContext &context, const FunctionParameters &parameters);
 	// Every native metadata location containing `table`; caller-snapshot discovery includes uncommitted schemas and
 	// registries.
 	static vector<MetadataLocation> MetadataLocations(ClientContext &context, const string &table,

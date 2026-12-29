@@ -650,3 +650,45 @@ query II
 SELECT changed_metadata() > 0, compactions();
 ----
 true	1
+
+# A recoverable failure before the child's writes cannot consume its parent's completed refresh.
+statement ok
+CREATE TABLE dl.input(i INT);
+INSERT INTO dl.input VALUES (1);
+CREATE MATERIALIZED VIEW dl.parent AS SELECT count(*) AS n FROM dl.input;
+CREATE MATERIALIZED VIEW dl.child AS SELECT 10*n AS m FROM dl.parent;
+INSERT INTO dl.input VALUES (2);
+SET default_transaction_invalidation_policy = 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE';
+BEGIN;
+PRAGMA refresh('dl.parent');
+
+query I
+(FROM dl.parent EXCEPT ALL SELECT count(*) FROM dl.input) UNION ALL (SELECT count(*) FROM dl.input EXCEPT ALL FROM dl.parent);
+----
+
+statement ok
+SET openivm_test_fail_point = 'before_refresh_data';
+
+statement error
+PRAGMA refresh('dl.child');
+----
+openivm_test_fail_point 'before_refresh_data'
+
+statement ok
+COMMIT;
+RESET openivm_test_fail_point;
+RESET default_transaction_invalidation_policy;
+DETACH dl;
+ATTACH 'ducklake:{TEST_DIR}/commit_metadata.db' AS dl (DATA_PATH '{TEST_DIR}/commit_metadata');
+
+query II
+SELECT n, m FROM dl.parent, dl.child;
+----
+2	10
+
+statement ok
+PRAGMA refresh('dl.child');
+
+query I
+(FROM dl.child EXCEPT ALL SELECT 10*n FROM dl.parent) UNION ALL (SELECT 10*n FROM dl.parent EXCEPT ALL FROM dl.child);
+----

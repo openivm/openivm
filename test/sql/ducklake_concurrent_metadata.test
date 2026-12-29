@@ -108,6 +108,64 @@ COMMIT;
 ----
 Another transaction changed the OpenIVM metadata of this lake after this transaction started to read it
 
+# The hook registry also matters when a refresh only reads it. It cannot safely
+# change its decision on retry or run either hook again.
+statement ok
+INSERT INTO dl.t VALUES (42);
+
+statement ok con1
+BEGIN;
+PRAGMA refresh('dl.a');
+
+query I con1
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
+----
+
+statement ok con2
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = hook_sql || ';';
+INSERT INTO dl.log VALUES ('force retry after hook change');
+
+statement error con1
+COMMIT;
+----
+Another transaction changed the OpenIVM metadata of this lake
+
+query II
+SELECT (SELECT n FROM dl.a), (SELECT count(*) FROM dl.log WHERE v = 'a');
+----
+1	0
+
+# Neither a byte change hidden by result comparisons nor a DDL-only change can be lost on retry.
+statement ok con1
+BEGIN;
+DROP MATERIALIZED VIEW dl.x;
+
+statement ok con2
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = hook_sql || '  ';
+INSERT INTO dl.log VALUES ('force retry after edit');
+
+statement error con1
+COMMIT;
+----
+Another transaction changed the OpenIVM metadata of this lake
+
+statement ok con1
+BEGIN;
+DROP MATERIALIZED VIEW dl.x;
+
+statement ok con2
+ALTER TABLE __ducklake_metadata_dl.openivm.openivm_refresh_hooks ALTER mode SET DEFAULT 'before';
+INSERT INTO dl.log VALUES ('force retry after DDL');
+
+statement error con1
+COMMIT;
+----
+Another transaction changed the OpenIVM metadata of this lake
+
+# A successful retry must keep an existing index as well as an unrelated hook.
+statement ok
+CREATE INDEX keep_hook ON __ducklake_metadata_dl.openivm.openivm_refresh_hooks(hook_sql);
+
 # A commit that DuckLake repeats after a change to the lake alone keeps the metadata of both.
 statement ok con1
 BEGIN;
@@ -119,8 +177,22 @@ INSERT INTO dl.log VALUES ('unrelated commit');
 statement ok con1
 COMMIT;
 
+# DuckLake hides its internal catalog from duckdb_columns and duckdb_indexes.
 statement ok
 DETACH dl;
+ATTACH '{TEST_DIR}/ducklake_concurrent_metadata.db' AS meta;
+
+query III
+SELECT ends_with(hook_sql, '  '),
+       (SELECT column_default FROM duckdb_columns WHERE database_name = 'meta'
+        AND table_name = 'openivm_refresh_hooks' AND column_name = 'mode'),
+       (SELECT count(*) FROM duckdb_indexes WHERE index_name = 'keep_hook')
+FROM meta.openivm.openivm_refresh_hooks;
+----
+true	'before'	1
+
+statement ok
+DETACH meta;
 ATTACH '{TEST_DIR}/ducklake_concurrent_metadata.db' AS dl (TYPE ducklake);
 INSERT INTO dl.t VALUES (2);
 

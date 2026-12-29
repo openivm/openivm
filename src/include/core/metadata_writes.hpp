@@ -51,6 +51,11 @@ struct MetadataUpdate {
 	vector<pair<string, MetadataValue>> assignments;
 };
 
+// Registry deletions must participate in the caller's snapshot, rollback and
+// local uniqueness bookkeeping, including DROP -> CREATE in one transaction.
+void DeleteRegistryRows(ClientContext &context, TableCatalogEntry &entry,
+                        const std::function<bool(DataChunk &, idx_t)> &matches);
+
 struct MetadataDelete {
 	// The rows of `table` that belong to a view.
 	static MetadataDelete View(string table, const string &view_name) {

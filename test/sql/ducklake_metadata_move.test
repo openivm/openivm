@@ -1,5 +1,5 @@
 # name: test/sql/ducklake_metadata_move.test
-# description: The first refresh moves the metadata that older versions kept outside a lake into it, also after a crash halfway
+# description: An explicit command moves the metadata that older versions kept outside a lake into it, also after a crash halfway
 # group: [sql]
 
 require openivm
@@ -57,12 +57,30 @@ SELECT count(*) FROM openivm_views;
 ----
 4
 
-# A crash after the copy leaves both; the next refresh continues.
+# Only an executing, top-level command can initiate a cross-database move.
+statement ok
+BEGIN;
+
+statement error
+PRAGMA openivm_migrate_metadata('dl');
+----
+top-level autocommit
+
+statement ok
+ROLLBACK;
+EXPLAIN PRAGMA openivm_migrate_metadata('dl');
+
+query I
+SELECT count(*) FROM openivm_views;
+----
+4
+
+# A crash after the copy leaves both; the next migration continues.
 statement ok
 SET openivm_test_fail_point='metadata_copied';
 
 statement error
-PRAGMA refresh('dl.sums');
+PRAGMA openivm_migrate_metadata('dl');
 ----
 metadata_copied
 
@@ -75,6 +93,7 @@ SELECT (SELECT count(*) FROM openivm_views), (SELECT count(*) FROM __ducklake_me
 4	3
 
 statement ok
+PRAGMA openivm_migrate_metadata('dl');
 PRAGMA refresh('dl.sums');
 
 query II

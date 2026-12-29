@@ -722,6 +722,7 @@ struct TransactionalRefreshRun {
 	std::chrono::steady_clock::time_point execution_start;
 	idx_t statement_count = 0;
 	bool has_hook = false;
+	vector<string> deferred_cleanup;
 };
 
 // Names the view in an error of its refresh. It looks the names up only then.
@@ -759,7 +760,6 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 		}
 	}
 	const auto metadata_location = RefreshMetadata::CurrentLocation(metadata_con);
-	LakeTransaction::RecordRefresh(context, metadata_location, view_name);
 
 	// Every earlier step has finished and this one runs right away, so the pending changes the caller's transaction
 	// sees now are exact, and the plan may depend on them. The planning connection does not see them: when a source
@@ -794,13 +794,12 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	                     std::any_of(delta_activity.sources.begin(), delta_activity.sources.end(),
 	                                 [](const DeltaActivityResult::Source &source) { return !source.ok; });
 	ScopedDisabledOptimizers disabled_optimizers(context, openivm::TEMPLATE_DATA_DEPENDENT_OPTIMIZERS);
-	vector<string> deferred_cleanup;
 	bool disable_row_group_pruner = false;
 	RefreshCompileProfile compile_profile;
 	auto generate_start = std::chrono::steady_clock::now();
 	auto program = GenerateRefreshSQL(context, target, run->profiler.Enabled() ? &compile_profile : nullptr,
 	                                  &delta_activity, &run->estimate, &facts, &metadata_con,
-	                                  /*write_query_file=*/false, &deferred_cleanup, view_record,
+	                                  /*write_query_file=*/false, &run->deferred_cleanup, view_record,
 	                                  /*guard_nonfinite_repair=*/true, &disable_row_group_pruner);
 	for (const auto &entry : compile_profile.steps) {
 		run->profiler.AddMeasuredStep(entry.step_name, entry.duration_ms, entry.detail);
@@ -833,9 +832,6 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	}
 	if (separate) {
 		separate->Announce(context);
-		separate->DeferDeltaCleanup(std::move(deferred_cleanup));
-	} else {
-		lock_state.DeferDeltaCleanup(std::move(deferred_cleanup));
 	}
 	// DEFAULT now() is transaction-stable. Stamp this invocation's emitted MV deltas
 	// explicitly, and use the same boundary for its metadata, so subsequent refreshes
@@ -947,6 +943,18 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	return steps;
 }
 
+static void CompleteRefresh(ClientContext &client, const MetadataLocation &location, const string &view_name,
+                            TransactionalRefreshRun &run) {
+	// Only completed data steps justify cleanup or a consumer watermark.
+	LakeTransaction::RecordRefresh(client, location, view_name);
+	if (auto separate = SeparateMetadata::TryGet(client)) {
+		separate->DeferDeltaCleanup(std::move(run.deferred_cleanup));
+	} else {
+		TransactionalMVLockState::Get(client).DeferDeltaCleanup(std::move(run.deferred_cleanup));
+		MetadataLocator::ConcurrentCommit(client, "concurrent_commit_after_data");
+	}
+}
+
 // Writes the profile and history of a finished refresh. They commit or roll back with it.
 static ProgramStep RecordTransactionalRefresh(const shared_ptr<Connection> &session, const string &view_name,
                                               const shared_ptr<TransactionalRefreshRun> &run, bool executed) {
@@ -959,9 +967,7 @@ static ProgramStep RecordTransactionalRefresh(const shared_ptr<Connection> &sess
 		};
 		ProgramStep step;
 		if (executed) {
-			if (!SeparateMetadata::TryGet(client)) {
-				MetadataLocator::ConcurrentCommit(client, "concurrent_commit_after_data");
-			}
+			CompleteRefresh(client, location, view_name, *run);
 			auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
 			                                                                         run->execution_start)
 			                       .count();
@@ -1042,6 +1048,9 @@ static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context, const
 		step.expand = [session, target, run](ClientContext &client) {
 			ScopedDisabledOptimizers optimizers(client, openivm::REFRESH_DISABLED_OPTIMIZERS);
 			auto built = BuildTransactionalRefreshSteps(client, session, target, run);
+			if (MetadataLocator::TestPoint(client, "before_refresh_data")) {
+				throw BinderException("openivm_test_fail_point 'before_refresh_data'");
+			}
 			MetadataLocator::ConcurrentCommit(client, "concurrent_commit_before_data");
 			run->execution_start = std::chrono::steady_clock::now();
 			return built;
@@ -1335,6 +1344,8 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 		};
 		prepare.describe_error = DescribeRefreshError(session, target);
 		program.steps.push_back(std::move(prepare));
+	} else {
+		RefreshMetadata::AppendSchemaMove(context, program, target.location);
 	}
 	return program;
 }
@@ -1352,13 +1363,6 @@ static void ValidateRefreshArguments(const vector<Value> &arguments, bool pipeli
 
 static string RefreshQuery(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
 	ValidateRefreshArguments(parameters.values, pipeline);
-	if (OwnsTransaction(context)) {
-		// Moving metadata into a lake, or to a newly configured openivm_metadata_schema, commits. So it comes before
-		// the refresh takes its snapshot. It waits for other changes only when there is something to move.
-		HelperConnection con(context);
-		auto target = ParseRefreshTarget(context, con, parameters.values, pipeline);
-		RefreshMetadata::PrepareMetadataSchema(context, target.view_catalog_name, false);
-	}
 	// One statement, so the refresh compiles and runs in the caller's transaction with nothing prepared before it.
 	// The arguments are plain constants: a list would bind list_value, and looking that up opens the default database's
 	// snapshot before the refresh holds the mutation gate.

@@ -13,8 +13,7 @@ public:
 		optimize_function = RefreshInsertRuleFunction;
 	}
 
-	// Applies the rule to a statement that DuckDB will not optimize, because the user disabled the optimizer or its
-	// extensions: the changes of a source must be captured all the same.
+	// Attach source DDL here and capture DML here too if DuckDB skips the optimizer extension.
 	static void PostBind(PlannerExtensionInput &input, BoundStatement &statement);
 	static void RefreshInsertRuleFunction(OptimizerExtensionInput &input, duckdb::unique_ptr<LogicalOperator> &plan);
 };

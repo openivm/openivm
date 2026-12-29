@@ -107,3 +107,103 @@ query I
 SELECT count(*) FROM ((SELECT * FROM "Archived Control".openivm_compiled_statements EXCEPT ALL SELECT * FROM statements_before_move) UNION ALL (SELECT * FROM statements_before_move EXCEPT ALL SELECT * FROM "Archived Control".openivm_compiled_statements));
 ----
 0
+
+# A failed or discarded operation must leave a live registry where it is.
+statement ok
+CREATE INDEX keep_hook ON "Archived Control".openivm_refresh_hooks(mode);
+SET openivm_metadata_schema='alt';
+
+statement error
+CREATE MATERIALIZED VIEW legacy_mv AS SELECT k FROM legacy_src;
+----
+already exists
+
+statement error
+ALTER MATERIALIZED VIEW missing_view SET REFRESH EVERY '1 hour';
+----
+does not exist
+
+statement error
+PRAGMA refresh('missing_view');
+----
+does not exist
+
+statement ok
+INSERT INTO "Archived Control".openivm_refresh_hooks
+SELECT view_name, 'SELECT error(''stop before move'')', 'after'
+FROM "Archived Control".openivm_views WHERE view_sql_name='legacy_mv';
+INSERT INTO legacy_src VALUES (8,11);
+
+statement error
+PRAGMA refresh('legacy_mv');
+----
+stop before move
+
+query TII
+SELECT schema_name, (SELECT count(*) FROM duckdb_schemas WHERE schema_name='alt'),
+       (SELECT count(*) FROM legacy_mv WHERE k=8)
+FROM duckdb_indexes WHERE index_name='keep_hook';
+----
+Archived Control	0	0
+
+# DuckDB DROP alone can discard a hook edit committed outside this snapshot.
+# Force the other commit after the data step, before copying the registry.
+statement ok
+UPDATE "Archived Control".openivm_refresh_hooks SET hook_sql='SELECT 1';
+SET openivm_test_concurrent_sql = 'UPDATE "Archived Control".openivm_refresh_hooks SET hook_sql=''SELECT 2''';
+SET openivm_test_fail_point = 'concurrent_commit_after_data';
+
+statement error
+PRAGMA refresh('legacy_mv');
+----
+older source snapshot
+
+statement ok
+RESET openivm_test_fail_point;
+RESET openivm_test_concurrent_sql;
+
+query TI
+SELECT hook_sql, (SELECT count(*) FROM legacy_mv WHERE k=8) FROM "Archived Control".openivm_refresh_hooks;
+----
+SELECT 2	0
+
+statement ok
+DELETE FROM "Archived Control".openivm_refresh_hooks;
+PRAGMA refresh('legacy_mv');
+
+query TII
+SELECT schema_name, (SELECT count(*) FROM alt.openivm_views), (SELECT s FROM legacy_mv WHERE k=8)
+FROM duckdb_indexes WHERE index_name='keep_hook';
+----
+alt	2	11
+
+# A separate registry needs an explicit move, even in autocommit.
+load {TEST_DIR}/migration_frontend.db
+
+statement ok
+RESET openivm_metadata_schema;
+ATTACH '{TEST_DIR}/migration_data.db' AS data_db;
+ATTACH '{TEST_DIR}/migration_control.db' AS control_db;
+SET openivm_metadata_catalog='control_db';
+CREATE TABLE data_db.t(i INT);
+CREATE MATERIALIZED VIEW data_db.v AS SELECT i FROM data_db.t;
+CREATE INDEX separate_index ON control_db.main.openivm_refresh_hooks(mode);
+SET openivm_metadata_schema='separate_schema';
+INSERT INTO data_db.t VALUES (2);
+PRAGMA refresh('data_db.v');
+
+query TI
+SELECT schema_name, (SELECT i FROM data_db.v) FROM duckdb_indexes WHERE index_name='separate_index';
+----
+main	2
+
+statement ok
+PRAGMA openivm_migrate_metadata('data_db');
+INSERT INTO data_db.t VALUES (3);
+PRAGMA refresh('data_db.v');
+
+query TII
+SELECT schema_name, (SELECT count(*) FROM control_db.separate_schema.openivm_views),
+       (SELECT sum(i) FROM data_db.v) FROM duckdb_indexes WHERE index_name='separate_index';
+----
+separate_schema	1	5

@@ -114,16 +114,31 @@ target aborts rather than risk deleting changes another view still needs.
 
 ## Existing databases
 
-Changing `openivm_metadata_schema` moves existing control metadata within the same
-catalog on the next CREATE or refresh. The move is atomic: definitions, dependencies,
-watermarks, history, profiles and compiled SQL archives move together, or the old
-placement remains intact. Internal backing and delta tables keep their locations.
-A PostgreSQL move leaves an `openivm_metadata_redirect` locator in the old schema,
-committed with the move, so frontend markers still resolve after reopening.
+When a view and its control metadata share one database, changing
+`openivm_metadata_schema` moves the registry at the end of the next successful
+autocommit CREATE MATERIALIZED VIEW, ALTER MATERIALIZED VIEW or refresh.
+The operation first runs against the original registry. Moving its rows, table
+definitions and indexes is the last step of that transaction. A discarded plan,
+failed hook or conflicting move leaves the original placement intact. A move
+refuses to merge tables with existing targets. Backing and delta tables stay put.
 
-The move runs in autocommit mode. An explicit transaction keeps its existing metadata
-location until commit or rollback. New metadata uses `main` when the schema setting is
-empty; existing metadata is discovered in its current schema.
+An explicit transaction keeps its existing location until commit or rollback.
+With an empty schema setting, new native registries use `main` and existing
+registries stay in their current schema. A DuckLake registry normally uses `openivm`.
+
+When metadata is **in a separate database**, normal view operations keep using
+its registry. To move that registry to a different schema, select the schema and
+run the administrative command in top-level autocommit. The argument names
+the database containing the views, here `sales_db`.
+
+```sql
+SET openivm_metadata_schema = 'control_v2';
+PRAGMA openivm_migrate_metadata('sales_db');
+```
+
+A PostgreSQL move leaves an `openivm_metadata_redirect` locator in the old
+schema so that frontend markers still resolve after reopening. The redirect
+commits with the move.
 
 Changing the metadata **catalog** still requires an explicit migration. Select the
 catalog before creating views; OpenIVM rejects a conflicting catalog ownership marker.
@@ -330,14 +345,18 @@ view that was refreshed before it gets the new snapshot as its watermark. Any ot
 so that its next refresh recomputes it. An error fails the commit.
 
 When another commit takes the snapshot id first, DuckLake rolls back and tries again with the data files it already
-wrote. OpenIVM keeps two copies of every metadata table it writes in the transaction: from before the first write, and
-from when the last statement that wrote it finished. It puts the second copies back before the next attempt, which then
-gets its own snapshot recorded.
+wrote. OpenIVM saves the original state of the metadata tables it accesses for the program, including
+registry reads used to choose hooks. A table it writes also gets a second image after the caller's statement
+finishes. On retry, `LakeTransaction::Restore` checks the native catalog entry and version, then compares
+typed binary row values with multiplicity. Row order is irrelevant. Trailing spaces and floating-point
+differences matter.
 
-First it compares the tables with the copies from before. A difference means that another transaction changed the
-metadata after this one fixed its snapshot of the lake. The mutation gate cannot prevent that: a transaction can read
-the lake long before its first refresh takes the gate, and a hook is registered without the gate. The decisions of this
-transaction rest on the old metadata, so OpenIVM fails its commit instead of merging the two.
+The gate cannot prevent an earlier snapshot or an independent hook edit. A conflicting change aborts
+the commit. Even a change to an unrelated row of a checked table can therefore require a fresh transaction.
+A safe retry removes and inserts only the differences between the images. Existing tables keep their indexes
+and unchanged rows. Only tables originally created by this transaction may be recreated. If a retry would
+require altering an existing table's schema, OpenIVM refuses it. This costs a scan and storage for the images
+but never reruns a hook. The next commit attempt records its own snapshot.
 
 In autocommit mode, DuckLake also commits its metadata transaction before it compacts files, when the lake has no
 changes yet. For a hook that compacts, that is too early: the refresh can still fail. DuckLake does not do so inside an
@@ -345,11 +364,20 @@ explicit transaction, and OpenIVM plans every statement of a refresh as part of 
 
 ## Metadata of lakes from older versions
 
-Older versions kept the metadata of a lake's views in the default database. The first refresh, CREATE, ALTER or DROP in
-autocommit mode moves the rows of that lake into it (`MoveMetadataIntoLake`), unless `openivm_metadata_catalog` is set.
-One transaction copies them into the lake, and from then on the copy counts. A second one deletes the old rows; after a
-crash between the two, the next statement repeats the move. Until the move, a refresh works as for any metadata outside
-the lake. An older OpenIVM version finds no views in a lake that has moved.
+Older versions kept the metadata of a lake's views in the default database.
+To move it into an attached DuckDB-backed lake named `dl`, run the following
+in top-level autocommit.
+
+```sql
+RESET openivm_metadata_catalog;
+PRAGMA openivm_migrate_metadata('dl');
+```
+
+The first transaction copies the lake's rows into its metadata catalog. The
+copy becomes authoritative when it commits. A second transaction removes the
+old rows. If interrupted between commits, repeat the same command to finish
+cleanup. Until migration, refresh follows the rules for separately stored
+metadata. Older versions can no longer find the migrated views.
 
 ## Tests
 

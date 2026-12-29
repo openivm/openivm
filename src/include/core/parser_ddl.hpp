@@ -28,21 +28,22 @@ static constexpr const char *EXECUTE_LIFECYCLE_FUNCTION = "openivm_execute_lifec
 struct TransactionalDDLInfo : TableFunctionInfo {
 	string view_key;
 	string view_catalog;
-	string metadata_catalog;
-	string metadata_schema;
+	MetadataLocation location;
+	bool creates_view = false;
 	SeparateMetadata::Commit separate = SeparateMetadata::Commit::NONE;
 };
 
 // The statements of a CREATE, ALTER or DROP that belong in one transaction, and the settings its planning recorded.
 struct LifecycleProgram {
-	explicit LifecycleProgram(string sql = string(), Value collation = Value(), Value time_zone = Value())
-	    : sql(std::move(sql)), collation(std::move(collation)), time_zone(std::move(time_zone)) {
+	explicit LifecycleProgram(string sql = string()) : sql(std::move(sql)) {
 	}
 
 	string sql;
 	Value collation;
 	Value time_zone;
-	// The view, when its metadata is in another database than the rest that the program writes.
+	// Only CREATE populates a view and can advance its source watermarks.
+	MetadataLocation location;
+	bool creates_view = false;
 	SeparateMetadata::Commit separate = SeparateMetadata::Commit::NONE;
 	string view_catalog;
 	string view_key;

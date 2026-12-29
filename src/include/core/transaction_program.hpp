@@ -66,7 +66,7 @@ unique_ptr<LogicalOperator> &ExecutedPlan(unique_ptr<LogicalOperator> &plan);
 void RegisterProgramWrite(ClientContext &context, AttachedDatabase &database, DatabaseModificationType modifications);
 
 // For a function that writes on a connection of its own, where neither that check nor a rollback reaches.
-void RejectInHook(ClientContext &context, const Identifier &function);
+void RejectIndependentExecution(ClientContext &context, const Identifier &function);
 
 // Only a top-level autocommit statement can delegate independently committed work. A hook can still see the
 // autocommit flag while its enclosing program has uncommitted changes. Check this before starting any writes.

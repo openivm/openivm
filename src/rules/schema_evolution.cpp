@@ -20,6 +20,7 @@
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
@@ -391,8 +392,8 @@ ForEachDependentView(ClientContext &context, const string &source_catalog, const
 	}
 }
 
-string FirstMVReferencingColumn(ClientContext &context, const string &source_catalog, const string &source_schema,
-                                const string &table_name, const string &col_name) {
+static string FirstMVReferencingColumn(ClientContext &context, const string &source_catalog,
+                                       const string &source_schema, const string &table_name, const string &col_name) {
 	auto qualified_source = SqlUtils::FullName(source_catalog, source_schema, table_name);
 	ColumnRename probe {qualified_source, col_name, col_name};
 	string referencing;
@@ -455,8 +456,9 @@ private:
 	unique_ptr<MutationLockGuard> mutation_guard;
 };
 
-void RenameColumnInDependentViews(ClientContext &context, const string &source_catalog, const string &source_schema,
-                                  const string &table_name, const string &old_name, const string &new_name) {
+static void RenameColumnInDependentViews(ClientContext &context, const string &source_catalog,
+                                         const string &source_schema, const string &table_name, const string &old_name,
+                                         const string &new_name) {
 	struct RenamedView {
 		MetadataLocation location;
 		string view_name;
@@ -511,6 +513,54 @@ void RenameColumnInDependentViews(ClientContext &context, const string &source_c
 		SqlUtils::QueryOrThrow(con, view.updates.ToSQL(view.location),
 		                       "Cannot persist renamed materialized view metadata: %s");
 	}
+}
+
+void AlterSourceDelta(ClientContext &context, AlterTableInfo &alter, const string &catalog, const string &schema,
+                      const string &table, const TableCatalogEntry &delta) {
+	string new_column;
+	switch (alter.alter_table_type) {
+	case AlterTableType::RENAME_TABLE:
+	case AlterTableType::ALTER_COLUMN_TYPE:
+		throw CatalogException("Cannot %s on IVM-tracked source '%s': OpenIVM cannot preserve its delta capture "
+		                       "and dependent view definitions across this change. Drop its dependent "
+		                       "materialized views first, alter the source, then recreate the views.",
+		                       alter.alter_table_type == AlterTableType::RENAME_TABLE ? "rename table"
+		                                                                              : "change column type",
+		                       SqlUtils::FullName(catalog, schema, table));
+	case AlterTableType::ADD_COLUMN:
+		new_column = alter.Cast<AddColumnInfo>().new_column.Name().GetIdentifierName();
+		break;
+	case AlterTableType::RENAME_COLUMN:
+		new_column = alter.Cast<RenameColumnInfo>().new_name.GetIdentifierName();
+		break;
+	case AlterTableType::REMOVE_COLUMN: {
+		auto &column = alter.Cast<RemoveColumnInfo>().removed_column.GetIdentifierName();
+		auto view = FirstMVReferencingColumn(context, catalog, schema, table, column);
+		if (!view.empty()) {
+			throw CatalogException("Cannot drop column '%s': it is referenced by materialized view '%s'. Drop the "
+			                       "view first.",
+			                       column, view);
+		}
+		break;
+	}
+	default:
+		return;
+	}
+	if (StringUtil::CIEquals(new_column, openivm::MULTIPLICITY_COL) ||
+	    StringUtil::CIEquals(new_column, openivm::TIMESTAMP_COL)) {
+		throw CatalogException("Cannot name a column '%s' on IVM-tracked source '%s': the name is reserved for "
+		                       "OpenIVM change tracking",
+		                       new_column, SqlUtils::FullName(catalog, schema, table));
+	}
+	TransactionalMVLockState::Get(context).MarkOwnershipMetadataWrite();
+	RegisterProgramWrite(context, delta.catalog.GetAttached(), DatabaseModificationType::ALTER_TABLE);
+	if (alter.alter_table_type == AlterTableType::RENAME_COLUMN) {
+		RenameColumnInDependentViews(context, catalog, schema, table,
+		                             alter.Cast<RenameColumnInfo>().old_name.GetIdentifierName(), new_column);
+	}
+	auto delta_alter = alter.Copy();
+	delta_alter->SetQualifiedName(Identifier(catalog), delta.schema.name, delta.name);
+	delta.catalog.Alter(context, *delta_alter);
 }
 
 } // namespace duckdb

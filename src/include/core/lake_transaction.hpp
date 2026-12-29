@@ -26,6 +26,8 @@ struct StatementProperties;
 class LakeTransaction : public ClientContextState {
 public:
 	static void Register(DatabaseInstance &db);
+	// A failed extension load callback can leave the unguarded function registered.
+	static void RequireBinders(ClientContext &context);
 	// Whether DuckLake opened this connection, for a transaction of its caller.
 	static bool IsLakeConnection(ClientContext &context);
 	// Settings copied from another connection must not carry its identity.
@@ -48,10 +50,14 @@ public:
 	using Evaluate = std::function<Value(const string &query)>;
 	static bool TryExecute(ClientContext &caller, SQLStatement &statement, const Evaluate &evaluate,
 	                       unique_ptr<QueryResult> &result);
+	// A registry can determine the work of a refresh even when the program only reads it.
+	static void RecordRead(ClientContext &caller, ClientContext &lake, const QualifiedName &table);
 	// OpenIVM is about to write `table` on `lake`, which For() returned to `caller`.
 	static void RecordWrite(ClientContext &caller, ClientContext &lake, const QualifiedName &table);
-	// The transaction of `caller` creates or refreshes a view with its metadata at `location`.
+	// The data steps of CREATE or refresh finished. Later steps may now read their output.
 	static void RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name);
+	// The commit callback must address the registry in its final schema.
+	static void MovedRegistry(ClientContext &caller, const string &catalog, const string &schema);
 	// Binding itself can flush inlined deletions. That write survives even if no operator runs.
 	static void RecordBindWrite(ClientContext &caller, AttachedDatabase &database);
 	// A statement of the user is planned in the transaction of `caller`, by itself or in a hook. This finds what it
@@ -81,19 +87,25 @@ public:
 	                                  PreparedStatementMode mode) override;
 
 private:
-	// A metadata table as one transaction sees it, without `info` when it does not exist.
+	// A metadata table as one transaction sees it, without rows when the table does not exist.
 	struct TableImage {
-		unique_ptr<CreateInfo> info;
+		// Native catalog version, including changes to defaults, constraints and column names.
+		idx_t oid = 0;
+		transaction_t timestamp = 0;
 		unique_ptr<ColumnDataCollection> rows;
 	};
-	// A metadata table that OpenIVM writes: before its first write in the lake transaction, and as the last finished
-	// statement of the caller left it. The latter is not `complete` until that statement finishes.
-	struct WrittenTable {
+	// Validate the original snapshot on retry. Only a table that OpenIVM actually
+	// wrote has an after-image, captured when the caller's statement finished.
+	enum class Observation { READ, PENDING, COMPLETE };
+	struct MetadataTable {
 		QualifiedName name;
 		TableImage before;
 		TableImage after;
-		bool complete = false;
+		Observation state = Observation::READ;
+		// Only a table created by the transaction needs a definition on retry.
+		unique_ptr<CreateInfo> created;
 	};
+	MetadataTable &Observe(ClientContext &lake, const QualifiedName &table);
 	static LakeTransaction &Get(ClientContext &context);
 	static TableImage ReadTable(ClientContext &context, const QualifiedName &name);
 	void CompleteImages(ClientContext &context);
@@ -101,9 +113,9 @@ private:
 	void ReadOwnCommit(ClientContext &context);
 	void RecordOwnChanges(ClientContext &context, const Value &snapshot, const string &changes);
 
-	// About the transaction of a connection that DuckLake opened: the tables that OpenIVM wrote in it and the views it
+	// About the transaction of a connection that DuckLake opened: the metadata tables it used and the views it
 	// refreshed, in order. Both outlive a failed commit attempt.
-	vector<WrittenTable> written_tables;
+	vector<MetadataTable> metadata_tables;
 	vector<pair<MetadataLocation, string>> refreshed;
 	// About one attempt to commit it: whether the images must be put back first, and whether the metadata has the
 	// changes that the attempt commits.
@@ -111,7 +123,13 @@ private:
 	bool recorded = false;
 
 	// About the transaction of a connection that uses lakes: the connections whose images its statement outdated.
-	unordered_map<ClientContext *, weak_ptr<ClientContext>> written_lakes;
+	struct StatementLake {
+		weak_ptr<ClientContext> connection;
+		idx_t refresh_start;
+		idx_t metadata_start;
+	};
+	unordered_map<ClientContext *, StatementLake> written_lakes;
+	static LakeTransaction &TouchLake(ClientContext &caller, ClientContext &lake);
 	// Whether a statement of the user may have changed the database that the transaction modifies. DuckDB also counts a
 	// database as modified by an EXPLAIN of a write, or by the metadata of a refresh.
 	bool other_writes = false;

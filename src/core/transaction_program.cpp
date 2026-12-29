@@ -212,8 +212,8 @@ void ReadyProgramPipelines(ClientContext &context, const PhysicalOperator &op) {
 		if (name == "checkpoint" || name == "force_checkpoint") {
 			throw InvalidInputException("A refresh hook cannot run CHECKPOINT. Run it outside refresh");
 		}
-		if (name == "ducklake_commit") {
-			RejectInHook(context, name);
+		if (name == "ducklake_commit" || name == "json_execute_serialized_sql") {
+			RejectIndependentExecution(context, name);
 		}
 	}
 	// As in Executor::InitializeInternal, ready the detached recursive CTE pipelines after Build.
@@ -615,10 +615,14 @@ void RegisterProgramWrite(ClientContext &context, AttachedDatabase &database, Da
 	statement.wrote = true;
 }
 
-void RejectInHook(ClientContext &context, const Identifier &function) {
+void RejectIndependentExecution(ClientContext &context, const Identifier &function) {
 	auto running = GetStatementState(context).running;
 	if (running && running->hook_owner) {
 		throw InvalidInputException("A refresh hook cannot call %s: it runs outside the refresh transaction",
+		                            function.GetIdentifierName());
+	}
+	if (running || ScopedViewCompilation::IsActive(context)) {
+		throw InvalidInputException("A materialized view cannot call %s: it runs outside the view transaction",
 		                            function.GetIdentifierName());
 	}
 }

@@ -52,7 +52,9 @@ The examples below register hooks by selecting the key this way. A hook row whos
   pipeline. A hook cannot start or end a transaction, including through `EXPLAIN ANALYZE`
   or a nested program. Run checkpoints outside hooks. DuckLake can perform checkpoint
   maintenance on another connection. For the same reason a hook cannot call
-  `ducklake_commit` or the table function `json_execute_serialized_sql`. The `PRAGMA` with
+  `ducklake_commit` or the table function `json_execute_serialized_sql`. Materialized view
+  definitions also reject this table function, even for a read-only query. It opens another
+  connection while binding and can already cause writes there. In a hook the `PRAGMA` with
   that name runs in the refresh transaction and can be used. An unreadable hook table, a view
   in its place or an invalid mode on a selected view fails the refresh.
 - **Write destinations.** All three modes may read attached databases and write temporary
@@ -179,8 +181,11 @@ hooks too, in autocommit and inside explicit transactions.
 
 ## Use Cases
 
-Rollback covers transactional database writes. Files, network calls, sequence allocations
-and external effects of extensions such as a SIDRA flush can survive a failed refresh.
+Rollback covers database writes made through the refresh transaction. Use extension
+functions that read without side effects or register their writes with that transaction.
+OpenIVM guards the DuckLake and JSON operations listed above. It cannot inspect private
+connections inside arbitrary third-party functions. Files, network calls, sequence
+allocations and external effects such as a SIDRA flush can survive a failed refresh.
 Use a separate delivery process when these effects must follow a successful commit.
 
 - **SIDRA**: Register `PRAGMA flush()` as a replace-hook for centralized MVs

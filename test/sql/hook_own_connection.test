@@ -31,14 +31,13 @@ INSERT INTO commands VALUES
     ('flush', 'FROM flush_lake()'),
     ('explained_flush', 'EXPLAIN FROM flush_lake()'),
     ('prepared_flush', 'PREPARE flush AS FROM flush_lake()'),
-    ('nested', 'FROM system.main.openivm_execute_lifecycle(''FROM write_sink()'', NULL, NULL)'),
     ('lake_commit', 'FROM ducklake_commit(''main'', -1)');
 
 # DuckLake writes the file of this deletion while it binds the flush. CREATE MACRO binds it too, so delete after that.
 statement ok
 DELETE FROM lake.t WHERE i = 3;
 
-foreach command json prepared analyzed flush explained_flush prepared_flush nested lake_commit
+foreach command json prepared analyzed flush explained_flush prepared_flush lake_commit
 
 statement ok
 INSERT OR REPLACE INTO openivm_refresh_hooks SELECT view_name, sql || '; SELECT error(''late'')', 'after' FROM openivm_views, commands WHERE label = '{command}';
@@ -80,14 +79,36 @@ SELECT (SELECT count(*) FROM sink.log), (SELECT count(*) FROM log);
 ----
 0	1
 
-# The query of a view can still read the function.
-statement ok
-CREATE MATERIALIZED VIEW j AS SELECT i, x FROM src, json_execute_serialized_sql(json_serialize_sql('SELECT 42 AS x'));
-INSERT INTO src VALUES (5);
-
-statement ok
-PRAGMA refresh('j');
-
-query II
-(FROM j EXCEPT ALL SELECT i, 42 FROM src) UNION ALL (SELECT i, 42 FROM src EXCEPT ALL FROM j);
+# CREATE binds once for source discovery before compiling the view. Neither pass may flush lake data
+# or enter a function that opens another connection, even if it is hidden behind a macro.
+statement error
+CREATE MATERIALIZED VIEW j AS FROM ducklake_flush_inlined_data('lake');
 ----
+cannot flush DuckLake data
+
+statement error
+CREATE MATERIALIZED VIEW j AS FROM flush_lake();
+----
+it runs outside the view transaction
+
+query I
+SELECT count(*) FROM __ducklake_metadata_lake.ducklake_delete_file;
+----
+0
+
+# Standalone use of the table function is unchanged.
+query I
+FROM json_execute_serialized_sql(json_serialize_sql('SELECT 42 AS x'));
+----
+42
+
+# The dedicated session consumes its lifecycle program exactly once.
+statement error
+FROM system.main.openivm_execute_lifecycle();
+----
+requires a staged lifecycle program
+
+statement error
+CREATE MATERIALIZED VIEW independent AS FROM json_execute_serialized_sql(json_serialize_sql('SELECT 1 AS i'));
+----
+it runs outside the view transaction

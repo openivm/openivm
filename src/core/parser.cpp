@@ -226,14 +226,10 @@ static ParserExtensionPlanResult PlanAlterMaterializedView(ClientContext &contex
 	ScopedDefaultCollation planning_collation(context, Value(creation_collation));
 	auto &parse_data_ref = dynamic_cast<MaterializedViewParseData &>(*parse_data);
 	auto target = ResolveExistingMaterializedViewTarget(context, parse_data_ref.target_name);
-	RefreshMetadata::PrepareMetadataSchema(context, target.catalog_name, false);
 	HelperConnection con(context);
-	auto metadata_location = MetadataLocator::Resolve(context, con, target.catalog_name);
-	metadata_location = RefreshMetadata::UseCatalog(context, con, target.catalog_name);
-	const auto &default_db = metadata_location.catalog;
-	const auto &default_schema = metadata_location.schema;
-	info->metadata_catalog = default_db;
-	info->metadata_schema = default_schema;
+	auto metadata_location = RefreshMetadata::UseCatalog(context, con, target.catalog_name);
+	info->view_catalog = target.catalog_name;
+	info->location = metadata_location;
 	ReadCallerMetadata(context, con);
 	ParserExtensionPlanResult result;
 
@@ -275,9 +271,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	ParserExtensionPlanResult result;
 
 	auto target = ResolveMaterializedViewTarget(context, parse_data_ref.target_name);
-	// Apply a newly configured metadata schema before reading metadata: move existing
-	// metadata there, or create it for a catalog's first materialized view.
-	RefreshMetadata::PrepareMetadataSchema(context, target.catalog_name, true);
 	HelperConnection con(context);
 	auto metadata_location = MetadataLocator::Resolve(context, con, target.catalog_name);
 	// Metadata outside the view's database is committed separately from its data,
@@ -316,8 +309,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	auto default_context_start = create_profile_now();
 	string default_db = metadata_location.catalog;
 	string default_schema = metadata_location.schema;
-	info->metadata_catalog = default_db;
-	info->metadata_schema = default_schema;
+	info->location = metadata_location;
 	add_create_profile_step("create_compile_default_context", default_context_start);
 	string default_catalog_schema =
 	    SqlUtils::QuoteIdentifier(default_db) + "." + SqlUtils::QuoteIdentifier(default_schema);
@@ -326,17 +318,25 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Whether the caller's catalog/schema differs from the metadata location the helper uses.
 	const bool caller_location_differs = current_catalog != default_db || current_schema != default_schema;
 
-	// Shared metadata migrations execute before the lifecycle program.
-	// Retain their actual measurements in that CREATE's profile as well.
-	// The program itself creates them for a lake, in the lake's transaction.
+	MetadataLocator::RequireWritable(metadata_location, "create materialized view");
 	const bool lake_metadata = LakeTransaction::IsMetadataCatalog(*context.db, default_db);
-	if (!lake_metadata) {
-		InitializeMVMetadata(context, con, default_db, default_schema, remote_metadata,
-		                     create_profile_enabled ? &create_profile_steps : nullptr);
+	// Concurrent creators can already hold a snapshot during source allocation.
+	// Bootstrap an empty shared registry before publication. Never migrate an
+	// existing local registry on this connection, even during API preparation.
+	if (!lake_metadata && OwnsTransaction(context)) {
+		bool bootstrap =
+		    !con.TableInfo(Identifier(default_db), Identifier(default_schema), Identifier(openivm::VIEWS_TABLE));
+		if (bootstrap && !StringUtil::CIEquals(default_schema, DEFAULT_SCHEMA)) {
+			SqlUtils::QueryOrThrow(con, "CREATE SCHEMA IF NOT EXISTS " + default_catalog_schema, "%s");
+			RefreshMetadata::UseLocation(con, metadata_location);
+		}
+		if (bootstrap || MetadataLocator::SpansDatabases(metadata_location, target.catalog_name)) {
+			InitializeMVMetadata(context, con, default_db, default_schema, remote_metadata,
+			                     create_profile_enabled ? &create_profile_steps : nullptr);
+		}
 	}
 	ReadCallerMetadata(context, con);
 
-	MetadataLocator::RequireWritable(metadata_location, "create materialized view");
 	MetadataLocator::ValidateExclusive(con, metadata_location);
 	// A view inside the remote metadata catalog would share its database with the
 	// metadata and skip the split protocol; that execution model is not validated.
@@ -2563,7 +2563,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		result.parameters.push_back(Value(q));
 	}
 
-	LakeTransaction::RecordRefresh(context, metadata_location, view_name);
+	// Metadata-only reclassification can return earlier without populating a view.
+	info->creates_view = true;
 	// Return DDL executor table function
 	ConfigureLifecycleResult(result, std::move(info));
 	return result;
@@ -2579,11 +2580,15 @@ static void AdmitAutocommitCreateSources(ClientContext &context, MaterializedVie
 	}
 	auto &locks = TransactionalMVLockState::Get(context);
 	{
+		// Discovery binds the user query too. A binder can write even if no operator
+		// survives and DuckDB never sees a modified database.
+		ScopedViewCompilation compilation(context);
 		auto statement = parse_data.statement->Copy();
 		openivm::TimeTravelPins::Peel(context, *statement);
 		auto &select = *statement->Cast<CreateStatement>().info->Cast<CreateTableInfo>().query;
 		Planner planner(context);
 		planner.CreatePlan(select.Copy());
+		LakeTransaction::RejectWrites(context, *planner.plan);
 		InlineCtesIfPresent(context, *planner.binder, planner.plan);
 		auto facts = BuildCreateMVPlanFacts(planner.plan.get(), SqlUtils::SessionDefaultLocation(context).catalog);
 		for (const auto &entry : facts.source_table_info) {
@@ -2603,10 +2608,9 @@ static void AdmitAutocommitCreateSources(ClientContext &context, MaterializedVie
 		throw TransactionException("OpenIVM source admission requires an unwritten autocommit transaction");
 	}
 	auto query_id = context.transaction.GetActiveQuery();
-	// A read-only commit preserves the enclosing native planner's profiling state;
-	// TransactionContext::Rollback would reset it. The outer mutation guard and
-	// these source guards survive the transaction callbacks, so there is no gap.
-	context.transaction.Commit();
+	// Discovery has nothing to publish. The outer mutation guard and these
+	// source guards survive the transaction callbacks, so there is no gap.
+	context.transaction.Rollback(nullptr);
 	context.transaction.BeginTransaction();
 	context.transaction.SetActiveQuery(query_id);
 	locks.RestoreSourcePublicationLocks(std::move(publication_locks));
@@ -2617,6 +2621,7 @@ ParserExtensionPlanResult
 MaterializedViewParserExtension::PlanCreateFunction(ParserExtensionInfo *info, ClientContext &context,
                                                     unique_ptr<ParserExtensionParseData> parse_data) {
 	MutationLockGuard admission_guard(context);
+	LakeTransaction::RequireBinders(context);
 	AdmitAutocommitCreateSources(context, dynamic_cast<MaterializedViewParseData &>(*parse_data));
 	return PlanCreateMaterializedView(context, std::move(parse_data), make_shared_ptr<TransactionalDDLInfo>());
 }
@@ -2822,12 +2827,11 @@ struct TrackedDropProgram {
 		if (MetadataLocator::SpansDatabases(metadata_location, location.catalog_name)) {
 			program.separate = SeparateMetadata::Commit::METADATA_LAST;
 			program.view_catalog = location.catalog_name;
-			program.view_key = view.second;
 			staged = true;
 		}
+		program.view_key = view.second;
 		programs.push_back(std::move(program));
 		views.push_back(view);
-		LifecycleChanges::Get(context).Add(view.second);
 		staged |= MetadataLocator::SpansDatabases(metadata_location, owner_catalog);
 		OPENIVM_DEBUG_PRINT("[DROP] Appended tracked view '%s' (staged=%d)\n", view.second.c_str(), staged);
 	}
@@ -3157,15 +3161,16 @@ static void BindLifecycle(PlannerExtensionInput &input, BoundStatement &statemen
 		auto &get = plan->Cast<LogicalGet>();
 		if (get.function.GetName().GetIdentifierName() == OPENIVM_TRANSACTIONAL_DDL_FUNCTION) {
 			auto &info = get.function.function_info->Cast<TransactionalDDLInfo>();
-			LifecycleChanges::Get(input.context).Add(info.view_key);
 			LifecycleProgram program;
 			program.sql =
-			    RenderTransactionalDDL(input.context, get.parameters, info.metadata_catalog, info.metadata_schema);
+			    RenderTransactionalDDL(input.context, get.parameters, info.location.catalog, info.location.schema);
 			program.collation = ProgramCreationCollation(get.parameters);
 			program.time_zone = ProgramCreationTimeZone(get.parameters);
 			program.separate = info.separate;
 			program.view_catalog = info.view_catalog;
 			program.view_key = info.view_key;
+			program.location = info.location;
+			program.creates_view = info.creates_view;
 			const bool own_transaction = info.separate != SeparateMetadata::Commit::NONE;
 			plan = BindLifecycleProgram(input.binder, {std::move(program)}, own_transaction);
 			return;

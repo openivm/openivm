@@ -142,6 +142,9 @@ vector<MetadataRows> ReadMetadata(Connection &con, const vector<MetadataRead> &r
 			// An error stays an error: a query on `con` would see the committed table, not this transaction's.
 			auto &context = LakeTransaction::For(*transaction, names[i].Catalog().GetIdentifierName());
 			TryScanMetadata(context, names[i], reads[i], results[i]);
+			if (!results[i].error.HasError() || results[i].error.Type() == ExceptionType::CATALOG) {
+				LakeTransaction::RecordRead(*transaction, context, names[i]);
+			}
 		}
 		return results;
 	}

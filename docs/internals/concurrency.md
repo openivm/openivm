@@ -15,6 +15,45 @@ multi-lock hierarchy. Unrelated OpenIVM mutations in the same database also seri
 ordinary reads remain concurrent. The [automatic refresh daemon](../refresh/automatic-refresh.md)
 waits behind an active mutation and refreshes once it acquires the gate.
 
+## Transactional execution invariants
+
+Check all four rules when introducing a binder, a physical operator, a new way to run SQL or a new metadata write.
+The tests below exercise boundaries where the same SQL can have different effects.
+
+1. **Planning cannot publish work.** DuckDB can discard a prepared or extracted plan, even one containing
+   `EXPLAIN ANALYZE`. The optimizer may reserve a source and attach a lifecycle operator. Only the executing
+   `PhysicalSourceLifecycle` may rewrite dependent definitions and alter the delta alongside the source.
+   Guard the first CREATE discovery bind with `ScopedViewCompilation` and roll back that discovery transaction
+   before renewing its snapshot. Existing shared infrastructure allocation has its own cleanup protocol and
+   grants no ownership of a source. [Discarded API plans](../../test/integration/source_delta_publication_test.cpp)
+   must leave a reopened database usable. Bind source lifecycle operators on the inner statement before
+   PREPARE wraps it. Rebind the handle on execution because source ownership can change.
+   [An executed ALTER](../../test/sql/schema_evolution.test) must update
+   source, delta and dependents together within one database. Move a live registry only as a final
+   transaction step, holding publication locks and checking the snapshot of each table. A move across
+   databases requires [explicit migration](metadata-placement.md#existing-databases).
+2. **Only completed work advances progress.** Evidence that a source *may* have changed can force recomputation.
+   It cannot prove a consumer read the new rows. Record CREATE and refresh in data completion order, so a later
+   node sees the work immediately. Register cleanup after the data steps. If the enclosing statement fails,
+   remove its records and keep the previous statements' history. Any partial write invalidates the transaction.
+   [Fail a child before it writes](../../test/sql/ducklake_commit_metadata.test), commit a successful parent,
+   reopen the lake and verify that the next refresh still picks up the parent change.
+3. **Know the owner before the first effect.** Check the resolved operation at the earliest point it can write.
+   A physical plan walk is too late for a binder that can write or open a private connection. Reject independent
+   execution during view compilation and in hooks, including nested programs and prepared statements.
+   The staged lifecycle executor may consume only a program placed on its own session. Never accept
+   SQL text as an internal program from its caller. For native DML visit producers and consumers before inserting capture operators. Each real mutation must
+   produce exactly one corresponding change, even with optimizers disabled. Test
+   [hook and discovery binds](../../test/sql/hook_own_connection.test),
+   [extension aliases](../../test/sql/ducklake_extension_alias.test) and
+   [prepared modifying CTEs with rollback](../../test/sql/transactional_cte_capture.test).
+4. **Retry only changes this transaction owns.** A lake snapshot can predate the mutation gate. Recheck the
+   original metadata before applying row changes in DuckLake's new transaction. Validate read dependencies
+   such as the hook registry too. Preserve unchanged rows and existing catalog objects. Abort a stale retry
+   when a version or value differs. Read the new attempt's own snapshot change row and never replay hooks.
+   [Concurrent metadata tests](../../test/sql/ducklake_concurrent_metadata.test) must cover conflicts,
+   an unrelated commit that can safely retry, and durable index preservation.
+
 ## Snapshot isolation
 
 A native refresh with metadata in the view's own catalog executes its generated program
@@ -39,9 +78,8 @@ not tell the two apart. `RefreshStaged` in `src/upsert/refresh.cpp` is the only 
 It checks all selected locations for hooks and pending deliveries before any upgrade or publication.
 Only generated work runs on the per-view helpers. In a single transaction, hooks run on the caller.
 `RegisterProgramWrite` checks the attached database of each write against the active hook's owner,
-including in nested programs and direct catalog changes. If a statement fails after such a write, it invalidates the
-transaction, also when the write came from planning an `ALTER TABLE`: `COMMIT` cannot keep half of a change. Before
-scheduling a program,
+including in nested programs and direct catalog changes. A failure after a write invalidates the
+transaction even if DuckDB would otherwise let the caller commit. Before scheduling a program,
 OpenIVM checks the physical operators for transaction control and checkpoints, following
 the child plans of prepared statements and `EXPLAIN ANALYZE`.
 
