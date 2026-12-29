@@ -770,6 +770,12 @@ UPDATE dl.scores SET grp='d' WHERE grp='b' AND {pass}=1;
 statement ok
 PRAGMA refresh('live_scores');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.live_scores EXCEPT ALL FROM dl.scores)),
+       (SELECT count(*) FROM (FROM dl.scores EXCEPT ALL FROM dl.live_scores));
+----
+0	0
+
 statement ok
 PRAGMA refresh('winners');
 

@@ -147,6 +147,12 @@ CALL enable_logging('QueryLog', storage='memory');
 statement ok
 PRAGMA refresh('traffic_modes');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.traffic_modes EXCEPT ALL FROM expected_traffic)),
+       (SELECT count(*) FROM (FROM expected_traffic EXCEPT ALL FROM dl.traffic_modes));
+----
+0	0
+
 statement ok
 CALL disable_logging();
 
@@ -155,11 +161,5 @@ SELECT count(*) FROM duckdb_logs WHERE type='QueryLog'
     AND starts_with(message, 'SELECT EXISTS(SELECT 1 FROM ') AND contains(message, 'openivm_delta_keys JOIN');
 ----
 1
-
-query II
-SELECT (SELECT count(*) FROM (FROM dl.traffic_modes EXCEPT ALL FROM expected_traffic)),
-       (SELECT count(*) FROM (FROM expected_traffic EXCEPT ALL FROM dl.traffic_modes));
-----
-0	0
 
 endloop
