@@ -2856,10 +2856,16 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		delete_from_view_query = RefreshMetadata::BuildDeltaCleanupSQL(
 		    delta_view_name, delta_view_name_bare, delta_metadata_table, nullptr, delta_metadata_tables, "", "", "",
 		    !target_is_ducklake && duckdb_target, target_dialect);
-	} else {
-		delete_from_view_query = inline_mv_delta          ? ""
-		                         : use_transient_mv_delta ? "DROP TABLE IF EXISTS " + transient_delta_name + ";"
-		                                                  : "DELETE FROM " + delta_view_name + ";";
+	} else if (!inline_mv_delta) {
+		// A standalone DuckLake key repair does not write a persistent
+		// view delta. A transient delta still owns its temporary table.
+		if (use_transient_mv_delta) {
+			delete_from_view_query = "DROP TABLE IF EXISTS " + transient_delta_name + ";";
+		} else if (!standalone || !duckdb_target || active_facts.compile_only ||
+		           active_facts.force_view_delta_cascade || use_full_recompute || !delta_skip_reason ||
+		           !delta_query.empty() || !companion_query.empty()) {
+			delete_from_view_query = "DELETE FROM " + delta_view_name + ";";
+		}
 	}
 	string delete_from_delta_table_query;
 	string update_timestamp_query;

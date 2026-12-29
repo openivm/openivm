@@ -1127,11 +1127,12 @@ SELECT (SELECT count(*) FROM (FROM dl.pick_label EXCEPT ALL FROM expected)),
 ----
 0	0
 
-query II
-SELECT contains(content,'ducklake_table_insertions('), contains(content,'ducklake_table_deletions(')
+query III
+SELECT contains(content,'ducklake_table_insertions('), contains(content,'ducklake_table_deletions('),
+       contains(content,'openivm_delta___openivm_mv_')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_7069636b5f6c6162656c_.sql');
 ----
-true	false
+true	false	false
 
 statement ok
 PRAGMA refresh('pick_member');
