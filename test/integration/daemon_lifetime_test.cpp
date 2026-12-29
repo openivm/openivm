@@ -428,6 +428,36 @@ static void TestScheduledFailureStatus(const string &directory) {
 	}
 }
 
+// Without all metadata the daemon cannot know the dependencies, so it refreshes nothing, but it has to say so. The
+// caller of this program checks for the warning.
+static void TestMissingMetadata(const string &directory) {
+	std::cerr << "CASE the daemon reports that metadata is missing, and recovers" << std::endl;
+	auto attach = [&](const string &name) {
+		return "ATTACH " + Value(directory + "/missing_" + name + ".db").ToSQLString() + " AS " + name + "; ";
+	};
+	{
+		DuckDB db(nullptr);
+		Connection con(db);
+		Configure(con, directory, false);
+		Execute(con, attach("placed") + attach("control") +
+		                 "USE placed; SET openivm_metadata_catalog = 'control'; CREATE TABLE t(i INT); "
+		                 "CREATE MATERIALIZED VIEW placed_v AS SELECT i FROM t;");
+	}
+	DuckDB db(nullptr);
+	Connection con(db);
+	Configure(con, directory);
+	CreateScheduledView(con, AGG_QUERY);
+	Execute(con, attach("placed"));
+	ChangeSource(con, 1);
+	MakeDue(con);
+	std::this_thread::sleep_for(std::chrono::seconds(3));
+	if (BagEqual(con, "mv", AGG_QUERY)) {
+		throw InvalidInputException("The daemon refreshed a view without the metadata of an attached database");
+	}
+	Execute(con, "DETACH placed;");
+	WaitForScheduledRefresh({{&con, AGG_QUERY}}, "the view after the database without metadata was detached");
+}
+
 static void TestCascadeAcrossSchemas(const string &directory, bool child_first) {
 	std::cerr << "CASE a cross-schema cascade runs the child hook once (child sorts first: " << child_first << ")"
 	          << std::endl;
@@ -517,6 +547,7 @@ int main(int argc, char **argv) {
 		TestEmptyRefreshWaitsForInterval(argv[1]);
 		TestCascadedEmptyRefreshWaitsForInterval(argv[1]);
 		TestScheduledFailureStatus(argv[1]);
+		TestMissingMetadata(argv[1]);
 		TestCloseIdle(argv[1]);
 		TestCloseDuringRefresh(argv[1]);
 		TestKeepRunning(argv[1]);

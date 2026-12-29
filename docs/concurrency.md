@@ -135,7 +135,7 @@ that needs independent database commits refuses selected hooks before it starts.
 | `DuckLake source table '<table>' changed while refreshing '<view>' in each of 3 attempts` | Another client kept committing to a source during every attempt. No change was lost; refresh again once the writes pause. See [DuckLake sources changing during a refresh](#ducklake-sources-changing-during-a-refresh). |
 | `OpenIVM refresh committed; external delta cleanup deferred` | Consumed deltas in another attached database couldn't be deleted after commit. The view is correct; the rows are retried on a later refresh. |
 | `... does not exist in IVM metadata` right after `CREATE` | Check that creation succeeded and that the refresh uses the view's catalog and schema. |
-| A scheduled view stopped updating | Check that a process with the database open is still running, then `PRAGMA refresh_status('<view>')` for the effective interval and last refresh. |
+| A scheduled view stopped updating | Check that a process with the database open is still running, then `PRAGMA refresh_status('<view>')` for the effective interval and last refresh. After `Warning: OpenIVM could not complete a scheduled refresh cycle`, no view is refreshed until its cause is gone, such as a metadata catalog that is not attached. |
 | A refresh is slower than recomputing | `PRAGMA refresh_cost('<view>')` compares the estimates; `SET openivm_profile_refresh = true` records per-step timings in `openivm_refresh_profile`. |
 | Unsure what a refresh runs | `SET openivm_files_path = '<dir>'` writes the compiled SQL; see [inspect the generated SQL](build/building.md#inspect-the-generated-sql). |
 

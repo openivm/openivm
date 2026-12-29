@@ -379,7 +379,8 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			}
 		}
 	} catch (std::exception &e) {
-		OPENIVM_DEBUG_PRINT("[REFRESH DAEMON] Error: %s\n", e.what());
+		// Such as metadata in a database that is not attached: no view is refreshed until it is, or its user detached.
+		Printer::Print("Warning: OpenIVM could not complete a scheduled refresh cycle: " + ErrorData(e).Message());
 	}
 }
 
