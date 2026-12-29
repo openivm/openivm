@@ -29,9 +29,9 @@ The tests below exercise boundaries where the same SQL can have different effect
    must leave a reopened database usable. Bind source lifecycle operators on the inner statement before
    PREPARE wraps it. Rebind the handle on execution because source ownership can change.
    [An executed ALTER](../../test/sql/schema_evolution.test) must update
-   source, delta and dependents together within one database. Move a live registry only as a final
-   transaction step, holding publication locks and checking the snapshot of each table. A move across
-   databases requires [explicit migration](metadata-placement.md#existing-databases).
+   source, delta and dependents together within one database. CREATE, ALTER and refresh never move an
+   existing registry. Only [`PRAGMA openivm_migrate_metadata`](metadata-placement.md#existing-databases) does,
+   in a transaction that starts after it holds the publication lock of every registry table.
 2. **Only completed work advances progress.** Evidence that a source *may* have changed can force recomputation.
    It cannot prove a consumer read the new rows. Record CREATE and refresh in data completion order, so a later
    node sees the work immediately. Register cleanup after the data steps. If the enclosing statement fails,

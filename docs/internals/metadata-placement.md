@@ -89,7 +89,7 @@ Resolution order for a view catalog:
 
 1. `openivm_metadata_catalog` / `openivm_metadata_schema`, if set. A marker in the view's
    catalog that names another **catalog** is an error, never a silent split. A schema
-   change within the same catalog uses the atomic migration described below.
+   change within the same catalog has no effect on existing metadata until the migration described below.
 2. Otherwise the marker in the legacy candidate catalog (the native view catalog, else the
    default database).
 3. Otherwise discover the existing native metadata schema, or use `<candidate>.main` for new metadata.
@@ -114,27 +114,21 @@ target aborts rather than risk deleting changes another view still needs.
 
 ## Existing databases
 
-When a view and its control metadata share one database, changing
-`openivm_metadata_schema` moves the registry at the end of the next successful
-autocommit CREATE MATERIALIZED VIEW, ALTER MATERIALIZED VIEW or refresh.
-The operation first runs against the original registry. Moving its rows, table
-definitions and indexes is the last step of that transaction. A discarded plan,
-failed hook or conflicting move leaves the original placement intact. A move
-refuses to merge tables with existing targets. Backing and delta tables stay put.
-
-An explicit transaction keeps its existing location until commit or rollback.
-With an empty schema setting, new native registries use `main` and existing
-registries stay in their current schema. A DuckLake registry normally uses `openivm`.
-
-When metadata is **in a separate database**, normal view operations keep using
-its registry. To move that registry to a different schema, select the schema and
-run the administrative command in top-level autocommit. The argument names
-the database containing the views, here `sales_db`.
+Changing `openivm_metadata_schema` does not move an existing registry. CREATE, ALTER,
+DROP and refresh keep using it in its current schema, wherever it is stored. To move it,
+select the schema and run the administrative command in top-level autocommit. The
+argument names the database containing the views, here `sales_db`.
 
 ```sql
 SET openivm_metadata_schema = 'control_v2';
 PRAGMA openivm_migrate_metadata('sales_db');
 ```
+
+The command waits for open transactions that write to the registry, then moves the rows,
+table definitions and indexes in one transaction. An error leaves the original registry in
+place. A move refuses to merge tables with existing targets. Backing and delta tables stay
+put. With an empty schema setting, new native registries use `main` and nothing moves. A
+DuckLake registry normally uses `openivm`.
 
 A PostgreSQL move leaves an `openivm_metadata_redirect` locator in the old
 schema so that frontend markers still resolve after reopening. The redirect

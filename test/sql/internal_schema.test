@@ -262,6 +262,7 @@ SELECT count(*) FROM main.openivm_views WHERE view_sql_name = 'totals' AND view_
 # Control and internal schemas are independent, including auxiliary-state lifecycle.
 statement ok
 SET openivm_metadata_schema = 'Control Space';
+PRAGMA openivm_migrate_metadata('openivm_internal_schema');
 
 statement ok
 SET openivm_internal_schema = 'OpenIVM Internal';

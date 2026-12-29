@@ -56,8 +56,6 @@ public:
 	static void RecordWrite(ClientContext &caller, ClientContext &lake, const QualifiedName &table);
 	// The data steps of CREATE or refresh finished. Later steps may now read their output.
 	static void RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name);
-	// The commit callback must address the registry in its final schema.
-	static void MovedRegistry(ClientContext &caller, const string &catalog, const string &schema);
 	// Binding itself can flush inlined deletions. That write survives even if no operator runs.
 	static void RecordBindWrite(ClientContext &caller, AttachedDatabase &database);
 	// A statement of the user is planned in the transaction of `caller`, by itself or in a hook. This finds what it

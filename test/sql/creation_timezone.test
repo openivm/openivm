@@ -527,6 +527,7 @@ WHERE view_sql_name = 'mv_lake_legacy';
 # Reclassification reads the recorded TimeZone from the view's registry, here another schema than the caller's.
 statement ok
 SET openivm_metadata_schema = 'ivm';
+PRAGMA openivm_migrate_metadata('tz_dl');
 SET TimeZone = 'America/Los_Angeles';
 CREATE MATERIALIZED VIEW tz_dl.mv_lake_ivm AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
 SET TimeZone = 'UTC';

@@ -445,15 +445,6 @@ void LakeTransaction::RecordRefresh(ClientContext &caller, const MetadataLocatio
 	}
 }
 
-void LakeTransaction::MovedRegistry(ClientContext &caller, const string &catalog, const string &schema) {
-	auto &owner = For(caller, catalog);
-	if (&owner != &caller) {
-		for (auto &view : Get(owner).refreshed) {
-			view.first.schema = schema;
-		}
-	}
-}
-
 // The functions of DuckLake that do not change a lake. Any other one counts as a write.
 static bool OnlyReadsLake(const string &function) {
 	static const unordered_set<string> READERS = {"ducklake_current_snapshot",

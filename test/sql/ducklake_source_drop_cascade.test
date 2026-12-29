@@ -534,6 +534,7 @@ SELECT count(*) FROM dl."Drop.Schema".source;
 # Control and internal schemas must not change source ownership or staged cleanup.
 statement ok
 SET openivm_metadata_schema='drop_control';
+PRAGMA openivm_migrate_metadata('dl');
 SET openivm_internal_schema='drop_state';
 CREATE TABLE dl.placed_source(k INTEGER,v INTEGER);
 INSERT INTO dl.placed_source VALUES (1,10),(2,20);

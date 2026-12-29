@@ -59,9 +59,9 @@ statement ok
 SET openivm_metadata_schema = 'Failed Archive Move';
 
 statement error
-CREATE MATERIALIZED VIEW failed_archive_move AS SELECT * FROM legacy_src;
+PRAGMA openivm_migrate_metadata('openivm_metadata_schema');
 ----
-OpenIVM could not move its metadata
+<REGEX>:.*could not move its metadata.*already exists.*
 
 query I
 SELECT count(*) FROM ((SELECT * FROM main.openivm_compiled_programs EXCEPT ALL SELECT * FROM archive_before_move) UNION ALL (SELECT * FROM archive_before_move EXCEPT ALL SELECT * FROM main.openivm_compiled_programs));
@@ -86,6 +86,7 @@ statement ok
 SET openivm_archive_compiled_sql = false;
 
 statement ok
+PRAGMA openivm_migrate_metadata('openivm_metadata_schema');
 PRAGMA refresh('legacy_mv');
 
 query I
@@ -108,76 +109,70 @@ SELECT count(*) FROM ((SELECT * FROM "Archived Control".openivm_compiled_stateme
 ----
 0
 
-# A failed or discarded operation must leave a live registry where it is.
+# The setting alone never moves an existing registry. CREATE, ALTER and refresh keep using it where it is,
+# even when the configured schema could not take it.
 statement ok
-CREATE INDEX keep_hook ON "Archived Control".openivm_refresh_hooks(mode);
+CREATE INDEX "keep Hook" ON "Archived Control".openivm_refresh_hooks(lower(view_name), mode);
+CREATE SCHEMA alt;
+CREATE TABLE alt.openivm_refresh_hooks(occupied INT);
 SET openivm_metadata_schema='alt';
-
-statement error
-CREATE MATERIALIZED VIEW legacy_mv AS SELECT k FROM legacy_src;
-----
-already exists
-
-statement error
-ALTER MATERIALIZED VIEW missing_view SET REFRESH EVERY '1 hour';
-----
-does not exist
-
-statement error
-PRAGMA refresh('missing_view');
-----
-does not exist
-
-statement ok
-INSERT INTO "Archived Control".openivm_refresh_hooks
-SELECT view_name, 'SELECT error(''stop before move'')', 'after'
-FROM "Archived Control".openivm_views WHERE view_sql_name='legacy_mv';
 INSERT INTO legacy_src VALUES (8,11);
-
-statement error
+CREATE MATERIALIZED VIEW another AS SELECT k FROM legacy_src;
+ALTER MATERIALIZED VIEW another SET REFRESH EVERY '1 hour';
 PRAGMA refresh('legacy_mv');
+
+query III
+(FROM legacy_mv EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM legacy_src GROUP BY k) UNION ALL (SELECT k, SUM(v), COUNT(*) FROM legacy_src GROUP BY k EXCEPT ALL FROM legacy_mv);
 ----
-stop before move
-
-query TII
-SELECT schema_name, (SELECT count(*) FROM duckdb_schemas WHERE schema_name='alt'),
-       (SELECT count(*) FROM legacy_mv WHERE k=8)
-FROM duckdb_indexes WHERE index_name='keep_hook';
-----
-Archived Control	0	0
-
-# DuckDB DROP alone can discard a hook edit committed outside this snapshot.
-# Force the other commit after the data step, before copying the registry.
-statement ok
-UPDATE "Archived Control".openivm_refresh_hooks SET hook_sql='SELECT 1';
-SET openivm_test_concurrent_sql = 'UPDATE "Archived Control".openivm_refresh_hooks SET hook_sql=''SELECT 2''';
-SET openivm_test_fail_point = 'concurrent_commit_after_data';
-
-statement error
-PRAGMA refresh('legacy_mv');
-----
-older source snapshot
-
-statement ok
-RESET openivm_test_fail_point;
-RESET openivm_test_concurrent_sql;
 
 query TI
-SELECT hook_sql, (SELECT count(*) FROM legacy_mv WHERE k=8) FROM "Archived Control".openivm_refresh_hooks;
+SELECT schema_name, (SELECT count(*) FROM "Archived Control".openivm_views WHERE view_sql_name='another' AND refresh_interval=3600)
+FROM duckdb_indexes WHERE index_name='keep Hook';
 ----
-SELECT 2	0
+Archived Control	1
+
+statement error
+PRAGMA openivm_migrate_metadata('openivm_metadata_schema');
+----
+<REGEX>:.*could not move its metadata.*already exists.*
 
 statement ok
-DELETE FROM "Archived Control".openivm_refresh_hooks;
+DROP TABLE alt.openivm_refresh_hooks;
+BEGIN;
+
+statement error
+PRAGMA openivm_migrate_metadata('openivm_metadata_schema');
+----
+top-level autocommit
+
+# The move takes the rows and indexes along, also while another database is the current one and has the same names.
+statement ok
+ROLLBACK;
+ATTACH ':memory:' AS decoy;
+CREATE SCHEMA decoy.alt;
+CREATE TABLE decoy.alt.openivm_refresh_hooks AS FROM "Archived Control".openivm_refresh_hooks;
+USE decoy;
+PRAGMA openivm_migrate_metadata('openivm_metadata_schema');
+USE openivm_metadata_schema;
+INSERT INTO legacy_src VALUES (8,12);
 PRAGMA refresh('legacy_mv');
 
-query TII
-SELECT schema_name, (SELECT count(*) FROM alt.openivm_views), (SELECT s FROM legacy_mv WHERE k=8)
-FROM duckdb_indexes WHERE index_name='keep_hook';
+query III
+(FROM legacy_mv EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM legacy_src GROUP BY k) UNION ALL (SELECT k, SUM(v), COUNT(*) FROM legacy_src GROUP BY k EXCEPT ALL FROM legacy_mv);
 ----
-alt	2	11
 
-# A separate registry needs an explicit move, even in autocommit.
+query TTI
+SELECT database_name, schema_name, (SELECT count(*) FROM alt.openivm_views)
+FROM duckdb_indexes WHERE index_name='keep Hook';
+----
+openivm_metadata_schema	alt	3
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE schema_name='Archived Control';
+----
+0
+
+# The same command moves a registry that is in another database than its views.
 load {TEST_DIR}/migration_frontend.db
 
 statement ok
@@ -192,6 +187,10 @@ SET openivm_metadata_schema='separate_schema';
 INSERT INTO data_db.t VALUES (2);
 PRAGMA refresh('data_db.v');
 
+query I
+(FROM data_db.v EXCEPT ALL FROM data_db.t) UNION ALL (FROM data_db.t EXCEPT ALL FROM data_db.v);
+----
+
 query TI
 SELECT schema_name, (SELECT i FROM data_db.v) FROM duckdb_indexes WHERE index_name='separate_index';
 ----
@@ -201,6 +200,10 @@ statement ok
 PRAGMA openivm_migrate_metadata('data_db');
 INSERT INTO data_db.t VALUES (3);
 PRAGMA refresh('data_db.v');
+
+query I
+(FROM data_db.v EXCEPT ALL FROM data_db.t) UNION ALL (FROM data_db.t EXCEPT ALL FROM data_db.v);
+----
 
 query TII
 SELECT schema_name, (SELECT count(*) FROM control_db.separate_schema.openivm_views),

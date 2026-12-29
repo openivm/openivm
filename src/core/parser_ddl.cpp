@@ -349,10 +349,6 @@ static TransactionProgram CompileLifecycle(ClientContext &context, const vector<
 			};
 			result.steps.push_back(std::move(finish));
 		}
-		if (!program.location.catalog.empty() &&
-		    !MetadataLocator::SpansDatabases(program.location, program.view_catalog)) {
-			RefreshMetadata::AppendSchemaMove(context, result, program.location);
-		}
 	}
 	result.has_side_effects = true;
 	result.describe_error = DuplicateCreateMessage;

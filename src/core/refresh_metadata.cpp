@@ -265,6 +265,14 @@ string RefreshMetadata::MetadataTable(Connection &con, const string &table) {
 	return SqlUtils::FullName(location.catalog, location.schema, table);
 }
 
+// Waits for direct writers of a registry and excludes new ones until the caller's statement ends. A helper that copies
+// the registry must start its snapshot after this.
+static void LockRegistry(ClientContext &context, const MetadataLocation &location) {
+	for (auto &table : MetadataTableNames()) {
+		TransactionalMVLockState::Get(context).AcquireSourcePublicationLock(location.catalog, location.schema, table);
+	}
+}
+
 // Moves the metadata of a lake's views into the lake. One transaction cannot write both places, so the copy commits
 // first. From then on it counts, and what a crash left in the old place is deleted by the next call.
 static void MoveMetadataIntoLake(ClientContext &context, Connection &con, const string &lake) {
@@ -275,11 +283,7 @@ static void MoveMetadataIntoLake(ClientContext &context, Connection &con, const 
 	}
 	// Repeating a move that another connection finished meanwhile copies and deletes nothing.
 	MutationLockGuard guard(context);
-	// The separate copy and cleanup must exclude direct registry writers
-	// across both commits. The helper starts its copy snapshot after admission.
-	for (auto &table : MetadataTableNames()) {
-		TransactionalMVLockState::Get(context).AcquireSourcePublicationLock(from.catalog, from.schema, table);
-	}
+	LockRegistry(context, from);
 	auto old_views = " IN (SELECT view_name FROM " + from.Table(openivm::VIEWS_TABLE) + " WHERE " +
 	                 SqlUtils::IdentifierEqualsSQL("view_catalog", Value(lake).ToSQLString()) + ")";
 	auto key_column = [](const string &table) {
@@ -321,18 +325,12 @@ static void MoveMetadataIntoLake(ClientContext &context, Connection &con, const 
 	                    to.DisplayName().c_str());
 }
 
-// Copy under the same snapshot as the writes we are moving. A helper is
-// supplied only by the explicit command for an independently owned registry.
-static void MoveSchema(ClientContext &caller, const MetadataLocation &from, const string &schema,
-                       optional_ptr<Connection> separate = nullptr) {
-	auto &owner = separate ? *separate->context : LakeTransaction::For(caller, from.catalog);
+// Moves a registry to another schema of its database, in the transaction of `con`. The caller already excludes writers.
+static void MoveSchema(Connection &con, const MetadataLocation &from, const string &schema) {
+	auto &context = *con.context;
 	const auto &catalog = from.catalog;
 	auto run = [&](const string &sql) {
-		if (separate) {
-			SqlUtils::QueryOrThrow(*separate, sql, "%s");
-		} else {
-			QueryTransactionProgram(caller, sql);
-		}
+		con.Query(sql)->ThrowIfError();
 	};
 	auto drop = [&](const string &source, const string &table) {
 		// During the move both registries exist. A user DROP would re-enter
@@ -340,47 +338,39 @@ static void MoveSchema(ClientContext &caller, const MetadataLocation &from, cons
 		DropInfo info;
 		info.type = CatalogType::TABLE_ENTRY;
 		info.SetQualifiedName(Identifier(catalog), Identifier(source), Identifier(table));
-		Catalog::GetCatalog(owner, Identifier(catalog)).DropEntry(owner, info);
+		Catalog::GetCatalog(context, Identifier(catalog)).DropEntry(context, info);
 	};
 	run("CREATE SCHEMA IF NOT EXISTS " + SqlUtils::QuoteIdentifier(catalog) + "." + SqlUtils::QuoteIdentifier(schema));
-	auto &db = Catalog::GetCatalog(owner, Identifier(catalog));
-	if (from.IsNative()) {
-		RegisterProgramWrite(owner, db.GetAttached(),
-		                     DatabaseModificationType::CREATE_CATALOG_ENTRY |
-		                         DatabaseModificationType::DROP_CATALOG_ENTRY);
-	}
+	auto &db = Catalog::GetCatalog(context, Identifier(catalog));
 	// Collect index definitions outside of SQL execution. Schema scans hold a catalog lock.
 	vector<unique_ptr<CreateInfo>> indexes;
 	if (from.IsNative()) {
-		db.GetSchema(owner, Identifier(from.schema)).Scan(owner, CatalogType::INDEX_ENTRY, [&](CatalogEntry &entry) {
-			auto &index = entry.Cast<IndexCatalogEntry>();
-			auto &tables = MetadataTableNames();
-			if (std::find(tables.begin(), tables.end(), index.GetTableName().GetIdentifierName()) != tables.end()) {
-				indexes.push_back(index.GetInfo());
-			}
-		});
+		RegisterProgramWrite(context, db.GetAttached(),
+		                     DatabaseModificationType::CREATE_CATALOG_ENTRY |
+		                         DatabaseModificationType::DROP_CATALOG_ENTRY);
+		db.GetSchema(context, Identifier(from.schema))
+		    .Scan(context, CatalogType::INDEX_ENTRY, [&](CatalogEntry &entry) {
+			    auto &index = entry.Cast<IndexCatalogEntry>();
+			    auto &tables = MetadataTableNames();
+			    if (std::find(tables.begin(), tables.end(), index.GetTableName().GetIdentifierName()) != tables.end()) {
+				    indexes.push_back(index.GetInfo());
+			    }
+		    });
 	}
 	for (auto &table : MetadataTableNames()) {
 		auto target = SqlUtils::FullName(catalog, schema, table);
 		if (from.IsNative()) {
-			auto source = SqlUtils::TryGetTable(owner, catalog, from.schema, table);
+			auto source = SqlUtils::TryGetTable(context, catalog, from.schema, table);
 			if (!source) {
 				continue;
 			}
-			// DROP alone does not conflict with a concurrent INSERT or UPDATE.
-			// As for source publication, exclude new writers through commit and
-			// refuse a copy whose snapshot missed an already committed writer.
-			auto &locks = TransactionalMVLockState::Get(owner);
-			locks.AcquireSourcePublicationLock(catalog, from.schema, table);
-			locks.VerifySourceSnapshot(catalog, from.schema, table);
 			// Keep the actual columns, defaults and constraints, including extensions
 			// to the standard definition. Never merge into a pre-existing table.
 			auto info = source->GetInfo();
-			LakeTransaction::RecordWrite(caller, owner, info->GetQualifiedName());
 			info->SetSchema(Identifier(schema));
-			db.CreateTable(owner, unique_ptr_cast<CreateInfo, CreateTableInfo>(std::move(info)));
+			db.CreateTable(context, unique_ptr_cast<CreateInfo, CreateTableInfo>(std::move(info)));
 		} else {
-			if (!separate->TableInfo(Identifier(catalog), Identifier(from.schema), Identifier(table))) {
+			if (!con.TableInfo(Identifier(catalog), Identifier(from.schema), Identifier(table))) {
 				continue;
 			}
 			run(CreateMetadataTableSQL(table, target, true));
@@ -389,46 +379,25 @@ static void MoveSchema(ClientContext &caller, const MetadataLocation &from, cons
 		drop(from.schema, table);
 	}
 	for (auto &index : indexes) {
+		index->SetCatalog(Identifier(catalog));
 		index->SetSchema(Identifier(schema));
 		run(index->ToString());
 	}
 	if (!from.IsNative()) {
 		// Remote frontend markers follow this redirect without another database write.
 		for (auto &name : {schema, from.schema}) {
-			if (separate->TableInfo(Identifier(catalog), Identifier(name),
-			                        Identifier(openivm::METADATA_REDIRECT_TABLE))) {
+			if (con.TableInfo(Identifier(catalog), Identifier(name), Identifier(openivm::METADATA_REDIRECT_TABLE))) {
 				drop(name, openivm::METADATA_REDIRECT_TABLE);
 			}
 		}
 		auto redirect = from.Table(openivm::METADATA_REDIRECT_TABLE);
 		run("CREATE TABLE " + redirect + " (metadata_schema VARCHAR NOT NULL)");
 		run("INSERT INTO " + redirect + " VALUES (" + Value(schema).ToSQLString() + ")");
-	} else if (SqlUtils::TryGetTable(owner, catalog, DEFAULT_SCHEMA, openivm::METADATA_MARKER_TABLE)) {
+	} else if (SqlUtils::TryGetTable(context, catalog, DEFAULT_SCHEMA, openivm::METADATA_MARKER_TABLE)) {
 		run("UPDATE " + SqlUtils::FullName(catalog, DEFAULT_SCHEMA, openivm::METADATA_MARKER_TABLE) +
 		    " SET metadata_schema = " + Value(schema).ToSQLString() +
 		    " WHERE metadata_catalog = " + Value(catalog).ToSQLString());
 	}
-}
-
-void RefreshMetadata::AppendSchemaMove(ClientContext &context, TransactionProgram &program,
-                                       const MetadataLocation &from) {
-	if (!OwnsTransaction(context) || SeparateMetadata::TryGet(context)) {
-		return;
-	}
-	auto schema = ConfiguredMetadataSchema(context);
-	if (schema.empty() || StringUtil::CIEquals(from.schema, schema)) {
-		return;
-	}
-	ProgramStep move;
-	move.expand = [from, schema](ClientContext &client) {
-		MoveSchema(client, from, schema);
-		LakeTransaction::MovedRegistry(client, from.catalog, schema);
-		return vector<ProgramStep>();
-	};
-	move.describe_error = [from, schema](const string &error) {
-		return "OpenIVM could not move its metadata from " + from.DisplayName() + " to " + schema + ": " + error;
-	};
-	program.steps.push_back(std::move(move));
 }
 
 void RefreshMetadata::MigrateMetadata(ClientContext &context, const FunctionParameters &parameters) {
@@ -443,14 +412,19 @@ void RefreshMetadata::MigrateMetadata(ClientContext &context, const FunctionPara
 	MoveMetadataIntoLake(context, con, view_catalog);
 	auto from = MetadataLocator::Resolve(context, con, view_catalog);
 	auto schema = ConfiguredMetadataSchema(context);
-	if (schema.empty() || StringUtil::CIEquals(from.schema, schema) ||
-	    !MetadataLocator::SpansDatabases(from, view_catalog)) {
+	if (schema.empty() || StringUtil::CIEquals(from.schema, schema)) {
 		return;
 	}
 	MetadataLocator::RequireWritable(from, "move metadata schema");
-	con.BeginTransaction();
-	MoveSchema(*con.context, from, schema, &con);
-	con.Commit();
+	LockRegistry(context, from);
+	try {
+		con.BeginTransaction();
+		MoveSchema(con, from, schema);
+		con.Commit();
+	} catch (const std::exception &ex) {
+		ErrorData(ex).Throw("OpenIVM could not move its metadata from " + from.DisplayName() + " to '" + schema +
+		                    "': ");
+	}
 }
 
 vector<MetadataLocation> RefreshMetadata::MetadataLocations(ClientContext &context, const string &table,

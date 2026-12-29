@@ -26,11 +26,12 @@ static void CheckBag(Connection &con, const string &view, const string &expected
 
 // The caller holds an explicit transaction's mutation gate. Release it only
 // after the competing SQL has actually reached its blocked acquisition.
-static void RunBlockedMutation(Connection &owner, Connection &waiter, const string &sql, const string &release) {
+static void RunBlockedMutation(Connection &owner, Connection &waiter, const string &sql, const string &release,
+                               const string &source = "", bool publication = false) {
 	auto gate = RefreshLocks::AcquireGate(DatabaseInstance::GetDatabase(*owner.context));
 	auto competing = std::async(std::launch::async, [&]() { Execute(waiter, sql); });
 	try {
-		MutationGateTestAccess::WaitForBlockedOwner(*gate);
+		MutationGateTestAccess::WaitForBlockedOwner(*gate, source, publication);
 		Execute(owner, release);
 	} catch (const std::exception &) {
 		// Unblock the worker before its future is destroyed, including on a failed
@@ -205,6 +206,20 @@ static void TestParentPublication(const string &path) {
 	CheckBag(waiter, "child", "SELECT SUM(v) FROM source");
 }
 
+static void TestRegistryMoveWaitsForHookEdit(const string &path) {
+	std::cerr << "CASE registry move waits for an open hook edit" << std::endl;
+	DuckDB db(nullptr);
+	Connection owner(db), waiter(db);
+	Configure(owner, path);
+	Execute(owner, "CREATE TABLE source(i INTEGER); CREATE MATERIALIZED VIEW mv AS SELECT i FROM source; "
+	               "INSERT INTO openivm_refresh_hooks SELECT view_name, 'SELECT 1', 'after' FROM openivm_views;");
+	Execute(waiter, "SET openivm_metadata_schema='alt';");
+	Execute(owner, "BEGIN; UPDATE openivm_refresh_hooks SET hook_sql = 'SELECT 2';");
+	RunBlockedMutation(owner, waiter, "PRAGMA openivm_migrate_metadata('memory');", "COMMIT;",
+	                   SqlUtils::FullName("memory", "main", "openivm_refresh_hooks"), true);
+	CheckBag(waiter, "(SELECT hook_sql FROM alt.openivm_refresh_hooks)", "SELECT 'SELECT 2'");
+}
+
 static void TestDaemonHook(const string &path) {
 	std::cerr << "CASE daemon hook completion" << std::endl;
 	DuckDB db(nullptr);
@@ -338,6 +353,7 @@ int main(int argc, char **argv) {
 			TestInterruptedWait(argv[1], false, timeout);
 			TestInterruptedPublication(argv[1], timeout);
 		}
+		TestRegistryMoveWaitsForHookEdit(argv[1]);
 		TestDaemonHook(argv[1]);
 		if (argc == 3) {
 			for (auto sql :

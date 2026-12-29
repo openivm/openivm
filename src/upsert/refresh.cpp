@@ -1344,8 +1344,6 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 		};
 		prepare.describe_error = DescribeRefreshError(session, target);
 		program.steps.push_back(std::move(prepare));
-	} else {
-		RefreshMetadata::AppendSchemaMove(context, program, target.location);
 	}
 	return program;
 }

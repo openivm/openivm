@@ -915,8 +915,8 @@ static void TestCreateAlterTransaction(bool existing_metadata, bool batched, boo
 	               "FROM duckdb_tables() WHERE schema_name='Internal Space';");
 }
 
-static void TestMetadataSchemaMigration(bool create_trigger) {
-	std::cerr << "CASE metadata migration create_trigger=" << create_trigger << std::endl;
+static void TestMetadataSchemaMigration() {
+	std::cerr << "CASE metadata migration" << std::endl;
 	DuckDB db(nullptr);
 	Connection owner(db);
 	Execute(owner, "LOAD openivm; SET openivm_disable_daemon=true; SET openivm_cascade_refresh='off'; "
@@ -931,7 +931,7 @@ static void TestMetadataSchemaMigration(bool create_trigger) {
 	                   "CREATE TEMP TABLE maintenance_before AS SELECT schema_name, table_name FROM duckdb_tables() "
 	                   "WHERE schema_name='Internal Space';");
 	// A pre-existing target must prevent a merge, after the
-	// dependency and view registries were copied and dropped in the caller.
+	// dependency and view registries were copied and dropped in the same transaction.
 	Execute(owner, "CREATE SCHEMA \"Control.Space\"; "
 	               "CREATE TABLE \"Control.Space\".openivm_refresh_hooks "
 	               "(view_name VARCHAR PRIMARY KEY, hook_sql INTEGER, mode VARCHAR); "
@@ -939,10 +939,8 @@ static void TestMetadataSchemaMigration(bool create_trigger) {
 	               "INSERT INTO \"Source.Space\".source VALUES (1),(2),(3),(3); "
 	               "DELETE FROM \"Source.Space\".source WHERE i=1; "
 	               "UPDATE \"Source.Space\".source SET i=4 WHERE i=2;");
-	const string trigger = create_trigger
-	                           ? "CREATE MATERIALIZED VIEW main.sibling AS SELECT * FROM \"Source.Space\".source;"
-	                           : "PRAGMA refresh('main.mv');";
-	auto failure = owner.Query(trigger);
+	const string move = "PRAGMA openivm_migrate_metadata('memory');";
+	auto failure = owner.Query(move);
 	if (!failure->HasError() || failure->GetError().find("could not move its metadata") == string::npos ||
 	    failure->GetError().find("already exists") == string::npos) {
 		throw InvalidInputException("Metadata migration did not reach the intended late copy failure: %s",
@@ -960,11 +958,12 @@ static void TestMetadataSchemaMigration(bool create_trigger) {
 	// The successful retry must not treat the two transient view registries as
 	// competing metadata locations, nor retract or drop a tracked source delta.
 	Execute(owner, "DROP TABLE \"Control.Space\".openivm_refresh_hooks;");
-	Execute(owner, trigger);
+	Execute(owner, move);
 	auto check_bag = [&](const string &view) {
 		CheckBag(owner, "SELECT * FROM " + view, "SELECT * FROM \"Source.Space\".source", "Migrated MV bag mismatch");
 	};
-	check_bag(create_trigger ? "main.sibling" : "main.mv");
+	Execute(owner, "CREATE MATERIALIZED VIEW main.sibling AS SELECT * FROM \"Source.Space\".source;");
+	check_bag("main.sibling");
 	Execute(owner, "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM duckdb_tables() "
 	               "WHERE schema_name='main' AND table_name IN "
 	               "('openivm_views','openivm_delta_tables','openivm_refresh_hooks','openivm_refresh_history',"
@@ -973,17 +972,15 @@ static void TestMetadataSchemaMigration(bool create_trigger) {
 	                   hook +
 	                   ")=1 "
 	                   "THEN true ELSE error('Migration split metadata or lost the hook') END;");
-	vector<string> survivors = {"main.mv"};
-	if (create_trigger) {
-		survivors.push_back("main.sibling");
-	}
+	vector<string> survivors = {"main.mv", "main.sibling"};
 	// Exercise moving the same registry back, with pending conflicting writes.
 	for (const auto &schema : vector<string> {"Control.Space", "main"}) {
 		Execute(owner, "SET openivm_metadata_schema=" + Value(schema).ToSQLString() +
 		                   "; "
 		                   "INSERT INTO \"Source.Space\".source VALUES (1),(2),(3),(3); "
 		                   "DELETE FROM \"Source.Space\".source WHERE i=1; "
-		                   "UPDATE \"Source.Space\".source SET i=4 WHERE i=2;");
+		                   "UPDATE \"Source.Space\".source SET i=4 WHERE i=2;" +
+		                   move);
 		for (auto &view : survivors) {
 			Execute(owner, "PRAGMA refresh(" + Value(view).ToSQLString() + ");");
 			check_bag(view);
@@ -1060,7 +1057,6 @@ static void TestMetadataSchemaSettingTransaction(bool existing_metadata, bool ba
 	                     "END FROM duckdb_schemas() WHERE schema_name='Different;Control'");
 	ExecuteBatch(owner, statements, batched);
 	Execute(owner, commit ? "COMMIT;" : "ROLLBACK;");
-	// Avoid a requested autocommit migration obscuring the transaction outcome.
 	Execute(owner, "SET openivm_metadata_schema='';");
 	Execute(owner, no_other_registry + ";");
 	Execute(owner, "SELECT CASE WHEN count(*)=" + string(commit ? "2" : "0") +
@@ -1212,8 +1208,7 @@ int main(int argc, char **argv) {
 		TestSharedMetadataUpgrade(false, true);
 		TestSharedMetadataUpgrade(true, true);
 		TestSharedMetadataUpgrade(true, false);
-		TestMetadataSchemaMigration(false);
-		TestMetadataSchemaMigration(true);
+		TestMetadataSchemaMigration();
 		for (bool commit : {false, true}) {
 			for (bool existing : {false, true}) {
 				for (bool batched : {false, true}) {
