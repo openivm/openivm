@@ -1800,7 +1800,7 @@ string CombineDuckLakeLookupScans(const string &query) {
 				auto copy = node.Copy();
 				auto &legs = copy->Cast<SetOperationNode>().children;
 				legs[i - 1] = std::move(merged->node);
-				legs.erase(legs.begin() + i);
+				legs.erase_at(i);
 				merged->node = std::move(copy);
 			}
 			join->right = make_uniq<SubqueryRef>(std::move(merged), name);
