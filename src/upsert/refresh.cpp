@@ -1748,21 +1748,22 @@ static bool UnchangedRankedLookups(Connection &con, const WindowRankedLookup &lo
 	                 [&](auto &col) { return std::find(keys.begin(), keys.end(), col) != keys.end(); })) {
 		return false;
 	}
+	// Use a single scan of the current rows, with a mark join per key.
+	// If any group changed multiplicity we cannot skip. Otherwise every
+	// group in d had both a removal and an insertion, so it supplies
+	// exactly the witnesses needed to check the current rows.
 	vector<string> checks;
 	for (auto &key : keys) {
-		checks.push_back("SELECT 1 FROM (SELECT * FROM " + current + ") c SEMI JOIN d ON c." + key +
-		                 " IS NOT DISTINCT FROM d." + key + " AND c." + value + " IS DISTINCT FROM d." + value);
+		checks.push_back("EXISTS (SELECT 1 FROM d WHERE c." + key + " IS NOT DISTINCT FROM d." + key + " AND c." +
+		                 value + " IS DISTINCT FROM d." + value + ")");
 	}
 	auto names = StringUtil::Join(keys, ", ") + ", " + value;
 	auto weight = string(openivm::MULTIPLICITY_COL);
 	ScopedDefaultCollation binary(*con.context, Value(""));
-	auto changes =
-	    con.Query("SELECT 1 FROM " + delta + " GROUP BY " + names + " HAVING sum(" + weight + ") <> 0 LIMIT 1");
-	if (changes->HasError() || changes->RowCount() != 0) {
-		return false;
-	}
-	auto result = con.Query("WITH d AS MATERIALIZED (SELECT " + names + " FROM " + delta + " WHERE " + weight +
-	                        " > 0) " + StringUtil::Join(checks, " UNION ALL ") + " LIMIT 1");
+	auto result = con.Query("WITH d AS MATERIALIZED (SELECT " + names + ", sum(" + weight + ") AS " + weight +
+	                        " FROM " + delta + " GROUP BY " + names + ") SELECT 1 FROM d WHERE " + weight +
+	                        " <> 0 UNION ALL SELECT 1 FROM (SELECT * FROM " + current + ") c WHERE " +
+	                        StringUtil::Join(checks, " OR ") + " LIMIT 1");
 	return !result->HasError() && result->RowCount() == 0;
 }
 
