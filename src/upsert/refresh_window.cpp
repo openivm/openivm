@@ -822,6 +822,9 @@ static string TryRankedSumRepair(Connection &con, const string &query, const str
                                  const RefreshMetadata::WindowPartitionLineage &lineage, const WindowOutput &output,
                                  const DeltaActivityResult::Source &source,
                                  RefreshPublicationScope *publication_scope) {
+	if (!lineage.global_rank) {
+		return "";
+	}
 	auto &inputs = source.ranked_sum_inputs;
 	auto &rank = *lineage.global_rank;
 	auto &order = rank.group_order;
