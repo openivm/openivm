@@ -1151,6 +1151,16 @@ WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'sn
 ----
 1
 
+# A verified append must not read the deletion feed.
+query II
+SELECT count(*) FILTER (contains(sql, 'ducklake_table_insertions')),
+       count(*) FILTER (contains(sql, 'ducklake_table_deletions'))
+FROM openivm_compiled_statements
+WHERE operation = 'refresh' AND starts_with(sql, 'INSERT INTO dl.main.openivm_data_')
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'snap_join');
+----
+1	0
+
 statement ok
 DROP VIEW snap_join_expected;
 DROP VIEW dl.snap_join;

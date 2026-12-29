@@ -111,7 +111,15 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 			auto &get = *GetLeafScan(leaves[i]);
 			auto shape = FactDeltaShape(compile_facts, *get.GetTable());
 			empty_table_delta[i] = StringUtil::CIEquals(shape, "UNCHANGED");
-			if (compile_facts.left_join_scope_keys_only && !compile_facts.compile_only &&
+			// A quiet lookup has the same rows at both pins. Prefer the
+			// bound snapshot for key probes and telescoping inner joins.
+			if (!compile_facts.compile_only && !has_left_join && empty_table_delta[i] && old_snapshots[i] >= 0 &&
+			    current_snapshots[i] > old_snapshots[i]) {
+				old_snapshots[i] = current_snapshots[i];
+			}
+			if (!compile_facts.compile_only &&
+			    (compile_facts.left_join_scope_keys_only ||
+			     (!has_left_join && compile_facts.append_projection_delta)) &&
 			    StringUtil::CIEquals(shape, "INSERT_ONLY")) {
 				source_cache[get.GetTable().get()].insert_only_through = current_snapshots[i];
 			}
