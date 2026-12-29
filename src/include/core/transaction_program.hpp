@@ -58,6 +58,9 @@ using ProgramCompiler = std::function<TransactionProgram(ClientContext &context)
 // inherit the hook's write restriction and share the enclosing statement's failure handling.
 unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex table_index, ProgramCompiler compile);
 
+// The plan that a statement runs: the statement's own, or the one below EXPLAIN ANALYZE.
+unique_ptr<LogicalOperator> &ExecutedPlan(unique_ptr<LogicalOperator> &plan);
+
 // Register the resolved destination before the effect, including catalog changes during planning. DuckDB's
 // single-writer rule alone would allow a replace-hook to make its first and only write to a different database.
 void RegisterProgramWrite(ClientContext &context, AttachedDatabase &database, DatabaseModificationType modifications);

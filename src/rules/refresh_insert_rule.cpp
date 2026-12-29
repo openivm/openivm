@@ -403,7 +403,8 @@ static void ResolveUpdateDefaults(OptimizerExtensionInput &input, LogicalUpdate 
 }
 
 void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input,
-                                                  duckdb::unique_ptr<LogicalOperator> &plan) {
+                                                  duckdb::unique_ptr<LogicalOperator> &statement) {
+	auto &plan = ExecutedPlan(statement);
 	auto root = plan.get();
 
 	if (root->type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {

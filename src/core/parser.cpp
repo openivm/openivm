@@ -3152,8 +3152,9 @@ static void RejectPlainViewDDLOnMaterializedView(ClientContext &context, Logical
 // The post-bind hook renders lifecycle SQL after earlier client statements have
 // executed. Each generated statement binds after the preceding step finishes.
 static void BindLifecycle(PlannerExtensionInput &input, BoundStatement &statement) {
-	if (statement.plan && statement.plan->type == LogicalOperatorType::LOGICAL_GET) {
-		auto &get = statement.plan->Cast<LogicalGet>();
+	auto &plan = ExecutedPlan(statement.plan);
+	if (plan && plan->type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = plan->Cast<LogicalGet>();
 		if (get.function.GetName().GetIdentifierName() == OPENIVM_TRANSACTIONAL_DDL_FUNCTION) {
 			auto &info = get.function.function_info->Cast<TransactionalDDLInfo>();
 			LifecycleChanges::Get(input.context).Add(info.view_key);
@@ -3166,17 +3167,17 @@ static void BindLifecycle(PlannerExtensionInput &input, BoundStatement &statemen
 			program.view_catalog = info.view_catalog;
 			program.view_key = info.view_key;
 			const bool own_transaction = info.separate != SeparateMetadata::Commit::NONE;
-			statement.plan = BindLifecycleProgram(input.binder, {std::move(program)}, own_transaction);
+			plan = BindLifecycleProgram(input.binder, {std::move(program)}, own_transaction);
 			return;
 		}
 	}
-	if (statement.plan) {
-		RejectPlainViewDDLOnMaterializedView(input.context, *statement.plan);
+	if (plan) {
+		RejectPlainViewDDLOnMaterializedView(input.context, *plan);
 	}
-	if (!statement.plan || statement.plan->type != LogicalOperatorType::LOGICAL_DROP) {
+	if (!plan || plan->type != LogicalOperatorType::LOGICAL_DROP) {
 		return;
 	}
-	auto &drop = statement.plan->Cast<LogicalDrop>().info->Cast<DropInfo>();
+	auto &drop = plan->Cast<LogicalDrop>().info->Cast<DropInfo>();
 	if (!HasDropExecutor(drop.type)) {
 		return;
 	}
@@ -3184,16 +3185,21 @@ static void BindLifecycle(PlannerExtensionInput &input, BoundStatement &statemen
 	OPENIVM_DEBUG_PRINT("[DROP] Binding common lifecycle for native DROP '%s'\n",
 	                    drop.GetQualifiedName().Name().GetIdentifierName().c_str());
 	// An explicit transaction keeps its own writes and DuckDB's error for a second database.
-	statement.plan = BindLifecycleProgram(input.binder, std::move(program.programs),
-	                                      program.staged && OwnsTransaction(input.context));
+	plan = BindLifecycleProgram(input.binder, std::move(program.programs),
+	                            program.staged && OwnsTransaction(input.context));
 }
 
 // Resolve ownership and shared-delta consumers of a DROP under the same gate as CREATE. Take it before DuckDB binds the
 // names, which fixes the snapshot of a lake, so that the DROP sees all that it waited for. Retain it until the
 // transaction ends.
 void AdmitMaterializedViewLifecycle(PlannerExtensionInput &input, SQLStatement &statement) {
-	if (statement.type == StatementType::DROP_STATEMENT &&
-	    HasDropExecutor(statement.Cast<DropStatement>().info->type)) {
+	if (statement.type == StatementType::EXPLAIN_STATEMENT) {
+		auto &explain = statement.Cast<ExplainStatement>();
+		if (explain.explain_type == ExplainType::EXPLAIN_ANALYZE) {
+			AdmitMaterializedViewLifecycle(input, *explain.stmt);
+		}
+	} else if (statement.type == StatementType::DROP_STATEMENT &&
+	           HasDropExecutor(statement.Cast<DropStatement>().info->type)) {
 		TransactionalMVLockState::Get(input.context).AcquireMutationLock();
 	}
 }

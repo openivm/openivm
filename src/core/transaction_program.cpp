@@ -25,6 +25,7 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/operator/logical_explain.hpp"
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/planner.hpp"
@@ -594,6 +595,12 @@ unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex ta
 	// created by earlier ones. Never pre-bind the entire program here.
 	binder.GetStatementProperties().always_require_rebind = true;
 	return make_uniq<LogicalTransactionProgram>(table_index, std::move(compile));
+}
+
+unique_ptr<LogicalOperator> &ExecutedPlan(unique_ptr<LogicalOperator> &plan) {
+	const bool analyzes = plan && plan->type == LogicalOperatorType::LOGICAL_EXPLAIN &&
+	                      plan->Cast<LogicalExplain>().explain_type == ExplainType::EXPLAIN_ANALYZE;
+	return analyzes ? plan->children[0] : plan;
 }
 
 void RegisterProgramWrite(ClientContext &context, AttachedDatabase &database, DatabaseModificationType modifications) {

@@ -2247,3 +2247,57 @@ UNION ALL
 statement ok
 USE memory;
 DETACH failed;
+
+# EXPLAIN ANALYZE runs its statement, so OpenIVM has to see DDL below it. A plain EXPLAIN changes nothing.
+statement ok
+CREATE TABLE analyzed(i INT, j INT);
+INSERT INTO analyzed VALUES (1, 1), (2, 2);
+CREATE MATERIALIZED VIEW analyzed_v AS SELECT i, j FROM analyzed;
+
+statement ok
+EXPLAIN CREATE OR REPLACE TABLE analyzed AS SELECT 8::INT AS i, 8::INT AS j;
+EXPLAIN ALTER TABLE analyzed RENAME COLUMN j TO other;
+EXPLAIN DROP TABLE analyzed CASCADE;
+
+statement ok
+EXPLAIN ANALYZE CREATE OR REPLACE TABLE analyzed AS SELECT 7::INT AS i, 7::INT AS j;
+EXPLAIN ANALYZE ALTER TABLE analyzed ADD COLUMN extra INT;
+EXPLAIN ANALYZE ALTER TABLE analyzed RENAME COLUMN j TO k;
+INSERT INTO analyzed VALUES (3, 4, 5);
+
+statement ok
+PRAGMA refresh('analyzed_v');
+
+query II
+(FROM analyzed_v EXCEPT ALL SELECT i, k FROM analyzed) UNION ALL (SELECT i, k FROM analyzed EXCEPT ALL FROM analyzed_v);
+----
+
+query II
+SELECT i, j FROM analyzed_v ORDER BY i;
+----
+3	4
+7	7
+
+statement error
+EXPLAIN ANALYZE ALTER TABLE analyzed ALTER i TYPE BIGINT;
+----
+Cannot change column type on IVM-tracked source
+
+statement error
+EXPLAIN ANALYZE ALTER VIEW analyzed_v RENAME TO other_v;
+----
+it is a materialized view
+
+statement error
+EXPLAIN ANALYZE CREATE OR REPLACE VIEW analyzed_v AS SELECT 1 AS i, 2 AS j;
+----
+it is a materialized view
+
+statement ok
+EXPLAIN ANALYZE DROP TABLE analyzed CASCADE;
+
+query II
+SELECT (SELECT count(*) FROM openivm_views WHERE view_sql_name = 'analyzed_v'),
+       (SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE '%analyzed%');
+----
+0	0

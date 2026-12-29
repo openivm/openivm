@@ -41,6 +41,7 @@ The `RefreshInsertRule` optimizer extension intercepts `LOGICAL_ALTER` nodes. Fo
 5. For ADD: syncs the delta table schema
 
 These changes come before the `ALTER` itself. If it then fails, the transaction is invalid and `COMMIT` rolls it back.
+`EXPLAIN ANALYZE` runs its statement, so it takes the same steps. A plain `EXPLAIN` changes nothing.
 
 ## Column ordering
 
