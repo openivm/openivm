@@ -2817,11 +2817,13 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			if (inner_facts_slot_facts->left_join_scope_keys_only && !inline_delta_select_query.empty() &&
 			    companion_query.empty() && pre_companion.empty() && post_companion.empty() &&
 			    fallback_upsert_query.empty()) {
-				delta_query = "CREATE OR REPLACE TEMP TABLE " + transient_delta_name + " AS SELECT " +
-				              SqlUtils::QuoteIdentifier(string(openivm::LEFT_KEY_COL)) + ", " +
-				              string(openivm::UTC_NOW_SQL) + " AS " +
-				              SqlUtils::QuoteIdentifier(string(openivm::TIMESTAMP_COL)) + " FROM (" +
-				              inline_delta_select_query + ") openivm_scope;\n";
+				delta_query =
+				    "CREATE OR REPLACE TEMP TABLE " + transient_delta_name + " AS SELECT " +
+				    SqlUtils::QuoteIdentifier(string(openivm::LEFT_KEY_COL)) + ", " + string(openivm::UTC_NOW_SQL) +
+				    " AS " + SqlUtils::QuoteIdentifier(string(openivm::TIMESTAMP_COL)) + " FROM (" +
+				    (target_is_ducklake && duckdb_target ? CombineDuckLakeLookupScans(inline_delta_select_query)
+				                                         : inline_delta_select_query) +
+				    ") openivm_scope;\n";
 				if (lake_hints && standalone && skip_empty_enabled && split_storage_sql.empty() &&
 				    publication_sql.empty()) {
 					lake_hints->transient_left_keys = true;

@@ -1181,3 +1181,60 @@ SELECT (SELECT count(*) FROM (FROM dl.tagged EXCEPT ALL FROM expected_tags)),
        (SELECT count(*) FROM (FROM expected_tags EXCEPT ALL FROM dl.tagged));
 ----
 0	0
+
+# Two changes can find the same driver through different lookup columns.
+# The shared scan is for membership only. The final join retains duplicates.
+statement ok
+SET openivm_snapshot_publication=true;
+
+statement ok
+INSERT INTO dl.tag_accounts VALUES (110, 1100, 'paired'), (110, 1100, 'paired'), (110, NULL, 'paired');
+INSERT INTO dl.tag_prices VALUES ('paired', 5);
+CREATE VIEW expected_paired_tags AS
+SELECT e.event_id, e.account_id, s.tag, b.amount
+FROM dl.star_events e
+JOIN dl.tag_accounts r ON e.account_id = r.account_id
+LEFT JOIN dl.tags s ON r.customer_key = s.k
+LEFT JOIN dl.tag_prices b ON r.code = b.slug;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.paired_tags AS
+SELECT e.event_id, e.account_id, s.tag, b.amount
+FROM dl.star_events e
+JOIN dl.tag_accounts r ON e.account_id = r.account_id
+LEFT JOIN dl.tags s ON r.customer_key = s.k
+LEFT JOIN dl.tag_prices b ON r.code = b.slug;
+
+statement ok
+DELETE FROM dl.tag_prices WHERE amount = 5;
+INSERT INTO dl.tags VALUES (1100, 'dupe'), (1100, 'dupe'), (NULL, 'missing');
+INSERT INTO dl.tag_prices VALUES ('paired', 10), ('paired', 10), (NULL, 4);
+INSERT INTO dl.star_events VALUES (903, 110, 'a', 'linux', 'a', 1, 10);
+
+statement ok
+PRAGMA refresh('paired_tags');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.paired_tags EXCEPT ALL FROM expected_paired_tags)),
+       (SELECT count(*) FROM (FROM expected_paired_tags EXCEPT ALL FROM dl.paired_tags));
+----
+0	0
+
+query I
+SELECT lower(split_part(content, ') openivm_scope;', 1)) LIKE '%= any(select % or (%= any(select %'
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_' || lower(hex('paired_tags')) || '_.sql');
+----
+true
+
+statement ok
+DELETE FROM dl.tags WHERE k=1100;
+DELETE FROM dl.tag_prices WHERE slug='paired';
+
+statement ok
+PRAGMA refresh('paired_tags');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.paired_tags EXCEPT ALL FROM expected_paired_tags)),
+       (SELECT count(*) FROM (FROM expected_paired_tags EXCEPT ALL FROM dl.paired_tags));
+----
+0	0

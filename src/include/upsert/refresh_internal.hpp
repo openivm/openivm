@@ -356,6 +356,7 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
                                 bool can_use_runtime_delta_shape, ProjectionDeleteRetryPlan *delete_retry_plan,
                                 string *appended_rows, const RowIdentity &identity,
                                 RefreshPublicationScope *left_join_signed_scope, bool *scratch_keys_only);
+string CombineDuckLakeLookupScans(const string &query);
 bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, const RefreshTarget &target,
                                           const vector<string> &delta_table_names, const string &data_table,
                                           const string &view_query_sql, string &upsert_query,
