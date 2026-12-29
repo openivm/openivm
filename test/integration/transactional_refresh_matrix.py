@@ -272,14 +272,8 @@ def session_cases():
     yield Case("shadow", sql + REFRESH + check(count("temp.main.audit"), count("lb.audit"), MV), "1|0|2")
     sql = start + "USE lb;\n" + hook("USE dl; INSERT INTO audit VALUES(9); " + STOP)
     yield Case("unqualified-use", sql + REFRESH + STATE, "0|0|1|false", "matrix-stop")
-    sql = (
-        start
-        + "SET VARIABLE v=22;\n"
-        + hook("INSERT INTO dl.audit VALUES(getvariable('v')); SET VARIABLE v=33")
-    )
-    yield Case(
-        "isolate-variable", sql + REFRESH + check("getvariable('v')", "(SELECT i FROM dl.audit)"), "22|22"
-    )
+    sql = start + "SET VARIABLE v=22;\n" + hook("INSERT INTO dl.audit VALUES(getvariable('v')); SET VARIABLE v=33")
+    yield Case("isolate-variable", sql + REFRESH + check("getvariable('v')", "(SELECT i FROM dl.audit)"), "22|22")
     for db in ("dl", "lb"):
         write = f"INSERT INTO {db}.audit VALUES (1)"
         prepare = "PREPARE q AS " + write
@@ -335,14 +329,9 @@ def evidence_cases():
         ("last", REFRESH + IMPORT + ";\n"),
         ("retained", IMPORT + ";\n" + IMPORT + " WHERE false;\n" + REFRESH),
     ]:
-        yield Case(
-            "conflict-" + label, start + "BEGIN;\n" + run + "COMMIT;\n" + STATE, "0|0|1|false", CONFLICT
-        )
+        yield Case("conflict-" + label, start + "BEGIN;\n" + run + "COMMIT;\n" + STATE, "0|0|1|false", CONFLICT)
     sql = (
-        start
-        + "BEGIN;\n"
-        + IMPORT
-        + ";\nCREATE MATERIALIZED VIEW dl.x AS SELECT count(*) n FROM lb.audit;\nCOMMIT;\n"
+        start + "BEGIN;\n" + IMPORT + ";\nCREATE MATERIALIZED VIEW dl.x AS SELECT count(*) n FROM lb.audit;\nCOMMIT;\n"
     )
     yield Case(
         "conflict-create",
@@ -383,9 +372,7 @@ def recovery_cases(base):
     start = TWO + DIRTY
     sql = start + hook(WRITE_OTHER + "; " + STOP) + REFRESH + STATE
     sql += f"UPDATE {REGISTRY}openivm_refresh_hooks SET hook_sql='INSERT INTO dl.audit VALUES(7)';\n"
-    yield Case(
-        "staged-repair", sql + REFRESH + REFRESH + REOPEN + STATE, "0|0|1|false 1|0|2|false", EXTERNAL
-    )
+    yield Case("staged-repair", sql + REFRESH + REFRESH + REOPEN + STATE, "0|0|1|false 1|0|2|false", EXTERNAL)
     chain = TWO + "CREATE MATERIALIZED VIEW lb.c AS SELECT 10*n AS n FROM dl.a;\n" + DIRTY
     state = check(MV, value("lb.c"))
     yield Case("two-lakes", chain + REFRESH + REOPEN + state, "2|20")
@@ -402,18 +389,11 @@ def recovery_cases(base):
     sql = ONE + TMP + hook(WRITE_TMP) + DIRTY + "SET openivm_test_fail_point='after_own_changes';\n"
     yield Case("metadata-temp", sql + REFRESH + check(MV, count("tmp")), "1|0", "after_own_changes")
     for label, body in [("same", "INSERT INTO dl.audit VALUES (1)"), ("staged", WRITE_OTHER)]:
-        sql = (
-            TWO
-            + DIRTY
-            + hook(body)
-            + "SELECT error('matrix-stop') FROM openivm_execute_refresh(false,'dl.a');\n"
-        )
+        sql = TWO + DIRTY + hook(body) + "SELECT error('matrix-stop') FROM openivm_execute_refresh(false,'dl.a');\n"
         yield Case("outer-" + label, sql + STATE, "0|0|1|false", EXTERNAL if label == "staged" else "matrix-stop")
     start = ONE + hook("INSERT INTO dl.audit SELECT n FROM dl.a") + DIRTY
     mark = f"(SELECT last_snapshot_id FROM {REGISTRY}openivm_delta_tables LIMIT 1)"
-    start += (
-        f"CREATE TABLE saved AS SELECT {mark} AS watermark, max(snapshot_id) AS snap FROM dl.snapshots();\n"
-    )
+    start += f"CREATE TABLE saved AS SELECT {mark} AS watermark, max(snapshot_id) AS snap FROM dl.snapshots();\n"
     same = check(
         MV,
         count("dl.audit"),

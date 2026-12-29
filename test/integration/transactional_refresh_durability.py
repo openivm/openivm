@@ -2,6 +2,7 @@
 
 Run from the OpenIVM checkout. A nonzero exit indicates a failed invariant or setup error.
 """
+
 import argparse
 from pathlib import Path
 import re
@@ -23,7 +24,9 @@ LOAD ducklake;
 ATTACH 'ducklake:dl.db' AS dl (DATA_PATH 'dl_files');
 ATTACH 'ducklake:own.db' AS own (DATA_PATH 'own_files');
 """
-LAKES = ATTACH + """
+LAKES = (
+    ATTACH
+    + """
 CREATE TABLE dl.t(i INT);
 CALL dl.set_option('data_inlining_row_limit', 10);
 INSERT INTO dl.t SELECT i::int FROM range(1000) r(i);
@@ -34,10 +37,14 @@ CREATE MATERIALIZED VIEW own.v AS SELECT count(*) n FROM own.src;
 INSERT INTO own.src VALUES (2);
 CALL dl.set_option('require_commit_message', true);
 """
-LAKE_STATE = ATTACH + """
+)
+LAKE_STATE = (
+    ATTACH
+    + """
 SELECT (SELECT n FROM own.v), (SELECT count(*) FROM dl.t),
        (SELECT count(*) FROM __ducklake_metadata_dl.ducklake_delete_file);
 """
+)
 FLUSH = "FROM ducklake_flush_inlined_data('dl')"
 
 
@@ -73,10 +80,14 @@ def cases():
         action = ATTACH + f"BEGIN;\n{first};\nSELECT n FROM own.v;\nPRAGMA refresh('own.v');\nCOMMIT;"
         yield label, setup, action, LAKE_STATE, "1,999,0", "cannot write to database|already modified database|flush.*not supported"
 
-    setup = NATIVE + hook("INSERT INTO audit VALUES (7)") + """
+    setup = (
+        NATIVE
+        + hook("INSERT INTO audit VALUES (7)")
+        + """
 ALTER TABLE openivm_refresh_hooks RENAME TO saved_hooks;
 CREATE VIEW openivm_refresh_hooks AS SELECT * FROM saved_hooks;
 """
+    )
     yield "registry-view", setup, "PRAGMA refresh('v');", STATE, "1,0", "openivm_refresh_hooks|hook registry"
 
 
@@ -87,8 +98,14 @@ def main():
     binary = args.duckdb.resolve()
 
     def cli(sql, required=True):
-        result = subprocess.run([binary, "-no-agent", "-csv", "-noheader", "-bail", "test.db"],
-                                cwd=directory, input=START + sql + "\n", text=True, capture_output=True, timeout=60)
+        result = subprocess.run(
+            [binary, "-no-agent", "-csv", "-noheader", "-bail", "test.db"],
+            cwd=directory,
+            input=START + sql + "\n",
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
         if required and result.returncode:
             raise RuntimeError(result.stderr)
         return result

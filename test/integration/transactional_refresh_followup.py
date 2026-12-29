@@ -59,16 +59,12 @@ INSERT INTO {db}.t VALUES(2);
 """
         )
         run = f"PRAGMA refresh_pipeline('{db}.a','{db}.b','{db}.c');\n"
-        run += m.check(
-            m.value(db + ".a"), m.value(db + ".b"), m.value(db + ".c"), m.count("lb.audit"), m.count("tmp")
-        )
+        run += m.check(m.value(db + ".a"), m.value(db + ".b"), m.value(db + ".c"), m.count("lb.audit"), m.count("tmp"))
         external = m.hook(m.WRITE_OTHER, name="b", registry=registry)
         fail = m.hook(m.STOP, name="c", registry=registry)
         for label, first in [("control", ""), ("read", "SELECT 1"), ("temp", m.WRITE_TMP)]:
             extra = m.hook(first, registry=registry) if first else ""
-            yield m.Case(
-                f"pipeline-{label}-{db}", start + extra + external + fail + run, "1|0|1|0|0", "matrix-stop"
-            )
+            yield m.Case(f"pipeline-{label}-{db}", start + extra + external + fail + run, "1|0|1|0|0", "matrix-stop")
         yield m.Case(
             "pipeline-success-" + db,
             start + m.hook("SELECT 1", registry=registry) + external + run,
