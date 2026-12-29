@@ -1256,6 +1256,63 @@ static string BuildAffectedGroupCascadeSQL(const string &view_name, const string
 	       "DROP TABLE IF EXISTS " + affected_temp + ";\n";
 }
 
+// A semi join outside COUNT(DISTINCT ...) can leave DuckDB grouping every
+// row. For a direct grouping column, restricting the input to touched keys
+// retains every row of each group, including NULLs and duplicate values.
+static void ScopeDuckLakeDistinctCount(string &sql, const string &key, const string &affected) {
+	auto statement = SqlUtils::TryParseSelect(sql);
+	if (!statement || statement->node->type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = statement->node->Cast<SelectNode>();
+	auto &groups = select.groups;
+	if (!IsPositiveJoinSelect(select) || select.from_table->type != TableReferenceType::BASE_TABLE ||
+	    groups.group_expressions.size() != 1 || groups.grouping_sets.size() != 1 ||
+	    groups.grouping_sets.front().size() != 1) {
+		return;
+	}
+	auto &source = select.from_table->Cast<BaseTableRef>();
+	auto &group = *groups.group_expressions.front();
+	if (!source.alias.empty() || !source.column_name_alias.empty() || source.sample || source.at_clause ||
+	    !source.GetQualifiedName().Schema().empty() || !source.GetQualifiedName().Catalog().empty() ||
+	    select.cte_map.map.find(source.Table()) == select.cte_map.map.end() ||
+	    group.GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+	    group.Cast<ColumnRefExpression>().ColumnNames().size() != 1 ||
+	    StringUtil::Contains(StringUtil::Lower(sql), "openivm_group_rows")) {
+		return;
+	}
+	bool direct_key = false;
+	bool distinct = false;
+	for (auto &expr : select.select_list) {
+		if (expr->Equals(group) && expr->GetName().GetIdentifierName() == key) {
+			direct_key = true;
+			continue;
+		}
+		if (expr->GetExpressionClass() != ExpressionClass::FUNCTION || expr->HasSubquery()) {
+			return;
+		}
+		auto &call = expr->Cast<FunctionExpression>();
+		auto &name = call.FunctionName().GetIdentifierName();
+		if (call.GetQualifiedName().Catalog().GetIdentifierName() != "system" ||
+		    (name != "count" && name != "count_star")) {
+			return;
+		}
+		distinct |= call.Distinct();
+	}
+	if (!direct_key || !distinct) {
+		return;
+	}
+	auto match = "s." + SqlUtils::QuoteIdentifier(group.GetName().GetIdentifierName()) + " IS NOT DISTINCT FROM a." +
+	             SqlUtils::QuoteIdentifier(key);
+	auto scoped = SqlUtils::TryParseSelect("WITH openivm_group_rows AS MATERIALIZED (SELECT s.* FROM " +
+	                                       source.ToString() + " AS s SEMI JOIN " + affected + " AS a ON " + match +
+	                                       ") SELECT * FROM openivm_group_rows");
+	if (scoped) {
+		select.from_table = make_uniq<SubqueryRef>(std::move(scoped), source.Table());
+		sql = statement->ToString();
+	}
+}
+
 static string BuildAffectedGroupRecomputeSQL(const string &view_name, const string &data_table,
                                              const string &view_query_sql, const string &affected_subquery,
                                              const string &affected_temp, const vector<string> &keys,
@@ -3007,6 +3064,10 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		affected_subquery = output.render_guarded_query(affected_subquery, group_columns, {});
 	}
 	if (!emit_cascade_delta) {
+		if (dialect == SqlDialect::DUCKDB && delta_table_specs.size() == 1 && delta_table_specs[0].is_ducklake &&
+		    group_columns.size() == 1 && recompute_query == view_query_sql) {
+			ScopeDuckLakeDistinctCount(recompute_query, group_columns[0], affected_temp_table);
+		}
 		return BuildAffectedGroupRecomputeSQL(view_name, data_table, recompute_query, affected_subquery,
 		                                      affected_temp_table, group_columns, output, dialect);
 	}

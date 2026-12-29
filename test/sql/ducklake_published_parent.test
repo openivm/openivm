@@ -1510,3 +1510,81 @@ SELECT (SELECT count(*) FROM (FROM dl.stage_weighted EXCEPT ALL FROM weight_ref)
        (SELECT count(*) FROM (FROM weight_ref EXCEPT ALL FROM dl.stage_weighted));
 ----
 0	0
+
+# A changed computed key needs all its peers, including duplicates and
+# the NULL group. Filter the count input before the distinct aggregate.
+statement ok
+SET openivm_archive_compiled_sql = true;
+CREATE TABLE dl.line_events(path VARCHAR, rn BIGINT, typ VARCHAR);
+INSERT INTO dl.line_events VALUES ('a/1',1,'active'), ('a/1',1,'active'), ('a/2',1,'active'),
+    ('b/2',1,'active'), ('c/4',1,'active'), ('z/6',2,'active'), ('broken',1,'active');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.line_registry AS SELECT * FROM dl.line_events;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.line_counts AS
+SELECT owner, count(DISTINCT path) AS line_count FROM (
+    SELECT path, CASE WHEN strpos(path, '/') > 1 THEN substr(path, 1, strpos(path, '/') - 1) END AS owner,
+           substr(path, strpos(path, '/') + 1) AS tag
+    FROM dl.line_registry WHERE rn = 1 AND typ = 'active'
+) AS lines WHERE tag NOT IN ('x', 'y') GROUP BY owner;
+
+statement ok
+CREATE TEMP VIEW expected_counts AS
+SELECT owner, count(DISTINCT path) AS line_count FROM (
+    SELECT path, CASE WHEN strpos(path, '/') > 1 THEN substr(path, 1, strpos(path, '/') - 1) END AS owner,
+           substr(path, strpos(path, '/') + 1) AS tag
+    FROM dl.line_events WHERE rn = 1 AND typ = 'active'
+) AS lines WHERE tag NOT IN ('x', 'y') GROUP BY owner;
+
+statement ok
+INSERT INTO dl.line_events VALUES ('a/3',1,'active'), ('a/3',1,'active'), ('broken-2',1,'active'), ('c/x',1,'active');
+
+statement ok
+PRAGMA refresh('line_registry');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.line_registry EXCEPT ALL FROM dl.line_events)),
+       (SELECT count(*) FROM (FROM dl.line_events EXCEPT ALL FROM dl.line_registry));
+----
+0	0
+
+statement ok
+PRAGMA refresh('line_counts');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.line_counts EXCEPT ALL FROM expected_counts)),
+       (SELECT count(*) FROM (FROM expected_counts EXCEPT ALL FROM dl.line_counts));
+----
+0	0
+
+statement ok
+UPDATE dl.line_events SET path='a/2' WHERE path='b/2';
+DELETE FROM dl.line_events WHERE path IN ('a/1', 'broken');
+
+statement ok
+PRAGMA refresh('line_registry');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.line_registry EXCEPT ALL FROM dl.line_events)),
+       (SELECT count(*) FROM (FROM dl.line_events EXCEPT ALL FROM dl.line_registry));
+----
+0	0
+
+statement ok
+PRAGMA refresh('line_counts');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.line_counts EXCEPT ALL FROM expected_counts)),
+       (SELECT count(*) FROM (FROM expected_counts EXCEPT ALL FROM dl.line_counts));
+----
+0	0
+
+query II
+SELECT count(*) FILTER (contains(sql, 'openivm_group_rows')),
+       count(*) FILTER (contains(sql, 'openivm_current_'))
+FROM openivm_compiled_statements
+WHERE operation = 'refresh' AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'line_counts');
+----
+2	0
