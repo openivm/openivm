@@ -2124,12 +2124,17 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				    VerifiedLeftJoinLookupPatches(metadata, con, view_name, delta_table_names, *refresh_delta_activity);
 			}
 			upsert_query = compile_projection(delete_retry_plan, &appended_projection_rows);
-			// Snapshot readers consume the maintenance table. Append a single
-			// input directly when no reader needs a separate signed delta.
-			if (snapshot_publication && skip_proj_delete && !has_downstream && !active_facts.compile_only &&
-			    !active_facts.force_view_delta_cascade && delta_sources.size() == 1 && !metadata.HasJoin(view_name)) {
-				use_transient_mv_delta = true;
-				if (refresh_delta_activity && refresh_delta_activity->sources.size() == 1 && duckdb_target) {
+			// Snapshot readers consume changes to the maintenance table. A
+			// standalone projection can keep its own signed rows local to apply.
+			if (snapshot_publication && !has_downstream && !active_facts.compile_only &&
+			    !active_facts.force_view_delta_cascade) {
+				const bool direct_append =
+				    skip_proj_delete && delta_sources.size() == 1 && !metadata.HasJoin(view_name);
+				if (direct_append || (standalone && !source_has_left_join && !has_left_join && !has_full_outer)) {
+					use_transient_mv_delta = true;
+				}
+				if (direct_append && refresh_delta_activity && refresh_delta_activity->sources.size() == 1 &&
+				    duckdb_target) {
 					const auto &source = refresh_delta_activity->sources.front();
 					if (source.ducklake && source.ok && source.has_changes && !source.has_deletes &&
 					    !source.requires_full_refresh && !source.backfill_source_table_id &&
@@ -2838,7 +2843,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				                            " TIMESTAMP DEFAULT " + string(openivm::UTC_NOW_SQL) + ");\n";
 			}
 			for (auto sql : {&delta_query, &companion_query, &upsert_query, &fallback_upsert_query, &post_companion}) {
-				*sql = StringUtil::Replace(*sql, delta_view_name, transient_delta_name);
+				*sql = SqlUtils::ReplaceTableReferences(*sql, delta_view_name, transient_delta_name);
 			}
 			OPENIVM_DEBUG_PRINT("[UPSERT] Using transient native delta table %s for leaf DuckLake view %s\n",
 			                    transient_delta_name.c_str(), view_name.c_str());
