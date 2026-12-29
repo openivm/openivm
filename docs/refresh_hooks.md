@@ -100,6 +100,9 @@ before upgrading, including scheduled views.
   omit an event for new data. The refresh runs the hook even without new deltas and clears the
   flag in the same commit. A missing hook, different mode, external write or failed refresh
   leaves the flag set. New refreshes never set this flag.
+  A view whose metadata is in another database cannot run a hook, so there is no such refresh.
+  Reconcile the delivery, remove the hook and clear the flag in that metadata:
+  `UPDATE <metadata>.openivm_views SET pending_after_hook = false WHERE view_sql_name = '<view>'`.
 
 ## Examples
 

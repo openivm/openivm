@@ -1158,7 +1158,7 @@ static TransactionProgram RefreshStaged(ClientContext &context, Connection &meta
 			run(location, views);
 		}
 	};
-	for_each_location([&](const MetadataLocation &, const RefreshGroup &views) {
+	for_each_location([&](const MetadataLocation &location, const RefreshGroup &views) {
 		unordered_set<string> selected;
 		for (const RefreshTarget &view : views) {
 			selected.insert(view.view_name);
@@ -1171,9 +1171,12 @@ static TransactionProgram RefreshStaged(ClientContext &context, Connection &meta
 		}
 		for (auto &row : pending.rows) {
 			if (selected.count(row[0].ToString()) && !row[1].IsNull() && row[1].GetValue<bool>()) {
-				throw InvalidInputException("Cannot refresh '%s' in stages with a pending after-hook. Reconcile "
-				                            "prior delivery and repair it in a single database",
-				                            RefreshMetadata::KeyDisplayName(row[0].ToString()));
+				throw InvalidInputException(
+				    "Cannot refresh '%s' in stages with a pending after-hook. Reconcile prior delivery. Then refresh "
+				    "the view alone with a local after-hook. If its metadata is in another database, remove the hook "
+				    "instead and run: UPDATE %s SET pending_after_hook = false WHERE view_name = %s",
+				    RefreshMetadata::KeyDisplayName(row[0].ToString()), location.Table(openivm::VIEWS_TABLE),
+				    row[0].ToSQLString());
 			}
 		}
 		if (!hooks.empty()) {
