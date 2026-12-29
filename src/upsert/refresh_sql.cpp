@@ -741,7 +741,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
                           bool write_query_file, vector<string> *deferred_cleanup,
                           shared_ptr<const RefreshMetadata::ViewRecord> view_record, bool guard_nonfinite_repair,
                           bool *disable_row_group_pruner, bool reuse_execution_connection,
-                          StableRankWrite *stable_write, Connection *pinned_reader) {
+                          DuckLakeRefreshHints *lake_hints, Connection *pinned_reader) {
 	const auto &view_catalog_name = target.view_catalog_name;
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &view_name = target.view_name;
@@ -2179,7 +2179,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			    active_facts.compile_only ? nullptr : refresh_delta_activity, !context.transaction.IsAutoCommit(),
 			    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix, scope,
 			    !cross_system && !active_facts.compile_only && duckdb_target ? views_metadata_table : string(),
-			    row_identity, render_window_partition_keys, standalone ? stable_write : nullptr);
+			    row_identity, render_window_partition_keys,
+			    standalone && lake_hints ? &lake_hints->stable_rank : nullptr);
 		};
 		if (!shared_recompute) {
 			retained_publication_scope.keys_replace_delta =
@@ -2814,6 +2815,10 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				              string(openivm::UTC_NOW_SQL) + " AS " +
 				              SqlUtils::QuoteIdentifier(string(openivm::TIMESTAMP_COL)) + " FROM (" +
 				              inline_delta_select_query + ") openivm_scope;\n";
+				if (lake_hints && standalone && skip_empty_enabled && split_storage_sql.empty() &&
+				    publication_sql.empty()) {
+					lake_hints->transient_left_keys = true;
+				}
 			} else {
 				transient_delta_preamble = "CREATE OR REPLACE TEMP TABLE " + transient_delta_name + " (";
 				for (idx_t i = 0; i < column_names.size(); i++) {

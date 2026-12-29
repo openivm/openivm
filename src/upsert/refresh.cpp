@@ -965,7 +965,8 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		bool collect_cleanup = !cross_system || split_native || atomic_ducklake_data;
 		RefreshCompileProfile compile_profile;
 		ProjectionDeleteRetryPlan delete_retry_plan;
-		StableRankWrite stable_write;
+		DuckLakeRefreshHints lake_hints;
+		auto &stable_write = lake_hints.stable_rank;
 		bool disable_row_group_pruner = false;
 		auto generate_start = std::chrono::steady_clock::now();
 		string sql =
@@ -975,7 +976,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		                       /*facts=*/nullptr, /*metadata_connection=*/nullptr, &delete_retry_plan,
 		                       /*write_query_file=*/true, collect_cleanup ? &deferred_cleanup : nullptr, view_record,
 		                       /*guard_nonfinite_repair=*/true, &disable_row_group_pruner, bool(plan_cache),
-		                       after_hook.empty() && !was_interrupted && !reclassified ? &stable_write : nullptr,
+		                       after_hook.empty() && !was_interrupted && !reclassified ? &lake_hints : nullptr,
 		                       share_probe ? &probe_con : nullptr);
 		if (share_probe) {
 			probe_con.Commit();
@@ -1224,6 +1225,17 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 				    program_result->RowCount() == 1 && program_result->ColumnCount() == 1 &&
 				    program_result->GetTypes()[0] == LogicalType::BIGINT) {
 					auto type = program_result->GetStatementType();
+					// Only the two scoped writes depend on this temporary key set.
+					// Keep the DROP and the usual source checks and watermark advance.
+					if (lake_hints.transient_left_keys && stmt_idx == 0 && statements.size() == 4 &&
+					    type == StatementType::CREATE_STATEMENT &&
+					    StringUtil::StartsWith(statements.back(), "DROP TABLE IF EXISTS ")) {
+						auto count = program_result->Collection().GetValue(0, 0);
+						if (!count.IsNull() && count.GetValue<int64_t>() == 0) {
+							profiler.AddMeasuredStep("empty_left_join_keys", 0);
+							stmt_idx += 2;
+						}
+					}
 					auto insert = type == StatementType::INSERT_STATEMENT;
 					if ((insert || type == StatementType::DELETE_STATEMENT) &&
 					    WritesTable(statement, insert ? "INSERT INTO " : "DELETE FROM ", backing)) {

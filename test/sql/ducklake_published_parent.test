@@ -448,6 +448,9 @@ INSERT INTO dl.j{n} VALUES (1, {n}), (2, {n});
 endloop
 
 statement ok
+INSERT INTO dl.j16 VALUES (99999, 0);
+
+statement ok
 CREATE MATERIALIZED VIEW dl.wide AS SELECT j0.k, j1.v AS v1, j8.v AS v8, j16.v AS v16 FROM dl.j0 LEFT JOIN dl.j1 ON j1.k = j0.k LEFT JOIN dl.j2 ON j2.k = j0.k LEFT JOIN dl.j3 ON j3.k = j0.k LEFT JOIN dl.j4 ON j4.k = j0.k LEFT JOIN dl.j5 ON j5.k = j0.k LEFT JOIN dl.j6 ON j6.k = j0.k LEFT JOIN dl.j7 ON j7.k = j0.k LEFT JOIN dl.j8 ON j8.k = j0.k LEFT JOIN dl.j9 ON j9.k = j0.k LEFT JOIN dl.j10 ON j10.k = j0.k LEFT JOIN dl.j11 ON j11.k = j0.k LEFT JOIN dl.j12 ON j12.k = j0.k LEFT JOIN dl.j13 ON j13.k = j0.k LEFT JOIN dl.j14 ON j14.k = j0.k LEFT JOIN dl.j15 ON j15.k = j0.k LEFT JOIN dl.j16 ON j16.k = j0.k;
 
 query I
@@ -487,6 +490,36 @@ query I
 SELECT count(*) FROM (SELECT j0.k, j1.v AS v1, j8.v AS v8, j16.v AS v16 FROM dl.j0 LEFT JOIN dl.j1 ON j1.k = j0.k LEFT JOIN dl.j2 ON j2.k = j0.k LEFT JOIN dl.j3 ON j3.k = j0.k LEFT JOIN dl.j4 ON j4.k = j0.k LEFT JOIN dl.j5 ON j5.k = j0.k LEFT JOIN dl.j6 ON j6.k = j0.k LEFT JOIN dl.j7 ON j7.k = j0.k LEFT JOIN dl.j8 ON j8.k = j0.k LEFT JOIN dl.j9 ON j9.k = j0.k LEFT JOIN dl.j10 ON j10.k = j0.k LEFT JOIN dl.j11 ON j11.k = j0.k LEFT JOIN dl.j12 ON j12.k = j0.k LEFT JOIN dl.j13 ON j13.k = j0.k LEFT JOIN dl.j14 ON j14.k = j0.k LEFT JOIN dl.j15 ON j15.k = j0.k LEFT JOIN dl.j16 ON j16.k = j0.k EXCEPT ALL SELECT * FROM dl.wide);
 ----
 0
+
+# A change to an unmatched lookup needs no fact writes. Advancing its
+# watermark still matters, even when the scope is empty.
+statement ok
+CREATE TEMP TABLE expected_wide AS FROM dl.wide;
+
+statement ok
+UPDATE dl.j16 SET v=50 WHERE k=99999;
+
+statement ok
+SET openivm_profile_refresh=true;
+
+statement ok
+PRAGMA refresh('wide');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.wide EXCEPT ALL FROM expected_wide)),
+       (SELECT count(*) FROM (FROM expected_wide EXCEPT ALL FROM dl.wide));
+----
+0	0
+
+query II
+SELECT count(*) FILTER (step_name='empty_left_join_keys'), count(*) FILTER (step_name='execute_refresh_sql_stmt')
+FROM openivm_refresh_profile
+WHERE view_name='__openivm_mv_646c_6d61696e_77696465_';
+----
+1	2
+
+statement ok
+SET openivm_profile_refresh=false;
 
 statement error
 CREATE MATERIALIZED VIEW dl.too_wide AS SELECT j0.k, s32.v FROM dl.j0 JOIN dl.j1 AS s1 ON s1.k = j0.k JOIN dl.j1 AS s2 ON s2.k = j0.k JOIN dl.j1 AS s3 ON s3.k = j0.k JOIN dl.j1 AS s4 ON s4.k = j0.k JOIN dl.j1 AS s5 ON s5.k = j0.k JOIN dl.j1 AS s6 ON s6.k = j0.k JOIN dl.j1 AS s7 ON s7.k = j0.k JOIN dl.j1 AS s8 ON s8.k = j0.k JOIN dl.j1 AS s9 ON s9.k = j0.k JOIN dl.j1 AS s10 ON s10.k = j0.k JOIN dl.j1 AS s11 ON s11.k = j0.k JOIN dl.j1 AS s12 ON s12.k = j0.k JOIN dl.j1 AS s13 ON s13.k = j0.k JOIN dl.j1 AS s14 ON s14.k = j0.k JOIN dl.j1 AS s15 ON s15.k = j0.k JOIN dl.j1 AS s16 ON s16.k = j0.k JOIN dl.j1 AS s17 ON s17.k = j0.k JOIN dl.j1 AS s18 ON s18.k = j0.k JOIN dl.j1 AS s19 ON s19.k = j0.k JOIN dl.j1 AS s20 ON s20.k = j0.k JOIN dl.j1 AS s21 ON s21.k = j0.k JOIN dl.j1 AS s22 ON s22.k = j0.k JOIN dl.j1 AS s23 ON s23.k = j0.k JOIN dl.j1 AS s24 ON s24.k = j0.k JOIN dl.j1 AS s25 ON s25.k = j0.k JOIN dl.j1 AS s26 ON s26.k = j0.k JOIN dl.j1 AS s27 ON s27.k = j0.k JOIN dl.j1 AS s28 ON s28.k = j0.k JOIN dl.j1 AS s29 ON s29.k = j0.k JOIN dl.j1 AS s30 ON s30.k = j0.k JOIN dl.j1 AS s31 ON s31.k = j0.k JOIN dl.j1 AS s32 ON s32.k = j0.k;
