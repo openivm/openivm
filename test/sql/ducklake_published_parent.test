@@ -1551,6 +1551,39 @@ FROM openivm_refresh_profile;
 ----
 2	4
 
+# Binding a published key source to its current table must not turn a
+# three-way join delta into a rebuild of every row sharing an output key.
+statement ok
+CREATE TABLE dl.rates AS SELECT DISTINCT d, 4 AS r FROM dl.weights;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.stage_join AS
+SELECT s.units, s.d, w.v, r.r FROM dl.stage_input s
+JOIN dl.weights w ON s.d = w.d JOIN dl.rates r ON s.d = r.d;
+
+statement ok
+INSERT INTO dl.feed VALUES (7, 51), (7, 51), (NULL, 10);
+PRAGMA refresh('stage_input');
+DELETE FROM openivm_refresh_profile;
+PRAGMA refresh('stage_join');
+
+query II
+WITH ref AS (
+    SELECT s.units, s.d, w.v, r.r FROM stage_ref s
+    JOIN dl.weights w ON s.d = w.d JOIN dl.rates r ON s.d = r.d
+)
+SELECT (SELECT count(*) FROM (FROM dl.stage_join EXCEPT ALL FROM ref)),
+       (SELECT count(*) FROM (FROM ref EXCEPT ALL FROM dl.stage_join));
+----
+0	0
+
+query II
+SELECT count(*) FILTER (step_name = 'generate_refresh_sql.delta_fast_paths' AND contains(detail, 'current_publication=true')),
+       count(*) FILTER (step_name = 'generate_refresh_sql.lpts')
+FROM openivm_refresh_profile;
+----
+1	1
+
 # A changed computed key needs all its peers, including duplicates and
 # the NULL group. Filter the count input before the distinct aggregate.
 statement ok

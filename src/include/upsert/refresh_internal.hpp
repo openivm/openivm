@@ -375,6 +375,7 @@ unique_ptr<SQLStatement> BindSharedDuckLakeLookups(ClientContext &caller, Connec
 bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, const RefreshTarget &target,
                                           const vector<string> &delta_table_names, const string &data_table,
                                           const string &view_query_sql, string &upsert_query,
+                                          optional_ptr<const DeltaActivityResult> activity,
                                           RefreshPublicationScope *publication_scope = nullptr);
 
 DuckLakeSourceLocation ResolveDuckLakeSourceLocation(RefreshMetadata &metadata, const RefreshTarget &target,

@@ -733,6 +733,7 @@ static string BuildProjectionLineageArmSQL(const RefreshMetadata::ProjectionKeyL
 bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, const RefreshTarget &target,
                                           const vector<string> &delta_table_names, const string &data_table,
                                           const string &view_query_sql, string &upsert_query,
+                                          optional_ptr<const DeltaActivityResult> activity,
                                           RefreshPublicationScope *publication_scope) {
 	const auto &view_name = target.view_name;
 	RefreshMetadata::ProjectionKeyLineage lineage;
@@ -746,6 +747,12 @@ bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, const Refre
 	}
 	auto *key_spec = FindDuckLakeSourceSpec(specs, lineage.key_source);
 	if (!key_spec) {
+		return false;
+	}
+	// Binding a current publication exposes the physical key table. Keep the
+	// signed join delta that the original published scan would have used.
+	auto key_source = DuckLakeSourceActivity(activity, *key_spec);
+	if (key_source && !key_source->current_publication.empty()) {
 		return false;
 	}
 

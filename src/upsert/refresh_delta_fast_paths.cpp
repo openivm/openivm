@@ -681,7 +681,7 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 			}
 		}
 		summary.current_source_query = BindCurrentPublications(*query, lake_sources, publications);
-		if (summary.has_join && metadata.HasLeftJoin(view_name)) {
+		if (summary.has_join) {
 			for (idx_t i = 0; i < publications.size(); i++) {
 				auto &pub = publications[i];
 				auto &source = summary.sources[i];

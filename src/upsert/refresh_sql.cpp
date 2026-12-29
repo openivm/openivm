@@ -2099,7 +2099,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			                                      GroupRecomputeAffectedMode::SOURCE_DELTA);
 		} else if (!has_full_outer && !has_left_join &&
 		           TryBuildDuckLakeProjectionKeyRefresh(metadata, target, delta_table_names, data_table, view_query_sql,
-		                                                upsert_query, publication_scope)) {
+		                                                upsert_query, refresh_delta_activity, publication_scope)) {
 			delta_skip_reason = "SIMPLE_PROJECTION_KEY";
 		} else {
 			bool use_runtime_shape = cross_system && !active_facts.compile_only &&
