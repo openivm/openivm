@@ -152,3 +152,35 @@ statement ok
 DROP MACRO memory.hook;
 
 endloop
+
+# The lake snapshot of a transaction can be older than the newest one. The stored query must not keep that version.
+statement ok
+CREATE TABLE dl.old(i INT);
+INSERT INTO dl.old VALUES (1);
+
+statement ok con1
+BEGIN;
+FROM dl.old;
+
+statement ok con2
+INSERT INTO dl.old VALUES (2);
+
+statement ok con1
+SET openivm_disable_daemon = true;
+CREATE MATERIALIZED VIEW dl.created_late AS SELECT count(*) AS n FROM dl.old;
+COMMIT;
+
+statement ok
+INSERT INTO dl.old VALUES (3);
+
+statement ok
+PRAGMA refresh('dl.created_late');
+
+query I
+(FROM dl.created_late EXCEPT ALL SELECT count(*) FROM dl.old) UNION ALL (SELECT count(*) FROM dl.old EXCEPT ALL FROM dl.created_late);
+----
+
+query I
+SELECT sql_string LIKE '%AT (%' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'created_late';
+----
+false
