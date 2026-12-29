@@ -834,13 +834,22 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 			old_publication_columns += "openivm_old." + column + " AS " + old_column + ", ";
 			auto encoded = "system.main.encode(" + column + ")";
 			hints.set_columns.push_back(encoded);
-			checks.push_back(
-			    "NOT EXISTS (SELECT 1 FROM (SELECT system.main.encode(" + old_column + ") k, 0 side_id FROM " +
-			    changed_table + " WHERE openivm_old_rowid IS NOT NULL UNION ALL SELECT " + encoded + ", 1 FROM " +
-			    changed_table + " WHERE openivm_new_present) d GROUP BY k HAVING min(side_id) = max(side_id))");
+			checks.push_back("NOT EXISTS (SELECT k FROM (SELECT system.main.encode(" + old_column +
+			                 ") k, 0 side_id FROM " + changed_table +
+			                 " WHERE openivm_old_rowid IS NOT NULL UNION ALL SELECT " + encoded + ", 1 FROM " +
+			                 changed_table +
+			                 " WHERE openivm_new_present) d GROUP BY k HAVING min(side_id) = max(side_id) "
+			                 "EXCEPT SELECT " +
+			                 encoded + " FROM openivm_untouched)");
 		}
 		if (!checks.empty()) {
-			hints.set_check = "SELECT " + StringUtil::Join(checks, ", ");
+			// A value on only one side of the diff also survives if an
+			// untouched physical row carries it. One vector can prove
+			// presence, never absence. A miss keeps the downstream check.
+			hints.set_check = "WITH openivm_untouched AS MATERIALIZED (SELECT s.* FROM (SELECT rowid, * FROM " +
+			                  data_table + " LIMIT " + to_string(STANDARD_VECTOR_SIZE) + ") s ANTI JOIN " +
+			                  changed_table + " d ON s.rowid = d.openivm_old_rowid) SELECT " +
+			                  StringUtil::Join(checks, ", ");
 		}
 	}
 	if (publication_scope) {

@@ -960,14 +960,16 @@ statement ok
 CREATE VIEW expected_plan_copies AS
 SELECT offer, row_number() OVER (PARTITION BY offer ORDER BY account_id) AS pos FROM dl.plan_choices;
 
-# First swap values and change their counts. Then remove the last basic
-# offer and introduce NULL. The second change must reach the consumer.
-foreach step 1 2
+# Swap values, then replace the last basic offer with NULL. In step 3
+# only a changes; b and c still witness pro and NULL. In step 4, b
+# loses the last pro. A row being deleted cannot witness its own value.
+foreach step 1 2 3 4
 
 statement ok
 UPDATE dl.plan_choices SET offer = CASE
  WHEN {step}=1 THEN CASE WHEN account_id='c' THEN 'basic' ELSE 'pro' END
- WHEN account_id='c' THEN NULL ELSE 'pro' END;
+ WHEN {step}=2 THEN CASE WHEN account_id='c' THEN NULL ELSE 'pro' END
+ WHEN {step}=3 AND account_id='b' THEN 'pro' ELSE NULL END;
 
 statement ok
 PRAGMA refresh('plan_pick');
@@ -1002,7 +1004,7 @@ query I
 SELECT count(*) FROM openivm_refresh_profile
 WHERE step_name='distinct_support' AND detail='columns=2';
 ----
-1
+2
 
 # The date arms and their later lookups read one owner bag for the affected keys.
 statement ok
