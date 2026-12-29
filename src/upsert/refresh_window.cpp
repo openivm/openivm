@@ -587,6 +587,13 @@ struct WindowOutput {
 		return "";
 	}
 
+	void TrackReplacementKeys(const string &stage, const string &column) const {
+		if (lake_hints && KeyCollation(column) == "binary") {
+			lake_hints->paired_key = column;
+			lake_hints->pair_stage = "CREATE OR REPLACE TEMP TABLE " + stage + " AS";
+		}
+	}
+
 	string PartitionKey(const string &column, const string &prefix = "") const {
 		return ApplyWindowKeyCollation(prefix + SqlUtils::QuoteIdentifier(column), KeyCollation(column));
 	}
@@ -686,6 +693,13 @@ static string BuildAffectedPartitionRefreshSQL(const string &view_name, const st
 		publication_scope->cleanup_sql = cleanup;
 		return sql;
 	}
+	// Append winners are both the deletion keys and the complete replacement.
+	// Every row satisfies the null-safe membership test against its own stage.
+	if (output.lake_hints && output_columns.size() == 1 && output.dialect == SqlDialect::DUCKDB &&
+	    view_query_sql == "SELECT * FROM temp.main." + affected_temp_table) {
+		output.TrackReplacementKeys(affected_temp_table, output_columns.front());
+		recompute_match.clear();
+	}
 	return BuildAffectedKeyRefreshSQL(data_table, view_query_sql, affected_keys_sql, "openivm_target",
 	                                  "openivm_recompute", "openivm_aff", target_match, recompute_match,
 	                                  affected_temp_table, {}, "", publication_scope);
@@ -718,9 +732,8 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 	// Global ranks are unique and can shift outside the input repair scope.
 	// Match them directly across the output. Partition-local keys may repeat.
 	const bool by_rank = partition_cols.empty() && affected_keys_sql.empty();
-	if (!by_rank && output.lake_hints && output.KeyCollation(row_keys.front()) == "binary") {
-		output.lake_hints->paired_key = row_keys.front();
-		output.lake_hints->pair_stage = "CREATE OR REPLACE TEMP TABLE " + changed_table + " AS";
+	if (!by_rank) {
+		output.TrackReplacementKeys(changed_table, row_keys.front());
 	}
 	auto partition_output_columns = PartitionOutputColumns(partition_cols);
 	string row_key_match = output.MatchPartitionKeys(row_keys, "openivm_old.", "openivm_new.");

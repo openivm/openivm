@@ -608,11 +608,13 @@ SELECT (SELECT count(*) FROM (FROM dl.latest EXCEPT ALL FROM expected)),
 ----
 0	0
 
-query I
-SELECT contains(content,'SELECT * FROM ducklake_table_insertions(') = ({step} IN (1, 8))
+# The winning rows themselves are the stage, including the NULL key.
+query II
+SELECT contains(content,'SELECT * FROM ducklake_table_insertions(') = ({step} IN (1, 8)),
+       {step} NOT IN (1, 8) OR NOT contains(content, 'SEMI JOIN')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6c6174657374_.sql');
 ----
-true
+true	true
 
 statement ok
 PRAGMA refresh('direct_latest');

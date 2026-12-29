@@ -1471,8 +1471,8 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			if (standalone_ducklake && version >= 0 && (kept_ranks || (inserted >= 0 && deleted > 0))) {
 				auto oid = Catalog::GetCatalog(*exec_con.context, Identifier(view_catalog_name)).GetOid();
 				auto change = DuckLakePublicationKey(oid, data, version);
-				// Every row of the FULL OUTER diff yields one insert unless it is
-				// an unmatched deletion. Equality rules those deletions out.
+				// A staged winner always replaces its key. A row of the FULL OUTER
+				// diff yields an insert unless it is an unmatched deletion.
 				if (deleted > 0 && deleted <= stage_rows && inserted == stage_rows) {
 					covered_key = change + ":paired:" + lake_hints.paired_key;
 				}
