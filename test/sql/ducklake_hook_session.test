@@ -55,11 +55,9 @@ UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELE
 INSERT INTO dl.t VALUES (2);
 PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 query IIII
 SELECT * FROM state();
@@ -72,11 +70,9 @@ DELETE FROM dl.audit;
 DELETE FROM dl.t WHERE i = 2;
 PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 endloop
 
@@ -122,11 +118,9 @@ DELETE FROM lb.audit;
 DELETE FROM dl.t WHERE i = 2;
 PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 statement ok
 COPY (SELECT 5 AS i) TO '{TEST_DIR}/hook_session.parquet' (FORMAT parquet);
@@ -160,11 +154,9 @@ statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = '{hook}');
 PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 query IIIIII
 SELECT *, getvariable('target'), current_database() FROM state();
@@ -178,11 +170,9 @@ DELETE FROM dl.t WHERE i = 2;
 PRAGMA refresh('dl.a');
 COPY (SELECT 5 AS i) TO '{TEST_DIR}/hook_session.parquet' (FORMAT parquet);
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 endloop
 

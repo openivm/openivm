@@ -25,23 +25,18 @@ INSERT INTO dl.t VALUES (1, 1), (7, NULL);
 CREATE TABLE before AS SELECT max(snapshot_id) AS id FROM dl.snapshots();
 PRAGMA refresh_pipeline('dl.a', 'dl.b');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+query IIIIII
+WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
+     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
+     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
+SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
+       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
+       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
+       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
+       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
+       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
 ----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.b EXCEPT ALL SELECT g, count(*) AS n FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, count(*) AS n FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.b));
-----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
-----
-0	0
+0	0	0	0	0	0
 
 # One commit for all three. The second view over the table reads only its changes, although the first one already wrote
 # to the lake. The view over a view is recomputed.
@@ -131,23 +126,18 @@ DELETE FROM dl.t WHERE v = 5000;
 INSERT INTO dl.t VALUES (2, 50), (NULL, 3);
 PRAGMA refresh_pipeline('dl.b', 'dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+query IIIIII
+WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
+     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
+     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
+SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
+       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
+       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
+       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
+       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
+       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
 ----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.b EXCEPT ALL SELECT g, count(*) AS n FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, count(*) AS n FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.b));
-----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
-----
-0	0
+0	0	0	0	0	0
 
 # Without changes nothing is refreshed or recomputed, although the last refresh recomputed a view over its own changes.
 statement ok
@@ -161,23 +151,18 @@ SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE refresh_
 statement ok
 PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+query IIIIII
+WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
+     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
+     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
+SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
+       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
+       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
+       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
+       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
+       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
 ----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.b EXCEPT ALL SELECT g, count(*) AS n FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, count(*) AS n FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.b));
-----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
-----
-0	0
+0	0	0	0	0	0
 
 query I
 SELECT count(*) = (SELECT n FROM before) FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements;
@@ -191,44 +176,34 @@ INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_nam
 INSERT INTO dl.t VALUES (11, 11);
 PRAGMA refresh_pipeline('dl.a', 'dl.b');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+query IIIIII
+WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
+     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
+     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
+SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
+       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
+       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
+       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
+       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
+       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
 ----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.b EXCEPT ALL SELECT g, count(*) AS n FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, count(*) AS n FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.b));
-----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
-----
-0	0
+0	0	0	0	0	0
 
 statement ok
 PRAGMA refresh_pipeline('dl.a', 'dl.b');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+query IIIIII
+WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
+     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
+     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
+SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
+       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
+       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
+       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
+       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
+       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
 ----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.b EXCEPT ALL SELECT g, count(*) AS n FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, count(*) AS n FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.b));
-----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
-----
-0	0
+0	0	0	0	0	0
 
 query I
 SELECT count(*) FROM dl.audit;
@@ -239,23 +214,18 @@ statement ok
 INSERT INTO dl.t VALUES (12, 12);
 PRAGMA refresh_pipeline('dl.a', 'dl.b');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+query IIIIII
+WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
+     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
+     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
+SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
+       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
+       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
+       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
+       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
+       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
 ----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.b EXCEPT ALL SELECT g, count(*) AS n FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, count(*) AS n FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.b));
-----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
-----
-0	0
+0	0	0	0	0	0
 
 query I
 SELECT count(*) FROM dl.audit;
@@ -276,23 +246,18 @@ statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'INSERT INTO dl.audit SELECT count(*) FROM dl.c';
 PRAGMA refresh_pipeline('dl.a', 'dl.b');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+query IIIIII
+WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
+     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
+     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
+SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
+       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
+       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
+       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
+       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
+       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
 ----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.b EXCEPT ALL SELECT g, count(*) AS n FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, count(*) AS n FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.b));
-----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
-----
-0	0
+0	0	0	0	0	0
 
 query I
 SELECT count(*) FROM dl.audit;
@@ -309,29 +274,22 @@ INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_nam
 INSERT INTO dl.t VALUES (3, 1);
 PRAGMA refresh_pipeline('dl.a', 'dl.b', 'dl.z');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+query IIIIII
+WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
+     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
+     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
+SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
+       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
+       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
+       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
+       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
+       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
 ----
-0	0
+0	0	0	0	0	0
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.b EXCEPT ALL SELECT g, count(*) AS n FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, count(*) AS n FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.b));
+query I
+(FROM dl.z EXCEPT ALL SELECT count(*) FROM dl.u) UNION ALL (SELECT count(*) FROM dl.u EXCEPT ALL FROM dl.z);
 ----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
-----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.z EXCEPT ALL SELECT count(*) FROM dl.u)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.u EXCEPT ALL SELECT * FROM dl.z));
-----
-0	0
 
 query I
 SELECT count(*) FROM dl.audit WHERE n = -1;
@@ -344,29 +302,22 @@ INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_nam
 INSERT INTO dl.t VALUES (3, 1);
 PRAGMA refresh_pipeline('dl.a', 'dl.b', 'dl.z');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+query IIIIII
+WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
+     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
+     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
+SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
+       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
+       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
+       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
+       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
+       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
 ----
-0	0
+0	0	0	0	0	0
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.b EXCEPT ALL SELECT g, count(*) AS n FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, count(*) AS n FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.b));
+query I
+(FROM dl.z EXCEPT ALL SELECT count(*) FROM dl.u) UNION ALL (SELECT count(*) FROM dl.u EXCEPT ALL FROM dl.z);
 ----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
-----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.z EXCEPT ALL SELECT count(*) FROM dl.u)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.u EXCEPT ALL SELECT * FROM dl.z));
-----
-0	0
 
 query I
 SELECT count(*) FROM dl.audit WHERE n = -1;
@@ -386,23 +337,18 @@ PRAGMA refresh('dl.a');
 COMMIT;
 PRAGMA refresh_pipeline('dl.a', 'dl.b', 'dl.c');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+query IIIIII
+WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
+     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
+     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
+SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
+       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
+       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
+       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
+       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
+       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
 ----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.b EXCEPT ALL SELECT g, count(*) AS n FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, count(*) AS n FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.b));
-----
-0	0
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g) q) r EXCEPT ALL SELECT * FROM dl.c));
-----
-0	0
+0	0	0	0	0	0
 
 # A hook that only reads tables, or a transaction that wrote nothing before, does not make an unchanged view run its hook.
 statement ok
@@ -453,11 +399,9 @@ PRAGMA refresh_pipeline('dl.a', 'dl.z');
 statement ok
 COMMIT;
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.z EXCEPT ALL SELECT count(*) FROM dl.u)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.u EXCEPT ALL SELECT * FROM dl.z));
+query I
+(FROM dl.z EXCEPT ALL SELECT count(*) FROM dl.u) UNION ALL (SELECT count(*) FROM dl.u EXCEPT ALL FROM dl.z);
 ----
-0	0
 
 query I
 SELECT count(*) FROM dl.audit WHERE n = -2;

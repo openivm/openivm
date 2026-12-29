@@ -8,7 +8,6 @@
 #include "duckdb/main/connection.hpp"
 #include "sql_dialect.hpp"
 
-#include <atomic>
 #include "core/openivm_constants.hpp"
 
 namespace duckdb {
@@ -24,15 +23,12 @@ public:
 	// One view's openivm_views row (without its canonical plan) and openivm_delta_tables rows, read with a
 	// single statement. Refresh compilation reads dozens of these columns, each of which would otherwise be
 	// a planned statement. Columns written while a refresh runs (the interruption marker, the after-hook
-	// flag, the lease epoch, schedules and pending-row estimates) are always read live. One refresh attempt
-	// shares a single record between the attempt, SQL generation and the planning connection: a metadata
-	// write through any RefreshMetadata serving it invalidates it for all of them, and their later reads go
-	// to SQL. The refresh program's own writes run after the attempt's last metadata read.
+	// flag, the lease epoch, schedules and pending-row estimates) are always read live. Reload after hooks, before
+	// compiling.
 	struct ViewRecord {
 		string view_name;
 		case_insensitive_map_t<Value> view;
 		vector<case_insensitive_map_t<Value>> deltas;
-		mutable std::atomic<bool> invalidated {false};
 	};
 
 private:
@@ -65,33 +61,6 @@ public:
 	shared_ptr<const ViewRecord> LoadView(const string &view_name);
 	// Serve reads of the record's view from `record` (read earlier in the same refresh); null clears it.
 	void UseView(shared_ptr<const ViewRecord> record);
-	// Every method that immediately writes openivm_views or openivm_delta_tables columns a record serves
-	// (anything but the volatile columns) must call this first. Writes emitted as refresh program text
-	// (watermark and DuckLake checkpoint UPDATEs) are exempt: they run after the attempt's last read.
-	void InvalidateView();
-	// While it lives, the rules planning a view's delta on `context` read the metadata of the refresh that
-	// plans it: its view record, and its connection for everything else.
-	class PlanningScope {
-	public:
-		PlanningScope(ClientContext &context, Connection &con, shared_ptr<const ViewRecord> record);
-		~PlanningScope();
-		PlanningScope(const PlanningScope &) = delete;
-		PlanningScope &operator=(const PlanningScope &) = delete;
-
-	private:
-		ClientContext &context;
-		// Of the refresh this one is nested in.
-		shared_ptr<ClientContextState> enclosing;
-	};
-	static shared_ptr<const ViewRecord> PlanningView(ClientContext &context, const string &view_name);
-	// A connection that reads `view_catalog`'s metadata as `context` sees it: the one of the refresh being planned on
-	// `context`, else a new one kept in `owned`.
-	static Connection &PlanningConnection(ClientContext &context, const string &view_catalog,
-	                                      unique_ptr<Connection> &owned);
-	// Whether the transaction of `context` can hold metadata changes a fresh helper connection cannot see.
-	// A helper connection OpenIVM opened to plan a refresh only reads committed metadata.
-	static bool TransactionMayHoldMetadata(ClientContext &context);
-	static void MarkPlanningHelper(ClientContext &context);
 	// The stored publication query, or NULL when the view has none or it cannot be read.
 	Value GetPublishedQuery(const string &view_name);
 
@@ -142,10 +111,6 @@ public:
 	//! "schema.view" decoded from an internal view key, for messages; any other name is returned unchanged.
 	//! Keys store lower-cased identifiers.
 	static string KeyDisplayName(const string &view_key);
-
-	// Returns true if the given table name is NOT a tracked materialized view.
-	// (i.e., it's a base table that should have its deltas captured)
-	bool IsBaseTable(const string &table_name);
 
 	// Get the stored SQL query for a materialized view.
 	// Returns empty string if not found.
@@ -201,6 +166,7 @@ public:
 		string table_name;
 		string delta_schema_name;
 		string delta_table_name;
+		Value last_update = Value();
 	};
 	struct StoredViewLocation {
 		string catalog_name;
@@ -213,6 +179,7 @@ public:
 		string schema_name;
 		string delta_schema_name;
 		string delta_table_name;
+		Value last_update = Value();
 	};
 	// A materialized view: the metadata location that registers it, and its key there.
 	using RegisteredView = pair<MetadataLocation, string>;

@@ -44,11 +44,9 @@ BEGIN;
 COMMENT ON TABLE dl.audit IS '{table} {values} (example)';
 PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 statement ok
 COMMIT;
@@ -63,11 +61,9 @@ true	1
 statement ok
 PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 query I
 SELECT count(*) FROM dl.audit;
@@ -82,11 +78,9 @@ endloop
 statement ok
 PRAGMA refresh('dl.c');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+query I
+(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
 ----
-0	0
 
 statement ok
 TRUNCATE dl.audit;
@@ -109,17 +103,13 @@ BEGIN;
 INSERT INTO dl.t VALUES (4);
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+query I
+(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
 ----
-0	0
 
 statement error
 COMMIT;
@@ -135,17 +125,13 @@ statement ok
 SET openivm_test_fail_point = '';
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+query I
+(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
 ----
-0	0
 
 query TIIIII
 FROM state();
@@ -161,17 +147,13 @@ SET openivm_test_concurrent_sql = 'INSERT INTO dl.other SELECT 1 WHERE NOT EXIST
 INSERT INTO dl.t VALUES (5);
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+query I
+(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
 ----
-0	0
 
 query I
 SELECT count(*) FROM dl.other;
@@ -192,17 +174,13 @@ BEGIN;
 INSERT INTO dl.t VALUES (6);
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+query I
+(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
 ----
-0	0
 
 statement ok
 COMMIT;
@@ -222,17 +200,13 @@ c	0	0	80	8	3
 statement ok
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+query I
+(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
 ----
-0	0
 
 query TIIIII
 FROM state();
@@ -248,27 +222,21 @@ BEGIN;
 INSERT INTO dl.t VALUES (7);
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
 
-query II con1
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I con1
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
-query II con1
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+query I con1
+(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
 ----
-0	0
 
 statement ok con1
 INSERT INTO dl.t VALUES (8);
 PRAGMA refresh('dl.a');
 
-query II con1
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I con1
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 statement ok con1
 CREATE MATERIALIZED VIEW dl.created AS SELECT min(i) AS m FROM dl.t;
@@ -301,26 +269,20 @@ SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_delta_tables WHERE v
 statement ok
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+query I
+(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
 ----
-0	0
 
 statement ok
 PRAGMA refresh('dl.created');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.created EXCEPT ALL SELECT min(i) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT min(i) FROM dl.t EXCEPT ALL SELECT * FROM dl.created));
+query I
+(FROM dl.created EXCEPT ALL SELECT min(i) FROM dl.t) UNION ALL (SELECT min(i) FROM dl.t EXCEPT ALL FROM dl.created);
 ----
-0	0
 
 query I
 SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE refresh_in_progress;
@@ -334,17 +296,13 @@ BEGIN;
 INSERT INTO dl.t VALUES (10);
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT 10 * count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.c));
+query I
+(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
 ----
-0	0
 
 statement ok
 DROP MATERIALIZED VIEW dl.created;
@@ -357,181 +315,44 @@ SELECT (SELECT count(*) FROM (FROM state() EXCEPT ALL FROM before)), (SELECT cou
 
 # Every way to change the source in the same transaction makes the next refresh recompute the view, in data files and in
 # rows that DuckLake keeps in its metadata.
+foreach change bulk single file_delete inline_delete update truncate
+
+onlyif change=bulk
 statement ok
 BEGIN;
 INSERT INTO dl.t SELECT range FROM range(5000);
-PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0	0
-
-statement ok
-COMMIT;
-
-query I
-SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
-----
-true
-
-statement ok
-PRAGMA refresh('dl.a');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0	0
-
-query I
-SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
-----
-false
-
+onlyif change=single
 statement ok
 BEGIN;
 INSERT INTO dl.t VALUES (-1);
-PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0	0
-
-statement ok
-COMMIT;
-
-query I
-SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
-----
-true
-
-statement ok
-PRAGMA refresh('dl.a');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0	0
-
-query I
-SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
-----
-false
-
+onlyif change=file_delete
 statement ok
 BEGIN;
 DELETE FROM dl.t WHERE i = 4000;
-PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0	0
-
-statement ok
-COMMIT;
-
-query I
-SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
-----
-true
-
-statement ok
-PRAGMA refresh('dl.a');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0	0
-
-query I
-SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
-----
-false
-
+onlyif change=inline_delete
 statement ok
 BEGIN;
 DELETE FROM dl.t WHERE i = -1;
-PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0	0
-
-statement ok
-COMMIT;
-
-query I
-SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
-----
-true
-
-statement ok
-PRAGMA refresh('dl.a');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0	0
-
-query I
-SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
-----
-false
-
+onlyif change=update
 statement ok
 BEGIN;
 UPDATE dl.t SET i = 0 WHERE i = 3000;
-PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0	0
-
-statement ok
-COMMIT;
-
-query I
-SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
-----
-true
-
-statement ok
-PRAGMA refresh('dl.a');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0	0
-
-query I
-SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
-----
-false
-
+onlyif change=truncate
 statement ok
 BEGIN;
 TRUNCATE dl.t;
+
+statement ok
 PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 statement ok
 COMMIT;
@@ -544,16 +365,16 @@ true
 statement ok
 PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 query I
 SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
 ----
 false
+
+endloop
 
 # A change of another table does not, neither when its id begins like the one of the source nor when its name looks like a
 # change of the source.
@@ -568,11 +389,9 @@ BEGIN;
 CREATE TABLE dl."x"",inserted_into_table:1,"(i INT);
 PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 statement ok
 COMMIT;
@@ -634,11 +453,9 @@ DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_hooks;
 INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, hook, mode FROM __ducklake_metadata_dl.openivm.openivm_views, compaction_hooks WHERE view_sql_name = 'z' AND hook NOT LIKE '%error%';
 PRAGMA refresh_pipeline('dl.a', 'dl.z');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 query II
 SELECT (SELECT count(*) FROM (SELECT * FROM dl.z EXCEPT ALL SELECT i FROM dl.u WHERE i > 100)),

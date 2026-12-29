@@ -41,11 +41,6 @@ string MVProfiler::TakeStatements(const string &table) {
 	}
 	taken = true;
 	string values;
-	AppendValues(values);
-	return RetentionSQL(table, retention_days) + ";\n" + InsertSQL(table, values) + ";\n";
-}
-
-void MVProfiler::AppendValues(string &values) const {
 	for (idx_t i = 0; i < steps.size(); i++) {
 		auto &step = steps[i];
 		if (!values.empty()) {
@@ -56,18 +51,10 @@ void MVProfiler::AppendValues(string &values) const {
 		          SqlUtils::EscapeValue(step.step_name) + "', " + to_string(step.duration_ms) + ", '" +
 		          SqlUtils::EscapeValue(step.detail) + "')";
 	}
-}
-
-string MVProfiler::RetentionSQL(const string &profile_table, int64_t retention_days) {
-	return "DELETE FROM " + profile_table + " WHERE profile_timestamp < current_timestamp::TIMESTAMP - INTERVAL '" +
-	       to_string(retention_days) + " days'";
-}
-
-string MVProfiler::InsertSQL(const string &profile_table, const string &values) {
-	// refresh_id is unique per statement; remote catalogs support neither INSERT OR
-	// REPLACE nor DuckDB column defaults.
-	return "INSERT INTO " + profile_table +
-	       " (refresh_id, view_name, profile_timestamp, step_order, step_name, duration_ms, detail) VALUES " + values;
+	return "DELETE FROM " + table + " WHERE profile_timestamp < current_timestamp::TIMESTAMP - INTERVAL '" +
+	       to_string(retention_days) + " days';\nINSERT INTO " + table +
+	       " (refresh_id, view_name, profile_timestamp, step_order, step_name, duration_ms, detail) VALUES " + values +
+	       ";\n";
 }
 
 } // namespace duckdb

@@ -33,8 +33,9 @@ struct ProgramStep {
 	std::function<string(ClientContext &context)> failed;
 	// Called after each statement of generated SQL with its text and the time it started.
 	std::function<void(const string &sql, std::chrono::steady_clock::time_point start)> statement_finished;
-	// When a statement of the step returns a single boolean column named flag_column, flag records whether any of its
-	// rows is true. A later step can decide on it in `expand`.
+	// Run the guarded statement only if the preceding flag query returned true. Default to running it
+	// when there was no flag result. The archive uses the same decision.
+	optional_idx guarded_statement;
 	string flag_column;
 	shared_ptr<bool> flag;
 	// When set, builds the steps to run in place of this one once the previous steps finished, so they can depend on

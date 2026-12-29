@@ -73,11 +73,9 @@ statement ok
 PRAGMA refresh('dl.a');
 
 onlyif lake=dl
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 onlyif lake=dl
 statement error
@@ -106,11 +104,9 @@ CALL {lake}.set_option('require_commit_message', false);
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = replace(hook_sql, 'lb.audit', 'dl.audit');
 PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 query IIIII
 SELECT * FROM state();
@@ -125,11 +121,9 @@ DROP TABLE temp.main.made;
 DELETE FROM dl.t WHERE i = 2;
 PRAGMA refresh('dl.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 endloop
 

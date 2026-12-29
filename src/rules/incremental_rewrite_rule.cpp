@@ -97,15 +97,11 @@ static unique_ptr<LogicalOperator> BuildWindowPartitionKeyPlan(Binder &binder, u
 	return std::move(projection);
 }
 
-unique_ptr<SQLStatement> IncrementalRewriteRule::LoadStoredViewStatement(ClientContext &context, Connection &con,
-                                                                         const string &view,
-                                                                         const string &missing_error,
-                                                                         Value &search_path) {
-	RefreshMetadata metadata(con);
-	metadata.UseView(RefreshMetadata::PlanningView(context, view));
+static unique_ptr<SQLStatement> LoadStoredViewStatement(ClientContext &context, RefreshMetadata &metadata,
+                                                        const string &view, Value &search_path) {
 	auto view_query = metadata.GetViewQuery(view, search_path);
 	if (view_query.empty()) {
-		throw Exception(ExceptionType::CATALOG, missing_error);
+		throw Exception(ExceptionType::CATALOG, "IVM: missing view definition for '" + view + "'");
 	}
 	OPENIVM_DEBUG_PRINT("[IVM] View: %s, Query: %s\n", view.c_str(), view_query.c_str());
 	Parser parser(SqlUtils::BuiltinParserOptions(context));
@@ -120,22 +116,19 @@ unique_ptr<SQLStatement> IncrementalRewriteRule::LoadStoredViewStatement(ClientC
 	return std::move(parser.statements[0]);
 }
 
-unique_ptr<LogicalOperator> IncrementalRewriteRule::PlanDelta(ClientContext &context, Binder &binder,
+unique_ptr<LogicalOperator> IncrementalRewriteRule::PlanDelta(ClientContext &context, Binder &binder, Connection &con,
+                                                              shared_ptr<const RefreshMetadata::ViewRecord> record,
                                                               const string &view_catalog, const string &view_schema,
                                                               const string &view, bool window_partition_keys) {
 	Optimizer delta_optimizer(binder, context);
 	OptimizerExtensionInput input {context, delta_optimizer, nullptr};
 	unique_ptr<LogicalOperator> plan;
 
-	unique_ptr<Connection> owned_connection;
-	auto &con = RefreshMetadata::PlanningConnection(context, view_catalog, owned_connection);
-	Planner planner(context);
-	OPENIVM_DEBUG_PRINT("[REWRITE] About to CreatePlan for view query\n");
-	Value creation_search_path;
-	auto stored = LoadStoredViewStatement(context, con, view, "IVM: missing view definition for '" + view + "'",
-	                                      creation_search_path);
 	RefreshMetadata metadata(con);
-	metadata.UseView(RefreshMetadata::PlanningView(context, view));
+	metadata.UseView(std::move(record));
+	Planner planner(context);
+	Value creation_search_path;
+	auto stored = LoadStoredViewStatement(context, metadata, view, creation_search_path);
 	{
 		ScopedViewSearchPath binding_path(context, creation_search_path);
 		PlanWithSourceColumns(planner, std::move(stored));

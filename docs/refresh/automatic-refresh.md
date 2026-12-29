@@ -95,17 +95,10 @@ SET GLOBAL openivm_adaptive_backoff = false;
 
 ## Crash safety
 
-If the process crashes mid-refresh (after the MERGE updates the MV but before `last_update` is advanced), the same deltas could be double-applied on restart. OpenIVM detects this via a `refresh_in_progress` flag in `openivm_views`:
-
-- Set to `true` before the IVM query starts
-- Cleared after `last_update` is set
-- If still `true` on the next refresh → automatic full recompute to recover
-
-```
-Warning: recovering 'mv_sales' from interrupted refresh via full recompute.
-```
-
-This adds two small UPDATE statements per refresh cycle (one before, one after the critical section). The flag is never visible to users during normal operation. Native refreshes write the flag, MV changes, and `last_update` in one transaction, so the recovery path matters mainly for MVs whose metadata is in another database, where data and metadata commit separately.
+Direct native refresh commits the view and its watermarks together and omits the interruption marker.
+When metadata lives in another database, OpenIVM commits `refresh_in_progress` before changing the view.
+It clears the marker with the new watermarks. If a crash leaves the marker set, the next refresh recomputes
+the view in full to avoid applying changes twice.
 
 ## Concurrency
 

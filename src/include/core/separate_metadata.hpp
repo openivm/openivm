@@ -6,6 +6,7 @@
 
 namespace duckdb {
 
+struct ProgramStep;
 struct TransactionProgram;
 
 // The metadata of a view that is in another database than the view, so that no single transaction can commit both. A
@@ -45,11 +46,12 @@ public:
 	// Called between two statements of the refresh. Throws when another client may have taken over the view.
 	void RequireLease(ClientContext &refresh, const string &test_point = "lease_lost_mid_data");
 	// Runs the held back statements, as the last step before the data commits: an error still undoes everything.
-	void Prepare(ClientContext &refresh);
+	ProgramStep PrepareStep();
 	// Test-only: this client crashed. Nothing is undone.
 	void Abandon();
 
 private:
+	void Prepare(ClientContext &refresh);
 	Value ReadView(const string &column);
 	int64_t ReadEpoch();
 	void Begin();

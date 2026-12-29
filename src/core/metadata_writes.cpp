@@ -13,7 +13,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/planner/bound_constraint.hpp"
-#include "duckdb/planner/filter/expression_filter.hpp"
+#include "core/metadata_rows.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
@@ -84,27 +84,23 @@ void MetadataUpdate::Apply(ClientContext &caller, const MetadataLocation &locati
 	LakeTransaction::RecordWrite(caller, context,
 	                             QualifiedName(entry.catalog.GetName(), entry.schema.name, entry.name));
 	auto &storage = entry.GetStorage();
-	auto &transaction = DuckTransaction::Get(context, entry.catalog);
-	vector<StorageIndex> scanned;
-	vector<LogicalType> scanned_types;
+	vector<string> scanned;
 	TableFilterSet filters;
-	for (auto &key : keys) {
-		auto &column = entry.GetColumn(Identifier(key.first));
-		filters.PushFilter(ProjectionIndex(scanned.size()),
-		                   ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL, Value(key.second)));
-		scanned.emplace_back(column.StorageOid());
-		scanned_types.push_back(column.Type());
-	}
-	scanned.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
-	scanned_types.push_back(LogicalType::ROW_TYPE);
-	TableScanState scan;
-	storage.InitializeScan(context, transaction, scan, scanned, &filters);
-	DataChunk row;
-	row.Initialize(Allocator::Get(context), scanned_types);
-	storage.Scan(transaction, row, scan);
-	if (row.size() != 1) {
+	AppendMetadataKeys(keys, scanned, filters);
+	Vector row_ids(LogicalType::ROW_TYPE);
+	idx_t count = 0;
+	ScanNativeTable(
+	    context, entry, scanned, &filters,
+	    [&](DataChunk &rows) {
+		    if (!count) {
+			    row_ids.SetValue(0, rows.GetValue(keys.size(), 0));
+		    }
+		    count += rows.size();
+	    },
+	    /*append_row_id=*/true);
+	if (count != 1) {
 		throw CatalogException("Cannot update %s: expected one row for '%s', found %llu", location.Table(table),
-		                       keys[0].second, row.size());
+		                       keys[0].second, count);
 	}
 
 	vector<PhysicalIndex> columns;
@@ -123,8 +119,6 @@ void MetadataUpdate::Apply(ClientContext &caller, const MetadataLocation &locati
 	for (idx_t column = 0; column < constants.size(); column++) {
 		values.data[column].SetValue(0, constants[column]);
 	}
-	Vector row_ids(LogicalType::ROW_TYPE);
-	row_ids.SetValue(0, row.GetValue(keys.size(), 0));
 	RegisterProgramWrite(context, entry.catalog.GetAttached(), DatabaseModificationType::UPDATE_DATA);
 	vector<unique_ptr<BoundConstraint>> constraints;
 	auto state = storage.InitializeUpdate(entry, context, constraints);
@@ -160,11 +154,11 @@ string MetadataInsert::ToSQL(const string &target) const {
 }
 
 vector<string> MetadataInsert::ReplaceSQL(const MetadataLocation &location, const MetadataKeys &replaced) const {
-	auto insert = ToSQL(table);
+	auto insert = ToSQL(location.Table(table));
 	if (location.catalog_type.empty() || location.IsNative()) {
 		return {"INSERT OR REPLACE" + insert.substr(string("INSERT").size())};
 	}
-	return {MetadataDelete {table, replaced}.ToSQL(), insert};
+	return {MetadataDelete {table, replaced}.ToSQL(location), insert};
 }
 
 // Registry deletions must participate in the caller's snapshot, rollback and

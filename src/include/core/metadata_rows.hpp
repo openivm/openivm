@@ -27,9 +27,13 @@ struct MetadataRows {
 	ErrorData error;
 };
 
+vector<string> PhysicalColumnNames(TableCatalogEntry &table, const string &skip = "");
+void AppendMetadataKeys(const vector<pair<string, string>> &keys, vector<string> &columns, TableFilterSet &filters);
+
 // Scans a native table in the transaction of `context`, including that transaction's own changes.
 void ScanNativeTable(ClientContext &context, TableCatalogEntry &table, const vector<string> &columns,
-                     optional_ptr<TableFilterSet> filters, const std::function<void(DataChunk &)> &consume);
+                     optional_ptr<TableFilterSet> filters, const std::function<void(DataChunk &)> &consume,
+                     bool append_row_id = false);
 
 // Reads metadata tables in one snapshot. A connection that reads through another transaction
 // (RefreshMetadata::ReadThroughTransaction) scans native tables there; any other in its own. Native tables are scanned

@@ -56,50 +56,6 @@ namespace duckdb {
 
 namespace {
 
-static const vector<string> &MetadataStatementPrefixes() {
-	static const vector<string> prefixes = {
-	    "create table if not exists ",
-	    "alter table ",
-	    "insert or replace into ",
-	    "insert or ignore into ",
-	    "insert into ",
-	    "update ",
-	    "delete from ",
-	};
-	return prefixes;
-}
-
-// Inspect only the generated mutation's target, never names in its query or literals.
-struct MetadataMutationTarget {
-	idx_t start = 0;
-	idx_t end = 0;
-	vector<string> parts;
-
-	bool Matches(const string &table) const {
-		return !parts.empty() && StringUtil::CIEquals(parts.back(), table);
-	}
-	bool Matches(const vector<string> &tables) const {
-		return std::any_of(tables.begin(), tables.end(), [&](const string &table) { return Matches(table); });
-	}
-};
-
-static MetadataMutationTarget ReadMetadataMutationTarget(const string &statement) {
-	MetadataMutationTarget target;
-	idx_t offset = 0;
-	while (offset < statement.size() && std::isspace(static_cast<unsigned char>(statement[offset]))) {
-		offset++;
-	}
-	for (auto &prefix : MetadataStatementPrefixes()) {
-		if (offset + prefix.size() <= statement.size() &&
-		    StringUtil::CIEquals(statement.data() + offset, prefix.size(), prefix.data(), prefix.size())) {
-			target.start = offset + prefix.size();
-			target.parts = SqlUtils::ReadQualifiedIdentifier(statement, target.start, target.end);
-			break;
-		}
-	}
-	return target;
-}
-
 // Search-path changes are never rolled back. A program run in the caller's session
 // must not depend on them, or a failure would leave the caller in another schema.
 static bool IsSearchPathStatement(const string &statement) {
@@ -107,33 +63,6 @@ static bool IsSearchPathStatement(const string &statement) {
 	StringUtil::Trim(trimmed);
 	auto lower = StringUtil::Lower(trimmed);
 	return StringUtil::StartsWith(lower, "use ") || StringUtil::StartsWith(lower, "set search_path");
-}
-
-// Only generated metadata mutations need qualification. Materialization and
-// publication statements contain user SQL, whose literals and CTE names must
-// never be interpreted as references to our control tables. Generated metadata
-// reads (the duplicate-name guards) are qualified at construction instead.
-static string QualifyMetadataMutation(const string &statement, const string &catalog, const string &schema) {
-	auto target = ReadMetadataMutationTarget(statement);
-	if (!target.Matches(MetadataTableNames())) {
-		return statement;
-	}
-	auto qualified = statement;
-	if (target.parts.size() == 1) {
-		qualified.replace(target.start, target.end - target.start,
-		                  SqlUtils::FullName(catalog, schema, target.parts[0]));
-	}
-	// Only unqualified reads belong to this location; other registries retain their identity.
-	return SqlUtils::RewriteTableReferences(qualified, [&](const vector<string> &parts) {
-		if (parts.size() == 1) {
-			for (auto &table : MetadataTableNames()) {
-				if (StringUtil::CIEquals(parts[0], table)) {
-					return SqlUtils::FullName(catalog, schema, table);
-				}
-			}
-		}
-		return string();
-	});
 }
 
 // The fields of an operation encoded by EncodeDDLOperation, after its prefix.
@@ -305,24 +234,6 @@ static string DuplicateCreateMessage(const string &error) {
 		decoded.push_back(std::move(name));
 	}
 	return "materialized view \"" + decoded[2] + "\" already exists in \"" + decoded[0] + "\".\"" + decoded[1] + "\"";
-}
-
-static Value ProgramEntry(const vector<Value> &parameters, const char *prefix) {
-	for (auto &parameter : parameters) {
-		auto entry = parameter.ToString();
-		if (StringUtil::StartsWith(entry, prefix)) {
-			return Value(entry.substr(strlen(prefix)));
-		}
-	}
-	return Value();
-}
-
-Value ProgramCreationCollation(const vector<Value> &parameters) {
-	return ProgramEntry(parameters, OPENIVM_DDL_COLLATION_PREFIX);
-}
-
-Value ProgramCreationTimeZone(const vector<Value> &parameters) {
-	return ProgramEntry(parameters, OPENIVM_DDL_TIMEZONE_PREFIX);
 }
 
 static TransactionProgram CompileLifecycle(ClientContext &context, const vector<LifecycleProgram> &programs) {
@@ -598,12 +509,10 @@ static void ExecuteDropView(ClientContext &context, TableFunctionInput &input, D
 	state.finished = true;
 }
 
-vector<string> RenderTransactionalStatement(const string &input, const string &metadata_catalog,
-                                            const string &metadata_schema) {
-	if (IsSearchPathStatement(input)) {
+vector<string> RenderTransactionalStatement(const string &statement) {
+	if (IsSearchPathStatement(statement)) {
 		return {};
 	}
-	auto statement = QualifyMetadataMutation(input, metadata_catalog, metadata_schema);
 	if (StringUtil::StartsWith(statement, OPENIVM_DDL_CREATE_DELTA_FROM_DATA_PREFIX)) {
 		CreateDeltaOperation operation;
 		if (!ParseCreateDeltaOperation(statement, operation)) {
@@ -721,8 +630,7 @@ string RenderTransactionalDDL(ClientContext &context, const vector<Value> &param
 	};
 	for (auto &parameter : parameters) {
 		auto statement = parameter.GetValue<string>();
-		if (statement.empty() || StringUtil::StartsWith(statement, OPENIVM_DDL_COLLATION_PREFIX) ||
-		    StringUtil::StartsWith(statement, OPENIVM_DDL_TIMEZONE_PREFIX)) {
+		if (statement.empty()) {
 			continue;
 		}
 		ProfileOperation profile_op;
@@ -736,7 +644,7 @@ string RenderTransactionalDDL(ClientContext &context, const vector<Value> &param
 			}
 			continue;
 		}
-		auto rendered = RenderTransactionalStatement(statement, metadata_catalog, metadata_schema);
+		auto rendered = RenderTransactionalStatement(statement);
 		for (idx_t i = 0; i < rendered.size(); i++) {
 			// Delta-schema defaults are part of their CREATE TABLE step.
 			append_statement(rendered[i], i == 0);

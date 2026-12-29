@@ -24,10 +24,6 @@ public:
 	string TakeStatements(const string &table);
 
 private:
-	void AppendValues(string &values) const;
-	static string RetentionSQL(const string &profile_table, int64_t retention_days);
-	static string InsertSQL(const string &profile_table, const string &values);
-
 	const bool enabled;
 	int64_t retention_days = 31;
 	string total_step;

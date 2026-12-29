@@ -118,7 +118,7 @@ static const vector<std::pair<string, vector<MetadataColumn>>> &MetadataTableDef
 	      {"type tinyint", false, MetadataStore::LOCAL},
 	      {"type smallint", false, MetadataStore::REMOTE},
 	      "has_minmax boolean default false, has_left_join boolean default false",
-	      // NULL for existing rows until the backfill in HasJoinBackfillSQL classifies them.
+	      // NULL for existing rows until the backfill in AppendMetadataSchemaDDL classifies them.
 	      {"has_join boolean default false", ADDED, MetadataStore::ANY, "has_join boolean default null"},
 	      "last_update timestamp",
 	      {"refresh_interval bigint default null", ADDED},
@@ -228,29 +228,18 @@ string CreateMetadataTableSQL(const string &table, const string &target, bool re
 			columns.push_back(column.definition);
 		}
 	}
-	return "create table if not exists " + (target.empty() ? table : target) + " (" + StringUtil::Join(columns, ", ") +
-	       ")";
+	return "create table if not exists " + target + " (" + StringUtil::Join(columns, ", ") + ")";
 }
 
-void AppendMetadataMigrationSQL(vector<string> &ddl, const string &table, optional_ptr<TableCatalogEntry> existing,
-                                bool remote) {
+void AppendMetadataMigrationSQL(vector<string> &ddl, const string &table, const string &target,
+                                optional_ptr<TableCatalogEntry> existing, bool remote) {
 	for (auto &column : MetadataColumns(table)) {
 		string definition = column.migration;
 		if (column.added && column.In(remote) &&
 		    !(existing && existing->ColumnExists(Identifier(definition.substr(0, definition.find(' ')))))) {
-			ddl.push_back("alter table " + table + " add column if not exists " + definition);
+			ddl.push_back("alter table " + target + " add column if not exists " + definition);
 		}
 	}
-}
-
-vector<string> HasJoinBackfillSQL() {
-	return {"UPDATE " + string(openivm::VIEWS_TABLE) +
-	            " SET has_join = true WHERE has_join IS NULL AND (COALESCE(has_left_join, false) OR "
-	            "COALESCE(has_full_outer, false) OR view_name IN (SELECT view_name FROM " +
-	            string(openivm::DELTA_TABLES_TABLE) +
-	            " GROUP BY view_name HAVING COUNT(*) > 1) OR regexp_matches(COALESCE(sql_string, ''), "
-	            "'(^|[^A-Za-z0-9_])join([^A-Za-z0-9_]|$)', 'i'))",
-	        "UPDATE " + string(openivm::VIEWS_TABLE) + " SET has_join = false WHERE has_join IS NULL"};
 }
 
 void AppendMetadataSchemaDDL(ClientContext &context, const string &catalog, const string &schema, vector<string> &ddl,
@@ -265,7 +254,8 @@ void AppendMetadataSchemaDDL(ClientContext &context, const string &catalog, cons
 		tables.push_back(openivm::MATCH_LOG_TABLE);
 	}
 	for (auto &table : tables) {
-		ddl.push_back(CreateMetadataTableSQL(table, "", remote));
+		auto target = SqlUtils::FullName(catalog, schema, table);
+		ddl.push_back(CreateMetadataTableSQL(table, target, remote));
 		auto &columns = MetadataColumns(table);
 		if (std::none_of(columns.begin(), columns.end(), [](const MetadataColumn &column) { return column.added; })) {
 			continue;
@@ -275,13 +265,18 @@ void AppendMetadataSchemaDDL(ClientContext &context, const string &catalog, cons
 		// table is created above with every column.
 		auto existing = SqlUtils::TryGetTable(LakeTransaction::For(context, catalog), catalog, schema, table);
 		if (existing) {
-			AppendMetadataMigrationSQL(ddl, table, existing, remote);
+			AppendMetadataMigrationSQL(ddl, table, target, existing, remote);
 		}
 	}
-	for (auto &statement : HasJoinBackfillSQL()) {
-		ddl.push_back(statement);
-	}
-	for (auto &statement : CompiledSQLArchiveSchemaDDL()) {
+	auto views = SqlUtils::FullName(catalog, schema, openivm::VIEWS_TABLE);
+	ddl.push_back("UPDATE " + views +
+	              " SET has_join = true WHERE has_join IS NULL AND (COALESCE(has_left_join, false) OR "
+	              "COALESCE(has_full_outer, false) OR view_name IN (SELECT view_name FROM " +
+	              SqlUtils::FullName(catalog, schema, openivm::DELTA_TABLES_TABLE) +
+	              " GROUP BY view_name HAVING COUNT(*) > 1) OR regexp_matches(COALESCE(sql_string, ''), "
+	              "'(^|[^A-Za-z0-9_])join([^A-Za-z0-9_]|$)', 'i'))");
+	ddl.push_back("UPDATE " + views + " SET has_join = false WHERE has_join IS NULL");
+	for (auto &statement : CompiledSQLArchiveSchemaDDL(catalog, schema)) {
 		ddl.push_back(statement);
 	}
 }
@@ -444,7 +439,7 @@ void AppendCreateMVSystemTablesDDL(ClientContext &context, const string &catalog
 		                 : SqlUtils::TryGetTable(context, catalog, schema, openivm::VIEWS_TABLE);
 		// Remote catalogs have no DuckDB storage to scan; the guarded DELETE is harmless.
 		if (views && (remote || HasViewMetadata(context, *views, view_name))) {
-			ddl.push_back("DELETE FROM " + string(openivm::VIEWS_TABLE) + " WHERE " + stale_mv_condition);
+			ddl.push_back("DELETE FROM " + views_table + " WHERE " + stale_mv_condition);
 		}
 		ddl.push_back("SELECT CASE WHEN EXISTS (SELECT 1 FROM " + views_table + " WHERE view_name = '" +
 		              escaped_view_name + "') THEN error('Duplicate key: materialized view \"" + escaped_sql_name +

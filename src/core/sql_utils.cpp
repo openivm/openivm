@@ -1386,15 +1386,6 @@ string SqlUtils::CurrentDatabase(Connection &con) {
 	return DatabaseManager::TryGetDefaultDatabase(*con.context).GetIdentifierName();
 }
 
-string SqlUtils::RequireCurrentDatabase(Connection &con, const string &format) {
-	try {
-		return DatabaseManager::GetDefaultDatabase(*con.context).GetIdentifierName();
-	} catch (std::exception &ex) {
-		ErrorData error(ex);
-		throw CatalogException(format, error.RawMessage());
-	}
-}
-
 SessionLocation SqlUtils::SessionDefaultLocation(ClientContext &context) {
 	auto &entry = ClientData::Get(context).catalog_search_path->GetDefault();
 	return {entry.GetCatalog().empty() ? DatabaseManager::GetDefaultDatabase(context).GetIdentifierName()

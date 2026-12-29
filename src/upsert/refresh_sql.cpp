@@ -687,10 +687,11 @@ static bool HasPendingDeltaRows(RefreshMetadata &metadata, Connection &con, cons
 
 } // namespace
 
-string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, RefreshCompileProfile *compile_profile,
+string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
+                          const openivm::CompileFacts &active_facts, MVProfiler *compile_profile,
                           const DeltaActivityResult *precomputed_delta_activity,
-                          RefreshCostEstimate *out_adaptive_estimate, const openivm::CompileFacts *facts_in,
-                          Connection *metadata_connection, bool write_query_file, vector<string> *deferred_cleanup,
+                          RefreshCostEstimate *out_adaptive_estimate, Connection *metadata_connection,
+                          bool write_query_file, vector<string> *deferred_cleanup,
                           shared_ptr<const RefreshMetadata::ViewRecord> view_record, bool guard_nonfinite_repair,
                           bool *disable_row_group_pruner, string *out_pre_meta, string *out_post_meta) {
 	const auto &view_catalog_name = target.view_catalog_name;
@@ -700,15 +701,6 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 	const bool split_metadata = cross_system && out_pre_meta && out_post_meta;
 	// Generated refresh plans are deep; plan them with the refresh optimizer overrides.
 	ScopedDisabledOptimizers refresh_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
-	// Resolve the active CompileFacts. Three sources, in priority order:
-	//   1. Explicit `facts_in` (set by direct C++ callers that own a facts
-	//      instance — e.g. the openivm_compile_with_facts table function
-	//      passes its parsed JSON facts here in a future commit).
-	//   2. The ClientContext slot installed by CompileFactsContextSlot.
-	//   3. A default-constructed CompileFacts (compile_only=false,
-	//      target_dialect=DUCKDB). This preserves native PRAGMA refresh
-	//      behaviour for callers that never construct a slot.
-	openivm::CompileFacts active_facts = facts_in ? *facts_in : openivm::CompileFactsContextSlot::Get(context);
 	const auto target_dialect = active_facts.target_dialect;
 	const bool duckdb_target = target_dialect == SqlDialect::DUCKDB;
 	auto profile_now = []() {
@@ -735,8 +727,6 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 	auto &planning_context = owned_connection ? *con.context : context;
 	if (owned_connection) {
 		RefreshMetadata::UseCatalog(context, con, view_catalog_name);
-		// Its planning transactions only read committed metadata: no caller snapshot to copy.
-		RefreshMetadata::MarkPlanningHelper(planning_context);
 	}
 	ScopedViewCompilation compilation(planning_context);
 	// Also when the caller's context plans: parts of the program are bound on the metadata connection.
@@ -781,7 +771,6 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 	} else {
 		view_record = metadata.LoadView(view_name);
 	}
-	RefreshMetadata::PlanningScope planning_scope(planning_context, con, view_record);
 	// Plan (and run repair or probe queries) under the view's collation and TimeZone, restoring a caller's context.
 	auto creation_collation = metadata.GetRefreshCollation(view_name, context);
 	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
@@ -916,8 +905,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 	// A direct native refresh executes this program at once, under the mutation gate and in one
 	// transaction. Publication consumers can then be read now, and the interruption marker is
 	// never visible to anyone. Reusable programs keep the runtime check and the marker.
-	const bool direct_native_refresh = (caller_transaction || (!facts_in && !active_facts.compile_only)) &&
-	                                   !cross_system && !target_is_ducklake && duckdb_target;
+	const bool direct_native_refresh = caller_transaction && !cross_system && !target_is_ducklake && duckdb_target;
 	string publication_sql;
 	vector<string> publication_columns;
 	vector<LogicalType> publication_types;
@@ -1355,7 +1343,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 		con.BeginTransaction();
 		auto cost_estimate = EstimateViewRefreshCost(
 		    planning_context, view_query_sql, view_name,
-		    refresh_delta_activity ? *refresh_delta_activity : local_delta_activity, creation_search_path);
+		    refresh_delta_activity ? *refresh_delta_activity : local_delta_activity, creation_search_path, view_record);
 		con.Rollback();
 		if (out_adaptive_estimate) {
 			*out_adaptive_estimate = cost_estimate;
@@ -1764,8 +1752,15 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, R
 		                                             string(openivm::REFRESH_DISABLED_OPTIMIZERS) + "," +
 		                                                 FinalPlanDisabledOptimizers(planning_context, cross_system));
 		auto binder = Binder::CreateBinder(planning_context);
-		auto plan = IncrementalRewriteRule::PlanDelta(planning_context, *binder, internal_catalog_name,
-		                                              internal_schema_name, view_name, window_partition_keys);
+		// A portable plan binds on con itself. Avoid querying it recursively while its planner is active.
+		unique_ptr<Connection> reader;
+		if (owned_connection) {
+			reader = make_uniq<Connection>(HelperConnection(planning_context));
+			RefreshMetadata::UseCatalog(planning_context, *reader, internal_catalog_name);
+		}
+		auto plan = IncrementalRewriteRule::PlanDelta(planning_context, *binder, reader ? *reader : con, view_record,
+		                                              internal_catalog_name, internal_schema_name, view_name,
+		                                              window_partition_keys);
 		LowerNegativeSignWitness(planning_context, *plan, target_dialect);
 		con.Rollback();
 		if (!duckdb_target) {

@@ -56,26 +56,21 @@ The tests below exercise boundaries where the same SQL can have different effect
 
 ## Snapshot isolation
 
-A native refresh with metadata in the view's own catalog executes its generated program
-in the caller's transaction, in autocommit and inside `BEGIN ... COMMIT`. `PRAGMA refresh`
-becomes one query over `openivm_execute_refresh`, whose operator compiles and runs the
-statements of every selected view one after the other, so a cascade commits or rolls back
-as a whole. Planning scans the metadata tables in that same transaction (`ReadMetadata` in
-`src/core/metadata_rows.cpp`), and reads the catalog in it (`RefreshMetadata::ReadCatalog`), so
-transaction-local DML and MV lifecycle changes remain visible and atomic. `openivm_execute_refresh`
-is internal, for `PRAGMA refresh` only: a query of the user that calls it and then fails does not undo
-a staged refresh.
+For a single destination, `PRAGMA refresh` runs the whole selection in the caller's transaction.
+Its `openivm_execute_refresh` operator compiles each view in turn. `ReadMetadata` and
+`RefreshMetadata::ReadCatalog` use the caller's snapshot, including earlier DML and lifecycle changes.
+Planning passes the selected record directly to delta compilation and cost estimation. A before-hook
+can change sources or watermarks, so compilation reads them again after the hook.
 
 DuckDB lets a transaction write temporary tables next to one database, and commits its databases in
 reverse order of their first use. A commit that a lake refuses must come before the others, so OpenIVM
 has every transaction use the system and temporary databases first (`LakeTransaction::TransactionBegin`).
 
-Staged refreshes, which write more than one database, execute on helper connections and
-read committed changes. They commit on their own, so they are allowed only when nothing uncommitted
-precedes them: `OwnsTransaction` in `src/core/transaction_program.cpp` is true for an autocommit
-statement that is not itself a step of a refresh, such as a hook. DuckDB's own autocommit flag does
-not tell the two apart. `RefreshStaged` in `src/upsert/refresh.cpp` is the only way into them.
-It checks all selected locations for hooks and pending deliveries before any upgrade or publication.
+Only a top-level autocommit program can enter `RefreshStaged`. `OwnsTransaction` excludes nested
+steps even when DuckDB's autocommit flag is set. Each helper reads committed changes and commits
+independently. A later error, including one in a query calling the internal function directly, cannot undo
+an earlier commit.
+
 Only generated work runs on the per-view helpers. In a single transaction, hooks run on the caller.
 `RegisterProgramWrite` checks the attached database of each write against the active hook's owner,
 including in nested programs and direct catalog changes. A failure after a write invalidates the
@@ -98,14 +93,8 @@ that read a lake earlier does not, nor does an explicit one that refreshes with 
 database, where DuckDB looks up the `PRAGMA` first: see
 [metadata inside a lake](metadata-placement.md#metadata-inside-a-lake). DuckLake drops tables of its own on its
 metadata connection when it commits a schema change. That takes no gate, so it does not wait for a refresh.
-When refresh runs in the caller's transaction, DuckDB snapshot isolation ensures:
-
-- The refresh reads a consistent snapshot of base tables and delta tables
-- The refresh sees transaction-local changes made before it runs
-- Non-OpenIVM activity cannot change the refresh's visible snapshot
-
-Each view is compiled when its turn comes. Its pending changes are counted in the same transaction, so the plan
-can rely on them. A DuckLake input cannot be counted there and is assumed to have changed.
+A DuckLake change feed excludes the current transaction's writes. If the transaction may have changed
+a lake input, refresh recomputes the view.
 
 For DuckLake tables, the snapshot is determined by the `DuckLakeFunctionInfo::snapshot_id`
 bound at plan time. `AT VERSION` pinning reads exactly the state at that snapshot.
@@ -116,7 +105,7 @@ Each `(view, base_table)` pair tracks two timestamps in `openivm_delta_tables`:
 
 | Column | Set to | Used by |
 |---|---|---|
-| `last_update` | `MAX(openivm_timestamp) + 1µs` over rows visible in the refresh snapshot. A refresh in the caller's transaction keeps the previous cursor if it sees no newer rows. A staged refresh with an empty delta table uses the current UTC time (`make_timestamp(epoch_us(now()))`). | The base-delta scan filter on the *next* refresh: `openivm_timestamp >= last_update`. |
+| `last_update` | `MAX(openivm_timestamp) + 1µs` over rows visible in the refresh snapshot. Direct and staged execution keep the previous cursor when no newer rows are visible. Exported SQL falls back to the current UTC time for an empty table. | The base-delta scan filter on the *next* refresh: `openivm_timestamp >= last_update`. |
 | `last_refresh_ts` | The timestamp of the refresh: the current UTC time, raised as described under [clock changes](#clock-changes). | Filtering `openivm_delta_<view>` companion rows from chained refreshes (companion rows carry refresh-time timestamps, not base-row timestamps, so they need a separate cursor). |
 
 `last_update` is anchored to `MAX(base_ts)+1µs` rather than `now()` to make the cursor race-safe. The naive `now()` approach has a subtle bug:

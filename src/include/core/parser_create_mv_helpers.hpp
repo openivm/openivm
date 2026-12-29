@@ -10,14 +10,10 @@ class TableCatalogEntry;
 
 // Every OpenIVM control-metadata table; openivm_metadata_schema selects their schema.
 const vector<string> &MetadataTableNames();
-// CREATE TABLE IF NOT EXISTS for a control-metadata table. An empty target uses the unqualified table name.
-string CreateMetadataTableSQL(const string &table, const string &target = "", bool remote = false);
-// ALTERs adding the columns that a metadata table created by an older release lacks. Without the
-// existing table, every later column is added with ADD COLUMN IF NOT EXISTS.
-void AppendMetadataMigrationSQL(vector<string> &ddl, const string &table,
-                                optional_ptr<TableCatalogEntry> existing = nullptr, bool remote = false);
-// Classify has_join for views migrated before the column existed (it references openivm_delta_tables).
-vector<string> HasJoinBackfillSQL();
+// Qualify control tables when constructing lifecycle SQL. The caller's search path can point elsewhere.
+string CreateMetadataTableSQL(const string &table, const string &target, bool remote = false);
+void AppendMetadataMigrationSQL(vector<string> &ddl, const string &table, const string &target,
+                                optional_ptr<TableCatalogEntry> existing, bool remote);
 // The statements that create or upgrade the metadata tables, for a connection that selected their location.
 void AppendMetadataSchemaDDL(ClientContext &context, const string &catalog, const string &schema, vector<string> &ddl,
                              bool remote);

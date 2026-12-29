@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """Additional transactional refresh cases."""
 
-import argparse
-from pathlib import Path
-
 import transactional_refresh_matrix as m
 
 
@@ -45,23 +42,7 @@ def prepared_cases():
 
 
 def pipeline_cases():
-    for db, prefix, registry in [("memory", "", ""), ("dl", m.LAKE, m.REGISTRY)]:
-        start = (
-            prefix
-            + m.OTHER
-            + m.view(db)
-            + m.TMP
-            + f"""CREATE TABLE lb.audit(i INT);
-CREATE TABLE {db}.z(i INT);
-CREATE MATERIALIZED VIEW {db}.b AS SELECT count(*) n FROM {db}.z;
-CREATE MATERIALIZED VIEW {db}.c AS SELECT count(*) n FROM {db}.t;
-INSERT INTO {db}.t VALUES(2);
-"""
-        )
-        run = f"PRAGMA refresh_pipeline('{db}.a','{db}.b','{db}.c');\n"
-        run += m.check(m.value(db + ".a"), m.value(db + ".b"), m.value(db + ".c"), m.count("lb.audit"), m.count("tmp"))
-        external = m.hook(m.WRITE_OTHER, name="b", registry=registry)
-        fail = m.hook(m.STOP, name="c", registry=registry)
+    for db, registry, start, external, fail, run in m.pipeline_setups():
         for label, first in [("control", ""), ("read", "SELECT 1"), ("temp", m.WRITE_TMP)]:
             extra = m.hook(first, registry=registry) if first else ""
             yield m.Case(f"pipeline-{label}-{db}", start + extra + external + fail + run, "1|0|1|0|0", "matrix-stop")
@@ -84,41 +65,6 @@ def macro_cases():
         yield m.Case("macro-" + label, start + m.hook(body) + m.REFRESH + m.STATE, rows, error)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--duckdb", type=Path, default=Path("build/release/duckdb"))
-    parser.add_argument("--base-registry", action="store_true")
-    parser.add_argument("--sql", metavar="NAME")
-    args = parser.parse_args()
-    cases = [*optimizer_cases(), *prepared_cases(), *pipeline_cases(), *macro_cases()]
-    failed = 0
-    for case in cases:
-        sql = m.SETUP + case.sql
-        if args.base_registry:
-            sql = sql.replace(m.REGISTRY, "memory.main.")
-        if args.sql:
-            if args.sql == case.name:
-                print("-- Expected CHECK rows", case.rows, "and", case.error or "no error")
-                print(sql, end="")
-                return 0
-            continue
-        result = m.run(args.duckdb.resolve(), sql, case)
-        failed += int(not result["ok"])
-        print(
-            "PASS" if result["ok"] else "FAIL",
-            case.name,
-            "expected",
-            case.rows,
-            "got",
-            result["rows"],
-            result["diagnostic"][:135],
-            flush=True,
-        )
-    if args.sql:
-        parser.error("unknown case")
-    print(f"{len(cases)-failed}/{len(cases)} passed")
-    return int(bool(failed))
-
-
 if __name__ == "__main__":
-    raise SystemExit(main())
+    cases = [*optimizer_cases(), *prepared_cases(), *pipeline_cases(), *macro_cases()]
+    raise SystemExit(m.main(cases, __doc__))

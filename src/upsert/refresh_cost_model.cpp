@@ -434,7 +434,8 @@ static RegressionWeights FitRegression(const vector<RefreshMetadata::RefreshHist
 // ============================================================================
 
 static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator &plan, const string &view_name,
-                                               const DeltaActivityResult &delta_activity) {
+                                               const DeltaActivityResult &delta_activity,
+                                               shared_ptr<const RefreshMetadata::ViewRecord> record) {
 	// Single connection for all cardinality queries, reading the caller's metadata schema
 	HelperConnection con(context);
 	RefreshMetadata::UseSameLocation(context, con);
@@ -444,17 +445,13 @@ static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOp
 	bool fk_enabled = SqlUtils::GetBoolSetting(context, "openivm_fk_pruning", true);
 	bool skip_empty_enabled = SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true);
 
-	// Read view type so the IVM-cost branch can reflect the strategy that will
-	// actually run at refresh time. Defaults to AGGREGATE_GROUP if the view isn't
-	// in metadata yet (e.g. test harnesses that call EstimateRefreshCost on a raw plan).
-	RefreshType view_type = RefreshType::AGGREGATE_GROUP;
-	// A refresh already read the view's metadata; the PRAGMA refresh_cost path reads it here.
 	RefreshMetadata view_meta(con);
-	view_meta.UseView(RefreshMetadata::PlanningView(context, view_name));
+	view_meta.UseView(std::move(record));
+	// PRAGMA refresh_cost can estimate a raw plan before its type has been registered.
+	auto view_type = RefreshType::AGGREGATE_GROUP;
 	try {
 		view_type = view_meta.GetViewType(view_name);
 	} catch (...) {
-		// view_name not in openivm_views — keep default
 	}
 
 	// 1. Collect all plan statistics in one tree walk
@@ -720,7 +717,8 @@ static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOp
 
 RefreshCostEstimate EstimateViewRefreshCost(ClientContext &context, const string &view_query_sql,
                                             const string &view_name, const DeltaActivityResult &delta_activity,
-                                            const Value &creation_search_path) {
+                                            const Value &creation_search_path,
+                                            shared_ptr<const RefreshMetadata::ViewRecord> record) {
 	Parser parser(SqlUtils::BuiltinParserOptions(context));
 	parser.ParseQuery(view_query_sql);
 	if (parser.statements.empty()) {
@@ -737,7 +735,7 @@ RefreshCostEstimate EstimateViewRefreshCost(ClientContext &context, const string
 	}
 	Optimizer optimizer(*planner.binder, context);
 	auto plan = optimizer.Optimize(std::move(planner.plan));
-	return EstimateRefreshCost(context, *plan, view_name, delta_activity);
+	return EstimateRefreshCost(context, *plan, view_name, delta_activity, std::move(record));
 }
 
 string RefreshCostQuery(ClientContext &context, const FunctionParameters &parameters) {

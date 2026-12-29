@@ -84,11 +84,9 @@ SELECT count(*) FROM {first};
 INSERT INTO lb.t VALUES (1);
 PRAGMA refresh('lb.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM lb.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM lb.a));
+query I
+(FROM lb.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM lb.a);
 ----
-0	0
 
 statement error
 CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_targets.parquet');
@@ -212,11 +210,9 @@ FROM ducklake_table_insertions('dl', 'main', 't', 0, 1);
 CALL dl.set_commit_message('OpenIVM', 'nothing to say');
 PRAGMA refresh('l');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM l EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM l));
+query I
+(FROM l EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM l);
 ----
-0	0
 
 statement ok
 COMMIT;
@@ -231,21 +227,17 @@ BEGIN;
 EXPLAIN FROM ducklake_add_data_files('dl', 't', '{TEST_DIR}/write_targets.parquet');
 PRAGMA refresh('lb.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM lb.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM lb.a));
+query I
+(FROM lb.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM lb.a);
 ----
-0	0
 
 statement ok
 COMMIT;
 PRAGMA refresh('l');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM l EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM l));
+query I
+(FROM l EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM l);
 ----
-0	0
 
 query IIIII
 SELECT * FROM state();
@@ -312,11 +304,9 @@ statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELECT 1';
 PRAGMA refresh('dl.h');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.h EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.h));
+query I
+(FROM dl.h EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.h);
 ----
-0	0
 
 # The target of a hook that is known only when its turn comes.
 statement ok
@@ -353,11 +343,9 @@ statement ok
 CALL dl.set_option('require_commit_message', false);
 PRAGMA refresh('dl.h');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.h EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.h));
+query I
+(FROM dl.h EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.h);
 ----
-0	0
 
 query II
 SELECT (SELECT n FROM dl.h), (SELECT count(*) FROM dl.log);

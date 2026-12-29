@@ -182,25 +182,29 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 	summary.has_join = metadata.HasJoin(view_name);
 	// Native deltas are counted together, in one statement; DuckLake sources are probed per snapshot range.
 	vector<DeltaActivityResult::Source> standard_sources;
-	vector<pair<string, string>> standard_deltas;
+	vector<pair<string, string>> deltas;
 	for (auto &dt : delta_table_names) {
-		if (!metadata.IsDuckLakeTable(view_name, dt)) {
-			standard_sources.push_back(DescribeStandardDeltaSource(metadata, view_name, dt, target.view_catalog_name,
-			                                                       target.view_schema_name));
-			auto &last_update = standard_sources.back().last_update;
-			// An empty watermark yields unverified stats.
-			standard_deltas.emplace_back(standard_sources.back().delta_table_sql,
-			                             last_update.IsNull() ? "" : last_update.ToString());
+		if (metadata.IsDuckLakeTable(view_name, dt)) {
+			continue;
 		}
+		auto source =
+		    DescribeStandardDeltaSource(metadata, view_name, dt, target.view_catalog_name, target.view_schema_name);
+		if (known_stats) {
+			auto entry = known_stats->find(dt);
+			if (entry != known_stats->end()) {
+				ApplyChangeStats(source, entry->second);
+			}
+		} else {
+			deltas.emplace_back(source.delta_table_sql,
+			                    source.last_update.IsNull() ? "" : source.last_update.ToString());
+		}
+		standard_sources.push_back(std::move(source));
 	}
-	vector<RefreshMetadata::DeltaChangeStats> standard_stats;
-	if (known_stats) {
-		for (auto &source : standard_sources) {
-			auto entry = known_stats->find(source.delta_table_name);
-			standard_stats.push_back(entry == known_stats->end() ? RefreshMetadata::DeltaChangeStats() : entry->second);
+	if (!known_stats) {
+		auto stats = metadata.GetStandardDeltaChangeStats(deltas);
+		for (idx_t i = 0; i < stats.size(); i++) {
+			ApplyChangeStats(standard_sources[i], stats[i]);
 		}
-	} else {
-		standard_stats = metadata.GetStandardDeltaChangeStats(standard_deltas);
 	}
 	idx_t standard_index = 0;
 	for (auto &dt : delta_table_names) {
@@ -209,9 +213,7 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 			continue;
 		}
 		summary.all_ducklake = false;
-		auto &source = standard_sources[standard_index];
-		ApplyChangeStats(source, standard_stats[standard_index++]);
-		AddDeltaSource(summary, std::move(source));
+		AddDeltaSource(summary, std::move(standard_sources[standard_index++]));
 	}
 	OPENIVM_DEBUG_PRINT("[UPSERT] Delta activity of %s: %zu of %zu sources changed\n", view_name.c_str(),
 	                    summary.active_delta_table_names.size(), delta_table_names.size());

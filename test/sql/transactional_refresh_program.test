@@ -85,21 +85,13 @@ openivm_test_fail_point
 statement ok
 COMMIT;
 
-query I
-SELECT count(*) FROM c WHERE id = 99;
+query IIII
+SELECT (SELECT count(*) FROM c WHERE id = 99),
+       (SELECT count(*) FROM (FROM mv EXCEPT ALL FROM before_failure)),
+       (SELECT count(*) FROM (FROM before_failure EXCEPT ALL FROM mv)),
+       (SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'mv');
 ----
-0
-
-query I
-SELECT count(*) FROM ((SELECT * FROM mv EXCEPT ALL SELECT * FROM before_failure)
- UNION ALL (SELECT * FROM before_failure EXCEPT ALL SELECT * FROM mv));
-----
-0
-
-query I
-SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'mv';
-----
-false
+0	0	0	false
 
 endloop
 

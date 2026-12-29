@@ -843,22 +843,14 @@ void LakeTransaction::RecordOwnChanges(ClientContext &context, const Value &snap
 	}
 }
 
-static void ScanRegistry(ClientContext &context, TableCatalogEntry &table,
-                         const std::function<void(DataChunk &)> &consume) {
-	vector<string> columns;
-	for (auto &column : table.GetColumns().Physical()) {
-		columns.push_back(column.Name().GetIdentifierName());
-	}
-	ScanNativeTable(context, table, columns, nullptr, consume);
-}
-
 LakeTransaction::TableImage LakeTransaction::ReadTable(ClientContext &context, const QualifiedName &name) {
 	TableImage image;
 	if (auto table = FindTable(context, name)) {
 		image.oid = table->oid;
 		image.timestamp = table->timestamp.load();
 		image.rows = make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator(), table->GetTypes());
-		ScanRegistry(context, *table, [&](DataChunk &rows) { image.rows->Append(rows); });
+		ScanNativeTable(context, *table, PhysicalColumnNames(*table), nullptr,
+		                [&](DataChunk &rows) { image.rows->Append(rows); });
 	}
 	return image;
 }
@@ -967,7 +959,7 @@ void LakeTransaction::Restore(ClientContext &context) {
 		RowCounts pending;
 		if (written.state == Observation::READ) {
 			// Compare directly against the new snapshot, without copying it.
-			ScanRegistry(context, table, [&](DataChunk &rows) {
+			ScanNativeTable(context, table, PhysicalColumnNames(table), nullptr, [&](DataChunk &rows) {
 				for (idx_t row = 0; row < rows.size(); row++) {
 					validate(rows, row);
 				}

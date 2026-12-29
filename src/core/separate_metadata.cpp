@@ -69,12 +69,16 @@ void SeparateMetadata::Wrap(ClientContext &refresh, TransactionProgram &program)
 	if (order == Commit::MARKED) {
 		Announce(refresh);
 	}
+	program.steps.push_back(PrepareStep());
+}
+
+ProgramStep SeparateMetadata::PrepareStep() {
 	ProgramStep prepare;
 	prepare.expand = [this](ClientContext &client) {
 		Prepare(client);
 		return vector<ProgramStep>();
 	};
-	program.steps.push_back(std::move(prepare));
+	return prepare;
 }
 
 bool SeparateMetadata::Contains(const QualifiedName &table) const {

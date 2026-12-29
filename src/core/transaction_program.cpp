@@ -418,7 +418,11 @@ private:
 			// Planning consumes a statement, and a step can be copied.
 			statements.push_back(statement->Copy());
 		}
-		for (auto &statement : statements) {
+		for (idx_t i = 0; i < statements.size(); i++) {
+			if (step.guarded_statement.IsValid() && i == step.guarded_statement.GetIndex() && !*step.flag) {
+				continue;
+			}
+			auto &statement = statements[i];
 			// Internal DROP already has a compiled ownership/cleanup program.
 			// Bind only its physical executor, without recursively compiling cleanup.
 			if (statement->type == StatementType::DROP_STATEMENT &&

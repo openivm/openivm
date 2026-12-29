@@ -652,15 +652,6 @@ string RefreshMetadata::ResolveViewName(const string &view_name, const string &c
 	return key.empty() ? view_name : key;
 }
 
-bool RefreshMetadata::IsBaseTable(const string &table_name) {
-	auto views = ReadMetadata(con, MetadataRead {openivm::VIEWS_TABLE, {"view_name"}, {{"view_name", table_name}}});
-	if (views.error.HasError()) {
-		throw InvalidInputException("Could not read IVM metadata table '%s' for '%s': %s", openivm::VIEWS_TABLE,
-		                            table_name, views.error.Message());
-	}
-	return views.rows.empty();
-}
-
 namespace {
 
 // Written while a refresh runs, so never served from a ViewRecord loaded at its start.
@@ -677,17 +668,6 @@ bool IsVolatileViewColumn(const string &column) {
 bool IsVolatileDeltaColumn(const string &column) {
 	return StringUtil::CIEquals(column, "pending_row_estimate") || StringUtil::CIEquals(column, "pending_estimate_ts");
 }
-
-constexpr const char *PLANNING_VIEW_STATE = "openivm_planning_view";
-constexpr const char *PLANNING_HELPER_STATE = "openivm_planning_helper";
-
-class PlanningViewState : public ClientContextState {
-public:
-	shared_ptr<const RefreshMetadata::ViewRecord> record;
-	optional_ptr<Connection> connection;
-};
-
-class PlanningHelperState : public ClientContextState {};
 
 } // namespace
 
@@ -733,71 +713,12 @@ shared_ptr<const RefreshMetadata::ViewRecord> RefreshMetadata::LoadView(const st
 	return view_record;
 }
 
-void RefreshMetadata::InvalidateView() {
-	// Every holder of the record (the refresh attempt, SQL generation, planning) stops serving it.
-	if (view_record) {
-		view_record->invalidated = true;
-	}
-}
-
 void RefreshMetadata::UseView(shared_ptr<const ViewRecord> record) {
 	view_record = std::move(record);
 }
 
-RefreshMetadata::PlanningScope::PlanningScope(ClientContext &context, Connection &con,
-                                              shared_ptr<const ViewRecord> record)
-    : context(context) {
-	enclosing = context.registered_state->Get<PlanningViewState>(PLANNING_VIEW_STATE);
-	context.registered_state->Remove(PLANNING_VIEW_STATE);
-	auto state = context.registered_state->GetOrCreate<PlanningViewState>(PLANNING_VIEW_STATE);
-	state->record = std::move(record);
-	// A refresh that plans on its own metadata connection cannot also query it while it plans.
-	if (con.context.get() != &context) {
-		state->connection = con;
-	}
-}
-
-RefreshMetadata::PlanningScope::~PlanningScope() {
-	context.registered_state->Remove(PLANNING_VIEW_STATE);
-	if (enclosing) {
-		context.registered_state->Insert(PLANNING_VIEW_STATE, std::move(enclosing));
-	}
-}
-
-Connection &RefreshMetadata::PlanningConnection(ClientContext &context, const string &view_catalog,
-                                                unique_ptr<Connection> &owned) {
-	auto state = context.registered_state->Get<PlanningViewState>(PLANNING_VIEW_STATE);
-	if (state && state->connection) {
-		return *state->connection;
-	}
-	owned = make_uniq<Connection>(HelperConnection(context));
-	UseCatalog(context, *owned, view_catalog);
-	if (TransactionMayHoldMetadata(context)) {
-		ReadThroughTransaction(context, *owned);
-	}
-	return *owned;
-}
-
-shared_ptr<const RefreshMetadata::ViewRecord> RefreshMetadata::PlanningView(ClientContext &context,
-                                                                            const string &view_name) {
-	auto state = context.registered_state->Get<PlanningViewState>(PLANNING_VIEW_STATE);
-	if (!state || !state->record || state->record->view_name != view_name) {
-		return nullptr;
-	}
-	return state->record;
-}
-
-bool RefreshMetadata::TransactionMayHoldMetadata(ClientContext &context) {
-	return !OwnsTransaction(context) && !context.registered_state->Get<PlanningHelperState>(PLANNING_HELPER_STATE);
-}
-
-void RefreshMetadata::MarkPlanningHelper(ClientContext &context) {
-	context.registered_state->GetOrCreate<PlanningHelperState>(PLANNING_HELPER_STATE);
-}
-
 const RefreshMetadata::ViewRecord *RefreshMetadata::Record(const string &view_name) const {
-	return view_record && !view_record->invalidated && view_record->view_name == view_name ? view_record.get()
-	                                                                                       : nullptr;
+	return view_record && view_record->view_name == view_name ? view_record.get() : nullptr;
 }
 
 optional<Value> RefreshMetadata::CachedValue(const string &view_name, const string &column, const string *delta) const {
@@ -1492,8 +1413,8 @@ bool RefreshMetadata::IsMaterializedViewDelta(const DeltaSource &source) {
 vector<RefreshMetadata::DeltaSource> RefreshMetadata::GetDeltaSources(const string &view_name,
                                                                       const string &fallback_catalog,
                                                                       const string &fallback_schema) {
-	static const vector<string> COLUMNS = {"table_name",    "catalog_type", "source_catalog",
-	                                       "source_schema", "delta_schema", "delta_table_name"};
+	static const vector<string> COLUMNS = {"table_name",   "catalog_type",     "source_catalog", "source_schema",
+	                                       "delta_schema", "delta_table_name", "last_update"};
 	vector<DeltaSource> sources;
 	auto append = [&](auto get) {
 		DeltaSource source;
@@ -1503,6 +1424,7 @@ vector<RefreshMetadata::DeltaSource> RefreshMetadata::GetDeltaSources(const stri
 		source.schema_name = StringOr(get(3), fallback_schema);
 		auto delta_schema = StringOr(get(4), "");
 		auto delta_name = StringOr(get(5), "");
+		source.last_update = get(6);
 		SetSourceDelta(SourceTableName(source.table_name, source.catalog_name, source.schema_name), source.schema_name,
 		               delta_schema, delta_name, source.delta_schema_name, source.delta_table_name);
 		sources.push_back(std::move(source));

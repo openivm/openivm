@@ -12,89 +12,45 @@ CREATE MATERIALIZED VIEW m AS SELECT count(*) AS n FROM t;
 CREATE TABLE audit(i INT);
 
 # A hook that fails to bind rolls the refresh back like one that fails to run, and owes nothing afterwards.
+foreach tx auto explicit
+
+foreach err runtime bind late_bind
+
+onlyif err=runtime
 statement ok
 INSERT INTO t VALUES (2);
 DELETE FROM openivm_refresh_hooks;
 INSERT INTO openivm_refresh_hooks SELECT view_name, 'SELECT error(''stop'')', 'after' FROM openivm_views WHERE view_sql_name = 'm';
 
-statement error
-PRAGMA refresh('m');
-----
-stop
-
-query III
-SELECT n = (SELECT count(*) FROM t), coalesce(pending_after_hook, false), (SELECT count(*) FROM audit)
-FROM m, openivm_views WHERE view_sql_name = 'm';
-----
-false	false	0
-
+onlyif err=bind
 statement ok
 INSERT INTO t VALUES (2);
 DELETE FROM openivm_refresh_hooks;
 INSERT INTO openivm_refresh_hooks SELECT view_name, 'SELECT * FROM missing', 'after' FROM openivm_views WHERE view_sql_name = 'm';
 
-statement error
-PRAGMA refresh('m');
-----
-missing
-
-query III
-SELECT n = (SELECT count(*) FROM t), coalesce(pending_after_hook, false), (SELECT count(*) FROM audit)
-FROM m, openivm_views WHERE view_sql_name = 'm';
-----
-false	false	0
-
+onlyif err=late_bind
 statement ok
 INSERT INTO t VALUES (2);
 DELETE FROM openivm_refresh_hooks;
 INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO audit VALUES (1); SELECT * FROM missing', 'after' FROM openivm_views WHERE view_sql_name = 'm';
 
-statement error
-PRAGMA refresh('m');
-----
-missing
-
-query III
-SELECT n = (SELECT count(*) FROM t), coalesce(pending_after_hook, false), (SELECT count(*) FROM audit)
-FROM m, openivm_views WHERE view_sql_name = 'm';
-----
-false	false	0
-
-statement ok
-INSERT INTO t VALUES (2);
-DELETE FROM openivm_refresh_hooks;
-INSERT INTO openivm_refresh_hooks SELECT view_name, 'SELECT error(''stop'')', 'after' FROM openivm_views WHERE view_sql_name = 'm';
-
+onlyif tx=explicit
 statement ok
 BEGIN;
 
+onlyif err=runtime
 statement error
 PRAGMA refresh('m');
 ----
 stop
 
-statement ok
-ROLLBACK;
-
-query III
-SELECT n = (SELECT count(*) FROM t), coalesce(pending_after_hook, false), (SELECT count(*) FROM audit)
-FROM m, openivm_views WHERE view_sql_name = 'm';
-----
-false	false	0
-
-statement ok
-INSERT INTO t VALUES (2);
-DELETE FROM openivm_refresh_hooks;
-INSERT INTO openivm_refresh_hooks SELECT view_name, 'SELECT * FROM missing', 'after' FROM openivm_views WHERE view_sql_name = 'm';
-
-statement ok
-BEGIN;
-
+skipif err=runtime
 statement error
 PRAGMA refresh('m');
 ----
 missing
 
+onlyif tx=explicit
 statement ok
 ROLLBACK;
 
@@ -104,27 +60,9 @@ FROM m, openivm_views WHERE view_sql_name = 'm';
 ----
 false	false	0
 
-statement ok
-INSERT INTO t VALUES (2);
-DELETE FROM openivm_refresh_hooks;
-INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO audit VALUES (1); SELECT * FROM missing', 'after' FROM openivm_views WHERE view_sql_name = 'm';
+endloop
 
-statement ok
-BEGIN;
-
-statement error
-PRAGMA refresh('m');
-----
-missing
-
-statement ok
-ROLLBACK;
-
-query III
-SELECT n = (SELECT count(*) FROM t), coalesce(pending_after_hook, false), (SELECT count(*) FROM audit)
-FROM m, openivm_views WHERE view_sql_name = 'm';
-----
-false	false	0
+endloop
 
 # A failing hook of a child also undoes its parent.
 statement ok
@@ -132,11 +70,9 @@ DELETE FROM openivm_refresh_hooks;
 CREATE MATERIALIZED VIEW child AS SELECT n FROM m;
 PRAGMA refresh('m');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+query I
+(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
 ----
-0	0
 
 statement ok
 INSERT INTO t VALUES (3);
@@ -156,11 +92,9 @@ statement ok
 DELETE FROM openivm_refresh_hooks;
 PRAGMA refresh('m');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+query I
+(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
 ----
-0	0
 
 statement ok
 DROP MATERIALIZED VIEW child;
@@ -172,11 +106,9 @@ INSERT INTO t VALUES (4);
 INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO temp_audit VALUES (1); CREATE TEMP TABLE hook_temp AS SELECT 1 AS i; DROP TABLE hook_temp', 'after' FROM openivm_views WHERE view_sql_name = 'm';
 PRAGMA refresh('m');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+query I
+(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
 ----
-0	0
 
 query II
 SELECT (SELECT count(*) FROM temp_audit), n = (SELECT count(*) FROM t) FROM m;
@@ -204,11 +136,9 @@ statement ok
 UPDATE openivm_refresh_hooks SET hook_sql = 'SET VARIABLE v = 42; SET ordered_aggregate_threshold = 3';
 PRAGMA refresh('m');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+query I
+(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
 ----
-0	0
 
 query III
 SELECT getvariable('v'), current_setting('ordered_aggregate_threshold') = 3, n = (SELECT count(*) FROM t) FROM m;
@@ -222,11 +152,9 @@ INSERT INTO t VALUES (6);
 INSERT INTO openivm_refresh_hooks SELECT view_name, 'CREATE MATERIALIZED VIEW x AS SELECT sum(i) AS s FROM t; DROP MATERIALIZED VIEW x', 'before' FROM openivm_views WHERE view_sql_name = 'm';
 PRAGMA refresh('m');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+query I
+(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
 ----
-0	0
 
 query III
 SELECT (SELECT count(*) FROM openivm_views WHERE view_sql_name = 'x'),
@@ -242,11 +170,9 @@ INSERT INTO openivm_refresh_hooks SELECT view_name, 'CREATE MATERIALIZED VIEW x 
 BEGIN;
 PRAGMA refresh('m');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+query I
+(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
 ----
-0	0
 
 statement ok
 COMMIT;
@@ -281,11 +207,9 @@ statement ok
 UPDATE openivm_refresh_hooks SET hook_sql = replace(hook_sql, '; SELECT error(''late'')', '');
 PRAGMA refresh('m');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+query I
+(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
 ----
-0	0
 
 statement ok
 DELETE FROM openivm_refresh_hooks;
@@ -372,11 +296,9 @@ INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO audit VALUES (1
 BEGIN;
 PRAGMA refresh('m');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+query I
+(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
 ----
-0	0
 
 statement ok
 ROLLBACK;
@@ -391,11 +313,9 @@ statement ok
 BEGIN;
 PRAGMA refresh('m');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+query I
+(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
 ----
-0	0
 
 statement ok
 COMMIT;
@@ -409,11 +329,9 @@ FROM openivm_views, m WHERE view_sql_name = 'm';
 statement ok
 PRAGMA refresh('m');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+query I
+(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
 ----
-0	0
 
 query III
 SELECT (SELECT count(*) FROM audit), pending_after_hook, n = (SELECT count(*) FROM t)
@@ -425,20 +343,16 @@ statement ok
 UPDATE openivm_views SET pending_after_hook = true WHERE view_sql_name = 'm';
 PRAGMA refresh('m');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+query I
+(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
 ----
-0	0
 
 statement ok
 PRAGMA refresh('m');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+query I
+(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
 ----
-0	0
 
 query III
 SELECT (SELECT count(*) FROM audit), pending_after_hook, n = (SELECT count(*) FROM t)
@@ -489,11 +403,9 @@ statement ok
 DELETE FROM openivm_refresh_hooks;
 PRAGMA refresh('m');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+query I
+(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
 ----
-0	0
 
 query II
 SELECT (SELECT count(*) FROM other.log), n = (SELECT count(*) FROM t) FROM m;
@@ -567,8 +479,10 @@ SELECT n = (SELECT count(*) FROM t) FROM m;
 ----
 false
 
+foreach policy ALL_ERRORS_INVALIDATE_TRANSACTION SYNTACTIC_ERRORS_DO_NOT_INVALIDATE
+
 statement ok
-SET default_transaction_invalidation_policy = 'ALL_ERRORS_INVALIDATE_TRANSACTION';
+SET default_transaction_invalidation_policy = '{policy}';
 BEGIN;
 
 statement error
@@ -585,33 +499,15 @@ SELECT n = (SELECT count(*) FROM t) FROM m;
 ----
 false
 
-statement ok
-SET default_transaction_invalidation_policy = 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE';
-BEGIN;
-
-statement error
-SELECT error('around') FROM openivm_execute_refresh(false, 'm');
-----
-around
-
-# DuckDB rolls an aborted transaction back on COMMIT.
-statement ok
-COMMIT;
-
-query I
-SELECT n = (SELECT count(*) FROM t) FROM m;
-----
-false
+endloop
 
 statement ok
 RESET default_transaction_invalidation_policy;
 PRAGMA refresh('m');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM t) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM t) q EXCEPT ALL SELECT * FROM m));
+query I
+(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
 ----
-0	0
 
 query I
 SELECT n = (SELECT count(*) FROM t) FROM m;
@@ -664,40 +560,31 @@ endloop
 
 statement ok
 RESET openivm_test_fail_point;
-PRAGMA refresh('p');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM p EXCEPT ALL SELECT * FROM (SELECT k, count(*) AS n FROM s GROUP BY k) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT k, count(*) AS n FROM s GROUP BY k) q EXCEPT ALL SELECT * FROM p));
-----
-0	0
+foreach calls 1 2
 
-query IIIII
-SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'p'), (SELECT count(*) FROM audit),
-       (SELECT count(*) FROM (SELECT k, count(*) FROM s GROUP BY k EXCEPT ALL FROM p)),
-       (SELECT count(*) FROM (FROM p EXCEPT ALL SELECT k, count(*) FROM s GROUP BY k)),
-       (SELECT count(*) FROM ((FROM p EXCEPT ALL FROM c) UNION ALL (FROM c EXCEPT ALL FROM p)));
-----
-0	1	0	0	0
-
+onlyif calls=2
 statement ok
 INSERT INTO s VALUES (3, 31), (NULL, 5);
 DELETE FROM s WHERE k = 1;
+
+statement ok
 PRAGMA refresh('p');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM p EXCEPT ALL SELECT * FROM (SELECT k, count(*) AS n FROM s GROUP BY k) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT k, count(*) AS n FROM s GROUP BY k) q EXCEPT ALL SELECT * FROM p));
-----
-0	0
-
-query IIIII
-SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'p'), (SELECT count(*) FROM audit),
+query IIII
+SELECT (SELECT count(*) FROM (FROM p EXCEPT ALL SELECT k, count(*) FROM s GROUP BY k)),
        (SELECT count(*) FROM (SELECT k, count(*) FROM s GROUP BY k EXCEPT ALL FROM p)),
-       (SELECT count(*) FROM (FROM p EXCEPT ALL SELECT k, count(*) FROM s GROUP BY k)),
-       (SELECT count(*) FROM ((FROM p EXCEPT ALL FROM c) UNION ALL (FROM c EXCEPT ALL FROM p)));
+       (SELECT count(*) FROM (FROM p EXCEPT ALL FROM c)),
+       (SELECT count(*) FROM (FROM c EXCEPT ALL FROM p));
 ----
-0	2	0	0	0
+0	0	0	0
+
+query II
+SELECT type, (SELECT count(*) FROM audit) = {calls} FROM openivm_views WHERE view_sql_name = 'p';
+----
+0	true
+
+endloop
 
 # The same for a refresh without an upgrade.
 statement ok
@@ -736,19 +623,18 @@ statement ok
 RESET openivm_test_fail_point;
 PRAGMA refresh('p');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM p EXCEPT ALL SELECT * FROM (SELECT k, count(*) AS n FROM s GROUP BY k) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT k, count(*) AS n FROM s GROUP BY k) q EXCEPT ALL SELECT * FROM p));
-----
-0	0
-
-query IIIII
-SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'p'), (SELECT count(*) FROM audit),
+query IIII
+SELECT (SELECT count(*) FROM (FROM p EXCEPT ALL SELECT k, count(*) FROM s GROUP BY k)),
        (SELECT count(*) FROM (SELECT k, count(*) FROM s GROUP BY k EXCEPT ALL FROM p)),
-       (SELECT count(*) FROM (FROM p EXCEPT ALL SELECT k, count(*) FROM s GROUP BY k)),
-       (SELECT count(*) FROM ((FROM p EXCEPT ALL FROM c) UNION ALL (FROM c EXCEPT ALL FROM p)));
+       (SELECT count(*) FROM (FROM p EXCEPT ALL FROM c)),
+       (SELECT count(*) FROM (FROM c EXCEPT ALL FROM p));
 ----
-0	3	0	0	0
+0	0	0	0
+
+query II
+SELECT type, (SELECT count(*) FROM audit) FROM openivm_views WHERE view_sql_name = 'p';
+----
+0	3
 
 # A hook can replace, or drop, a later view of the same refresh. An upgrade planned before must not undo that.
 statement ok
@@ -939,20 +825,16 @@ UPDATE openivm_views SET pending_after_hook = true WHERE view_sql_name = 'counte
 INSERT INTO openivm_refresh_hooks SELECT view_name, 'USE ext; INSERT INTO memory.main.local_audit VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'counted';
 PRAGMA refresh('counted');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM counted EXCEPT ALL SELECT count(*) FROM src)),
-       (SELECT count(*) FROM (SELECT count(*) FROM src EXCEPT ALL SELECT * FROM counted));
+query I
+(FROM counted EXCEPT ALL SELECT count(*) FROM src) UNION ALL (SELECT count(*) FROM src EXCEPT ALL FROM counted);
 ----
-0	0
 
 statement ok
 PRAGMA refresh('counted');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM counted EXCEPT ALL SELECT count(*) FROM src)),
-       (SELECT count(*) FROM (SELECT count(*) FROM src EXCEPT ALL SELECT * FROM counted));
+query I
+(FROM counted EXCEPT ALL SELECT count(*) FROM src) UNION ALL (SELECT count(*) FROM src EXCEPT ALL FROM counted);
 ----
-0	0
 
 query II
 SELECT (SELECT count(*) FROM memory.main.local_audit), coalesce(pending_after_hook, false) FROM openivm_views WHERE view_sql_name = 'counted';
@@ -968,17 +850,13 @@ INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO memory.main.loc
 INSERT INTO src VALUES (3);
 PRAGMA refresh_pipeline('counted', 'summed');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM summed EXCEPT ALL SELECT sum(i) FROM src)),
-       (SELECT count(*) FROM (SELECT sum(i) FROM src EXCEPT ALL SELECT * FROM summed));
+query I
+(FROM summed EXCEPT ALL SELECT sum(i) FROM src) UNION ALL (SELECT sum(i) FROM src EXCEPT ALL FROM summed);
 ----
-0	0
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM counted EXCEPT ALL SELECT count(*) FROM src)),
-       (SELECT count(*) FROM (SELECT count(*) FROM src EXCEPT ALL SELECT * FROM counted));
+query I
+(FROM counted EXCEPT ALL SELECT count(*) FROM src) UNION ALL (SELECT count(*) FROM src EXCEPT ALL FROM counted);
 ----
-0	0
 
 query I
 SELECT i FROM memory.main.local_audit ORDER BY i;

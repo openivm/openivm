@@ -64,10 +64,6 @@ struct MetadataDelete {
 
 	string ToSQL(const string &target, SqlDialect dialect = SqlDialect::DUCKDB) const;
 	string ToSQL(const MetadataLocation &location) const;
-	// Deletes from the table of the selected metadata location.
-	string ToSQL() const {
-		return ToSQL(table);
-	}
 
 	string table;
 	MetadataKeys keys;

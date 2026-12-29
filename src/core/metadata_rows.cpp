@@ -15,14 +15,38 @@
 
 namespace duckdb {
 
+vector<string> PhysicalColumnNames(TableCatalogEntry &table, const string &skip) {
+	vector<string> names;
+	for (auto &column : table.GetColumns().Physical()) {
+		auto &name = column.Name().GetIdentifierName();
+		if (!StringUtil::CIEquals(name, skip)) {
+			names.push_back(name);
+		}
+	}
+	return names;
+}
+
+void AppendMetadataKeys(const vector<pair<string, string>> &keys, vector<string> &columns, TableFilterSet &filters) {
+	for (auto &key : keys) {
+		filters.PushFilter(ProjectionIndex(columns.size()),
+		                   ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL, Value(key.second)));
+		columns.push_back(key.first);
+	}
+}
+
 void ScanNativeTable(ClientContext &context, TableCatalogEntry &table, const vector<string> &columns,
-                     optional_ptr<TableFilterSet> filters, const std::function<void(DataChunk &)> &consume) {
+                     optional_ptr<TableFilterSet> filters, const std::function<void(DataChunk &)> &consume,
+                     bool append_row_id) {
 	vector<StorageIndex> column_ids;
 	vector<LogicalType> types;
 	for (auto &name : columns) {
 		auto &column = table.GetColumn(Identifier(name));
 		column_ids.emplace_back(column.StorageOid());
 		types.push_back(column.Type());
+	}
+	if (append_row_id) {
+		column_ids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+		types.push_back(LogicalType::ROW_TYPE);
 	}
 	auto &transaction = DuckTransaction::Get(context, table.catalog);
 	auto &storage = table.GetStorage();
@@ -55,22 +79,10 @@ static bool TryScanMetadata(ClientContext &context, const QualifiedName &name, c
 		return false;
 	}
 	auto &table = entry->Cast<TableCatalogEntry>();
-	auto scanned = read.columns;
-	if (scanned.empty()) {
-		for (auto &column : table.GetColumns().Physical()) {
-			auto name = column.Name().GetIdentifierName();
-			if (!StringUtil::CIEquals(name, read.skipped_column)) {
-				scanned.push_back(std::move(name));
-			}
-		}
-	}
-	const auto returned = scanned.size();
+	result.names = read.columns.empty() ? PhysicalColumnNames(table, read.skipped_column) : read.columns;
+	auto scanned = result.names;
 	TableFilterSet filters;
-	for (auto &key : read.keys) {
-		filters.PushFilter(ProjectionIndex(scanned.size()),
-		                   ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL, Value(key.second)));
-		scanned.push_back(key.first);
-	}
+	AppendMetadataKeys(read.keys, scanned, filters);
 	for (auto &name : scanned) {
 		if (!table.ColumnExists(Identifier(name))) {
 			result.error = ErrorData(ExceptionType::BINDER,
@@ -78,12 +90,11 @@ static bool TryScanMetadata(ClientContext &context, const QualifiedName &name, c
 			return false;
 		}
 	}
-	result.names.assign(scanned.begin(), scanned.begin() + NumericCast<int64_t>(returned));
 	// A filter set must hold at least one filter.
 	ScanNativeTable(context, table, scanned, read.keys.empty() ? nullptr : &filters, [&](DataChunk &chunk) {
 		for (idx_t row = 0; row < chunk.size(); row++) {
 			vector<Value> values;
-			for (idx_t column = 0; column < returned; column++) {
+			for (idx_t column = 0; column < result.names.size(); column++) {
 				values.push_back(chunk.GetValue(column, row));
 			}
 			result.rows.push_back(std::move(values));

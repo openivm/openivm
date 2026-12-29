@@ -461,8 +461,24 @@ def run(cli, sql, case):
     )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def pipeline_setups(*, prepared=False):
+    for db, prefix, registry in [("memory", "", ""), ("dl", LAKE, REGISTRY)]:
+        start = prefix + OTHER + view(db) + TMP
+        start += f"""CREATE TABLE lb.audit(i INT);
+CREATE TABLE {db}.z(i INT);
+CREATE MATERIALIZED VIEW {db}.b AS SELECT count(*) n FROM {db}.z;
+CREATE MATERIALIZED VIEW {db}.c AS SELECT count(*) n FROM {db}.t;
+INSERT INTO {db}.t VALUES (2);
+"""
+        if prepared:
+            start += "PREPARE q AS INSERT INTO tmp VALUES (4);\n"
+        run = f"PRAGMA refresh_pipeline('{db}.a','{db}.b','{db}.c');\n"
+        run += check(*(value(db + "." + v) for v in "abc"), count("lb.audit"), count("tmp"))
+        yield db, registry, start, hook(WRITE_OTHER, name="b", registry=registry), hook(STOP, name="c", registry=registry), run
+
+
+def main(cases=None, description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--duckdb", type=Path, default=Path("build/release/duckdb"))
     parser.add_argument("--base-registry", action="store_true", help="use 6a43e3e7's native registry")
     parser.add_argument("--sql", metavar="NAME", help="print one case instead of running tests")
@@ -474,15 +490,17 @@ def main():
     parser.add_argument("--match", default="", help="only run case names containing this string")
     parser.add_argument("--json", type=Path, help="write all observations and diagnostics")
     args = parser.parse_args()
-    cases = [
-        *basic_cases(),
-        *visibility_cases(),
-        *commit_cases(),
-        *skipped_cases(),
-        *session_cases(),
-        *evidence_cases(),
-        *recovery_cases(args.base_registry),
-    ]
+    verbose = cases is not None
+    if cases is None:
+        cases = [
+            *basic_cases(),
+            *visibility_cases(),
+            *commit_cases(),
+            *skipped_cases(),
+            *session_cases(),
+            *evidence_cases(),
+            *recovery_cases(args.base_registry),
+        ]
     # Separate policy questions from the refresh regression gate.
     boundaries = {"prepared-caller-lb", "prepared-hook-lb", "outer-staged"}
     results = {}
@@ -500,7 +518,11 @@ def main():
             continue
         if args.match not in case.name:
             continue
+        if case.name in results:
+            parser.error(f"duplicate case {case.name}")
         result = run(args.duckdb.resolve(), sql, case)
+        if verbose and result["ok"]:
+            print("PASS", case.name, result["rows"], result["diagnostic"][:170], flush=True)
         results[case.name] = dict(result, expected=case.rows.split(), error=case.error)
         if not result["ok"]:
             print(

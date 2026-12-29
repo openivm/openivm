@@ -11,8 +11,6 @@
 #include "duckdb/planner/logical_operator.hpp"
 #include "upsert/refresh_compiler.hpp"
 
-#include <chrono>
-
 #include <functional>
 
 namespace duckdb {
@@ -193,17 +191,6 @@ struct DuckLakeTableActivity {
 
 struct RefreshCostEstimate;
 
-struct RefreshCompileProfile {
-	vector<MVProfileStep> steps;
-
-	void AddStep(const string &step_name, std::chrono::steady_clock::time_point start,
-	             const string &detail = string()) {
-		auto duration_ms =
-		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-		steps.push_back({step_name, duration_ms, detail});
-	}
-};
-
 // Mirrors the caller's session-scoped OpenIVM planning settings onto a fresh connection.
 void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to);
 // Rewrites DuckDB-only casts, now() and IS NOT DISTINCT FROM into Spark-portable SQL.
@@ -344,11 +331,9 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
                                    const std::function<string()> &window_input_delta_keys = nullptr);
 // With both outputs, the metadata statements of a view whose metadata is in another database go there instead of into
 // the program.
-string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
-                          RefreshCompileProfile *compile_profile = nullptr,
-                          const DeltaActivityResult *precomputed_delta_activity = nullptr,
-                          RefreshCostEstimate *out_adaptive_estimate = nullptr,
-                          const openivm::CompileFacts *facts = nullptr, Connection *metadata_connection = nullptr,
+string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, const openivm::CompileFacts &facts,
+                          MVProfiler *compile_profile, const DeltaActivityResult *precomputed_delta_activity,
+                          RefreshCostEstimate *out_adaptive_estimate, Connection *metadata_connection = nullptr,
                           bool write_query_file = true, vector<string> *deferred_cleanup = nullptr,
                           shared_ptr<const RefreshMetadata::ViewRecord> view_record = nullptr,
                           bool guard_nonfinite_repair = false, bool *disable_row_group_pruner = nullptr,

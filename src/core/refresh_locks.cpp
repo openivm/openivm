@@ -144,17 +144,19 @@ void MutationGate::EndOwnershipWrite() {
 	ownership_epoch++;
 }
 
-bool MutationGate::FindCachedSourceDelta(const string &key, idx_t epoch, CachedSourceDelta &result) {
-	std::lock_guard<mutex> guard(lock);
-	if (ownership_epoch != epoch || cached_epoch != epoch) {
-		return false;
-	}
-	auto entry = source_deltas.find(key);
-	if (entry == source_deltas.end()) {
+template <class T>
+static bool FindCached(const unordered_map<string, T> &cache, const string &key, T &result) {
+	auto entry = cache.find(key);
+	if (entry == cache.end()) {
 		return false;
 	}
 	result = entry->second;
 	return true;
+}
+
+bool MutationGate::FindCachedSourceDelta(const string &key, idx_t epoch, CachedSourceDelta &result) {
+	std::lock_guard<mutex> guard(lock);
+	return ownership_epoch == epoch && cached_epoch == epoch && FindCached(source_deltas, key, result);
 }
 
 void MutationGate::CacheSourceDelta(const string &key, idx_t epoch, CachedSourceDelta entry) {
@@ -172,15 +174,7 @@ void MutationGate::CacheSourceDelta(const string &key, idx_t epoch, CachedSource
 
 bool MutationGate::FindCachedWatermark(const string &key, idx_t epoch, timestamp_t &result) {
 	std::lock_guard<mutex> guard(lock);
-	if (ownership_epoch != epoch || watermark_epoch != epoch) {
-		return false;
-	}
-	auto entry = watermarks.find(key);
-	if (entry == watermarks.end()) {
-		return false;
-	}
-	result = entry->second;
-	return true;
+	return ownership_epoch == epoch && watermark_epoch == epoch && FindCached(watermarks, key, result);
 }
 
 void MutationGate::CacheWatermark(const string &key, idx_t epoch, timestamp_t watermark) {

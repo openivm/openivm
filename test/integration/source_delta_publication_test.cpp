@@ -195,7 +195,7 @@ static void TestInternalSchemaReopen(const string &path) {
 
 // Runs a planned CREATE in a transaction of its own, under the planner's ownership of the mutation gate.
 static void RunPlannedCreate(ClientContext &planner, ParserExtensionPlanResult &planned) {
-	auto &info = planned.function.function_info->Cast<TransactionalDDLInfo>();
+	auto &info = planned.function.function_info->Cast<TransactionalDDLInfo>().program;
 	HelperConnection con(planner);
 	Execute(con, "BEGIN;" +
 	                 RenderTransactionalDDL(planner, planned.parameters, info.location.catalog, info.location.schema) +

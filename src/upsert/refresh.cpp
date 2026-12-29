@@ -42,8 +42,6 @@
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/storage/data_table.hpp"
-#include "duckdb/storage/table/scan_state.hpp"
-#include "duckdb/transaction/duck_transaction.hpp"
 #include <chrono>
 
 namespace duckdb {
@@ -551,8 +549,8 @@ static void BindPipelineViews(Connection &con, Connection &session, const Metada
 // Counts a native source's rows at or after `watermark`, as the caller's transaction sees them including its
 // uncommitted rows; not ok when unreadable.
 static RefreshMetadata::DeltaChangeStats CallerTransactionDeltaStats(ClientContext &context,
-                                                                     const RefreshMetadata::DeltaSource &source,
-                                                                     const Value &watermark) {
+                                                                     const RefreshMetadata::DeltaSource &source) {
+	auto &watermark = source.last_update;
 	RefreshMetadata::DeltaChangeStats stats;
 	if (watermark.IsNull()) {
 		return stats;
@@ -569,69 +567,39 @@ static RefreshMetadata::DeltaChangeStats CallerTransactionDeltaStats(ClientConte
 	    multiplicity_column.Type().id() != LogicalTypeId::INTEGER) {
 		return stats;
 	}
-	vector<StorageIndex> column_ids = {StorageIndex(timestamp_column.StorageOid()),
-	                                   StorageIndex(multiplicity_column.StorageOid())};
 	TableFilterSet filters; // zone maps skip rows kept only for lagging views
 	filters.PushFilter(ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(
 	                                           ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::TIMESTAMP(since)));
-	auto &transaction = DuckTransaction::Get(context, delta->catalog);
-	auto &storage = delta->GetStorage();
-	TableScanState scan;
-	storage.InitializeScan(context, transaction, scan, column_ids, &filters);
-	DataChunk rows;
-	rows.Initialize(Allocator::Get(context), {LogicalType::TIMESTAMP, LogicalType::INTEGER});
-	while (true) {
-		rows.Reset();
-		storage.Scan(transaction, rows, scan);
-		if (rows.size() == 0) {
-			break;
-		}
-		UnifiedVectorFormat timestamps, multiplicities;
-		rows.data[0].ToUnifiedFormat(timestamps);
-		rows.data[1].ToUnifiedFormat(multiplicities);
-		auto timestamp_data = UnifiedVectorFormat::GetData<timestamp_t>(timestamps);
-		auto multiplicity_data = UnifiedVectorFormat::GetData<int32_t>(multiplicities);
-		for (idx_t row = 0; row < rows.size(); row++) {
-			auto ts = timestamps.sel->get_index(row);
-			auto mul = multiplicities.sel->get_index(row);
-			if (!timestamps.validity.RowIsValid(ts) || timestamp_data[ts] < since) {
-				continue;
-			}
-			stats.total++;
-			if (!multiplicities.validity.RowIsValid(mul) || multiplicity_data[mul] < 0) {
-				stats.deletes++;
-			}
-		}
-	}
+	ScanNativeTable(context, *delta, {openivm::TIMESTAMP_COL, openivm::MULTIPLICITY_COL}, &filters,
+	                [&](DataChunk &rows) {
+		                UnifiedVectorFormat timestamps, multiplicities;
+		                rows.data[0].ToUnifiedFormat(timestamps);
+		                rows.data[1].ToUnifiedFormat(multiplicities);
+		                auto timestamp_data = UnifiedVectorFormat::GetData<timestamp_t>(timestamps);
+		                auto multiplicity_data = UnifiedVectorFormat::GetData<int32_t>(multiplicities);
+		                for (idx_t row = 0; row < rows.size(); row++) {
+			                auto ts = timestamps.sel->get_index(row);
+			                auto mul = multiplicities.sel->get_index(row);
+			                if (!timestamps.validity.RowIsValid(ts) || timestamp_data[ts] < since) {
+				                continue;
+			                }
+			                stats.total++;
+			                if (!multiplicities.validity.RowIsValid(mul) || multiplicity_data[mul] < 0) {
+				                stats.deletes++;
+			                }
+		                }
+	                });
 	stats.ok = true;
 	return stats;
 }
 
 // CallerTransactionDeltaStats of each native source. DuckLake sources have no delta table and are left out.
 static DeltaStatsBySource CallerTransactionDeltaStats(ClientContext &context,
-                                                      const vector<RefreshMetadata::DeltaSource> &sources,
-                                                      const RefreshMetadata::ViewRecord &record) {
-	// Like SourcePredicate, a delta row without a source catalog or schema matches the source's.
-	auto watermark = [&](const RefreshMetadata::DeltaSource &source) {
-		for (auto &row : record.deltas) {
-			auto field = [&](const char *name) {
-				auto entry = row.find(name);
-				return entry == row.end() ? Value() : entry->second;
-			};
-			auto catalog = field("source_catalog");
-			auto schema = field("source_schema");
-			if (field("table_name").ToString() == source.table_name &&
-			    (catalog.IsNull() || StringUtil::CIEquals(catalog.ToString(), source.catalog_name)) &&
-			    (schema.IsNull() || StringUtil::CIEquals(schema.ToString(), source.schema_name))) {
-				return field("last_update");
-			}
-		}
-		return Value();
-	};
+                                                      const vector<RefreshMetadata::DeltaSource> &sources) {
 	DeltaStatsBySource stats;
 	for (auto &source : sources) {
 		if (!StringUtil::CIEquals(source.catalog_type, "ducklake")) {
-			stats[source.table_name] = CallerTransactionDeltaStats(context, source, watermark(source));
+			stats[source.table_name] = CallerTransactionDeltaStats(context, source);
 		}
 	}
 	return stats;
@@ -680,7 +648,8 @@ static string ReadTransactionalPlanSignature(ClientContext &context, RefreshMeta
 // activity describes the snapshot advances to record even on a skip.
 static bool CanSkipTransactionalRefresh(ClientContext &context, RefreshMetadata &metadata, Connection &metadata_con,
                                         const RefreshTarget &target, const RefreshMetadata::ViewRecord &record,
-                                        const RefreshHook &hook, DeltaActivityResult &activity) {
+                                        const RefreshHook &hook, DeltaActivityResult &activity,
+                                        DeltaStatsBySource &stats) {
 	const auto &view_name = target.view_name;
 	if (!SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) ||
 	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
@@ -697,8 +666,12 @@ static bool CanSkipTransactionalRefresh(ClientContext &context, RefreshMetadata 
 		return false;
 	}
 	auto sources = metadata.GetDeltaSources(view_name, target.attached_db_catalog_name, target.attached_db_schema_name);
-	activity = CallerTransactionActivity(context, metadata, metadata_con, target,
-	                                     CallerTransactionDeltaStats(context, sources, record));
+	auto counts = CallerTransactionDeltaStats(context, sources);
+	activity = CallerTransactionActivity(context, metadata, metadata_con, target, counts);
+	// A before-hook may change sources or watermarks. Full refresh compiles without delta facts.
+	if (!full_refresh && !hook.Is("before")) {
+		stats = std::move(counts);
+	}
 	if (sources.empty() || !activity.active_delta_table_names.empty() || activity.requires_full_refresh) {
 		return false;
 	}
@@ -717,6 +690,8 @@ struct TransactionalRefreshRun {
 		profiler.AddMeasuredStep("acquire_locks", 0, "database mutation gate pre-acquired");
 	}
 
+	// Only the skip check and the immediately following compilation may share these native counts.
+	DeltaStatsBySource stats;
 	MVProfiler profiler;
 	RefreshCostEstimate estimate = {};
 	std::chrono::steady_clock::time_point execution_start;
@@ -766,12 +741,14 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	// cannot be read here, the program is compiled like a template (compile_only) that assumes nothing about it. A
 	// full refresh does not need them.
 	openivm::CompileFacts facts;
-	DeltaStatsBySource stats;
+	auto &stats = run->stats;
 	const bool reads_deltas =
 	    view_record && metadata.GetViewType(view_name) != RefreshType::FULL_REFRESH &&
 	    !StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode", ""), "full");
 	if (reads_deltas) {
-		stats = CallerTransactionDeltaStats(context, sources, *view_record);
+		if (stats.empty()) {
+			stats = CallerTransactionDeltaStats(context, sources);
+		}
 		for (auto &source : sources) {
 			auto entry = stats.find(source.table_name);
 			if (entry == stats.end() || !entry->second.ok) {
@@ -795,15 +772,11 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	                                 [](const DeltaActivityResult::Source &source) { return !source.ok; });
 	ScopedDisabledOptimizers disabled_optimizers(context, openivm::TEMPLATE_DATA_DEPENDENT_OPTIMIZERS);
 	bool disable_row_group_pruner = false;
-	RefreshCompileProfile compile_profile;
 	auto generate_start = std::chrono::steady_clock::now();
-	auto program = GenerateRefreshSQL(context, target, run->profiler.Enabled() ? &compile_profile : nullptr,
-	                                  &delta_activity, &run->estimate, &facts, &metadata_con,
+	auto program = GenerateRefreshSQL(context, target, facts, run->profiler.Enabled() ? &run->profiler : nullptr,
+	                                  &delta_activity, &run->estimate, &metadata_con,
 	                                  /*write_query_file=*/false, &run->deferred_cleanup, view_record,
 	                                  /*guard_nonfinite_repair=*/true, &disable_row_group_pruner);
-	for (const auto &entry : compile_profile.steps) {
-		run->profiler.AddMeasuredStep(entry.step_name, entry.duration_ms, entry.detail);
-	}
 	run->profiler.AddStep("generate_refresh_sql", generate_start, "sql_bytes=" + to_string(program.size()));
 	step.disabled_optimizers = RefreshExecutionDisabledOptimizers(disable_row_group_pruner);
 	step.describe_error = DescribeRefreshError(session, target);
@@ -839,7 +812,7 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	const auto refresh_time = metadata.NextRefreshTimestamp(context, view_name);
 	auto timestamp = Value::TIMESTAMP(refresh_time).ToSQLString() + "::TIMESTAMP";
 	if (view_record && !run->has_hook && ReadSkippablePlan(metadata, *view_record) &&
-	    HasNoPendingChanges(sources, CallerTransactionDeltaStats(context, sources, *view_record))) {
+	    HasNoPendingChanges(sources, CallerTransactionDeltaStats(context, sources))) {
 		// Only establish the proof when a later empty refresh can reuse it: pending changes will need a recompute
 		// anyway.
 		auto signature = ReadTransactionalPlanSignature(context, metadata, target);
@@ -877,7 +850,7 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	auto needs_repair = make_shared_ptr<bool>(true);
 	step.flag_column = NONFINITE_REPAIR_FLAG;
 	step.flag = needs_repair;
-	optional_idx archived_repair;
+	auto files_path = SqlUtils::GetStringSetting(context, "openivm_files_path");
 	string query_file;
 	for (auto &statement_sql : SqlUtils::SplitSQLStatements(program)) {
 		Parser parser(options);
@@ -889,29 +862,20 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 		auto &statement = parser.statements[0];
 		auto sql = statement_sql;
 		StampRefreshStatement(context, options, view_name, timestamp, statement, sql);
-		shared_ptr<SQLStatement> parsed = std::move(statement);
 		if (StringUtil::StartsWith(statement_sql, NONFINITE_REPAIR_MARKER)) {
-			auto repair = step;
-			repair.statements = {std::move(parsed)};
-			steps.push_back(std::move(step));
-			step = repair;
-			step.statements.clear();
-			ProgramStep repair_if_needed;
-			repair_if_needed.expand = [repair, needs_repair](ClientContext &) {
-				return *needs_repair ? vector<ProgramStep> {repair} : vector<ProgramStep>();
-			};
-			steps.push_back(std::move(repair_if_needed));
-			archived_repair = archived->statements.size();
-		} else {
-			step.statements.push_back(std::move(parsed));
+			D_ASSERT(!step.guarded_statement.IsValid());
+			step.guarded_statement = step.statements.size();
 		}
-		query_file += sql + ";\n";
+		step.statements.push_back(std::move(statement));
+		if (!files_path.empty()) {
+			query_file += sql + ";\n";
+		}
 		if (archive_enabled) {
 			archived->statements.push_back(std::move(sql));
 		}
 	}
+	auto archived_repair = step.guarded_statement;
 	steps.push_back(std::move(step));
-	auto files_path = SqlUtils::GetStringSetting(context, "openivm_files_path");
 	if (!files_path.empty()) {
 		SqlUtils::WriteFile(files_path + "/openivm_upsert_queries_" + view_name + ".sql", false, query_file);
 	}
@@ -923,12 +887,11 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	ProgramStep archive;
 	archive.expand = [archived, archived_repair, needs_repair, metadata_location,
 	                  describe = steps.back().describe_error](ClientContext &client) {
-		auto executed = *archived;
 		if (archived_repair.IsValid() && !*needs_repair) {
-			executed.statements.erase_at(archived_repair.GetIndex());
+			archived->statements.erase_at(archived_repair.GetIndex());
 		}
 		ProgramStep write;
-		for (auto &statement : BuildCompiledSQLArchiveStatements(client, executed, CompiledProgramOutcome::COMMITTED,
+		for (auto &statement : BuildCompiledSQLArchiveStatements(client, *archived, CompiledProgramOutcome::COMMITTED,
 		                                                         metadata_location.catalog, metadata_location.schema)) {
 			write.sql += statement + ";\n";
 		}
@@ -1026,7 +989,8 @@ static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context, const
 		}
 		auto check_start = std::chrono::steady_clock::now();
 		DeltaActivityResult activity;
-		if (CanSkipTransactionalRefresh(context, metadata, metadata_con, target, *view_record, hook, activity)) {
+		if (CanSkipTransactionalRefresh(context, metadata, metadata_con, target, *view_record, hook, activity,
+		                                run->stats)) {
 			OPENIVM_DEBUG_PRINT("[REFRESH] No pending changes in the caller transaction for %s\n",
 			                    target.view_name.c_str());
 			run->profiler.AddStep("check_empty_delta", check_start, "no pending source changes");
@@ -1337,11 +1301,7 @@ static TransactionProgram CompileTransactionalRefresh(ClientContext &context, co
 		program.steps.push_back(std::move(step));
 	}
 	if (separate) {
-		ProgramStep prepare;
-		prepare.expand = [separate](ClientContext &client) {
-			separate->Prepare(client);
-			return vector<ProgramStep>();
-		};
+		auto prepare = separate->PrepareStep();
 		prepare.describe_error = DescribeRefreshError(session, target);
 		program.steps.push_back(std::move(prepare));
 	}
