@@ -713,7 +713,7 @@ static bool CanSkipTransactionalRefresh(ClientContext &context, RefreshMetadata 
 // What the steps of one view's refresh share to record its profile and history.
 struct TransactionalRefreshRun {
 	TransactionalRefreshRun(ClientContext &context, const RefreshTarget &target)
-	    : profiler(context, "total_refresh", target.view_name, target.view_catalog_name) {
+	    : profiler(context, "total_refresh", target.view_name) {
 		profiler.AddMeasuredStep("acquire_locks", 0, "database mutation gate pre-acquired");
 	}
 
