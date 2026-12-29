@@ -219,6 +219,9 @@ struct StableRankWrite {
 struct DuckLakeRefreshHints {
 	StableRankWrite stable_rank;
 	bool transient_left_keys = false;
+	// In the compact window diff, a matched pair shares this exact key.
+	string paired_key;
+	string pair_stage;
 };
 
 struct RefreshCompileProfile {
@@ -386,7 +389,7 @@ string BuildWindowPartitionRefresh(
     bool caller_transaction, bool emit_cascade_delta = false, bool running_window_incremental = false,
     bool *uses_running_suffix = nullptr, RefreshPublicationScope *publication_scope = nullptr,
     const string &views_metadata_table = "", const RowIdentity &identity = {},
-    const std::function<string()> &window_input_delta_keys = nullptr, StableRankWrite *stable_write = nullptr);
+    const std::function<string()> &window_input_delta_keys = nullptr, DuckLakeRefreshHints *lake_hints = nullptr);
 string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, string *out_pre_meta = nullptr,
                           string *out_post_meta = nullptr, RefreshCompileProfile *compile_profile = nullptr,
                           const DeltaActivityResult *precomputed_delta_activity = nullptr,

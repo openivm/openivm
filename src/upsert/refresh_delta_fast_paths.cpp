@@ -43,8 +43,8 @@ optional<bool> LookupDuckLakeProjection(ClientContext &context, const string &ke
 	// A bag projection cannot hide a change in row count. The publisher's
 	// hint can only keep work, never suppress it. DISTINCT uses a separate
 	// support check and must not consult this hint.
-	if (context.db->GetObjectCache().Get<DuckLakeProjectionVerdict>(DuckLakeProjectionVerdict::ObjectType() + ":" +
-	                                                                change)) {
+	if (!change.empty() && context.db->GetObjectCache().Get<DuckLakeProjectionVerdict>(
+	                           DuckLakeProjectionVerdict::ObjectType() + ":" + change)) {
 		return false;
 	}
 	auto verdict = context.db->GetObjectCache().Get<DuckLakeProjectionVerdict>(DuckLakeProjectionVerdict::ObjectType() +

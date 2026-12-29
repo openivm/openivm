@@ -570,6 +570,7 @@ struct WindowOutput {
 	string default_collation;
 	// The view's own delta table when this refresh must emit its signed row changes, else empty.
 	string cascade_delta;
+	DuckLakeRefreshHints *lake_hints;
 
 	string KeyCollation(const string &column) const {
 		D_ASSERT(column_names.size() == column_types.size());
@@ -717,6 +718,10 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 	// Global ranks are unique and can shift outside the input repair scope.
 	// Match them directly across the output. Partition-local keys may repeat.
 	const bool by_rank = partition_cols.empty() && affected_keys_sql.empty();
+	if (!by_rank && output.lake_hints && output.KeyCollation(row_keys.front()) == "binary") {
+		output.lake_hints->paired_key = row_keys.front();
+		output.lake_hints->pair_stage = "CREATE OR REPLACE TEMP TABLE " + changed_table + " AS";
+	}
 	auto partition_output_columns = PartitionOutputColumns(partition_cols);
 	string row_key_match = output.MatchPartitionKeys(row_keys, "openivm_old.", "openivm_new.");
 	string old_columns = SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_target");
@@ -972,9 +977,10 @@ static const DeltaActivityResult::Source *WindowSourceActivity(optional_ptr<cons
 	return nullptr;
 }
 
-static string WindowInsertions(optional_ptr<const DeltaActivityResult> activity, const DuckLakeSourceSpec &spec) {
+static string WindowInsertions(optional_ptr<const DeltaActivityResult> activity, const DuckLakeSourceSpec &spec,
+                               bool keys_covered = false) {
 	auto source = WindowSourceActivity(activity, spec);
-	if (!source || !source->has_changes || source->has_deletes || spec.old_snap < 0 ||
+	if (!source || !source->has_changes || (source->has_deletes && !keys_covered) || spec.old_snap < 0 ||
 	    spec.old_snap >= spec.current_snap) {
 		return "";
 	}
@@ -1006,12 +1012,11 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 	};
 	vector<string> required_sources, feeds;
 	for (auto &spec : specs) {
-		auto source = witnessed(spec);
-		if (source && (!source->has_changes || source->unchanged_projection)) {
+		auto source = WindowSourceActivity(activity, spec);
+		if (lineage.keyed_sources && source && (!source->has_changes || source->unchanged_projection)) {
 			continue;
 		}
 		required_sources.push_back(spec.metadata_key);
-		spec.key_feed = WindowInsertions(activity, spec);
 		// When changed rows also identify affected peers, read both key columns
 		// from one change feed. The lookup still uses the original base snapshots.
 		vector<string> columns;
@@ -1025,6 +1030,14 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 				}
 			}
 		}
+		// The lineage arms need the set of changed keys, not the signed rows.
+		// A covered key occurs in the insertion feed for every removal. This
+		// proof cannot be used for other payload or for append-only refresh.
+		bool covered =
+		    source && group_probe && source->has_deletes && !source->single_change.empty() && columns.size() == 1 &&
+		    LookupDuckLakeProjection(*group_probe->context, source->single_change + ":paired:" + columns.front(), "")
+		        .value_or(false);
+		spec.key_feed = WindowInsertions(activity, spec, covered);
 		if (references > 1) {
 			auto keys = SqlUtils::JoinQuotedColumns(columns);
 			auto feed = spec.key_feed.empty()
@@ -1843,7 +1856,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
                                    bool emit_cascade_delta, bool running_window_incremental, bool *uses_running_suffix,
                                    RefreshPublicationScope *publication_scope, const string &views_metadata_table,
                                    const RowIdentity &identity, const std::function<string()> &window_input_delta_keys,
-                                   StableRankWrite *stable_write) {
+                                   DuckLakeRefreshHints *lake_hints) {
 	const auto &view_name = target.view_name;
 	// Metadata recovered for a legacy view commits with this refresh.
 	string recovered_metadata_sql;
@@ -1856,10 +1869,14 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		                          !target.cross_system
 		                      ? publication_scope
 		                      : nullptr;
-		const WindowOutput output {column_names, column_types, dialect, identity.collation,
+		const WindowOutput output {column_names,
+		                           column_types,
+		                           dialect,
+		                           identity.collation,
 		                           emit_cascade_delta ? internal_catalog_prefix +
 		                                                    SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name))
-		                                              : ""};
+		                                              : "",
+		                           lake_hints};
 		optional<bool> saved_result_diff;
 		auto partition_cols = metadata.GetWindowPartitionColumns(view_name, &saved_result_diff);
 		auto order_cols = metadata.GetWindowOrderColumns(view_name);
@@ -2010,7 +2027,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 				auto scoped = sources.KeyedWindowSourceQuery(view_query_sql, collation, stored_lineage.ops);
 				auto sql = scoped ? BuildGlobalRankRefresh(NewCompilationId(view_name), data_table, rank, keys, scoped,
 				                                           column_names, column_types, identity, publication_scope,
-				                                           &output, stable_write)
+				                                           &output, lake_hints ? &lake_hints->stable_rank : nullptr)
 				                  : "";
 				if (!sql.empty()) {
 					return sql;

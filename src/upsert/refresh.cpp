@@ -1101,10 +1101,10 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		// DuckDB already returns the number of rows written. A difference
 		// between inserts and deletes makes a bag cancellation probe redundant.
 		auto backing = IncrementalTableNames::DataTableName(vn);
-		int64_t inserted = -1, deleted = -1;
+		int64_t inserted = -1, deleted = -1, stage_rows = -1;
 		bool kept_ranks = false;
 		auto execute_program = [&](const string &program, const ProjectionDeleteRetryPlan *retry_plan) {
-			inserted = deleted = -1;
+			inserted = deleted = stage_rows = -1;
 			kept_ranks = false;
 			execution_started = true;
 			// Cross-catalog data statements outside a transaction commit individually.
@@ -1235,6 +1235,11 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 							profiler.AddMeasuredStep("empty_left_join_keys", 0);
 							stmt_idx += 2;
 						}
+					}
+					if (type == StatementType::CREATE_STATEMENT && !lake_hints.pair_stage.empty() &&
+					    StringUtil::StartsWith(statement, lake_hints.pair_stage)) {
+						auto count = program_result->Collection().GetValue(0, 0);
+						stage_rows = stage_rows == -1 && !count.IsNull() ? count.GetValue<int64_t>() : -2;
 					}
 					auto insert = type == StatementType::INSERT_STATEMENT;
 					if ((insert || type == StatementType::DELETE_STATEMENT) &&
@@ -1449,7 +1454,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		    catalog_unchanged && view_record && !was_interrupted && !reclassified && skip_empty_refresh &&
 		    after_hook.empty() &&
 		    !StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full");
-		string nonempty_hint, stable_change;
+		string nonempty_hint, stable_change, covered_key;
 		auto publication_start = std::chrono::steady_clock::now();
 		if (cross_system && !reuse_publication &&
 		    IsSnapshotPublication(*exec_con.context, view_catalog_name, internal_schema_name, vn)) {
@@ -1466,6 +1471,11 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			if (standalone_ducklake && version >= 0 && (kept_ranks || (inserted >= 0 && deleted > 0))) {
 				auto oid = Catalog::GetCatalog(*exec_con.context, Identifier(view_catalog_name)).GetOid();
 				auto change = DuckLakePublicationKey(oid, data, version);
+				// Every row of the FULL OUTER diff yields one insert unless it is
+				// an unmatched deletion. Equality rules those deletions out.
+				if (deleted > 0 && deleted <= stage_rows && inserted == stage_rows) {
+					covered_key = change + ":paired:" + lake_hints.paired_key;
+				}
 				if (kept_ranks) {
 					stable_change = std::move(change);
 				} else if (inserted != deleted) {
@@ -1494,6 +1504,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 				RememberDuckLakeProjection(context, stable_change + ":window:" + row, true);
 			}
 		}
+		RememberDuckLakeProjection(context, covered_key, true);
 		if (!nonempty_hint.empty()) {
 			RememberDuckLakeProjection(context, nonempty_hint, false);
 		}

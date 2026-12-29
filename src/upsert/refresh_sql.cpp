@@ -2179,8 +2179,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			    active_facts.compile_only ? nullptr : refresh_delta_activity, !context.transaction.IsAutoCommit(),
 			    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix, scope,
 			    !cross_system && !active_facts.compile_only && duckdb_target ? views_metadata_table : string(),
-			    row_identity, render_window_partition_keys,
-			    standalone && lake_hints ? &lake_hints->stable_rank : nullptr);
+			    row_identity, render_window_partition_keys, standalone ? lake_hints : nullptr);
 		};
 		if (!shared_recompute) {
 			retained_publication_scope.keys_replace_delta =

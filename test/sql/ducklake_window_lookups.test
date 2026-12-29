@@ -736,3 +736,64 @@ FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_726
 true
 
 endloop
+
+# The parent pairs replacements by grp. The child needs only those
+# changed keys for its lookup, even when the parent gains another group.
+statement ok
+CREATE TABLE dl.scores(grp VARCHAR, score INT, payload INT);
+INSERT INTO dl.scores VALUES ('a',2,3), ('b',3,4);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.live_scores AS SELECT * FROM dl.scores;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.winners AS
+SELECT grp, score, payload FROM (
+  SELECT *, row_number() OVER (PARTITION BY grp ORDER BY score DESC) AS rn FROM dl.live_scores
+) r WHERE rn=1;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.by_member AS
+WITH ranked AS (
+  SELECT id, grp, row_number() OVER (PARTITION BY id ORDER BY grp) AS rn FROM dl.members
+)
+SELECT m.id, w.payload FROM ranked m LEFT JOIN dl.winners w ON m.grp=w.grp WHERE m.rn=1;
+
+# Moving b to d removes an old lookup key despite equal insert and delete counts.
+loop pass 0 2
+
+statement ok
+UPDATE dl.scores SET payload=7 WHERE grp='a' AND {pass}=0;
+INSERT INTO dl.scores SELECT 'c',1,5 WHERE {pass}=0;
+UPDATE dl.scores SET grp='d' WHERE grp='b' AND {pass}=1;
+
+statement ok
+PRAGMA refresh('live_scores');
+
+statement ok
+PRAGMA refresh('winners');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.winners EXCEPT ALL FROM dl.scores)),
+       (SELECT count(*) FROM (FROM dl.scores EXCEPT ALL FROM dl.winners));
+----
+0	0
+
+statement ok
+PRAGMA refresh('by_member');
+
+query II
+WITH expected AS (SELECT m.id, s.payload FROM dl.members m LEFT JOIN dl.scores s ON m.grp=s.grp)
+SELECT (SELECT count(*) FROM (FROM dl.by_member EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.by_member));
+----
+0	0
+
+query II
+SELECT regexp_matches(content, 'ducklake_table_insertions\([^)]*openivm_data_'),
+       regexp_matches(content, 'ducklake_table_deletions\([^)]*openivm_data_') = {pass}::BOOLEAN
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_62795f6d656d626572_.sql');
+----
+true	true
+
+endloop
