@@ -1991,14 +1991,10 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 	}
 
 	auto delta_tables = metadata.GetDeltaTables(view_name);
-	// Rebinding to physical scans can also change the chosen aggregate
-	// or single-join repair strategy. Only use it on the scoped plans.
-	bool use_publications = active_activity && target.cross_system &&
-	                        (type == RefreshType::WINDOW_PARTITION || type == RefreshType::SIMPLE_PROJECTION);
-	if (use_publications && type == RefreshType::SIMPLE_PROJECTION && metadata.HasLeftJoin(view_name)) {
-		RefreshMetadata::LeftJoinKeySource key;
-		use_publications = metadata.GetLeftJoinKeySource(view_name, key) && !key.cardinality_transition_check_safe;
-	}
+	const bool use_publications =
+	    active_activity && target.cross_system &&
+	    (type == RefreshType::WINDOW_PARTITION || type == RefreshType::SIMPLE_PROJECTION ||
+	     (type == RefreshType::AGGREGATE_GROUP && delta_tables.size() == 1 && !metadata.HasJoin(view_name)));
 	auto activity = BuildDeltaActivityResult(metadata, con, target, delta_tables, use_publications);
 	if (active_activity && activity.all_ducklake && !activity.requires_full_refresh && activity.tables_with_changes &&
 	    type == RefreshType::WINDOW_PARTITION) {

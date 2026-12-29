@@ -661,6 +661,24 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 		AddDeltaSource(summary, std::move(source));
 	}
 	if (query && summary.all_ducklake && summary.tables_with_changes && !summary.requires_full_refresh) {
+		// Resolving the preserved input of a single LEFT JOIN can enable a
+		// different repair when its lookup changes. Keep that input pinned.
+		if (summary.has_join && metadata.GetViewType(view_name) == RefreshType::SIMPLE_PROJECTION &&
+		    metadata.HasLeftJoin(view_name) &&
+		    !LeftJoinDeltaNullableQuiet(metadata, view_name, summary.active_delta_table_names)) {
+			RefreshMetadata::LeftJoinKeySource key;
+			if (!metadata.GetLeftJoinKeySource(view_name, key)) {
+				return summary;
+			}
+			if (key.cardinality_transition_check_safe) {
+				auto source = ResolveDeltaMetadataKey(metadata, view_name, key.table, delta_table_names);
+				for (idx_t i = 0; i < lake_sources.size(); i++) {
+					if (lake_sources[i].metadata_key == source) {
+						publications[i].current = false;
+					}
+				}
+			}
+		}
 		summary.current_source_query = BindCurrentPublications(*query, lake_sources, publications);
 	}
 	OPENIVM_DEBUG_PRINT("[UPSERT] Delta activity of %s: %zu of %zu sources changed\n", view_name.c_str(),

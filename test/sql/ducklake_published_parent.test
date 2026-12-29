@@ -1437,3 +1437,76 @@ SELECT contains(content, 'ducklake_table_deletions')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_73746167655f696e707574_.sql');
 ----
 true
+
+# Reading the current parent avoids the historical schema for a grouped
+# consumer and for a join with a quiet lookup. Preserve duplicate matches.
+statement ok
+CREATE TABLE dl.weights(d INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO dl.weights VALUES (7, 1), (7, 2);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.stage_sums AS SELECT d, sum(units) AS total FROM dl.stage_input GROUP BY d;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.stage_weighted AS
+SELECT s.d, s.units, w.v FROM dl.stage_input s LEFT JOIN dl.weights w ON s.d = w.d;
+
+statement ok
+INSERT INTO dl.feed VALUES (7, 50), (7, 50), (8, 11);
+
+statement ok
+PRAGMA refresh('stage_input');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.stage_input EXCEPT ALL FROM stage_ref)),
+       (SELECT count(*) FROM (FROM stage_ref EXCEPT ALL FROM dl.stage_input));
+----
+0	0
+
+statement ok
+SET openivm_profile_refresh = true;
+
+statement ok
+DELETE FROM openivm_refresh_profile;
+
+statement ok
+CREATE VIEW weight_ref AS SELECT s.d, s.units, w.v FROM stage_ref s LEFT JOIN dl.weights w ON s.d = w.d;
+
+statement ok
+PRAGMA refresh('stage_sums');
+
+query II
+WITH ref AS (SELECT d, sum(units) AS total FROM stage_ref GROUP BY d)
+SELECT (SELECT count(*) FROM (FROM dl.stage_sums EXCEPT ALL FROM ref)),
+       (SELECT count(*) FROM (FROM ref EXCEPT ALL FROM dl.stage_sums));
+----
+0	0
+
+statement ok
+PRAGMA refresh('stage_weighted');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.stage_weighted EXCEPT ALL FROM weight_ref)),
+       (SELECT count(*) FROM (FROM weight_ref EXCEPT ALL FROM dl.stage_weighted));
+----
+0	0
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE step_name = 'generate_refresh_sql.delta_fast_paths' AND contains(detail, 'current_publication=true');
+----
+2
+
+statement ok
+DELETE FROM dl.weights WHERE d = 7;
+
+statement ok
+PRAGMA refresh('stage_weighted');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.stage_weighted EXCEPT ALL FROM weight_ref)),
+       (SELECT count(*) FROM (FROM weight_ref EXCEPT ALL FROM dl.stage_weighted));
+----
+0	0
