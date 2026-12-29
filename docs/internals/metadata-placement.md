@@ -186,6 +186,9 @@ Crash and retry semantics:
 | After 2, before 3 commits | marker set, data new, watermarks old | full recompute |
 | After 3 | consistent | normal |
 
+A client that finds in step 3 that it lost its lease raises `refresh_epoch`. Each refresh reads that number when it takes
+the lease and compares it in step 3, also if it skipped step 1 because the sources have no changes.
+
 A full recompute derives the MV from current base data, so it neither loses changes nor
 applies them twice, whatever happened before. Downstream views see each change exactly
 once:

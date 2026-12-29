@@ -453,6 +453,13 @@ def ducklake_concurrency_scenario(binary: Path, dsn: str, root: Path):
             ), f"round {round_index}: concurrent cascaded refresh diverged"
             assert checker.value(f"SELECT count(*) FROM control.{schema}.openivm_refresh_leases;") == "0"
             assert checker.value(f"SELECT bool_or(refresh_in_progress) FROM control.{schema}.openivm_views;") == "false"
+        # A client that once overran its lease raised the epoch for good. A refresh that only advances the snapshot of
+        # an unchanged source must not take that for another client that overruns its lease now.
+        client().run(
+            f"UPDATE control.{schema}.openivm_views SET refresh_epoch = 1;\n"
+            f"CREATE TABLE lake.main.unrelated (id INTEGER);\nPRAGMA refresh('{view}');\n"
+        )
+        assert client().value(bag_difference(view, base)) == "0"
         # Staged DuckLake CREATE and refreshes archive their programs in the remote schema.
         assert (
             client().value(

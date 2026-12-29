@@ -50,6 +50,8 @@ public:
 	void Abandon();
 
 private:
+	Value ReadView(const string &column);
+	int64_t ReadEpoch();
 	void Begin();
 	void CommitMetadata();
 	// The data did not commit, so what committed before it is not needed.
@@ -63,7 +65,7 @@ private:
 	// This client's own lease renewal would conflict with an open metadata transaction.
 	std::unique_lock<std::timed_mutex> renewal_pause;
 	vector<unique_ptr<SQLStatement>> statements;
-	// Another client that overran its lease raises this number.
+	// The refresh_epoch of the view since this client has the lease. Another client that overran its lease raises it.
 	int64_t epoch = 0;
 	// Whether Abort has something of this program to undo, and the data did not start to commit.
 	bool retractable = false;

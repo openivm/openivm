@@ -29,6 +29,24 @@ SeparateMetadata::SeparateMetadata(ClientContext &refresh, const string &view_ca
                                    Commit order)
     : con(refresh), location(RefreshMetadata::UseCatalog(refresh, con, view_catalog)), view_name(view_name_p),
       order(order), lease(refresh, location, view_name) {
+	if (lease.Active() && order == Commit::MARKED) {
+		epoch = ReadEpoch();
+	}
+}
+
+int64_t SeparateMetadata::ReadEpoch() {
+	return ReadView("COALESCE(refresh_epoch, 0)").GetValue<int64_t>();
+}
+
+Value SeparateMetadata::ReadView(const string &column) {
+	auto state = SqlUtils::QueryOrThrow(con,
+	                                    "SELECT " + column + " FROM " + location.Table(openivm::VIEWS_TABLE) +
+	                                        " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name),
+	                                    "Could not read the refresh state of the view: %s");
+	if (state->RowCount() != 1) {
+		throw CatalogException("the view is not registered");
+	}
+	return state->Collection().GetValue(0, 0);
 }
 
 void SeparateMetadata::Run(SessionConnection &con, const shared_ptr<SeparateMetadata> &separate,
@@ -95,16 +113,7 @@ void SeparateMetadata::Begin() {
 }
 
 void SeparateMetadata::Announce(ClientContext &refresh) {
-	auto state = SqlUtils::QueryOrThrow(
-	    con,
-	    "SELECT refresh_in_progress, " + string(lease.Active() ? "COALESCE(refresh_epoch, 0)" : "0") + " FROM " +
-	        location.Table(openivm::VIEWS_TABLE) + " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name),
-	    "Could not read the refresh state of the view: %s");
-	if (state->RowCount() != 1) {
-		throw CatalogException("the view is not registered");
-	}
-	auto marked = state->Collection().GetValue(0, 0);
-	epoch = state->Collection().GetValue(1, 0).GetValue<int64_t>();
+	auto marked = ReadView("refresh_in_progress");
 	Begin();
 	SqlUtils::QueryOrThrow(
 	    con, MetadataUpdate::View(view_name).Set("refresh_in_progress", Value::BOOLEAN(true)).ToSQL(location),
@@ -131,16 +140,9 @@ void SeparateMetadata::Prepare(ClientContext &refresh) {
 	for (auto &statement : statements) {
 		con.Query(std::move(statement))->ThrowIfError();
 	}
-	if (lease.Active() && order == Commit::MARKED) {
-		auto current =
-		    SqlUtils::QueryOrThrow(con,
-		                           "SELECT COALESCE(refresh_epoch, 0) FROM " + location.Table(openivm::VIEWS_TABLE) +
-		                               " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name),
-		                           "Could not read the refresh epoch: %s");
-		if (current->RowCount() != 1 || current->Collection().GetValue(0, 0).GetValue<int64_t>() != epoch) {
-			throw TransactionException("Another OpenIVM client overran its refresh lease for this view; the next "
-			                           "refresh recomputes it");
-		}
+	if (lease.Active() && order == Commit::MARKED && ReadEpoch() != epoch) {
+		throw TransactionException("Another OpenIVM client overran its refresh lease for this view; the next "
+		                           "refresh recomputes it");
 	}
 	// From here on the data may have committed even when its transaction reports an error.
 	retractable = false;
