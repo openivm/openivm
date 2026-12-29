@@ -121,10 +121,8 @@ static unique_ptr<LogicalOperator> BindFlush(ClientContext &context, TableFuncti
 
 class LakeConnectionCallback : public ExtensionCallback {
 public:
+	// LOAD ducklake AS x gives the extension and its functions the name x.
 	void OnExtensionLoaded(DatabaseInstance &db, const string &name) override {
-		if (name != "ducklake") {
-			return;
-		}
 		// Publish a new catalog entry. Bound statements can still reference the original overload.
 		lock_guard<mutex> guard(lock);
 		auto &catalog = Catalog::GetSystemCatalog(db);
@@ -132,7 +130,7 @@ public:
 		auto &schema = catalog.GetSchema(transaction, Identifier::DefaultSchema());
 		auto entry =
 		    schema.GetEntry(transaction, CatalogType::TABLE_FUNCTION_ENTRY, Identifier("ducklake_flush_inlined_data"));
-		if (!entry || entry->extension_name != Identifier("ducklake")) {
+		if (!entry || entry->extension_name != Identifier(name)) {
 			return;
 		}
 		auto &flush = entry->Cast<TableFunctionCatalogEntry>();
@@ -184,8 +182,8 @@ void LakeTransaction::Register(DatabaseInstance &db) {
 	}
 	// Either extension can load first. Register before checking so a concurrent load cannot be missed.
 	ExtensionCallback::Register(config, callback);
-	if (db.ExtensionIsLoaded("ducklake")) {
-		callback->OnExtensionLoaded(db, "ducklake");
+	for (auto &name : ExtensionManager::Get(db).GetExtensions()) {
+		callback->OnExtensionLoaded(db, name);
 	}
 }
 
@@ -445,18 +443,14 @@ static void FindUndeclaredWrites(ClientContext &context, LogicalOperator &op, se
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_GET && !op.Cast<LogicalGet>().parameters.empty()) {
 		auto &get = op.Cast<LogicalGet>();
-		auto &name = get.function.GetName();
-		auto entry = Catalog::GetSystemCatalog(context).GetEntry<TableFunctionCatalogEntry>(
-		    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), name),
-		    OnEntryNotFound::RETURN_NULL);
+		auto name = StringUtil::Lower(get.function.GetName().GetIdentifierName());
 		auto option = get.named_parameters.find(Identifier("dry_run"));
 		const bool dry_run = option != get.named_parameters.end() && !option->second.IsNull() &&
 		                     option->second.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
-		if (entry && entry->extension_name == Identifier("ducklake") && !dry_run &&
-		    !OnlyReadsLake(StringUtil::Lower(name.GetIdentifierName()))) {
+		if (StringUtil::StartsWith(name, "ducklake_") && !dry_run && !OnlyReadsLake(name)) {
 			// Their first argument is the lake.
 			auto lake = DatabaseManager::Get(context).GetDatabase(context, Identifier(get.parameters[0].ToString()));
-			if (lake) {
+			if (lake && lake->GetCatalog().GetCatalogType() == "ducklake") {
 				lakes.insert(lake->GetName().GetIdentifierName());
 			}
 		}
