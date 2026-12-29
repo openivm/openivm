@@ -185,6 +185,8 @@ struct DeltaActivityResult {
 		bool backfill_source_table_id = false;
 		// Identity of a published parent with exactly one pending data commit.
 		string single_change;
+		// Publication verified current through current_snapshot_id, even for an unchanged input.
+		string current_publication;
 		// Signed changes cancel on all columns read by the current window query.
 		bool unchanged_projection = false;
 		// Counted entity and non-nullable inputs for additive winner repairs.
@@ -362,6 +364,8 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
                                 string *appended_rows, const RowIdentity &identity,
                                 RefreshPublicationScope *left_join_signed_scope, bool *scratch_keys_only);
 string CombineDuckLakeLookupScans(const string &query);
+unique_ptr<SQLStatement> BindSharedDuckLakeLookups(ClientContext &caller, Connection &con, const string &statement,
+                                                   const DeltaActivityResult &activity, MVProfiler &profiler);
 bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, const RefreshTarget &target,
                                           const vector<string> &delta_table_names, const string &data_table,
                                           const string &view_query_sql, string &upsert_query,

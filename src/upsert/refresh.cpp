@@ -1226,7 +1226,13 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 					    plan_cache->Execute(statement, delta_template.empty() ? statement : delta_template, parameters,
 					                        view_catalog_name, vn, probe_meta, profiler, append_target.get());
 				} else {
-					program_result = exec_con.Query(statement);
+					unique_ptr<SQLStatement> scoped;
+					if (lake_hints.transient_left_keys && stmt_idx == 2 && statements.size() == 4 && tx_open &&
+					    !plan_cache && precomputed_delta_activity) {
+						scoped = BindSharedDuckLakeLookups(context, exec_con, statement, *precomputed_delta_activity,
+						                                   profiler);
+					}
+					program_result = scoped ? exec_con.Query(std::move(scoped)) : exec_con.Query(statement);
 				}
 				if (profiler.Enabled()) {
 					profiler.AddStep("execute_refresh_sql_stmt", stmt_start,

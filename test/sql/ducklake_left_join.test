@@ -1314,3 +1314,120 @@ SELECT (SELECT count(*) FROM (FROM dl.padded_prices EXCEPT ALL FROM expected_pad
        (SELECT count(*) FROM (FROM expected_padded_prices EXCEPT ALL FROM dl.padded_prices));
 ----
 0	0
+
+# Two scoped repairs can share matching rows from the same three publications.
+# Duplicate matches survive. NULL is not an equality match, and each new
+# publication invalidates the previously retained rows.
+statement ok
+SET openivm_profile_refresh = true;
+CREATE TABLE dl.lk_events AS SELECT * FROM (VALUES (1, 21), (2, 22), (3, 23), (4, 24)) t(i, n);
+CREATE TABLE dl.lk_registry AS SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, NULL)) t(i, k);
+CREATE TABLE dl.lk_flags AS SELECT 1 AS i, 9 AS x;
+CREATE TABLE dl.lk_left AS SELECT * FROM (VALUES ('a', 1), ('a', 1), ('b', 2), (NULL, 4)) t(k, a);
+CREATE TABLE dl.lk_right AS SELECT * FROM (VALUES ('a', 11), ('c', 13), ('c', 13), (NULL, 14)) t(k, b);
+CREATE MATERIALIZED VIEW dl.lk_reg AS SELECT * FROM dl.lk_registry;
+CREATE MATERIALIZED VIEW dl.lk_a AS SELECT * FROM dl.lk_left;
+CREATE MATERIALIZED VIEW dl.lk_b AS SELECT * FROM dl.lk_right;
+CREATE MATERIALIZED VIEW dl.lk_first AS
+SELECT e.i, e.n, r.k, h.x, a.a, b.b
+FROM dl.lk_events e JOIN dl.lk_reg r ON e.i = r.i
+LEFT JOIN dl.lk_flags h ON h.i = e.i
+LEFT JOIN dl.lk_a a ON r.k = a.k
+LEFT JOIN dl.lk_b b ON r.k = b.k;
+CREATE MATERIALIZED VIEW dl.lk_second AS
+SELECT e.i, e.n, r.k, h.x, a.a, b.b
+FROM dl.lk_events e JOIN dl.lk_reg r ON e.i = r.i
+LEFT JOIN dl.lk_flags h ON h.i = e.i
+LEFT JOIN dl.lk_a a ON r.k = a.k
+LEFT JOIN dl.lk_b b ON r.k = b.k;
+CREATE VIEW lk_expected AS
+SELECT e.i, e.n, r.k, h.x, a.a, b.b
+FROM dl.lk_events e JOIN dl.lk_registry r ON e.i = r.i
+LEFT JOIN dl.lk_flags h ON h.i = e.i
+LEFT JOIN dl.lk_left a ON r.k = a.k
+LEFT JOIN dl.lk_right b ON r.k = b.k;
+
+statement ok
+INSERT INTO dl.lk_events VALUES (1, 10), (3, 30), (4, 40);
+UPDATE dl.lk_left SET a = 6 WHERE k = 'a';
+PRAGMA refresh('lk_a');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.lk_a EXCEPT ALL FROM dl.lk_left)),
+       (SELECT count(*) FROM (FROM dl.lk_left EXCEPT ALL FROM dl.lk_a));
+----
+0	0
+
+statement ok
+PRAGMA refresh('lk_first');
+PRAGMA refresh('lk_second');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM lk_expected EXCEPT ALL FROM dl.lk_first)),
+       (SELECT count(*) FROM (FROM dl.lk_first EXCEPT ALL FROM lk_expected)),
+       (SELECT count(*) FROM (FROM lk_expected EXCEPT ALL FROM dl.lk_second)),
+       (SELECT count(*) FROM (FROM dl.lk_second EXCEPT ALL FROM lk_expected));
+----
+0	0	0	0
+
+query II
+SELECT count(*) FILTER (step_name = 'ducklake_lookup_rows_build'),
+       count(*) FILTER (step_name = 'ducklake_lookup_rows_reuse')
+FROM openivm_refresh_profile;
+----
+1	1
+
+statement ok
+DELETE FROM dl.lk_right WHERE k = 'a';
+PRAGMA refresh('lk_b');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.lk_b EXCEPT ALL FROM dl.lk_right)),
+       (SELECT count(*) FROM (FROM dl.lk_right EXCEPT ALL FROM dl.lk_b));
+----
+0	0
+
+statement ok
+PRAGMA refresh('lk_first');
+PRAGMA refresh('lk_second');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM lk_expected EXCEPT ALL FROM dl.lk_first)),
+       (SELECT count(*) FROM (FROM dl.lk_first EXCEPT ALL FROM lk_expected)),
+       (SELECT count(*) FROM (FROM lk_expected EXCEPT ALL FROM dl.lk_second)),
+       (SELECT count(*) FROM (FROM dl.lk_second EXCEPT ALL FROM lk_expected));
+----
+0	0	0	0
+
+# Exceeding the result bound falls back without dropping any duplicates.
+statement ok
+UPDATE dl.lk_registry SET k = 'd' WHERE i = 3;
+INSERT INTO dl.lk_left SELECT 'd', 8 FROM range(2050);
+PRAGMA refresh('lk_reg');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.lk_reg EXCEPT ALL FROM dl.lk_registry)),
+       (SELECT count(*) FROM (FROM dl.lk_registry EXCEPT ALL FROM dl.lk_reg));
+----
+0	0
+
+statement ok
+PRAGMA refresh('lk_a');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.lk_a EXCEPT ALL FROM dl.lk_left)),
+       (SELECT count(*) FROM (FROM dl.lk_left EXCEPT ALL FROM dl.lk_a));
+----
+0	0
+
+statement ok
+PRAGMA refresh('lk_first');
+PRAGMA refresh('lk_second');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM lk_expected EXCEPT ALL FROM dl.lk_first)),
+       (SELECT count(*) FROM (FROM dl.lk_first EXCEPT ALL FROM lk_expected)),
+       (SELECT count(*) FROM (FROM lk_expected EXCEPT ALL FROM dl.lk_second)),
+       (SELECT count(*) FROM (FROM dl.lk_second EXCEPT ALL FROM lk_expected));
+----
+0	0	0	0

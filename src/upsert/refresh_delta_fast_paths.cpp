@@ -680,6 +680,18 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 			}
 		}
 		summary.current_source_query = BindCurrentPublications(*query, lake_sources, publications);
+		if (summary.has_join && metadata.HasLeftJoin(view_name)) {
+			for (idx_t i = 0; i < publications.size(); i++) {
+				auto &pub = publications[i];
+				auto &source = summary.sources[i];
+				if (pub.current && !pub.refs.empty() && !source.backfill_source_table_id) {
+					auto &loc = lake_sources[i].loc;
+					source.current_publication = DuckLakePublicationKey(
+					    pub.catalog_id, SqlUtils::FullName(loc.catalog_name, loc.schema_name, loc.table_name),
+					    pub.snapshot);
+				}
+			}
+		}
 	}
 	OPENIVM_DEBUG_PRINT("[UPSERT] Delta activity of %s: %zu of %zu sources changed\n", view_name.c_str(),
 	                    summary.active_delta_table_names.size(), delta_table_names.size());

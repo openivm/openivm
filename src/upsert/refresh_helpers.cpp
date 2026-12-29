@@ -17,6 +17,11 @@
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/main/client_context_state.hpp"
+#include "duckdb/parser/tableref/column_data_ref.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/storage/storage_info.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
@@ -1549,15 +1554,20 @@ static bool AllDuckLakeSources(RefreshMetadata &metadata, const string &view_nam
 	                   [&](const string &delta_table) { return metadata.IsDuckLakeTable(view_name, delta_table); });
 }
 
+struct SharedKeyPair {
+	optional_ptr<JoinRef> first, second;
+	Identifier driver, key;
+};
+
 // LPTS emits a named column list at every step. Follow only direct references
 // to those names, without guessing through casts, aliases or nested scopes.
 struct JoinScopeCTEs {
 	explicit JoinScopeCTEs(QueryNode &node) : ctes(node.cte_map.map) {
 	}
 	decltype(CommonTableExpressionMap::map) &ctes;
-	Identifier Relation(TableRef &ref) {
-		if (ref.type != TableReferenceType::BASE_TABLE || !ref.alias.GetIdentifierName().empty() ||
-		    !ref.column_name_alias.empty() || ref.sample) {
+	Identifier Relation(TableRef &ref, const Identifier &alias = Identifier()) {
+		if (ref.type != TableReferenceType::BASE_TABLE || ref.alias != alias || !ref.column_name_alias.empty() ||
+		    ref.sample) {
 			return Identifier();
 		}
 		auto &table = ref.Cast<BaseTableRef>();
@@ -1618,7 +1628,267 @@ struct JoinScopeCTEs {
 		           ? Column(*select->select_list[pos], input)
 		           : Identifier();
 	}
+	bool SiblingLookups(const Identifier &step, SharedKeyPair &pair) {
+		pair.second = Join(step, JoinType::LEFT);
+		if (!pair.second) {
+			return false;
+		}
+		auto middle = Relation(*pair.second->left);
+		pair.first = Join(middle, JoinType::LEFT);
+		if (!pair.first) {
+			return false;
+		}
+		pair.driver = Relation(*pair.first->left);
+		auto &a = pair.first->condition->Cast<ComparisonExpression>();
+		auto &b = pair.second->condition->Cast<ComparisonExpression>();
+		pair.key = Column(a.Left(), pair.driver);
+		// The driver key must reach the second join unchanged, even if a CTE
+		// assigned a computed column the same name.
+		return !pair.key.empty() && Column(b.Left(), middle) == pair.key &&
+		       InputColumn(middle, pair.key, pair.driver) == pair.key;
+	}
 };
+
+// A chain of projections and joins cannot invent new non-null values for
+// a column passed through unchanged. Follow that column to a published scan.
+// Its complete key domain is a superset for every scoped repair using it.
+static Identifier LookupDomain(JoinScopeCTEs &scope, Identifier step, const Identifier &key) {
+	for (idx_t depth = 0; depth < scope.ctes.size(); depth++) {
+		auto s = scope.Select(step, true);
+		if (!s) {
+			break;
+		}
+		auto &aliases = scope.ctes.at(step)->aliases;
+		auto pos = idx_t(std::find(aliases.begin(), aliases.end(), key) - aliases.begin());
+		if (pos == aliases.size() || s->select_list.size() != aliases.size() ||
+		    s->select_list[pos]->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			break;
+		}
+		if (s->from_table->type == TableReferenceType::SUBQUERY) {
+			return step;
+		}
+		auto &ref = s->select_list[pos]->Cast<ColumnRefExpression>();
+		if (ref.GetColumnName() != key) {
+			break;
+		}
+		if (s->from_table->type == TableReferenceType::JOIN) {
+			auto &join = s->from_table->Cast<JoinRef>();
+			if (ref.ColumnNames().size() != 2 || join.ref_type != JoinRefType::REGULAR ||
+			    (join.type != JoinType::INNER && join.type != JoinType::LEFT)) {
+				break;
+			}
+			auto &name = ref.ColumnNames().front();
+			if (name != scope.Relation(*join.left) && name != scope.Relation(*join.right)) {
+				break;
+			}
+			step = name;
+		} else {
+			step = scope.Relation(*s->from_table);
+			if (scope.Column(ref, step) != key) {
+				break;
+			}
+		}
+	}
+	return Identifier();
+}
+
+struct PublishedLookup {
+	string table;
+	string key;
+	string projection;
+	unique_ptr<TableRef> *input = nullptr;
+	optional_ptr<const DeltaActivityResult::Source> source;
+
+	bool Bind(JoinScopeCTEs &scope, const Identifier &name, const Identifier &alias,
+	          const DeltaActivityResult &activity) {
+		auto s = scope.Select(name);
+		if (!s || alias.empty() || s->from_table->type != TableReferenceType::SUBQUERY ||
+		    !s->from_table->column_name_alias.empty() || s->from_table->sample) {
+			return false;
+		}
+		auto &aliases = scope.ctes.at(name)->aliases;
+		if (aliases.size() != s->select_list.size() || std::count(aliases.begin(), aliases.end(), alias) != 1) {
+			return false;
+		}
+		vector<string> columns;
+		for (idx_t i = 0; i < aliases.size(); i++) {
+			auto &item = *s->select_list[i];
+			if (item.GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+			    item.Cast<ColumnRefExpression>().ColumnNames().size() != 1) {
+				return false;
+			}
+			auto &col = item.Cast<ColumnRefExpression>().GetColumnName();
+			if (col == Identifier("openivm_ordinal")) {
+				return false;
+			}
+			columns.push_back(col.GetIdentifierName());
+			if (aliases[i] == alias) {
+				key = col.GetIdentifierName();
+			}
+		}
+		projection = SqlUtils::JoinQuotedColumns(columns);
+		auto body = s->from_table->Cast<SubqueryRef>().subquery->node->ToString();
+		for (auto &candidate : activity.sources) {
+			if (candidate.current_publication.empty()) {
+				continue;
+			}
+			table = SqlUtils::FullName(candidate.catalog_name, candidate.schema_name, candidate.source_table_name);
+			if (body == "SELECT *, CAST(0 AS BIGINT) AS openivm_ordinal FROM " + table) {
+				source = &candidate;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool BindRight(JoinScopeCTEs &scope, JoinRef &join, const DeltaActivityResult &activity) {
+		// Replace only this reference. Keep the optional semi join from
+		// RestrictSiblingLookups, and leave all other uses of the lookup alone.
+		input = &join.right;
+		auto name = scope.Relation(*join.right);
+		if (join.right->type == TableReferenceType::SUBQUERY && join.right->column_name_alias.empty()) {
+			auto s = scope.Select(*join.right->Cast<SubqueryRef>().subquery->node);
+			if (!s || s->from_table->type != TableReferenceType::JOIN || s->select_list.size() != 1 ||
+			    s->select_list.front()->ToString() != "openivm_lookup.*") {
+				return false;
+			}
+			auto &semi = s->from_table->Cast<JoinRef>();
+			if (semi.type != JoinType::SEMI ||
+			    scope.Relation(*semi.left, Identifier("openivm_lookup")) != join.right->alias) {
+				return false;
+			}
+			input = &semi.left;
+			name = join.right->alias;
+		}
+		auto right = scope.Column(join.condition->Cast<ComparisonExpression>().Right(), name);
+		return Bind(scope, name, right, activity);
+	}
+};
+
+// Retain just the last pair on this client. Both the domain and each result
+// must fit a single vector and block. Never truncate a set or deduplicate matches.
+struct SharedLookupRows : public ClientContextState {
+	mutex guard;
+	vector<string> identity;
+	vector<shared_ptr<ColumnDataCollection>> rows;
+
+	static bool Fits(QueryResult &rows) {
+		if (rows.HasError()) {
+			rows.ThrowError();
+		}
+		return rows.RowCount() <= STANDARD_VECTOR_SIZE && rows.Collection().SizeInBytes() <= DEFAULT_BLOCK_ALLOC_SIZE;
+	}
+
+	bool Load(Connection &con, const PublishedLookup &domain, const PublishedLookup (&lookups)[2],
+	          MVProfiler &profiler) {
+		vector<string> requested;
+		for (auto p : {&domain, &lookups[0], &lookups[1]}) {
+			auto &src = *p->source;
+			if (domain.source->catalog_name != src.catalog_name ||
+			    domain.source->current_snapshot_id != src.current_snapshot_id) {
+				return false;
+			}
+			auto entry = SqlUtils::TryGetTable(*con.context, src.catalog_name, src.schema_name, src.source_table_name);
+			if (!entry || !entry->ColumnExists(Identifier(p->key))) {
+				return false;
+			}
+			auto type = entry->GetColumn(Identifier(p->key)).GetType();
+			if (type != LogicalType::VARCHAR || !StringType::GetCollation(type).empty()) {
+				return false;
+			}
+			requested.push_back(src.current_publication);
+			requested.push_back(p->key);
+			requested.push_back(p == &domain ? "" : p->projection);
+		}
+		// The planning probe and the write can use different transactions.
+		if (ReadDuckLakeRefreshSnapshot(con, domain.source->catalog_name) != domain.source->current_snapshot_id) {
+			return false;
+		}
+		if (identity == requested) {
+			profiler.AddMeasuredStep("ducklake_lookup_rows_reuse", 0);
+			return true;
+		}
+		auto limit = " LIMIT " + to_string(STANDARD_VECTOR_SIZE + 1);
+		auto key = SqlUtils::QuoteIdentifier(domain.key);
+		auto keys =
+		    con.Query("SELECT DISTINCT " + key + " FROM " + domain.table + " WHERE " + key + " IS NOT NULL" + limit);
+		if (!Fits(*keys)) {
+			return false;
+		}
+		vector<Value> values;
+		for (idx_t row = 0; row < keys->RowCount(); row++) {
+			values.push_back(keys->Collection().GetValue(0, row));
+		}
+		auto list = Value::LIST(LogicalType::VARCHAR, std::move(values));
+		vector<shared_ptr<ColumnDataCollection>> replacement;
+		for (auto &lookup : lookups) {
+			auto data = con.Query("SELECT " + lookup.projection + " FROM " + lookup.table + " WHERE " +
+			                          SqlUtils::QuoteIdentifier(lookup.key) + " IN (SELECT unnest($1))" + limit,
+			                      list);
+			if (!Fits(*data)) {
+				return false;
+			}
+			replacement.emplace_back(data->TakeCollection());
+		}
+		rows = std::move(replacement);
+		identity = std::move(requested);
+		profiler.AddMeasuredStep("ducklake_lookup_rows_build", 0);
+		return true;
+	}
+};
+
+unique_ptr<SQLStatement> BindSharedDuckLakeLookups(ClientContext &caller, Connection &con, const string &statement,
+                                                   const DeltaActivityResult &activity, MVProfiler &profiler) {
+	if (!StringUtil::StartsWith(statement, "WITH openivm_affected AS") ||
+	    !Settings::Get<DefaultCollationSetting>(*con.context).empty()) {
+		return nullptr;
+	}
+	Parser parser(SqlUtils::BuiltinParserOptions(*con.context));
+	parser.ParseQuery(statement);
+	if (parser.statements.size() != 1 || parser.statements.front()->type != StatementType::INSERT_STATEMENT) {
+		return nullptr;
+	}
+	auto &insert = parser.statements.front()->Cast<InsertStatement>().node->select_statement;
+	if (!insert || insert->node->type != QueryNodeType::SELECT_NODE) {
+		return nullptr;
+	}
+	auto &from = insert->node->Cast<SelectNode>().from_table;
+	if (!from || from->type != TableReferenceType::SUBQUERY) {
+		return nullptr;
+	}
+	JoinScopeCTEs scope(*from->Cast<SubqueryRef>().subquery->node);
+	for (auto &entry : scope.ctes) {
+		SharedKeyPair pair;
+		if (!scope.SiblingLookups(entry.first, pair)) {
+			continue;
+		}
+		auto parent = scope.Select(pair.driver);
+		if (!parent || parent->from_table->type != TableReferenceType::JOIN ||
+		    parent->from_table->Cast<JoinRef>().type != JoinType::LEFT) {
+			continue;
+		}
+		PublishedLookup domain, lookups[2];
+		if (!domain.Bind(scope, LookupDomain(scope, pair.driver, pair.key), pair.key, activity) ||
+		    !lookups[0].BindRight(scope, *pair.first, activity) ||
+		    !lookups[1].BindRight(scope, *pair.second, activity)) {
+			continue;
+		}
+		auto cache = caller.registered_state->GetOrCreate<SharedLookupRows>("openivm_shared_lookup_rows");
+		lock_guard<mutex> lock(cache->guard);
+		if (!cache->Load(con, domain, lookups, profiler)) {
+			break;
+		}
+		for (idx_t i = 0; i < 2; i++) {
+			auto &ref = *lookups[i].input;
+			auto &name = ref->Cast<BaseTableRef>().Table();
+			auto bound = make_uniq<ColumnDataRef>(cache->rows[i], scope.ctes.at(name)->aliases);
+			bound->alias = ref->alias.empty() ? name : ref->alias;
+			ref = std::move(bound);
+		}
+		return std::move(parser.statements.front());
+	}
+	return nullptr;
+}
 
 // A scoped driver can be tiny even when DuckDB estimates that each LEFT JOIN
 // multiplies its cardinality. If two lookups consume exactly the same driver
@@ -1634,35 +1904,17 @@ static string RestrictSiblingLookups(const string &query) {
 	JoinScopeCTEs scope(*statement->node);
 	// Prefer the latest pair. Estimates have accumulated the fan-out of all earlier joins there.
 	for (auto entry = ctes.rbegin(); entry != ctes.rend(); ++entry) {
-		auto second = scope.Join(entry->first, JoinType::LEFT);
-		if (!second) {
+		SharedKeyPair pair;
+		if (!scope.SiblingLookups(entry->first, pair) || !scope.Join(pair.driver, JoinType::LEFT) ||
+		    ctes.at(pair.driver)->materialized == CTEMaterialize::CTE_MATERIALIZE_NEVER) {
 			continue;
 		}
-		auto middle = scope.Relation(*second->left);
-		auto first = scope.Join(middle, JoinType::LEFT);
-		if (!first) {
-			continue;
-		}
-		auto driver = scope.Relation(*first->left);
-		// Only target repeated single-condition outer joins. Materializing a scan
-		// or an inner join can cost more than probing the small side directly.
-		if (!scope.Join(driver, JoinType::LEFT)) {
-			continue;
-		}
-		auto &a = first->condition->Cast<ComparisonExpression>();
-		auto &b = second->condition->Cast<ComparisonExpression>();
-		auto key = scope.Column(a.Left(), driver);
-		if (key.GetIdentifierName().empty() || scope.Column(b.Left(), middle) != key ||
-		    ctes.at(driver)->materialized == CTEMaterialize::CTE_MATERIALIZE_NEVER) {
-			continue;
-		}
-		// The second join must see the preserved column unchanged. A renamed
-		// or computed output at the same position is not sufficient.
-		if (scope.InputColumn(middle, key, driver) != key) {
-			continue;
-		}
-		auto right_a = scope.Column(a.Right(), scope.Relation(*first->right));
-		auto right_b = scope.Column(b.Right(), scope.Relation(*second->right));
+		auto &driver = pair.driver;
+		auto &key = pair.key;
+		auto right_a = scope.Column(pair.first->condition->Cast<ComparisonExpression>().Right(),
+		                            scope.Relation(*pair.first->right));
+		auto right_b = scope.Column(pair.second->condition->Cast<ComparisonExpression>().Right(),
+		                            scope.Relation(*pair.second->right));
 		if (right_a.GetIdentifierName().empty() || right_b.GetIdentifierName().empty()) {
 			continue;
 		}
@@ -1676,8 +1928,8 @@ static string RestrictSiblingLookups(const string &query) {
 			join.right = make_uniq<SubqueryRef>(ParseScopeQuery(sql), lookup);
 		};
 		ctes.at(driver)->materialized = CTEMaterialize::CTE_MATERIALIZE_ALWAYS;
-		restrict_lookup(*first, right_a);
-		restrict_lookup(*second, right_b);
+		restrict_lookup(*pair.first, right_a);
+		restrict_lookup(*pair.second, right_b);
 		return statement->node->ToString();
 	}
 	return query;
