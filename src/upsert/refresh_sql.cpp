@@ -2102,12 +2102,13 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		                                                upsert_query, publication_scope)) {
 			delta_skip_reason = "SIMPLE_PROJECTION_KEY";
 		} else {
+			bool use_runtime_shape = cross_system && !active_facts.compile_only &&
+			                         !(refresh_delta_activity && refresh_delta_activity->published_preserved_input);
 			auto compile_projection = [&](ProjectionDeleteRetryPlan *retry, string *appended_rows) {
 				return CompileProjectionRefresh(
 				    metadata, view_name, delta_table_names, data_table, view_query_sql, delta_ts_filter,
 				    internal_catalog_prefix, has_full_outer, has_left_join, skip_proj_delete, insert_only,
-				    fast_paths.active_delta_table_names, cross_system && !active_facts.compile_only, retry,
-				    appended_rows, row_identity,
+				    fast_paths.active_delta_table_names, use_runtime_shape, retry, appended_rows, row_identity,
 				    inner_facts_slot_facts->left_join_scope_keys_only ? &retained_publication_scope : nullptr,
 				    use_transient_mv_delta && !active_facts.compile_only && !active_facts.force_view_delta_cascade
 				        ? &inner_facts_slot_facts->left_join_scope_keys_only

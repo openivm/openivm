@@ -158,6 +158,7 @@ struct DuckLakeSnapshotAdvance {
 struct DeltaActivityResult {
 	// Attempt-local equivalent of the stored query, after proving the publication pins are current.
 	string current_source_query;
+	bool published_preserved_input = false;
 	bool has_join = false;
 	idx_t tables_with_changes = 0;
 	bool any_has_deletes = false;

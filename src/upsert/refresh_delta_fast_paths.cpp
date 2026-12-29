@@ -661,8 +661,8 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 		AddDeltaSource(summary, std::move(source));
 	}
 	if (query && summary.all_ducklake && summary.tables_with_changes && !summary.requires_full_refresh) {
-		// Resolving the preserved input of a single LEFT JOIN can enable a
-		// different repair when its lookup changes. Keep that input pinned.
+		// Resolving a published preserved input can make a single LEFT JOIN
+		// look eligible for cardinality probes. Keep its original key repair.
 		if (summary.has_join && metadata.GetViewType(view_name) == RefreshType::SIMPLE_PROJECTION &&
 		    metadata.HasLeftJoin(view_name) &&
 		    !LeftJoinDeltaNullableQuiet(metadata, view_name, summary.active_delta_table_names)) {
@@ -674,7 +674,8 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 				auto source = ResolveDeltaMetadataKey(metadata, view_name, key.table, delta_table_names);
 				for (idx_t i = 0; i < lake_sources.size(); i++) {
 					if (lake_sources[i].metadata_key == source) {
-						publications[i].current = false;
+						auto &pub = publications[i];
+						summary.published_preserved_input = pub.current && !pub.refs.empty();
 					}
 				}
 			}

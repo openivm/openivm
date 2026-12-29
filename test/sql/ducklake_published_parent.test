@@ -1519,7 +1519,10 @@ WHERE step_name = 'generate_refresh_sql.delta_fast_paths' AND contains(detail, '
 ----
 2
 
+# The preserved side is still the current publication when the other side
+# changes. Repair these keys once, including first/last and duplicate matches.
 statement ok
+DELETE FROM openivm_refresh_profile;
 DELETE FROM dl.weights WHERE d = 7;
 
 statement ok
@@ -1530,6 +1533,23 @@ SELECT (SELECT count(*) FROM (FROM dl.stage_weighted EXCEPT ALL FROM weight_ref)
        (SELECT count(*) FROM (FROM weight_ref EXCEPT ALL FROM dl.stage_weighted));
 ----
 0	0
+
+statement ok
+INSERT INTO dl.weights VALUES (7, 3), (7, 3), (8, 1), (NULL, 4);
+PRAGMA refresh('stage_weighted');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.stage_weighted EXCEPT ALL FROM weight_ref)),
+       (SELECT count(*) FROM (FROM weight_ref EXCEPT ALL FROM dl.stage_weighted));
+----
+0	0
+
+query II
+SELECT count(*) FILTER (step_name = 'generate_refresh_sql.delta_fast_paths' AND contains(detail, 'current_publication=true')),
+       count(*) FILTER (step_name = 'execute_refresh_sql_stmt' AND contains(detail, 'WITH openivm_affected AS'))
+FROM openivm_refresh_profile;
+----
+2	4
 
 # A changed computed key needs all its peers, including duplicates and
 # the NULL group. Filter the count input before the distinct aggregate.
