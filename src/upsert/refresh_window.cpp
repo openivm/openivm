@@ -1721,7 +1721,8 @@ static string BuildDuckLakeWindowRefreshWithLineage(
 static string BuildChangedRowsRefresh(const string &id, const string &data_table, const string &current_query,
                                       const vector<string> &column_names, const vector<LogicalType> &column_types,
                                       const RowIdentity &identity, RefreshPublicationScope *publication_scope,
-                                      const string &skip = "", const vector<string> &scope_sources = {}) {
+                                      const string &skip = "", const vector<string> &scope_sources = {},
+                                      bool delta_only = false) {
 	auto temp_table = [&](const char *prefix) {
 		return SqlUtils::FullName(TEMP_CATALOG, DEFAULT_SCHEMA, prefix + id);
 	};
@@ -1733,6 +1734,15 @@ static string BuildChangedRowsRefresh(const string &id, const string &data_table
 	auto bags = "(SELECT " + columns + ", 1::INTEGER AS " + string(openivm::MULTIPLICITY_COL) + " FROM " + current +
 	            compared + " UNION ALL SELECT " + columns + ", -1::INTEGER FROM " + data_table + compared +
 	            ") openivm_bags";
+	auto create_current = "CREATE TEMP TABLE " + current + " AS\n" + current_query + ";\n";
+	if (delta_only) {
+		// In the DuckLake key repair even a shift of many positions must preserve untouched rows.
+		D_ASSERT(!publication_scope);
+		return create_current +
+		       CompileProjectionDelta(data_table, bags, column_names, column_types, "", false, nullptr, identity, true,
+		                              net) +
+		       "DROP TABLE IF EXISTS " + net + ";\nDROP TABLE IF EXISTS " + current + ";\n";
+	}
 	auto rewriting = "(SELECT openivm_rewrite FROM " + rewrite + ")";
 	// Stop collecting differences once there are too many to be worth applying one by one.
 	auto limit = "((SELECT COUNT(*) FROM " + current + ") // 4 + 1)";
@@ -1771,7 +1781,7 @@ static string BuildChangedRowsRefresh(const string &id, const string &data_table
 		publication_scope->cleanup_sql += "DROP TABLE IF EXISTS " + signed_rows + ";\n";
 	}
 	choose += "DELETE FROM " + net + " WHERE " + rewriting + ";\n";
-	return "CREATE TEMP TABLE " + current + " AS\n" + current_query + ";\n" +
+	return create_current +
 	       CompileProjectionDelta(data_table, bags, column_names, column_types, "", false, nullptr, identity, true, net,
 	                              limit, choose) +
 	       "DELETE FROM " + data_table + " WHERE " + rewriting + ";\nINSERT INTO " + data_table + " (" + columns +
@@ -1885,7 +1895,8 @@ static string BuildGlobalRankRefresh(const string &id, const string &data_table,
 	               data_table + " WHERE " + is_affected + " IS NOT TRUE AND NOT " + is_stable + " UNION ALL SELECT " +
 	               columns + " FROM " + scoped + " WHERE NOT " + is_stable + ") openivm_ranked";
 	sql += BuildChangedRowsRefresh(id, data_table, current, column_names, column_types, identity, publication_scope,
-	                               is_stable, {replaced, data_table + " WHERE " + is_replaced});
+	                               is_stable, {replaced, data_table + " WHERE " + is_replaced},
+	                               lake_output && integral_key && !publication_scope);
 	// A nonempty replacement proves every affected key still occurs once and
 	// retains its old rank. Limit the proof to keys whose equality is exact.
 	auto insert = "INSERT INTO " + data_table + " (" + columns + ") SELECT " + columns + " FROM " + replaced;

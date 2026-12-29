@@ -1220,6 +1220,13 @@ SELECT (SELECT count(*) FROM (FROM dl.ordered_stock EXCEPT ALL FROM expected_sto
 ----
 0	0
 
+query I
+SELECT contains(content, 'openivm_window_stable_') AND contains(content, 'openivm_window_net_')
+       AND NOT contains(content, 'openivm_window_rewrite_')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6f7264657265645f73746f636b_.sql');
+----
+true
+
 statement ok
 CALL truncate_duckdb_logs();
 CALL enable_logging('QueryLog', storage='memory');
