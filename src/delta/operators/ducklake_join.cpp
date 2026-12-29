@@ -239,11 +239,20 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 				    table_schemas[i], table_names[i], old_snapshots[i], current_snapshots[i]);
 				auto other_relation = DuckLakeQualifiedTable(table_catalogs[other], table_schemas[other],
 				                                             table_names[other], other_snapshot);
-				if (!DeltaJoinProbeExists(con,
-				                          "(" + changes + ") openivm_delta_keys JOIN (SELECT * FROM " + other_relation +
-				                              ") openivm_other ON openivm_delta_keys.openivm_key = openivm_other." +
-				                              SqlUtils::QuoteIdentifier(probe.other_column),
-				                          "DuckLakeJoin")) {
+				auto relation = "(" + changes + ") openivm_delta_keys JOIN (SELECT * FROM " + other_relation +
+				                ") openivm_other ON openivm_delta_keys.openivm_key = openivm_other." +
+				                SqlUtils::QuoteIdentifier(probe.other_column);
+				// UNION arms can probe the same join even when their filters differ.
+				// Reuse a result within this compilation only when the SQL pins
+				// both the delta interval and the other table's snapshot.
+				auto &known = input.context.empty_changes;
+				auto previous = known.find(relation);
+				bool empty =
+				    previous == known.end() ? !DeltaJoinProbeExists(con, relation, "DuckLakeJoin") : previous->second;
+				if (other_snapshot >= 0 && previous == known.end()) {
+					known.emplace(std::move(relation), empty);
+				}
+				if (empty) {
 					key_domain_empty = true;
 					OPENIVM_DEBUG_PRINT("[DuckLakeJoin] Skipping term %zu: delta key %s.%s has no match in %s.%s\n", i,
 					                    table_names[i].c_str(), probe.delta_column.c_str(), table_names[other].c_str(),

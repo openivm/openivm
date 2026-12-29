@@ -114,3 +114,52 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# The two branches read different rows, but probe the same pinned key domain.
+# An empty probe on the first refresh must not hide a match in the next one.
+statement ok
+CREATE TABLE dl.traffic AS SELECT i AS k, i AS value FROM range(10) t(i);
+
+statement ok
+CREATE TABLE dl.modes AS SELECT * FROM (VALUES (1, 'direct'), (2, 'reported')) t(k, kind);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.traffic_modes AS
+SELECT a.k, a.value AS v FROM dl.traffic a JOIN dl.modes b ON a.k = b.k WHERE b.kind = 'direct'
+UNION ALL
+SELECT a.k, -a.value AS v FROM dl.traffic a JOIN dl.modes b ON a.k = b.k WHERE b.kind = 'reported';
+
+statement ok
+CREATE VIEW expected_traffic AS
+SELECT a.k, IF(b.kind='direct',a.value,-a.value) AS v FROM dl.traffic a JOIN dl.modes b ON a.k = b.k;
+
+foreach key 20 2
+
+statement ok
+INSERT INTO dl.traffic VALUES ({key}, 7), ({key}, 7);
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+CALL enable_logging('QueryLog', storage='memory');
+
+statement ok
+PRAGMA refresh('traffic_modes');
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE type='QueryLog'
+    AND starts_with(message, 'SELECT EXISTS(SELECT 1 FROM ') AND contains(message, 'openivm_delta_keys JOIN');
+----
+1
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.traffic_modes EXCEPT ALL FROM expected_traffic)),
+       (SELECT count(*) FROM (FROM expected_traffic EXCEPT ALL FROM dl.traffic_modes));
+----
+0	0
+
+endloop
