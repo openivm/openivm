@@ -26,6 +26,8 @@ struct StatementProperties;
 class LakeTransaction : public ClientContextState {
 public:
 	static void Register(DatabaseInstance &db);
+	// Whether DuckLake opened this connection, for a transaction of its caller.
+	static bool IsLakeConnection(ClientContext &context);
 	// Settings copied from another connection must not carry its identity.
 	static void Identify(ClientContext &context);
 

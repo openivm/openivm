@@ -143,3 +143,29 @@ SELECT (SELECT string_agg(view_sql_name, ',' ORDER BY view_sql_name) FROM __duck
     (SELECT count(*) FROM dl.log WHERE v = 'a');
 ----
 a,c	1
+
+# A schema change makes DuckLake drop a table of its own when it commits. That does not wait for a refresh.
+statement ok
+CREATE TABLE dl.other AS SELECT i::INT AS i FROM range(1000) r(i);
+CREATE TABLE memory.s(i INT);
+CREATE MATERIALIZED VIEW memory.m AS SELECT count(*) AS n FROM memory.s;
+INSERT INTO memory.s VALUES (1);
+
+statement ok con1
+BEGIN;
+PRAGMA refresh('memory.m');
+
+query I con1
+(FROM memory.m EXCEPT ALL SELECT count(*) FROM memory.s) UNION ALL (SELECT count(*) FROM memory.s EXCEPT ALL FROM memory.m);
+----
+
+statement ok con2
+ALTER TABLE dl.other ADD COLUMN j INT;
+
+statement ok con1
+COMMIT;
+
+query II
+SELECT count(i), count(j) FROM dl.other;
+----
+1000	0

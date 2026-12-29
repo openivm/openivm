@@ -3174,7 +3174,7 @@ static void BindLifecycle(PlannerExtensionInput &input, BoundStatement &statemen
 	if (plan) {
 		RejectPlainViewDDLOnMaterializedView(input.context, *plan);
 	}
-	if (!plan || plan->type != LogicalOperatorType::LOGICAL_DROP) {
+	if (!plan || plan->type != LogicalOperatorType::LOGICAL_DROP || LakeTransaction::IsLakeConnection(input.context)) {
 		return;
 	}
 	auto &drop = plan->Cast<LogicalDrop>().info->Cast<DropInfo>();
@@ -3191,7 +3191,7 @@ static void BindLifecycle(PlannerExtensionInput &input, BoundStatement &statemen
 
 // Resolve ownership and shared-delta consumers of a DROP under the same gate as CREATE. Take it before DuckDB binds the
 // names, which fixes the snapshot of a lake, so that the DROP sees all that it waited for. Retain it until the
-// transaction ends.
+// transaction ends. DuckLake drops only its own tables, when it commits: that must not wait for a refresh.
 void AdmitMaterializedViewLifecycle(PlannerExtensionInput &input, SQLStatement &statement) {
 	if (statement.type == StatementType::EXPLAIN_STATEMENT) {
 		auto &explain = statement.Cast<ExplainStatement>();
@@ -3199,7 +3199,8 @@ void AdmitMaterializedViewLifecycle(PlannerExtensionInput &input, SQLStatement &
 			AdmitMaterializedViewLifecycle(input, *explain.stmt);
 		}
 	} else if (statement.type == StatementType::DROP_STATEMENT &&
-	           HasDropExecutor(statement.Cast<DropStatement>().info->type)) {
+	           HasDropExecutor(statement.Cast<DropStatement>().info->type) &&
+	           !LakeTransaction::IsLakeConnection(input.context)) {
 		TransactionalMVLockState::Get(input.context).AcquireMutationLock();
 	}
 }

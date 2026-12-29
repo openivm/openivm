@@ -58,7 +58,8 @@ from changing OpenIVM state while the refresh is active. A refresh and a DROP ta
 own statement first touches the database, so one that waited sees what it waited for. A transaction
 that read a lake earlier does not, nor does an explicit one that refreshes with the lake as its default
 database, where DuckDB looks up the `PRAGMA` first: see
-[metadata inside a lake](metadata-placement.md#metadata-inside-a-lake).
+[metadata inside a lake](metadata-placement.md#metadata-inside-a-lake). DuckLake drops tables of its own on its
+metadata connection when it commits a schema change. That takes no gate, so it does not wait for a refresh.
 When refresh runs in the caller's transaction, DuckDB snapshot isolation ensures:
 
 - The refresh reads a consistent snapshot of base tables and delta tables

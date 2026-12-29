@@ -162,10 +162,6 @@ private:
 	mutex lock;
 };
 
-bool IsLakeConnection(ClientContext &context) {
-	return context.registered_state->Get<ClientContextState>(DUCKLAKE_CONNECTION_STATE) != nullptr;
-}
-
 optional_ptr<TableCatalogEntry> FindTable(ClientContext &context, const QualifiedName &name) {
 	return SqlUtils::TryGetTable(context, name.Catalog().GetIdentifierName(), name.Schema().GetIdentifierName(),
 	                             name.Name().GetIdentifierName());
@@ -191,6 +187,10 @@ void LakeTransaction::Register(DatabaseInstance &db) {
 	if (db.ExtensionIsLoaded("ducklake")) {
 		callback->OnExtensionLoaded(db, "ducklake");
 	}
+}
+
+bool LakeTransaction::IsLakeConnection(ClientContext &context) {
+	return context.registered_state->Get<ClientContextState>(DUCKLAKE_CONNECTION_STATE) != nullptr;
 }
 
 void LakeTransaction::Identify(ClientContext &context) {
