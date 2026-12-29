@@ -1154,3 +1154,38 @@ WHERE step_name='check_empty_delta' AND detail='unchanged ranked lookups'
   AND view_name LIKE '%7069636b5f6d656d626572_';
 ----
 1
+
+# A key check can be reused across insert-only batches, including NULL.
+# A later space, case change or Unicode space can introduce a distinct raw
+# partition that collides with an earlier output key. Keep both winners.
+statement ok
+CREATE TABLE dl.paths (path VARCHAR, ts TIMESTAMP, in_scope BOOLEAN);
+INSERT INTO dl.paths VALUES ('a','2020-01-01',true),('b','2020-01-01',true),(' B ','2020-01-01',false);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.latest_paths AS
+WITH ranked AS (
+  SELECT path, ts, row_number() OVER (PARTITION BY path ORDER BY ts DESC) AS rn
+  FROM dl.paths WHERE in_scope = true
+)
+SELECT lower(trim(path)) AS path, ts FROM ranked WHERE rn = 1;
+
+foreach step 1 2 3 4 5 6
+
+statement ok
+INSERT INTO dl.paths
+SELECT k, make_date(2020, {step}+1, 1), true FROM (VALUES
+ (1,'a'),(1,NULL),(2,'b'),(2,'new'),(3,'a '),(4,'a'),(5,'B'),(6,chr(160)||'new')
+) t(seq,k) WHERE seq={step};
+
+statement ok
+PRAGMA refresh('latest_paths');
+
+query II
+WITH expected AS (SELECT lower(trim(path)) AS k, max(ts) AS ts FROM dl.paths WHERE in_scope GROUP BY path)
+SELECT (SELECT count(*) FROM (FROM dl.latest_paths EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.latest_paths));
+----
+0	0
+
+endloop

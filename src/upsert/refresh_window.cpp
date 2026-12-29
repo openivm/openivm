@@ -1260,12 +1260,46 @@ static string DuckLakeKeyFilter(Connection &con, const string &query, const Qual
 	return filters.empty() ? "" : " WHERE " + StringUtil::Join(filters, " AND ");
 }
 
+// For lower(trim(path)), a raw key already equal to its output cannot
+// collide with another such key. Once proved over the filtered source,
+// only appends since the verified watermark need the same check.
+static bool CanonicalWindowPaths(Connection &con, const DuckLakeSourceSpec &source, const string &table,
+                                 const string &incoming, const string &filter, const string &key,
+                                 const string &normalized, DuckLakeRefreshHints &hints) {
+	if (normalized != "TRY(\"system\".main.lower(\"system\".main.\"trim\"(p." + key + ")))") {
+		return false;
+	}
+	auto oid = Catalog::GetCatalog(*con.context, Identifier(source.loc.catalog_name)).GetOid();
+	auto prefix = "normalized:" + to_string(oid) + ":" + table + ":" + normalized + filter + ":";
+	auto prior = LookupDuckLakeProjection(*con.context, prefix + to_string(source.old_snap), "");
+	bool canonical = false;
+	if (!prior || *prior) {
+		auto rows = prior ? incoming : table;
+		// Only plain ASCII with no boundary space qualifies. Non-ASCII
+		// input needs the original check, including Unicode trimming.
+		auto check =
+		    con.Query("SELECT 1 FROM (SELECT " + key + " AS k FROM " + rows + filter +
+		              ") paths WHERE system.main.strlen(k) <> system.main.length(k) OR "
+		              "system.main.starts_with(k, ' ') OR system.main.ends_with(k, ' ') OR "
+		              "system.main.encode(k) IS DISTINCT FROM system.main.encode(system.main.lower(k)) LIMIT 1");
+		if (check->HasError()) {
+			return false;
+		}
+		canonical = check->RowCount() == 0;
+	}
+	hints.normalized_catalog = source.loc.catalog_name;
+	hints.normalized_proof = std::move(prefix);
+	hints.normalized = canonical;
+	return canonical;
+}
+
 // For append-only histories ordered by a visible date, a strictly newer batch
 // supplies the winning row of every incoming partition. Ties, NULLs and late
 // arrivals still go through the ordinary affected-partition program.
 static string AppendedWinners(Connection &con, const string &query, const string &table, const string &incoming,
                               const string &stored, const WindowOutput &output, const string &partition,
-                              const string &transform, const string &result_key = "") {
+                              const string &transform, const string &result_key = "",
+                              optional_ptr<const DuckLakeSourceSpec> source = nullptr) {
 	if (incoming.empty() || !output.cascade_delta.empty() || output.dialect != SqlDialect::DUCKDB ||
 	    !output.default_collation.empty() || query.find('*') != string::npos) {
 		return "";
@@ -1297,11 +1331,14 @@ static string AppendedWinners(Connection &con, const string &query, const string
 		auto normalized = [&](const string &alias) {
 			return BuildLineageColumnExpr(partition, transform, alias);
 		};
-		sql += " AND NOT EXISTS (SELECT v." + visible + " FROM " + stored + " v SEMI JOIN arrivals a ON v." + visible +
-		       " IS NOT DISTINCT FROM " + normalized("a") + " EXCEPT ALL SELECT " + normalized("p") + " FROM (SELECT " +
-		       key + " FROM " + table + filter + ") p JOIN (SELECT " + key +
-		       ", count(*) FROM arrivals GROUP BY 1) i(k,n) ON p." + key + " IS NOT DISTINCT FROM i.k GROUP BY p." +
-		       key + " HAVING count(*) > max(i.n))";
+		if (!source || !output.lake_hints ||
+		    !CanonicalWindowPaths(con, *source, table, incoming, filter, key, normalized("p"), *output.lake_hints)) {
+			sql += " AND NOT EXISTS (SELECT v." + visible + " FROM " + stored + " v SEMI JOIN arrivals a ON v." +
+			       visible + " IS NOT DISTINCT FROM " + normalized("a") + " EXCEPT ALL SELECT " + normalized("p") +
+			       " FROM (SELECT " + key + " FROM " + table + filter + ") p JOIN (SELECT " + key +
+			       ", count(*) FROM arrivals GROUP BY 1) i(k,n) ON p." + key + " IS NOT DISTINCT FROM i.k GROUP BY p." +
+			       key + " HAVING count(*) > max(i.n))";
+		}
 	}
 	auto proof = con.Query(sql + ") FROM arrivals");
 	if (proof->HasError() || proof->RowCount() != 1) {
@@ -1331,8 +1368,8 @@ static bool BuildDerivedKeyScope(Connection &con, RefreshMetadata &metadata, con
 	string base_table, delta_table;
 	bool inserted = false;
 	auto &source_name = keys.front().source;
+	vector<DuckLakeSourceSpec> specs;
 	if (metadata.IsDuckLakeTable(target.view_name, delta_table_names.front())) {
-		vector<DuckLakeSourceSpec> specs;
 		if (!BuildDuckLakeSourceSpecs(metadata, target, delta_table_names, specs) ||
 		    !FindDuckLakeSourceSpec(specs, source_name)) {
 			return false;
@@ -1415,7 +1452,7 @@ static bool BuildDerivedKeyScope(Connection &con, RefreshMetadata &metadata, con
 		if (inserted && keys.size() == 1) {
 			auto &key = keys.front();
 			auto winners = AppendedWinners(con, view_query_sql, base_table, delta_table, data_table, output,
-			                               key.source_col, key.source_cast, key.output_col);
+			                               key.source_col, key.source_cast, key.output_col, &specs.front());
 			if (!winners.empty()) {
 				affected_keys_sql = std::move(winners);
 				scoped_query = [](const string &name) {

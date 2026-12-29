@@ -1566,6 +1566,12 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 						                                             pin.first + "' before data refresh");
 					}
 					meta_post_sql = StringUtil::Replace(meta_post_sql, placeholder, to_string(pin.second));
+					// The check describes these source rows even if the watermark write fails.
+					// It is reusable only by an insertion feed starting at this exact pin.
+					if (pin.first == lake_hints.normalized_catalog && !lake_hints.normalized_proof.empty()) {
+						RememberDuckLakeProjection(context, lake_hints.normalized_proof + to_string(pin.second),
+						                           lake_hints.normalized);
+					}
 				}
 				// A failing watermark update is archived with the snapshot IDs it ran with.
 				set_archived_program();

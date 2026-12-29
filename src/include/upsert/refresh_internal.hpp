@@ -229,6 +229,10 @@ struct DuckLakeRefreshHints {
 	bool entire_partition = false;
 	string pair_stage;
 	string advanced_order;
+	// Tie a normalized key check to the verified source watermark.
+	string normalized_catalog;
+	string normalized_proof;
+	bool normalized = false;
 	// Binary text columns whose changed rows may already witness both sides of a DISTINCT.
 	vector<string> set_columns;
 	string set_check;
