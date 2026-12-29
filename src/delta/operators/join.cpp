@@ -2702,6 +2702,55 @@ static bool ScopeKeyGroupPositions(const DeltaOperatorInput &input, vector<idx_t
 	return true;
 }
 
+// Changes to a single-key lookup need only name keys on the preserved side.
+// A predicate, another join or the repair key itself could also read the old
+// payload. In those cases the negative half of the feed is indispensable.
+string DuckLakeScopeLookupColumn(const DeltaOperatorInput &input, const vector<JoinLeafInfo> &leaves, size_t i) {
+	auto &leaf = leaves[i];
+	auto *scan = leaf.get;
+	if (!scan || scan->table_filters.HasFilters()) {
+		return "";
+	}
+	const LogicalOperator *parent = nullptr;
+	idx_t side = 0;
+	auto node = input.plan.get();
+	for (auto step : leaf.path) {
+		if (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+			parent = node;
+			side = step;
+		}
+		node = node->children[step].get();
+	}
+	if (!parent) {
+		return "";
+	}
+	auto &join = parent->Cast<LogicalComparisonJoin>();
+	if (join.join_type != (side == 1 ? JoinType::LEFT : JoinType::RIGHT) || !IsKeyEquality(join)) {
+		return "";
+	}
+	auto &lookup = *join.children[side];
+	auto &condition = join.conditions.front();
+	auto binding = (side ? condition.GetRHS() : condition.GetLHS()).Cast<BoundColumnRefExpression>().Binding();
+	vector<idx_t> positions;
+	if (TraceKeyInput(&lookup, binding) != scan || !ScopeKeyGroupPositions(input, positions)) {
+		return "";
+	}
+	ScopeKeyWalk walk;
+	walk.leaves = &leaves;
+	walk.changed = 1ULL << i;
+	auto bindings = input.plan->GetColumnBindings();
+	for (auto pos : positions) {
+		walk.needed.insert(bindings.at(pos));
+	}
+	if (!walk.Walk(*input.plan) || !(walk.probe & walk.changed)) {
+		return "";
+	}
+	auto columns = scan->GetColumnBindings();
+	auto it = std::find(columns.begin(), columns.end(), binding);
+	string name;
+	return it != columns.end() && ScanColumnName(*scan, it - columns.begin(), name) ? name : "";
+}
+
 static vector<unique_ptr<LogicalOperator>>
 BuildRegularJoinTerms(DeltaOperatorInput input, ClientContext &context, Binder &binder,
                       const vector<JoinLeafInfo> &leaves, uint64_t unchanged_mask, bool has_left_join,

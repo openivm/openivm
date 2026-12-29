@@ -761,6 +761,23 @@ WITH ranked AS (
 )
 SELECT m.id, w.payload FROM ranked m LEFT JOIN dl.winners w ON m.grp=w.grp WHERE m.rn=1;
 
+# A changed winner can be probed by key alone even if a later LEFT JOIN
+# reads its payload. The second use below filters that payload, so it
+# needs the before-image when 'a' stops qualifying.
+statement ok
+CREATE TABLE dl.score_tags(payload INT, label VARCHAR);
+INSERT INTO dl.score_tags VALUES (3,'old'),(7,'new'),(7,'duplicate');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.member_labels AS
+SELECT m.id, w.payload, t.label FROM dl.members m
+LEFT JOIN dl.winners w ON m.grp=w.grp LEFT JOIN dl.score_tags t ON w.payload=t.payload;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.member_filtered AS
+SELECT m.id, w.payload, t.label FROM dl.members m
+LEFT JOIN dl.winners w ON m.grp=w.grp AND w.payload<6 LEFT JOIN dl.score_tags t ON w.payload=t.payload;
+
 # Moving b to d removes an old lookup key despite equal insert and delete counts.
 loop pass 0 2
 
@@ -784,6 +801,35 @@ PRAGMA refresh('winners');
 query II
 SELECT (SELECT count(*) FROM (FROM dl.winners EXCEPT ALL FROM dl.scores)),
        (SELECT count(*) FROM (FROM dl.scores EXCEPT ALL FROM dl.winners));
+----
+0	0
+
+statement ok
+PRAGMA refresh('member_labels');
+
+query II
+WITH expected AS (SELECT m.id, w.payload, t.label FROM dl.members m
+ LEFT JOIN dl.scores w ON m.grp=w.grp LEFT JOIN dl.score_tags t ON w.payload=t.payload)
+SELECT (SELECT count(*) FROM (FROM dl.member_labels EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.member_labels));
+----
+0	0
+
+query II
+SELECT contains(content,'ducklake_table_insertions('),
+       contains(content,'ducklake_table_deletions(') = {pass}::BOOLEAN
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d656d6265725f6c6162656c73_.sql');
+----
+true	true
+
+statement ok
+PRAGMA refresh('member_filtered');
+
+query II
+WITH expected AS (SELECT m.id, w.payload, t.label FROM dl.members m
+ LEFT JOIN dl.scores w ON m.grp=w.grp AND w.payload<6 LEFT JOIN dl.score_tags t ON w.payload=t.payload)
+SELECT (SELECT count(*) FROM (FROM dl.member_filtered EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.member_filtered));
 ----
 0	0
 

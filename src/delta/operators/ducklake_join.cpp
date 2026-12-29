@@ -98,6 +98,7 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 	// building the term so unchanged tables do not force a full plan copy/rewrite.
 	vector<bool> empty_table_delta(N, false);
 	vector<bool> activity_known(N, false);
+	vector<bool> covered(N, false);
 	if (skip_empty_enabled) {
 		auto compile_facts = openivm::CompileFactsContextSlot::Get(context);
 		struct Probe {
@@ -130,6 +131,10 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 					string proof;
 					auto change = compile_facts.ducklake_single_changes.find(delta);
 					if (change != compile_facts.ducklake_single_changes.end()) {
+						auto column = DuckLakeScopeLookupColumn(input, leaves, i);
+						covered[i] =
+						    !column.empty() &&
+						    LookupDuckLakeProjection(context, change->second + ":paired:" + column, "").value_or(false);
 						proof = change->second + ":join:" + NetDeltaProbeSQL(con, get, "");
 						auto cached = LookupDuckLakeProjection(context, proof, change->second);
 						// No projection can hide the changed field if the leaf
@@ -280,7 +285,17 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 		// Replace leaf[i] with its delta: a bare GET directly, a GET wrapped in projections/filters by rewriting the
 		// entire subtree. Flattened leaves are always bare GETs under pass-through wrappers.
 		auto kind = flattened_leaves ? JoinLeafPath::FLATTENED : JoinLeafPath::REGULAR;
-		auto mul_binding = ReplaceLeafWithDelta(input, context, binder, term, term_root, leaves[i], source_cache, kind);
+		// When every deletion has an insertion with the same lookup key,
+		// the insertions cover this term's probe. Never transfer that proof
+		// to another alias of the same table.
+		DeltaSourceCache local;
+		if (covered[i]) {
+			auto table = leaves[i].get->GetTable().get();
+			local[table] = source_cache.at(table);
+			local[table].insert_only_through = current_snapshots[i];
+		}
+		auto mul_binding = ReplaceLeafWithDelta(input, context, binder, term, term_root, leaves[i],
+		                                        covered[i] ? local : source_cache, kind);
 
 		// Telescoping: pin leaves j > i to old snapshot (AT VERSION).
 		// Leaves j < i stay at current state (already the default).
