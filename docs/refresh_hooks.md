@@ -51,8 +51,10 @@ The examples below register hooks by selecting the key this way. A hook row whos
   the selected views. A late error rolls back the transactional writes of the entire cascade or
   pipeline. A hook cannot start or end a transaction, including through `EXPLAIN ANALYZE`
   or a nested program. Run checkpoints outside hooks. DuckLake can perform checkpoint
-  maintenance on another connection. An unreadable hook table, a view in its place or an
-  invalid mode on a selected view fails the refresh.
+  maintenance on another connection. For the same reason a hook cannot call
+  `ducklake_commit` or the table function `json_execute_serialized_sql`. The `PRAGMA` with
+  that name runs in the refresh transaction and can be used. An unreadable hook table, a view
+  in its place or an invalid mode on a selected view fails the refresh.
 - **Write destinations.** All three modes may read attached databases and write temporary
   tables or the view's own database. An attempted persistent write to another database fails
   the refresh, even if a `replace` hook would be the only writer. A DuckLake function such as

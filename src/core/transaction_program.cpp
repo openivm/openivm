@@ -201,7 +201,7 @@ ProgramStatementState &GetStatementState(ClientContext &context) {
 // Check every program statement before scheduling, including generated lifecycle SQL. A top-level statement
 // check misses transaction control inside EXPLAIN ANALYZE. GetChildren also visits the plan behind EXECUTE.
 // Effects that occur during binding have to be guarded earlier (see LakeTransaction::RecordBindWrite).
-void ReadyProgramPipelines(const PhysicalOperator &op) {
+void ReadyProgramPipelines(ClientContext &context, const PhysicalOperator &op) {
 	if (op.type == PhysicalOperatorType::TRANSACTION) {
 		throw InvalidInputException(
 		    "A refresh hook cannot start or end a transaction: it runs in the refresh transaction");
@@ -212,13 +212,16 @@ void ReadyProgramPipelines(const PhysicalOperator &op) {
 		if (name == "checkpoint" || name == "force_checkpoint") {
 			throw InvalidInputException("A refresh hook cannot run CHECKPOINT. Run it outside refresh");
 		}
+		if (name == "ducklake_commit") {
+			RejectInHook(context, name);
+		}
 	}
 	// As in Executor::InitializeInternal, ready the detached recursive CTE pipelines after Build.
 	if (op.type == PhysicalOperatorType::RECURSIVE_CTE) {
 		op.Cast<PhysicalRecursiveCTE>().recursive_meta_pipeline->Ready();
 	}
 	for (auto &child : op.GetChildren()) {
-		ReadyProgramPipelines(child.get());
+		ReadyProgramPipelines(context, child.get());
 	}
 }
 
@@ -509,7 +512,7 @@ public:
 		// Without this step the scan reads nothing. Rescheduled pipelines get no runtime filter edges.
 		pipelines.build_state.ResolveExternalInputs(meta_pipelines, false);
 		pipelines.root->Ready();
-		ReadyProgramPipelines(plan.Root());
+		ReadyProgramPipelines(client, plan.Root());
 		vector<shared_ptr<Event>> events;
 		executor.ReschedulePipelines(meta_pipelines, events);
 		// This is DuckDB's recursive-CTE execution pattern: reschedule work on
@@ -610,6 +613,14 @@ void RegisterProgramWrite(ClientContext &context, AttachedDatabase &database, Da
 	}
 	MetaTransaction::Get(context).ModifyDatabase(database, modifications);
 	statement.wrote = true;
+}
+
+void RejectInHook(ClientContext &context, const Identifier &function) {
+	auto running = GetStatementState(context).running;
+	if (running && running->hook_owner) {
+		throw InvalidInputException("A refresh hook cannot call %s: it runs outside the refresh transaction",
+		                            function.GetIdentifierName());
+	}
 }
 
 bool OwnsTransaction(ClientContext &context) {

@@ -100,14 +100,16 @@ private:
 	map<pair<idx_t, string>, weak_ptr<ClientContext>> connections;
 };
 
-// DuckLake flushes file deletions while binding, even for PREPARE, EXPLAIN or an empty result.
-// Observe the resolved function and its actual argument before that happens. A plan walk is too late.
-struct FlushInfo : TableFunctionInfo {
-	explicit FlushInfo(table_function_bind_operator_t bind) : bind(bind) {
+// The binder of a function that can already write while it is bound, even for PREPARE, EXPLAIN or an empty result.
+// Its wrapper sees the resolved function and its actual argument before that happens. A plan walk is too late.
+struct WrappedBinder : TableFunctionInfo {
+	explicit WrappedBinder(const TableFunction &function) : bind(function.bind), bind_operator(function.bind_operator) {
 	}
-	table_function_bind_operator_t bind;
+	table_function_bind_t bind;
+	table_function_bind_operator_t bind_operator;
 };
 
+// DuckLake flushes file deletions.
 static unique_ptr<LogicalOperator> BindFlush(ClientContext &context, TableFunctionBindInput &input, TableIndex index,
                                              vector<Identifier> &names) {
 	if (!input.inputs[0].IsNull()) {
@@ -116,39 +118,22 @@ static unique_ptr<LogicalOperator> BindFlush(ClientContext &context, TableFuncti
 			LakeTransaction::RecordBindWrite(context, *lake);
 		}
 	}
-	return input.info->Cast<FlushInfo>().bind(context, input, index, names);
+	return input.info->Cast<WrappedBinder>().bind_operator(context, input, index, names);
+}
+
+// Binds its query, which can be such a flush, and runs it on a connection of its own.
+static unique_ptr<FunctionData> BindSerializedSQL(ClientContext &context, TableFunctionBindInput &input,
+                                                  vector<LogicalType> &types, vector<Identifier> &names) {
+	RejectInHook(context, input.table_function.GetName());
+	return input.info->Cast<WrappedBinder>().bind(context, input, types, names);
 }
 
 class LakeConnectionCallback : public ExtensionCallback {
 public:
 	// LOAD ducklake AS x gives the extension and its functions the name x.
 	void OnExtensionLoaded(DatabaseInstance &db, const string &name) override {
-		// Publish a new catalog entry. Bound statements can still reference the original overload.
-		lock_guard<mutex> guard(lock);
-		auto &catalog = Catalog::GetSystemCatalog(db);
-		auto transaction = CatalogTransaction::GetSystemTransaction(db);
-		auto &schema = catalog.GetSchema(transaction, Identifier::DefaultSchema());
-		auto entry =
-		    schema.GetEntry(transaction, CatalogType::TABLE_FUNCTION_ENTRY, Identifier("ducklake_flush_inlined_data"));
-		if (!entry || entry->extension_name != Identifier(name)) {
-			return;
-		}
-		auto &flush = entry->Cast<TableFunctionCatalogEntry>();
-		auto &function = *flush.functions.GetFunctionByOffset(0);
-		if (function.bind_operator == BindFlush) {
-			return;
-		}
-		if (flush.functions.Size() != 1 || !function.bind_operator || function.function_info) {
-			throw NotImplementedException("Unsupported DuckLake flush binder");
-		}
-		auto copy = function;
-		copy.function_info = make_shared_ptr<FlushInfo>(function.bind_operator);
-		copy.bind_operator = BindFlush;
-		CreateTableFunctionInfo info(std::move(copy));
-		info.extension_name = flush.extension_name;
-		info.descriptions = flush.descriptions;
-		info.on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
-		catalog.CreateFunction(transaction, info);
+		WrapBinder(db, name, "ducklake_flush_inlined_data", nullptr, BindFlush);
+		WrapBinder(db, name, "json_execute_serialized_sql", BindSerializedSQL, nullptr);
 	}
 
 	void OnConnectionOpened(ClientContext &context) override {
@@ -157,6 +142,37 @@ public:
 	}
 
 private:
+	void WrapBinder(DatabaseInstance &db, const string &extension, const string &name, table_function_bind_t bind,
+	                table_function_bind_operator_t bind_operator) {
+		// Publish a new catalog entry. Bound statements can still reference the original overload.
+		lock_guard<mutex> guard(lock);
+		auto &catalog = Catalog::GetSystemCatalog(db);
+		auto transaction = CatalogTransaction::GetSystemTransaction(db);
+		auto &schema = catalog.GetSchema(transaction, Identifier::DefaultSchema());
+		auto found = schema.GetEntry(transaction, CatalogType::TABLE_FUNCTION_ENTRY, Identifier(name));
+		if (!found || found->extension_name != Identifier(extension)) {
+			return;
+		}
+		auto &entry = found->Cast<TableFunctionCatalogEntry>();
+		auto &function = *entry.functions.GetFunctionByOffset(0);
+		if (function.bind == bind && function.bind_operator == bind_operator) {
+			return;
+		}
+		if (entry.functions.Size() != 1 || !function.bind != !bind || !function.bind_operator != !bind_operator ||
+		    function.function_info) {
+			throw NotImplementedException("Unsupported binder of %s", name);
+		}
+		auto copy = function;
+		copy.function_info = make_shared_ptr<WrappedBinder>(function);
+		copy.bind = bind;
+		copy.bind_operator = bind_operator;
+		CreateTableFunctionInfo info(std::move(copy));
+		info.extension_name = entry.extension_name;
+		info.descriptions = entry.descriptions;
+		info.on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
+		catalog.CreateFunction(transaction, info);
+	}
+
 	mutex lock;
 };
 
