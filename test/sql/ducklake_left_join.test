@@ -1238,3 +1238,79 @@ SELECT (SELECT count(*) FROM (FROM dl.paired_tags EXCEPT ALL FROM expected_paire
        (SELECT count(*) FROM (FROM expected_paired_tags EXCEPT ALL FROM dl.paired_tags));
 ----
 0	0
+
+# A changed normalized price can apply to a real NULL tag or a missing tag.
+# Only the missing tag needs the anti join. Overlapping lookup keys and duplicate
+# driver rows must not change the multiplicity of the repaired result.
+statement ok
+CREATE TABLE dl.fees (slug VARCHAR, fee INTEGER);
+INSERT INTO dl.tag_accounts VALUES (130, 1300, 'blue'), (130, 1300, 'blue'), (140, 1400, 'red'),
+                                   (150, 1500, 'green'), (160, NULL, 'none');
+INSERT INTO dl.tags VALUES (1300, 'Blue'), (1300, 'Blue'), (1400, NULL);
+INSERT INTO dl.star_events VALUES (904, 130, 'x', 'y', 'z', 1, 0), (905, 140, 'x', 'y', 'z', 1, 0),
+                                  (906, 150, 'x', 'y', 'z', 1, 0), (907, 160, 'x', 'y', 'z', 1, 0);
+CREATE VIEW expected_padded_prices AS
+WITH joined AS (
+    SELECT x.event_id, r.code, lower(coalesce(s.tag, 'MISSING')) AS slug
+    FROM dl.star_events x
+    JOIN dl.tag_accounts r ON x.account_id = r.account_id
+    LEFT JOIN dl.tags s ON r.customer_key = s.k
+)
+SELECT e.event_id, e.slug, b.amount, f.fee
+FROM joined e
+LEFT JOIN dl.tag_prices b ON e.slug = b.slug
+LEFT JOIN dl.fees f ON e.code = f.slug;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.padded_prices AS
+WITH joined AS (
+    SELECT x.event_id, r.code, lower(coalesce(s.tag, 'MISSING')) AS slug
+    FROM dl.star_events x
+    JOIN dl.tag_accounts r ON x.account_id = r.account_id
+    LEFT JOIN dl.tags s ON r.customer_key = s.k
+)
+SELECT e.event_id, e.slug, b.amount, f.fee
+FROM joined e
+LEFT JOIN dl.tag_prices b ON e.slug = b.slug
+LEFT JOIN dl.fees f ON e.code = f.slug;
+
+statement ok
+DELETE FROM dl.tag_prices WHERE amount = 4;
+INSERT INTO dl.tag_prices VALUES ('blue', 2), ('blue', 3), ('missing', 4), (NULL, 5);
+INSERT INTO dl.fees VALUES ('blue', 6), ('blue', 7);
+INSERT INTO dl.star_events VALUES (908, 130, 'x', 'y', 'z', 1, 0);
+PRAGMA refresh('padded_prices');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.padded_prices EXCEPT ALL FROM expected_padded_prices)),
+       (SELECT count(*) FROM (FROM expected_padded_prices EXCEPT ALL FROM dl.padded_prices));
+----
+0	0
+
+query I
+SELECT contains(lower(split_part(content, ') openivm_scope;', 1)), 'anti join')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_' || lower(hex('padded_prices')) || '_.sql');
+----
+true
+
+statement ok
+DELETE FROM dl.tag_prices WHERE slug IN ('missing', 'blue');
+DELETE FROM dl.fees WHERE fee = 7;
+PRAGMA refresh('padded_prices');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.padded_prices EXCEPT ALL FROM expected_padded_prices)),
+       (SELECT count(*) FROM (FROM expected_padded_prices EXCEPT ALL FROM dl.padded_prices));
+----
+0	0
+
+statement ok
+INSERT INTO dl.tag_prices VALUES ('blue', 18), (NULL, 2);
+UPDATE dl.fees SET fee = 1;
+PRAGMA refresh('padded_prices');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.padded_prices EXCEPT ALL FROM expected_padded_prices)),
+       (SELECT count(*) FROM (FROM expected_padded_prices EXCEPT ALL FROM dl.padded_prices));
+----
+0	0

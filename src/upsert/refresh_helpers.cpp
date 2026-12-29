@@ -21,6 +21,8 @@
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/comparison_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
@@ -1681,6 +1683,37 @@ static string RestrictSiblingLookups(const string &query) {
 	return query;
 }
 
+// Keep the generated LOWER(COALESCE(column, constant)) expression and its
+// binding intact when changing the input from the joined row to the lookup.
+static string LookupOnlyComparison(JoinScopeCTEs &scope, const ParsedExpression &value, const Identifier &joined,
+                                   const Identifier &lookup) {
+	if (value.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return {};
+	}
+	auto copy = value.Copy();
+	auto &fn = copy->Cast<FunctionExpression>();
+	auto &name = fn.GetQualifiedName();
+	if (name.Catalog() != Identifier("system") || name.Schema() != Identifier("main") ||
+	    fn.FunctionName() != Identifier("lower") || fn.Distinct() || fn.Filter() ||
+	    (fn.OrderBy() && !fn.OrderBy()->orders.empty()) || fn.GetArguments().size() != 1) {
+		return {};
+	}
+	auto &arg = *fn.GetArgumentsMutable().front().GetExpressionMutable();
+	if (arg.GetExpressionType() != ExpressionType::OPERATOR_COALESCE) {
+		return {};
+	}
+	auto &children = arg.Cast<OperatorExpression>().GetChildrenMutable();
+	if (children.size() != 2 || children[1]->GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return {};
+	}
+	auto col = scope.Column(*children[0], joined);
+	if (col.empty() || scope.Column(*children[0], lookup) != col || scope.InputColumn(joined, col, lookup) != col) {
+		return {};
+	}
+	children.front() = make_uniq<ColumnRefExpression>(col, lookup);
+	return copy->ToString();
+}
+
 // A key-only UNION of semi joins against different fields of the same
 // lookup can test both fields in one scan. This preserves membership,
 // not multiplicity. Only the set of affected keys can consume this SQL.
@@ -1697,6 +1730,30 @@ string CombineDuckLakeLookupScans(const string &query) {
 		idx_t result;
 		Identifier delta;
 		Identifier match;
+		Identifier lookup;
+		Identifier lookup_key;
+		string expression;
+	};
+	auto direct_scan = [&](const Identifier &name) {
+		auto scan = scope.Select(name, true);
+		if (!scan || scan->from_table->type != TableReferenceType::BASE_TABLE || scan->from_table->sample ||
+		    scan->from_table->Cast<BaseTableRef>().GetQualifiedName().Catalog().empty() ||
+		    scan->select_list.size() != ctes.at(name)->aliases.size() ||
+		    !std::all_of(scan->select_list.begin(), scan->select_list.end(),
+		                 [](const auto &col) { return col->GetExpressionClass() == ExpressionClass::COLUMN_REF; })) {
+			return false;
+		}
+		if (scan->where_clause) {
+			if (scan->where_clause->GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+				return false;
+			}
+			auto &filter = scan->where_clause->Cast<ComparisonExpression>();
+			if (filter.Left().GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+			    filter.Right().GetExpressionClass() != ExpressionClass::CONSTANT) {
+				return false;
+			}
+		}
+		return true;
 	};
 	auto read = [&](QueryNode &node, Probe &out) {
 		auto arm = scope.Select(node);
@@ -1718,36 +1775,49 @@ string CombineDuckLakeLookupScans(const string &query) {
 		if (!input || out.delta.empty()) {
 			return false;
 		}
+		auto &condition = join->condition->Cast<ComparisonExpression>();
+		auto value = &condition.Left();
+		out.match = scope.Column(condition.Right(), out.delta);
+		if (out.match.empty()) {
+			value = &condition.Right();
+			out.match = scope.Column(condition.Left(), out.delta);
+		}
+		if (out.match.empty()) {
+			return false;
+		}
+		auto result = scope.InputColumn(name, scope.Column(*project->select_list.front(), name), driver);
+		auto key = scope.Column(*value, driver);
+		if (auto outer = scope.Join(driver, JoinType::LEFT)) {
+			// A LEFT JOIN before this probe can contribute a match either
+			// through its lookup row or through the padded NULL row. Only
+			// move the comparison if it reads the lookup alone.
+			out.lookup = scope.Relation(*outer->right);
+			auto left = scope.Relation(*outer->left);
+			auto &on = outer->condition->Cast<ComparisonExpression>();
+			key = scope.Column(on.Left(), left);
+			out.lookup_key = scope.Column(on.Right(), out.lookup);
+			if (key.empty() || out.lookup_key.empty()) {
+				key = scope.Column(on.Right(), left);
+				out.lookup_key = scope.Column(on.Left(), out.lookup);
+			}
+			out.expression = LookupOnlyComparison(scope, *value, driver, out.lookup);
+			if (out.lookup_key.empty() || out.expression.empty() || !direct_scan(out.lookup)) {
+				return false;
+			}
+			result = scope.InputColumn(driver, result, left);
+			driver = left;
+			input = scope.Select(driver, true);
+			if (!input) {
+				return false;
+			}
+		}
 		// Optimizer pruning can leave an intervening projection of
 		// direct columns and typed NULL placeholders.
 		auto projected = scope.Relation(*input->from_table);
 		out.scan = projected.empty() ? driver : projected;
-		auto scan = scope.Select(out.scan, true);
-		if (!scan || scan->from_table->type != TableReferenceType::BASE_TABLE || scan->from_table->sample ||
-		    scan->from_table->Cast<BaseTableRef>().GetQualifiedName().Catalog().empty() ||
-		    scan->select_list.size() != ctes.at(out.scan)->aliases.size() ||
-		    !std::all_of(scan->select_list.begin(), scan->select_list.end(),
-		                 [](const auto &col) { return col->GetExpressionClass() == ExpressionClass::COLUMN_REF; })) {
+		if (!direct_scan(out.scan)) {
 			return false;
 		}
-		if (scan->where_clause) {
-			if (scan->where_clause->GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
-				return false;
-			}
-			auto &filter = scan->where_clause->Cast<ComparisonExpression>();
-			if (filter.Left().GetExpressionClass() != ExpressionClass::COLUMN_REF ||
-			    filter.Right().GetExpressionClass() != ExpressionClass::CONSTANT) {
-				return false;
-			}
-		}
-		auto &condition = join->condition->Cast<ComparisonExpression>();
-		auto key = scope.Column(condition.Left(), driver);
-		out.match = scope.Column(condition.Right(), out.delta);
-		if (key.empty() || out.match.empty()) {
-			key = scope.Column(condition.Right(), driver);
-			out.match = scope.Column(condition.Left(), out.delta);
-		}
-		auto result = scope.InputColumn(name, scope.Column(*project->select_list.front(), name), driver);
 		auto &columns = ctes.at(out.scan)->aliases;
 		auto index = [&](const Identifier &id) {
 			auto col = projected.empty() ? id : scope.InputColumn(driver, id, out.scan);
@@ -1755,7 +1825,7 @@ string CombineDuckLakeLookupScans(const string &query) {
 		};
 		out.key = index(key);
 		out.result = index(result);
-		return !out.match.empty() && out.key < columns.size() && out.result < columns.size();
+		return out.key < columns.size() && out.result < columns.size();
 	};
 	for (auto &entry : ctes) {
 		auto join = scope.Join(entry.first, JoinType::SEMI);
@@ -1776,31 +1846,59 @@ string CombineDuckLakeLookupScans(const string &query) {
 		if (!op.setop_all || op.setop_type != SetOperationType::UNION || op.children.size() < 2) {
 			continue;
 		}
-		for (idx_t i = 1; i < op.children.size(); i++) {
-			Probe a, b;
-			if (!read(*op.children[i - 1], a) || !read(*op.children[i], b) || a.result != b.result || a.key == b.key ||
-			    !ctes.at(a.scan)->query_node->Equals(ctes.at(b.scan)->query_node.get())) {
+		for (idx_t i = 0; i + 1 < op.children.size(); i++) {
+			Probe a;
+			if (!read(*op.children[i], a)) {
 				continue;
 			}
 			auto &cols = ctes.at(a.scan)->aliases;
-			if (cols.size() != ctes.at(b.scan)->aliases.size()) {
-				continue;
-			}
 			auto quote = [](const Identifier &id) {
 				return SqlUtils::QuoteIdentifier(id.GetIdentifierName());
 			};
+			auto prefix = "SELECT " + quote(cols[a.result]) + " FROM ";
+			string unmatched;
 			auto predicate = [&](Probe &p) {
-				return quote(cols[p.key]) + " IN (SELECT " + quote(p.match) + " FROM " + quote(p.delta) + ")";
+				auto col = quote(cols[p.key]);
+				if (p.lookup.empty()) {
+					return col + " IN (SELECT " + quote(p.match) + " FROM " + quote(p.delta) + ")";
+				}
+				auto lookup = quote(p.lookup);
+				auto right = quote(p.lookup_key);
+				auto delta = quote(p.delta);
+				auto test = " SEMI JOIN " + delta + " ON " + p.expression + " = " + delta + "." + quote(p.match);
+				// Evaluate the default once on a typed NULL from an empty
+				// LEFT JOIN. Only search for missing rows if it matched.
+				auto padded = "(VALUES (0)) v(openivm_probe_pad) LEFT JOIN " + lookup + " ON FALSE";
+				unmatched = " UNION ALL " + prefix + "(SELECT * FROM " + quote(a.scan) +
+				            " WHERE EXISTS (SELECT 1 FROM " + padded + test + ")) driver ANTI JOIN " + lookup +
+				            " ON driver." + col + " = " + lookup + "." + right;
+				return col + " IN (SELECT " + right + " FROM " + lookup + test + ")";
 			};
-			auto merged = ParseScopeQuery("SELECT " + quote(cols[a.result]) + " FROM " + quote(a.scan) + " WHERE " +
-			                              predicate(a) + " OR " + predicate(b));
+			vector<string> tests {predicate(a)};
+			for (idx_t j = i + 1; j < op.children.size(); j++) {
+				Probe b;
+				if (!read(*op.children[j], b) || a.result != b.result ||
+				    (a.key == b.key && a.lookup.empty() == b.lookup.empty()) ||
+				    (!b.lookup.empty() && !unmatched.empty()) || cols.size() != ctes.at(b.scan)->aliases.size() ||
+				    !ctes.at(a.scan)->query_node->Equals(ctes.at(b.scan)->query_node.get())) {
+					break;
+				}
+				tests.push_back(predicate(b));
+			}
+			if (tests.size() < 2) {
+				continue;
+			}
+			auto merged =
+			    ParseScopeQuery(prefix + quote(a.scan) + " WHERE " + StringUtil::Join(tests, " OR ") + unmatched);
 			// Change only the semi join's input. A second consumer of the
 			// same UNION might observe duplicates when both probes match.
-			if (op.children.size() > 2) {
+			if (op.children.size() > tests.size()) {
 				auto copy = node.Copy();
 				auto &legs = copy->Cast<SetOperationNode>().children;
-				legs[i - 1] = std::move(merged->node);
-				legs.erase_at(i);
+				legs[i] = std::move(merged->node);
+				for (idx_t j = 1; j < tests.size(); j++) {
+					legs.erase_at(i + 1);
+				}
 				merged->node = std::move(copy);
 			}
 			join->right = make_uniq<SubqueryRef>(std::move(merged), name);
