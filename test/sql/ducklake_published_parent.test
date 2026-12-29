@@ -1563,7 +1563,17 @@ JOIN dl.weights w ON s.d = w.d JOIN dl.rates r ON s.d = r.d;
 
 statement ok
 INSERT INTO dl.feed VALUES (7, 51), (7, 51), (NULL, 10);
+
+statement ok
 PRAGMA refresh('stage_input');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.stage_input EXCEPT ALL FROM stage_ref)),
+       (SELECT count(*) FROM (FROM stage_ref EXCEPT ALL FROM dl.stage_input));
+----
+0	0
+
+statement ok
 DELETE FROM openivm_refresh_profile;
 PRAGMA refresh('stage_join');
 
