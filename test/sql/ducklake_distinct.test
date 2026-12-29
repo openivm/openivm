@@ -651,13 +651,15 @@ true
 
 endloop
 
-# Both values already exist, but the added copies cannot all fit in
-# one row group. The bounded check must defer to the full proof.
+# Both values already exist. The first batch overflows the vector budget
+# and the second overflows a row group. Both need a larger witness set.
+foreach copies 5000 130000
+
 statement ok
 DELETE FROM openivm_refresh_profile;
 
 statement ok
-INSERT INTO dl.items SELECT 200 + i, IF(i = 0, 5, 8) FROM range(130000) t(i);
+INSERT INTO dl.items SELECT {copies} + i, IF(i = 0, 5, 8) FROM range({copies}) t(i);
 
 statement ok
 PRAGMA refresh('ready');
@@ -682,3 +684,5 @@ SELECT count(*) FROM openivm_refresh_profile
 WHERE step_name='check_empty_delta' AND detail='unchanged distinct input';
 ----
 1
+
+endloop

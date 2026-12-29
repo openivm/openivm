@@ -1948,8 +1948,9 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 		                         " + 1)) copies HAVING count(*) > " + threshold);
 		return !witness->HasError() && witness->RowCount() != 0;
 	}
-	// Any subset with enough copies proves presence. Try one row group of
-	// matches first, then the whole snapshot if a key has too few witnesses.
+	// Any subset with enough copies proves presence. Start with one vector
+	// of matches per changed value. If skew hides a rare value, widen to
+	// one row group and finally to the full snapshot.
 	auto witnessed = [&](const string &limit) {
 		auto result = con.Query("WITH d AS (SELECT *, row_number() OVER () AS g FROM " + stage +
 		                        "), matches AS (SELECT d.g, d.n FROM (SELECT " + key + " AS k FROM " + current +
@@ -1959,8 +1960,10 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 		                        to_string(groups));
 		return !result->HasError() && result->RowCount() == 1;
 	};
-	return (static_cast<idx_t>(groups) <= DEFAULT_ROW_GROUP_SIZE &&
-	        witnessed(" LIMIT " + to_string(DEFAULT_ROW_GROUP_SIZE))) ||
+	auto keys = static_cast<idx_t>(groups);
+	return (keys < DEFAULT_ROW_GROUP_SIZE / STANDARD_VECTOR_SIZE &&
+	        witnessed(" LIMIT " + to_string(keys * STANDARD_VECTOR_SIZE))) ||
+	       (keys <= DEFAULT_ROW_GROUP_SIZE && witnessed(" LIMIT " + to_string(DEFAULT_ROW_GROUP_SIZE))) ||
 	       witnessed("");
 }
 
