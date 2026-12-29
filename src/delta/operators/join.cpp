@@ -1227,14 +1227,12 @@ bool FactsProveSourceUnchanged(const openivm::CompileFacts &facts, TableCatalogE
 	return activity && activity->pending_rows == 0;
 }
 
-// Whether the pending changes of a scan's source cancel out on the columns the scan reads, as when a change
-// only touches other columns.
-string NetDeltaProbeSQL(Connection &con, LogicalGet &get, const string &pending_rows) {
-	vector<string> columns;
+// Use the same value identities for both whole-feed and per-group cancellation checks.
+bool NetDeltaProbeColumns(Connection &con, LogicalGet &get, vector<string> &columns) {
 	auto collation = Settings::Get<DefaultCollationSetting>(*con.context);
 	for (auto &id : get.GetColumnIds()) {
 		if (id.IsVirtualColumn() || id.GetPrimaryIndex() >= get.names.size()) {
-			return "";
+			return false;
 		}
 		auto column = SqlUtils::QuoteIdentifier(get.names[id.GetPrimaryIndex()].GetIdentifierName());
 		// Values that compare equal but differ, such as case under a collation, are a change.
@@ -1242,7 +1240,7 @@ string NetDeltaProbeSQL(Connection &con, LogicalGet &get, const string &pending_
 		                                             SqlDialect::DUCKDB, collation);
 		columns.push_back(exact.empty() ? column : column + ", " + exact);
 	}
-	return NetDeltaProbeSQL(columns, pending_rows);
+	return true;
 }
 
 string NetDeltaProbeSQL(const vector<string> &columns, const string &pending_rows) {
@@ -1253,10 +1251,11 @@ string NetDeltaProbeSQL(const vector<string> &columns, const string &pending_row
 
 static bool DeltaNetsToNothing(Connection &con, LogicalGet &get, const string &pending_rows,
                                unordered_map<string, bool> &known) {
-	auto changes = NetDeltaProbeSQL(con, get, pending_rows);
-	if (changes.empty()) {
+	vector<string> columns;
+	if (!NetDeltaProbeColumns(con, get, columns)) {
 		return false;
 	}
+	auto changes = NetDeltaProbeSQL(columns, pending_rows);
 	auto entry = known.find(changes);
 	if (entry == known.end()) {
 		auto result = con.Query(changes);

@@ -872,6 +872,49 @@ true	true
 
 endloop
 
+# A score-only replacement for 'a' must not rewrite its member rows.
+# The same commit changes a visible payload for 'd', which has no members.
+statement ok
+UPDATE dl.scores SET score=score+1 WHERE grp='a';
+UPDATE dl.scores SET payload=8 WHERE grp='d';
+
+statement ok
+PRAGMA refresh('live_scores');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.live_scores EXCEPT ALL FROM dl.scores)),
+       (SELECT count(*) FROM (FROM dl.scores EXCEPT ALL FROM dl.live_scores));
+----
+0	0
+
+statement ok
+PRAGMA refresh('winners');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.winners EXCEPT ALL FROM dl.scores)),
+       (SELECT count(*) FROM (FROM dl.scores EXCEPT ALL FROM dl.winners));
+----
+0	0
+
+statement ok
+CREATE TEMP TABLE before_labels AS SELECT id FROM dl.current_snapshot();
+
+statement ok
+PRAGMA refresh('member_labels');
+
+query II
+WITH expected AS (SELECT m.id, w.payload, t.label FROM dl.members m
+ LEFT JOIN dl.scores w ON m.grp=w.grp LEFT JOIN dl.score_tags t ON w.payload=t.payload)
+SELECT (SELECT count(*) FROM (FROM dl.member_labels EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.member_labels));
+----
+0	0
+
+query I
+SELECT id=(SELECT id FROM before_labels) FROM dl.current_snapshot();
+----
+true
+
 # A changed account can lose its old value while another gains it. Only
 # the single-column DISTINCT projection is insensitive to the copy counts.
 statement ok

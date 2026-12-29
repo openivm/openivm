@@ -126,20 +126,23 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 			    })) {
 				auto delta = BuildDuckLakeSignedDeltaRelation({table_catalogs[i], table_schemas[i], table_names[i]},
 				                                              old_snapshots[i], current_snapshots[i]);
-				auto probe = NetDeltaProbeSQL(con, get, delta);
-				if (!probe.empty()) {
+				vector<string> columns;
+				if (NetDeltaProbeColumns(con, get, columns)) {
 					string proof;
+					bool partial = false;
 					auto change = compile_facts.ducklake_single_changes.find(delta);
 					if (change != compile_facts.ducklake_single_changes.end()) {
 						auto column = DuckLakeScopeLookupColumn(input, leaves, i);
 						covered[i] =
 						    !column.empty() &&
 						    LookupDuckLakeProjection(context, change->second + ":paired:" + column, "").value_or(false);
-						proof = change->second + ":join:" + NetDeltaProbeSQL(con, get, "");
-						auto cached = LookupDuckLakeProjection(context, proof, change->second);
+						bool complete = get.GetColumnIds().size() == get.GetTable()->GetColumns().LogicalColumnCount();
+						partial = covered[i] && !complete;
+						proof = change->second + (partial ? ":join_groups:" : ":join:") + NetDeltaProbeSQL(columns, "");
+						auto cached = LookupDuckLakeProjection(context, proof, partial ? "" : change->second);
 						// No projection can hide the changed field if the leaf
 						// reads every column. Keep the term for a compact write.
-						if (!cached && get.GetColumnIds().size() == get.GetTable()->GetColumns().LogicalColumnCount()) {
+						if (!cached && complete) {
 							cached = LookupDuckLakeProjection(context, change->second + ":compact", change->second);
 						}
 						if (cached) {
@@ -147,6 +150,18 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 							activity_known[i] = true;
 							continue;
 						}
+					}
+					// An entire parent row can change without changing this join's
+					// projection. For a partially cancelled feed, retain the signed
+					// grouping so those keys cannot trigger a downstream rewrite.
+					string probe;
+					if (partial && !columns.empty()) {
+						probe = "(SELECT CASE WHEN count(*) FILTER (WHERE n <> 0) = 0 THEN TRUE "
+						        "WHEN bool_and(n <> 0) THEN FALSE END FROM (SELECT sum(" +
+						        string(openivm::MULTIPLICITY_COL) + ") AS n FROM " + delta + " GROUP BY " +
+						        StringUtil::Join(columns, ", ") + ") groups_)";
+					} else {
+						probe = "NOT EXISTS (" + NetDeltaProbeSQL(columns, delta) + ")";
 					}
 					auto &check = net_probes[probe];
 					check.leaves.push_back(i);
@@ -162,14 +177,18 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 		if (!net_probes.empty()) {
 			vector<string> checks;
 			for (auto &probe : net_probes) {
-				checks.push_back("NOT EXISTS (" + probe.first + ")");
+				checks.push_back(probe.first);
 			}
 			auto result = con.Query("SELECT " + StringUtil::Join(checks, ", "));
 			if (!result->HasError() && result->RowCount() == 1) {
 				idx_t column = 0;
 				for (auto &probe : net_probes) {
 					auto empty = result->Collection().GetValue(column++, 0);
-					if (!empty.IsNull()) {
+					if (empty.IsNull()) {
+						for (auto leaf : probe.second.leaves) {
+							covered[leaf] = false;
+						}
+					} else {
 						auto verdict = empty.GetValue<bool>();
 						RememberDuckLakeProjection(context, probe.second.proof, verdict);
 						for (auto leaf : probe.second.leaves) {
