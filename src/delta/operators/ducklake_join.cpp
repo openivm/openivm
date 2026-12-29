@@ -148,6 +148,14 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 						partial = covered[i] && !complete;
 						proof = change->second + (partial ? ":join_groups:" : ":join:") + NetDeltaProbeSQL(columns, "");
 						auto cached = LookupDuckLakeProjection(context, proof, partial ? "" : change->second);
+						// The same partial projection can feed several joins.
+						// A mix of changed and cancelled groups is nonempty,
+						// but must keep both signs in every consumer.
+						if (partial && !cached &&
+						    LookupDuckLakeProjection(context, proof + ":signed", "").value_or(false)) {
+							covered[i] = false;
+							cached = false;
+						}
 						// No projection can hide the changed field if the leaf
 						// reads every column. Keep the term for a compact write.
 						if (!cached && complete) {
@@ -193,6 +201,9 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 				for (auto &probe : net_probes) {
 					auto empty = result->Collection().GetValue(column++, 0);
 					if (empty.IsNull()) {
+						if (!probe.second.proof.empty()) {
+							RememberDuckLakeProjection(context, probe.second.proof + ":signed", true);
+						}
 						for (auto leaf : probe.second.leaves) {
 							covered[leaf] = false;
 						}

@@ -872,6 +872,13 @@ true	true
 
 endloop
 
+# A sibling reads the same projection of winners but a different payload
+# from the last lookup.
+statement ok
+CREATE MATERIALIZED VIEW dl.member_tag_ids AS
+SELECT m.id, w.payload, t.payload AS tag_id FROM dl.members m
+LEFT JOIN dl.winners w ON m.grp=w.grp LEFT JOIN dl.score_tags t ON w.payload=t.payload;
+
 # A score-only replacement for 'a' must not rewrite its member rows.
 # The same commit changes a visible payload for 'd', which has no members.
 statement ok
@@ -907,6 +914,18 @@ WITH expected AS (SELECT m.id, w.payload, t.label FROM dl.members m
  LEFT JOIN dl.scores w ON m.grp=w.grp LEFT JOIN dl.score_tags t ON w.payload=t.payload)
 SELECT (SELECT count(*) FROM (FROM dl.member_labels EXCEPT ALL FROM expected)),
        (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.member_labels));
+----
+0	0
+
+# Keep both signs for the cancelled key in the second consumer too.
+statement ok
+PRAGMA refresh('member_tag_ids');
+
+query II
+WITH expected AS (SELECT m.id, w.payload, t.payload AS tag_id FROM dl.members m
+ LEFT JOIN dl.scores w ON m.grp=w.grp LEFT JOIN dl.score_tags t ON w.payload=t.payload)
+SELECT (SELECT count(*) FROM (FROM dl.member_tag_ids EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.member_tag_ids));
 ----
 0	0
 
