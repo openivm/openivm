@@ -365,7 +365,9 @@ def native_host_scenario(binary: Path, dsn: str, root: Path):
         archived = client.value(
             f"SELECT count(*),sum(committed_count) FROM control.{schema}.openivm_compiled_programs;"
         )
-        client.run(f"SET openivm_metadata_schema={sql_literal(moved_schema)};\nPRAGMA openivm_migrate_metadata('host');\nPRAGMA refresh('sales');\n")
+        client.run(
+            f"SET openivm_metadata_schema={sql_literal(moved_schema)};\nPRAGMA openivm_migrate_metadata('host');\nPRAGMA refresh('sales');\n"
+        )
         schema = moved_schema
         client = Client(binary, dsn, schema, host, configure=False)
         assert client.value(bag_difference("sales", base)) == "0"
