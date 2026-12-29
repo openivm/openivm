@@ -74,7 +74,7 @@ struct TrackedSources {
 
 	AffectedScopedQuery KeyedWindowSourceQuery(const string &view_query_sql, const string &key_collation,
 	                                           const vector<RefreshMetadata::WindowPartitionLineageOp> &key_ops,
-	                                           bool share_peers = false) const;
+	                                           bool share_lookups = false) const;
 
 	// The physical base or delta table of a source, or "" when it has none.
 	string Resolve(const string &table_name, bool delta_table) const {
@@ -440,7 +440,7 @@ static LineageAffectedKeysResult BuildLineageStandardAffectedKeysSQL(
 AffectedScopedQuery
 TrackedSources::KeyedWindowSourceQuery(const string &view_query_sql, const string &key_collation,
                                        const vector<RefreshMetadata::WindowPartitionLineageOp> &key_ops,
-                                       bool share_peers) const {
+                                       bool share_lookups) const {
 	if (std::all_of(key_ops.begin(), key_ops.end(), [](const RefreshMetadata::WindowPartitionLineageOp &op) {
 		    return op.source_cast.empty() && !op.source_col.empty() &&
 		           (op.kind == WindowLineageKind::DIRECT || op.kind == WindowLineageKind::LINEAR ||
@@ -473,16 +473,18 @@ TrackedSources::KeyedWindowSourceQuery(const string &view_query_sql, const strin
 		// Build each repeated lookup once, retaining the null-safe membership
 		// tests and the original bag of rows in each arm.
 		const string peer_prefix = "openivm_peer_values_";
-		share_peers =
-		    share_peers && keyed_sources.size() > 1 &&
-		    std::all_of(keyed_sources.begin(), keyed_sources.end(),
-		                [](const auto &source) {
-			                return std::any_of(source.second.begin(), source.second.end(),
-			                                   [](const auto &op) { return op.kind == WindowLineageKind::DIRECT; }) &&
-			                       std::any_of(source.second.begin(), source.second.end(),
-			                                   [](const auto &op) { return op.kind == WindowLineageKind::LOOKUP; });
-		                }) &&
-		    StringUtil::Lower(view_query_sql).find(peer_prefix) == string::npos;
+		auto lower = StringUtil::Lower(view_query_sql);
+		share_lookups = share_lookups && lower.find(peer_prefix) == string::npos;
+		const bool share_owner =
+		    share_lookups && StringUtil::Contains(lower, "union all") && !StringUtil::Contains(lower, "rowid");
+		const bool share_peers =
+		    share_lookups && keyed_sources.size() > 1 &&
+		    std::all_of(keyed_sources.begin(), keyed_sources.end(), [](const auto &source) {
+			    return std::any_of(source.second.begin(), source.second.end(),
+			                       [](const auto &op) { return op.kind == WindowLineageKind::DIRECT; }) &&
+			           std::any_of(source.second.begin(), source.second.end(),
+			                       [](const auto &op) { return op.kind == WindowLineageKind::LOOKUP; });
+		    });
 		return [=](const string &affected_table) {
 			vector<SqlUtils::SourceFilter> filters;
 			vector<string> peers;
@@ -516,6 +518,42 @@ TrackedSources::KeyedWindowSourceQuery(const string &view_query_sql, const strin
 				};
 			}
 			auto filtered = SqlUtils::AddSourceFilters(view_query_sql, filters);
+			if (share_owner) {
+				// In the point-in-time UNION a single owner supplies keys to
+				// several lookups. Scope it once, before both arms are ranked.
+				// Keep the event scans independent so each arm can prune by date.
+				auto statement = SqlUtils::TryParseSelect(filtered);
+				for (auto &source : keyed_sources) {
+					const auto &ops = source.second;
+					if (!statement || ops.size() != 1 || ops[0].kind != WindowLineageKind::DIRECT ||
+					    std::count_if(key_ops.begin(), key_ops.end(), [&](const auto &op) {
+						    return op.kind == WindowLineageKind::LOOKUP && op.lookup == ops[0].source &&
+						           op.lookup_out == ops[0].source_col;
+					    }) < 2) {
+						continue;
+					}
+					const auto &owner = source.first.source;
+					vector<BaseTableRef *> refs;
+					SqlUtils::VisitSourceReferences(*statement, [&](BaseTableRef &ref) {
+						if (ref.GetQualifiedName() == owner && !ref.alias.empty() && !ref.at_clause && !ref.sample &&
+						    ref.column_name_alias.empty()) {
+							refs.push_back(&ref);
+						}
+					});
+					if (refs.size() < 2) {
+						continue;
+					}
+					auto name = peer_prefix + to_string(peers.size());
+					auto predicate =
+					    AffectedSourceKeyFilter("openivm_owner", affected_table, ops[0].source_col, key_collation);
+					peers.push_back(name + " AS MATERIALIZED (SELECT * FROM " + owner.ToString() +
+					                " AS openivm_owner WHERE " + predicate + ")");
+					for (auto ref : refs) {
+						ref->SetQualifiedName(Identifier(name));
+					}
+					filtered = statement->ToString();
+				}
+			}
 			return peers.empty() ? filtered
 			                     : "WITH " + StringUtil::Join(peers, ", ") + " SELECT * FROM (" + filtered +
 			                           ") openivm_peer_rows";

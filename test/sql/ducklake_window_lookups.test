@@ -960,3 +960,61 @@ SELECT count(*) FROM openivm_refresh_profile
 WHERE step_name='distinct_support' AND detail='columns=2';
 ----
 1
+
+# The date arms and their later lookups read one owner bag for the affected keys.
+statement ok
+CREATE TABLE dl.pit_events(id VARCHAR, ts INT, val INT);
+CREATE TABLE dl.pit_owners(id VARCHAR, lk INT, rk INT, flag BOOLEAN);
+CREATE TABLE dl.pit_left(k INT, label VARCHAR);
+CREATE TABLE dl.pit_right(k INT, label VARCHAR);
+INSERT INTO dl.pit_events VALUES ('a',1,5), ('b',3,6), ('c',4,7);
+INSERT INTO dl.pit_owners VALUES ('a',1,1,true), ('b',2,1,false), ('c',3,NULL,false);
+INSERT INTO dl.pit_left VALUES (1,'one'), (2,'two'), (3,'three');
+INSERT INTO dl.pit_right VALUES (1,'right');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ranked_owner AS
+SELECT pick.id, pick.val, l.label, r.label AS second_label
+FROM (SELECT ev.id, ev.val, row_number() OVER (PARTITION BY ev.id ORDER BY ev.ts DESC, ev.val) AS rn
+      FROM (SELECT p.id, p.val, p.ts FROM dl.pit_events p JOIN dl.pit_owners o ON p.id=o.id WHERE o.flag
+            UNION ALL
+            SELECT p.id, p.val, p.ts FROM dl.pit_events p JOIN dl.pit_owners o ON p.id=o.id WHERE NOT o.flag) ev) pick
+JOIN dl.pit_owners a ON pick.id=a.id
+LEFT JOIN dl.pit_left l ON a.lk=l.k
+LEFT JOIN dl.pit_right r ON a.rk=r.k
+WHERE pick.rn=1;
+
+statement ok
+CREATE VIEW expected_owner AS
+SELECT pick.id, pick.val, l.label, r.label AS second_label
+FROM (SELECT ev.id, ev.val, row_number() OVER (PARTITION BY ev.id ORDER BY ev.ts DESC, ev.val) AS rn
+      FROM (SELECT p.id, p.val, p.ts FROM dl.pit_events p JOIN dl.pit_owners o ON p.id=o.id WHERE o.flag
+            UNION ALL
+            SELECT p.id, p.val, p.ts FROM dl.pit_events p JOIN dl.pit_owners o ON p.id=o.id WHERE NOT o.flag) ev) pick
+JOIN dl.pit_owners a ON pick.id=a.id
+LEFT JOIN dl.pit_left l ON a.lk=l.k
+LEFT JOIN dl.pit_right r ON a.rk=r.k
+WHERE pick.rn=1;
+
+loop stage 0 2
+
+statement ok
+INSERT INTO dl.pit_events SELECT 'a', 5, 9 WHERE {stage}=0;
+INSERT INTO dl.pit_left SELECT 1, 'one' WHERE {stage}=0;
+UPDATE dl.pit_owners SET flag=true, rk=NULL WHERE id='b' AND {stage}=1;
+DELETE FROM dl.pit_right WHERE {stage}=1;
+PRAGMA refresh('ranked_owner');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_owner EXCEPT ALL FROM expected_owner)),
+       (SELECT count(*) FROM (FROM expected_owner EXCEPT ALL FROM dl.ranked_owner));
+----
+0	0
+
+query I
+SELECT contains(content,'openivm_peer_values_0 AS MATERIALIZED') AND contains(content,'openivm_owner')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b65645f6f776e6572_.sql');
+----
+true
+
+endloop
