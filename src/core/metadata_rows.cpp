@@ -40,12 +40,17 @@ void ScanNativeTable(ClientContext &context, TableCatalogEntry &table, const vec
 	}
 }
 
-// Returns false, and sets the error, when there is no such native table or it lacks a requested column.
+// Reserve CATALOG for confirmed absence. ReadRefreshHooks tolerates a missing registry in older metadata,
+// but treating a wrong object type or missing column as absence would silently skip a registered hook.
 static bool TryScanMetadata(ClientContext &context, const QualifiedName &name, const MetadataRead &read,
                             MetadataRows &result) {
 	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, name);
 	auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
-	if (!entry || entry->type != CatalogType::TABLE_ENTRY || !entry->ParentCatalog().IsDuckCatalog()) {
+	if (entry && (entry->type != CatalogType::TABLE_ENTRY || !entry->ParentCatalog().IsDuckCatalog())) {
+		result.error = ErrorData(ExceptionType::BINDER, name.ToString() + " is not a native metadata table");
+		return false;
+	}
+	if (!entry) {
 		result.error = ErrorData(ExceptionType::CATALOG, "Table with name " + name.ToString() + " does not exist!");
 		return false;
 	}

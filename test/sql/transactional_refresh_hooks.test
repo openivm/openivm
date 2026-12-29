@@ -446,7 +446,7 @@ FROM openivm_views, m WHERE view_sql_name = 'm';
 ----
 2	false	true
 
-# A hook that writes to another database is staged only when that is known before the refresh.
+# External writes fail in autocommit and BEGIN, including targets bound after earlier DDL.
 statement ok
 ATTACH ':memory:' AS other;
 CREATE TABLE other.log(i INT);
@@ -456,7 +456,7 @@ UPDATE openivm_refresh_hooks SET hook_sql = 'CREATE TEMP TABLE late AS SELECT 1 
 statement error
 PRAGMA refresh('m');
 ----
-single attached database
+refresh hook cannot write to database
 
 query II
 SELECT (SELECT count(*) FROM other.log), n = (SELECT count(*) FROM t) FROM m;
@@ -470,7 +470,7 @@ BEGIN;
 statement error
 PRAGMA refresh('m');
 ----
-single attached database
+refresh hook cannot write to database
 
 statement ok
 ROLLBACK;
@@ -480,7 +480,13 @@ SELECT (SELECT count(*) FROM other.log), n = (SELECT count(*) FROM t) FROM m;
 ----
 0	false
 
+statement error
+PRAGMA refresh('m');
+----
+refresh hook cannot write to database
+
 statement ok
+DELETE FROM openivm_refresh_hooks;
 PRAGMA refresh('m');
 
 query II
@@ -489,13 +495,10 @@ SELECT (SELECT count(*) FROM (SELECT * FROM m EXCEPT ALL SELECT * FROM (SELECT c
 ----
 0	0
 
-statement ok
-DELETE FROM openivm_refresh_hooks;
-
 query II
 SELECT (SELECT count(*) FROM other.log), n = (SELECT count(*) FROM t) FROM m;
 ----
-1	true
+0	true
 
 # Naming the source catalog does not take a refresh out of the caller's transaction.
 statement ok
@@ -820,85 +823,60 @@ SELECT type FROM openivm_views WHERE view_sql_name = 'later';
 ----
 2
 
-# A staged hook is one transaction: a failed attempt leaves nothing that the retry would write again.
+# An external write after a local insert aborts the whole operation even if the caller tries COMMIT.
 statement ok
 DELETE FROM openivm_refresh_hooks;
-DELETE FROM other.log;
 INSERT INTO us VALUES (4, 4);
-INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO other.log VALUES (1); SELECT error(''stop'')', 'after' FROM openivm_views WHERE view_sql_name = 'first';
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO observed VALUES (9); INSERT INTO other.log VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'first';
+
+foreach transaction auto explicit
+
+onlyif transaction=explicit
+statement ok
+BEGIN;
 
 statement error
 PRAGMA refresh('first');
 ----
-stop
+refresh hook cannot write to database
 
-query III
-SELECT (SELECT count(*) FROM other.log), n, coalesce(pending_after_hook, false)
+onlyif transaction=explicit
+statement ok
+COMMIT;
+
+query IIII
+SELECT (SELECT count(*) FROM other.log), (SELECT count(*) FROM observed WHERE i = 9), n, coalesce(pending_after_hook, false)
 FROM first, openivm_views WHERE view_sql_name = 'first';
 ----
-0	4	true
+0	0	3	false
 
-statement error
-PRAGMA refresh('first');
-----
-stop
-
-query III
-SELECT (SELECT count(*) FROM other.log), n, coalesce(pending_after_hook, false)
-FROM first, openivm_views WHERE view_sql_name = 'first';
-----
-0	4	true
+endloop
 
 statement ok
-UPDATE openivm_refresh_hooks SET hook_sql = 'INSERT INTO other.log VALUES (1)';
-PRAGMA refresh('first');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM first EXCEPT ALL SELECT * FROM (SELECT count(*) AS n FROM us) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT count(*) AS n FROM us) q EXCEPT ALL SELECT * FROM first));
-----
-0	0
-
-query III
-SELECT (SELECT count(*) FROM other.log), n, coalesce(pending_after_hook, false)
-FROM first, openivm_views WHERE view_sql_name = 'first';
-----
-1	4	false
-
-# It cannot control that transaction, or write to two databases. The first is known before anything runs.
-statement ok
-INSERT INTO us VALUES (5, 5);
-UPDATE openivm_refresh_hooks SET hook_sql = 'BEGIN; INSERT INTO other.log VALUES (1); COMMIT; SELECT error(''stop'')';
+UPDATE openivm_refresh_hooks SET hook_sql = 'INSERT INTO observed VALUES (9); COMMIT';
 
 statement error
 PRAGMA refresh('first');
 ----
 cannot start or end a transaction
 
-query III
-SELECT (SELECT count(*) FROM other.log), n, coalesce(pending_after_hook, false)
-FROM first, openivm_views WHERE view_sql_name = 'first';
+query II
+SELECT (SELECT count(*) FROM observed WHERE i = 9), n FROM first;
 ----
-1	4	false
+0	3
 
 statement ok
-UPDATE openivm_refresh_hooks SET hook_sql = 'INSERT INTO other.log VALUES (1); INSERT INTO observed VALUES (9)';
-
-statement error
+UPDATE openivm_refresh_hooks SET hook_sql = 'INSERT INTO observed VALUES (9)';
 PRAGMA refresh('first');
-----
-single attached database
+PRAGMA refresh('first');
 
-query III
-SELECT (SELECT count(*) FROM other.log), n, coalesce(pending_after_hook, false)
-FROM first, openivm_views WHERE view_sql_name = 'first';
+query II
+SELECT (SELECT count(*) FROM observed WHERE i = 9), n FROM first;
 ----
-1	5	true
+1	4
 
-query I
-SELECT count(*) FROM observed WHERE i = 9;
-----
-0
+statement ok
+INSERT INTO us VALUES (5, 5);
 
 # An invalid hook of another view does not matter, in either mode, also when a view is upgraded.
 statement ok
@@ -942,17 +920,18 @@ PRAGMA refresh_pipeline('later', 'first');
 ----
 has mode 'afterwards'
 
-# A staged hook's search path does not reach the statement that marks it as delivered, so it runs once.
+# Session changes cannot redirect the acknowledgement of a previously pending hook.
 statement ok
 ATTACH ':memory:' AS ext;
-CREATE TABLE ext.audit(i INT);
+CREATE TABLE memory.main.local_audit(i INT);
 CREATE TABLE src(i INT);
 INSERT INTO src VALUES (1);
 CREATE MATERIALIZED VIEW counted AS SELECT count(*) AS n FROM src;
 CREATE MATERIALIZED VIEW summed AS SELECT sum(i) AS n FROM src;
 INSERT INTO src VALUES (2);
 DELETE FROM openivm_refresh_hooks;
-INSERT INTO openivm_refresh_hooks SELECT view_name, 'USE ext; INSERT INTO ext.audit VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'counted';
+UPDATE openivm_views SET pending_after_hook = true WHERE view_sql_name = 'counted';
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'USE ext; INSERT INTO memory.main.local_audit VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'counted';
 PRAGMA refresh('counted');
 
 query II
@@ -971,16 +950,16 @@ SELECT (SELECT count(*) FROM (SELECT * FROM counted EXCEPT ALL SELECT count(*) F
 0	0
 
 query II
-SELECT (SELECT count(*) FROM ext.audit), coalesce(pending_after_hook, false) FROM openivm_views WHERE view_sql_name = 'counted';
+SELECT (SELECT count(*) FROM memory.main.local_audit), coalesce(pending_after_hook, false) FROM openivm_views WHERE view_sql_name = 'counted';
 ----
 1	false
 
-# A staged hook's session variable does not reach the hook of another view.
+# An autocommit hook's session variable does not reach the hook of another view.
 statement ok
-DELETE FROM ext.audit;
+DELETE FROM memory.main.local_audit;
 DELETE FROM openivm_refresh_hooks;
-INSERT INTO openivm_refresh_hooks SELECT view_name, 'SET VARIABLE a = 42; INSERT INTO ext.audit VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'counted';
-INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO ext.audit VALUES (coalesce(getvariable(''a''), 0))', 'after' FROM openivm_views WHERE view_sql_name = 'summed';
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'SET VARIABLE a = 42; INSERT INTO memory.main.local_audit VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'counted';
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO memory.main.local_audit VALUES (coalesce(getvariable(''a''), 0))', 'after' FROM openivm_views WHERE view_sql_name = 'summed';
 INSERT INTO src VALUES (3);
 PRAGMA refresh_pipeline('counted', 'summed');
 
@@ -997,7 +976,7 @@ SELECT (SELECT count(*) FROM (SELECT * FROM counted EXCEPT ALL SELECT count(*) F
 0	0
 
 query I
-SELECT i FROM ext.audit ORDER BY i;
+SELECT i FROM memory.main.local_audit ORDER BY i;
 ----
 0
 1

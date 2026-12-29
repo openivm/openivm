@@ -13,8 +13,6 @@ public:
 		optimize_function = RefreshInsertRuleFunction;
 	}
 
-	// The table that an INSERT, UPDATE, DELETE or MERGE writes.
-	static optional_ptr<TableCatalogEntry> GetDMLTarget(LogicalOperator &dml);
 	// Applies the rule to a statement that DuckDB will not optimize, because the user disabled the optimizer or its
 	// extensions: the changes of a source must be captured all the same.
 	static void PostBind(PlannerExtensionInput &input, BoundStatement &statement);

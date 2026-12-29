@@ -9,6 +9,7 @@
 #include "core/sql_utils.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/execution/executor.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/operator/set/physical_recursive_cte.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -120,7 +121,8 @@ struct ProgramStatementState : public ClientContextState {
 	optional_ptr<ProgramSourceState> running;
 	mutex claims_lock;
 	vector<ProgramParent> claims;
-	//! Whether a program of this statement wrote.
+	//! Shared until StatementEnd. A nested program may succeed before its parent or the enclosing query fails.
+	//! Once a program writes, even a later binder error must prevent COMMIT from keeping a partial result.
 	atomic<bool> wrote {false};
 	vector<unique_ptr<PhysicalPlan>> plans;
 	//! Replaces the error of the statement: the executor reports the first error a task raised, not the one the
@@ -188,28 +190,93 @@ private:
 	const bool auto_commit;
 };
 
+constexpr const char *PROGRAM_STATE = "openivm_program_statement";
+
 ProgramStatementState &GetStatementState(ClientContext &context) {
-	return *context.registered_state->GetOrCreate<ProgramStatementState>("openivm_program_statement");
+	return *context.registered_state->GetOrCreate<ProgramStatementState>(PROGRAM_STATE);
 }
 
-// Recursive CTE iteration pipelines are detached from the ordinary children.
-// Ready them after Build, just as Executor::InitializeInternal does.
-void ReadyRecursivePipelines(const PhysicalOperator &op) {
+// Check every program statement before scheduling, including generated lifecycle SQL. A top-level statement
+// check misses transaction control inside EXPLAIN ANALYZE. GetChildren also visits the plan behind EXECUTE.
+// Effects that occur during binding have to be guarded earlier (see LakeTransaction::RecordBindWrite).
+void ReadyProgramPipelines(const PhysicalOperator &op) {
+	if (op.type == PhysicalOperatorType::TRANSACTION) {
+		throw InvalidInputException(
+		    "A refresh hook cannot start or end a transaction: it runs in the refresh transaction");
+	}
+	if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+		// A DuckLake checkpoint runs maintenance on an independent connection.
+		auto &name = op.Cast<PhysicalTableScan>().function.GetName();
+		if (name == "checkpoint" || name == "force_checkpoint") {
+			throw InvalidInputException("A refresh hook cannot run CHECKPOINT. Run it outside refresh");
+		}
+	}
+	// As in Executor::InitializeInternal, ready the detached recursive CTE pipelines after Build.
 	if (op.type == PhysicalOperatorType::RECURSIVE_CTE) {
 		op.Cast<PhysicalRecursiveCTE>().recursive_meta_pipeline->Ready();
 	}
 	for (auto &child : op.GetChildren()) {
-		ReadyRecursivePipelines(child.get());
+		ReadyProgramPipelines(child.get());
 	}
 }
 
 struct ProgramSourceState : public GlobalSourceState {
 	bool finished = false;
-	//! Whether a statement that modifies a database has started.
-	bool wrote = false;
+	// Inherited by nested refresh and lifecycle programs, including their generated statements.
+	optional_ptr<AttachedDatabase> hook_owner;
 	vector<unique_ptr<StatementPipelines>> statements;
 	unique_ptr<ProgramMetricsScope> metrics;
 };
+
+// Bind and optimize only when the program reaches this statement. Keep its parameters alive through execution.
+struct PlannedStatement {
+	PlannedStatement(ClientContext &context, unique_ptr<SQLStatement> statement, bool user_sql);
+
+	Planner planner;
+	unique_ptr<LogicalOperator> plan;
+
+private:
+	PreparedStatementData parameters;
+};
+
+PlannedStatement::PlannedStatement(ClientContext &context, unique_ptr<SQLStatement> statement, bool user_sql)
+    : planner(context), parameters(statement->type) {
+	// A view can use $name parameters, which read the session's variables. As for any statement, DuckDB fills them
+	// in, and rejects one without a value.
+	if (!statement->named_param_map.empty()) {
+		const identifier_map_t<BoundParameterData> no_values;
+		PreparedStatement::VerifyParameters(no_values, statement->named_param_map, &context);
+		parameters.unbound_statement = statement->Copy();
+		parameters.properties.parameter_count = statement->named_param_map.size();
+	}
+	planner.CreatePlan(std::move(statement));
+	plan = std::move(planner.plan);
+	if (user_sql) {
+		LakeTransaction::RecordStatement(context, *plan, planner.properties);
+	} else {
+		LakeTransaction::RejectWrites(context, *plan);
+	}
+	if (parameters.unbound_statement) {
+		parameters.value_map = planner.value_map;
+		parameters.Bind(context, {});
+	}
+	if (plan->RequireOptimizer()) {
+		Optimizer optimizer(*planner.binder, context);
+		plan = optimizer.Optimize(std::move(plan));
+	}
+	if (user_sql) {
+		LakeTransaction::RecordOptimized(context, *plan, planner.properties);
+		LakeTransaction::RecordPlanned(context, planner.properties);
+	}
+}
+
+static void CheckHookDestination(optional_ptr<AttachedDatabase> owner, const AttachedDatabase &database) {
+	if (owner && owner.get() != &database && !database.IsTemporary() && !database.IsSystem()) {
+		throw InvalidInputException("A refresh hook cannot write to database %s. Write to the view's database %s "
+		                            "or a temporary table",
+		                            database.GetName(), owner->GetName());
+	}
+}
 
 class PhysicalTransactionProgram : public PhysicalOperator {
 public:
@@ -252,7 +319,9 @@ private:
 		// A compile error leaves nothing half done, so it follows DuckDB's own rule for whether the transaction
 		// survives.
 		auto program = compile(client);
-		if (!statement.running) {
+		if (statement.running) {
+			state.hook_owner = statement.running->hook_owner;
+		} else {
 			state.metrics = make_uniq<ProgramMetricsScope>(client);
 		}
 		RunningProgramScope running(statement, state);
@@ -266,7 +335,7 @@ private:
 			}
 			// A binder error leaves a transaction usable under some invalidation policies. Once a statement wrote,
 			// committing would keep part of the program, so any error ends the transaction then.
-			if (state.wrote || program.has_side_effects) {
+			if (statement.wrote || program.has_side_effects) {
 				ValidChecker::Invalidate(client.ActiveTransaction(),
 				                         described.HasError() ? described.Message() : string(ex.what()));
 			}
@@ -307,24 +376,28 @@ private:
 
 	static void RunStep(ClientContext &client, ProgramSourceState &state, const ProgramStep &step) {
 		unique_ptr<HookSessionScope> session;
-		if (step.user_sql && client.transaction.IsAutoCommit()) {
+		if (step.hook_owner && client.transaction.IsAutoCommit()) {
 			session = make_uniq<HookSessionScope>(client);
 		}
 		ScopedDisabledOptimizers optimizers(client, step.disabled_optimizers);
 		ScopedDefaultCollation collation(client, step.collation);
 		ScopedTimeZone time_zone(client, step.time_zone);
 		ScopedViewSearchPath search_path(client, step.search_path);
-		if (step.user_sql) {
+		if (step.hook_owner) {
+			auto enclosing = state.hook_owner;
+			CheckHookDestination(enclosing, *step.hook_owner);
+			state.hook_owner = step.hook_owner;
 			Parser parser(client);
 			parser.ParseQuery(step.sql);
 			for (auto &statement : parser.statements) {
 				// A PRAGMA in a hook expands only when its turn comes, like one the session runs.
 				auto expanded = StatementPreprocessor(client).ExpandStatement(std::move(statement));
 				for (auto &part : expanded.statements) {
-					RejectTransactionControl(*part);
 					RunStatement(client, state, std::move(part), string(), true);
 				}
 			}
+			// On error the entire program unwinds and RunningProgramScope restores its parent.
+			state.hook_owner = enclosing;
 			return;
 		}
 		ScopedOptimizer optimizer(client);
@@ -380,8 +453,12 @@ public:
 		if (!LakeTransaction::TryExecute(client, *statement, evaluate, result)) {
 			return RunStatement(client, state, std::move(statement), result_column);
 		}
-		state.wrote = GetStatementState(client).wrote = true;
-		return result && KeepsRows(result_column, result->GetNames()) ? result->TakeCollection() : nullptr;
+		if (!result) {
+			// Deferred metadata has no query result. Immediate writes were registered before execution.
+			GetStatementState(client).wrote = true;
+			return nullptr;
+		}
+		return KeepsRows(result_column, result->GetNames()) ? result->TakeCollection() : nullptr;
 	}
 
 	// Returns the statement's rows when it returns a single column named result_column, or when that is "*".
@@ -399,9 +476,6 @@ public:
 		// in the caller's transaction, without a second connection or executor.
 		PlannedStatement planned(client, std::move(statement), user_sql);
 		auto &planner = planned.planner;
-		if (user_sql) {
-			LakeTransaction::RecordPlanned(client, planner.properties);
-		}
 		shared_ptr<ColumnDataCollection> rows;
 		if (KeepsRows(result_column, planner.names)) {
 			rows = make_shared_ptr<ColumnDataCollection>(client, planner.types);
@@ -411,7 +485,7 @@ public:
 			if (database.IsReadOnly()) {
 				throw InvalidInputException("Cannot execute OpenIVM writes on read-only database '%s'", entry.first);
 			}
-			MetaTransaction::Get(client).ModifyDatabase(database, entry.second.modifications);
+			RegisterProgramWrite(client, database, entry.second.modifications);
 		}
 		// Retain the plan before Build can register recursive CTEs or events
 		// with the executor, including when pipeline construction throws.
@@ -433,12 +507,8 @@ public:
 		// Without this step the scan reads nothing. Rescheduled pipelines get no runtime filter edges.
 		pipelines.build_state.ResolveExternalInputs(meta_pipelines, false);
 		pipelines.root->Ready();
-		ReadyRecursivePipelines(plan.Root());
+		ReadyProgramPipelines(plan.Root());
 		vector<shared_ptr<Event>> events;
-		if (!planner.properties.modified_databases.empty()) {
-			state.wrote = true;
-			GetStatementState(client).wrote = true;
-		}
 		executor.ReschedulePipelines(meta_pipelines, events);
 		// This is DuckDB's recursive-CTE execution pattern: reschedule work on
 		// the active executor and drain it before compiling the next statement.
@@ -525,40 +595,14 @@ unique_ptr<LogicalOperator> BindTransactionProgram(Binder &binder, TableIndex ta
 	return make_uniq<LogicalTransactionProgram>(table_index, std::move(compile));
 }
 
-PlannedStatement::PlannedStatement(ClientContext &context, unique_ptr<SQLStatement> statement, bool user_sql)
-    : planner(context), parameters(statement->type) {
-	// A view can use $name parameters, which read the session's variables. As for any statement, DuckDB fills them
-	// in, and rejects one without a value.
-	if (!statement->named_param_map.empty()) {
-		const identifier_map_t<BoundParameterData> no_values;
-		PreparedStatement::VerifyParameters(no_values, statement->named_param_map, &context);
-		parameters.unbound_statement = statement->Copy();
-		parameters.properties.parameter_count = statement->named_param_map.size();
+void RegisterProgramWrite(ClientContext &context, AttachedDatabase &database, DatabaseModificationType modifications) {
+	auto statement = context.registered_state->Get<ProgramStatementState>(PROGRAM_STATE);
+	if (statement && statement->running) {
+		CheckHookDestination(statement->running->hook_owner, database);
 	}
-	planner.CreatePlan(std::move(statement));
-	plan = std::move(planner.plan);
-	if (user_sql) {
-		LakeTransaction::RecordStatement(context, *plan, planner.properties);
-	} else {
-		LakeTransaction::RejectWrites(context, *plan);
-	}
-	if (parameters.unbound_statement) {
-		parameters.value_map = planner.value_map;
-		parameters.Bind(context, {});
-	}
-	if (plan->RequireOptimizer()) {
-		Optimizer optimizer(*planner.binder, context);
-		plan = optimizer.Optimize(std::move(plan));
-	}
-	if (user_sql) {
-		LakeTransaction::RecordOptimized(context, *plan, planner.properties);
-	}
-}
-
-void RejectTransactionControl(const SQLStatement &statement) {
-	if (statement.type == StatementType::TRANSACTION_STATEMENT) {
-		throw InvalidInputException(
-		    "A refresh hook cannot start or end a transaction: it runs in the refresh transaction");
+	MetaTransaction::Get(context).ModifyDatabase(database, modifications);
+	if (statement && statement->running) {
+		statement->wrote = true;
 	}
 }
 

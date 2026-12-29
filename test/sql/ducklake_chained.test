@@ -831,10 +831,10 @@ statement ok
 SET openivm_disable_daemon=true;
 
 statement ok
-CREATE SEQUENCE memory.main.pipe_seq;
+CREATE TEMP SEQUENCE pipe_seq;
 
 statement ok
-CREATE TABLE memory.main.pipe_log(seq BIGINT DEFAULT nextval('memory.main.pipe_seq'), name VARCHAR);
+CREATE TEMP TABLE pipe_log(seq BIGINT DEFAULT nextval('temp.main.pipe_seq'), name VARCHAR);
 
 statement ok
 CREATE TABLE pipe_src_a(id INT,v INT);
@@ -855,40 +855,40 @@ statement ok
 CREATE VIEW pipe_bridge AS SELECT * FROM pipe_a;
 
 statement ok
-INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f61_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_a'')', 'after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f61_', 'INSERT INTO temp.main.pipe_log(name) VALUES (''pipe_a'')', 'after');
 
 statement ok
 CREATE MATERIALIZED VIEW pipe_b AS SELECT id,SUM(w) AS w FROM pipe_src_b GROUP BY id;
 
 statement ok
-INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f62_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_b'')', 'after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f62_', 'INSERT INTO temp.main.pipe_log(name) VALUES (''pipe_b'')', 'after');
 
 statement ok
 CREATE MATERIALIZED VIEW pipe_c AS SELECT id,v*2 AS v FROM pipe_bridge;
 
 statement ok
-INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f63_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_c'')', 'after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f63_', 'INSERT INTO temp.main.pipe_log(name) VALUES (''pipe_c'')', 'after');
 
 statement ok
 CREATE MATERIALIZED VIEW pipe_z AS SELECT a.id,a.v,b.w FROM pipe_c a JOIN pipe_b b USING(id);
 
 statement ok
-INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f7a_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_z'')', 'after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f7a_', 'INSERT INTO temp.main.pipe_log(name) VALUES (''pipe_z'')', 'after');
 
 statement ok
 CREATE MATERIALIZED VIEW pipe_tail AS SELECT id,v+w AS total FROM pipe_z;
 
 statement ok
-INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f7461696c_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_tail'')', 'after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f7461696c_', 'INSERT INTO temp.main.pipe_log(name) VALUES (''pipe_tail'')', 'after');
 
 statement ok
 CREATE MATERIALIZED VIEW pipe_side AS SELECT id,v+1 AS v FROM pipe_a;
 
 statement ok
-INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f73696465_', 'INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_side'')', 'after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f73696465_', 'INSERT INTO temp.main.pipe_log(name) VALUES (''pipe_side'')', 'after');
 
 statement ok
-DELETE FROM memory.main.pipe_log;
+DELETE FROM temp.main.pipe_log;
 
 statement ok
 INSERT INTO pipe_src_a VALUES (1,5),(99,9);
@@ -915,7 +915,7 @@ statement ok
 PRAGMA refresh_pipeline('pipe_tail','pipe_z','pipe_c','pipe_b','pipe_a','pipe_a');
 
 query T
-SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM memory.main.pipe_log;
+SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM temp.main.pipe_log;
 ----
 pipe_a,pipe_b,pipe_c,pipe_z,pipe_tail
 
@@ -950,7 +950,7 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_tail EXCEPT ALL SELECT id,v+w A
 0	0
 
 statement ok
-DELETE FROM memory.main.pipe_log;
+DELETE FROM temp.main.pipe_log;
 
 statement ok
 INSERT INTO pipe_src_a VALUES (1,5),(99,9);
@@ -977,7 +977,7 @@ statement ok
 PRAGMA refresh_pipeline('pipe_tail','pipe_z','pipe_tail');
 
 query T
-SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM memory.main.pipe_log;
+SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM temp.main.pipe_log;
 ----
 pipe_a,pipe_b,pipe_c,pipe_z,pipe_tail
 
@@ -1012,7 +1012,7 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_tail EXCEPT ALL SELECT id,v+w A
 0	0
 
 statement ok
-DELETE FROM memory.main.pipe_log;
+DELETE FROM temp.main.pipe_log;
 
 statement ok
 INSERT INTO pipe_src_a VALUES (1,5),(99,9);
@@ -1039,7 +1039,7 @@ statement ok
 PRAGMA refresh_pipeline('pipe_b','pipe_c','pipe_a','pipe_b');
 
 query T
-SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM memory.main.pipe_log;
+SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM temp.main.pipe_log;
 ----
 pipe_a,pipe_b,pipe_c,pipe_side,pipe_z,pipe_tail
 
@@ -1080,7 +1080,7 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_tail EXCEPT ALL SELECT id,v+w A
 0	0
 
 statement ok
-DELETE FROM memory.main.pipe_log;
+DELETE FROM temp.main.pipe_log;
 
 statement ok
 INSERT INTO pipe_src_a VALUES (1,5),(99,9);
@@ -1107,7 +1107,7 @@ statement ok
 PRAGMA refresh_pipeline('pipe_c');
 
 query T
-SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM memory.main.pipe_log;
+SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM temp.main.pipe_log;
 ----
 pipe_a,pipe_b,pipe_c,pipe_z,pipe_tail
 
@@ -1142,7 +1142,7 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_tail EXCEPT ALL SELECT id,v+w A
 0	0
 
 statement ok
-DELETE FROM memory.main.pipe_log;
+DELETE FROM temp.main.pipe_log;
 
 statement ok
 INSERT INTO pipe_src_a VALUES (1,5),(99,9);
@@ -1169,7 +1169,7 @@ statement ok
 PRAGMA refresh_pipeline('pipe_a','pipe_a');
 
 query T
-SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM memory.main.pipe_log;
+SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM temp.main.pipe_log;
 ----
 pipe_a
 
@@ -1180,7 +1180,7 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_a EXCEPT ALL SELECT id,SUM(v) A
 0	0
 
 statement ok
-DELETE FROM memory.main.pipe_log;
+DELETE FROM temp.main.pipe_log;
 
 statement ok
 SET openivm_cascade_refresh='downstream';
@@ -1189,7 +1189,7 @@ statement ok
 PRAGMA refresh_pipeline('pipe_c');
 
 query T
-SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM memory.main.pipe_log;
+SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM temp.main.pipe_log;
 ----
 pipe_c,pipe_z,pipe_tail
 
@@ -1212,7 +1212,7 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_tail EXCEPT ALL SELECT id,v+w A
 0	0
 
 statement ok
-DELETE FROM memory.main.pipe_log;
+DELETE FROM temp.main.pipe_log;
 
 statement ok
 INSERT INTO pipe_src_a VALUES (1,5),(99,9);
@@ -1241,7 +1241,7 @@ PRAGMA refresh_pipeline('pipe_a','pipe_missing');
 does not exist
 
 query T
-SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM memory.main.pipe_log;
+SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM temp.main.pipe_log;
 ----
 (empty)
 
@@ -1281,7 +1281,7 @@ PRAGMA refresh_pipeline('pipe_tail');
 cycle
 
 query T
-SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM memory.main.pipe_log;
+SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM temp.main.pipe_log;
 ----
 (empty)
 
@@ -1295,7 +1295,7 @@ statement ok
 PRAGMA refresh_pipeline('pipe_tail');
 
 query T
-SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM memory.main.pipe_log;
+SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM temp.main.pipe_log;
 ----
 pipe_a,pipe_b,pipe_c,pipe_z,pipe_tail
 
@@ -1336,7 +1336,7 @@ statement ok
 ALTER TABLE pipe_src_a DROP COLUMN unused;
 
 statement ok
-DELETE FROM memory.main.pipe_log;
+DELETE FROM temp.main.pipe_log;
 
 statement ok
 INSERT INTO pipe_src_a VALUES (1,5),(99,9);
@@ -1360,7 +1360,7 @@ statement ok
 PRAGMA refresh_pipeline('pipe_tail');
 
 query T
-SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM memory.main.pipe_log;
+SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM temp.main.pipe_log;
 ----
 pipe_a,pipe_b,pipe_c,pipe_z,pipe_tail
 
@@ -1395,7 +1395,7 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_tail EXCEPT ALL SELECT id,v+w A
 0	0
 
 statement ok
-DELETE FROM memory.main.pipe_log;
+DELETE FROM temp.main.pipe_log;
 
 statement ok
 CREATE TABLE pipe_drop_src(id INT);
@@ -1409,17 +1409,17 @@ CREATE MATERIALIZED VIEW pipe_drop_mv AS SELECT id FROM pipe_drop_src;
 statement ok
 DROP TABLE pipe_drop_src;
 
-# The refresh of pipe_a runs its hook, which commits apart from it.
+# A failure in a later node must also roll back the temporary hook log.
 statement ok
 INSERT INTO pipe_src_a VALUES (1,1);
 
 statement error
 PRAGMA refresh_pipeline('pipe_a','pipe_drop_mv');
 ----
-cannot bind materialized view
+pipe_drop_src
 
 query T
-SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM memory.main.pipe_log;
+SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM temp.main.pipe_log;
 ----
 (empty)
 
@@ -1438,7 +1438,7 @@ PRAGMA refresh_pipeline('pipe_a','pipe_side');
 does not exist
 
 query T
-SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM memory.main.pipe_log;
+SELECT COALESCE(string_agg(name, ',' ORDER BY seq), '') FROM temp.main.pipe_log;
 ----
 (empty)
 
@@ -1453,7 +1453,7 @@ statement ok
 PRAGMA refresh_pipeline('pipe_a');
 
 query T
-SELECT string_agg(name, ',' ORDER BY seq) FROM memory.main.pipe_log;
+SELECT string_agg(name, ',' ORDER BY seq) FROM temp.main.pipe_log;
 ----
 pipe_a,pipe_c,pipe_z,pipe_tail
 
@@ -1490,12 +1490,13 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_tail EXCEPT ALL SELECT id,v+w A
 # A failed parent hook stops the run; retry consumes the still-pending descendants.
 
 statement ok
-DELETE FROM memory.main.pipe_log;
+DELETE FROM temp.main.pipe_log;
 
 statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET mode='before',hook_sql='SELECT error(''pipeline test hook failure'')' WHERE view_name='__openivm_mv_646c_6d61696e_706970655f62_';
 
 statement ok
+CREATE TEMP TABLE before_failure AS FROM pipe_a;
 INSERT INTO pipe_src_a VALUES (1,31);
 
 statement ok
@@ -1507,29 +1508,27 @@ PRAGMA refresh_pipeline('pipe_tail');
 pipeline test hook failure
 
 query T
-SELECT string_agg(name, ',' ORDER BY seq) FROM memory.main.pipe_log;
+SELECT string_agg(name, ',' ORDER BY seq) FROM temp.main.pipe_log;
 ----
-pipe_a
+NULL
 
 query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_a EXCEPT ALL SELECT id,SUM(v) AS v FROM pipe_src_a GROUP BY id)),
-       (SELECT COUNT(*) FROM (SELECT id,SUM(v) AS v FROM pipe_src_a GROUP BY id EXCEPT ALL SELECT * FROM pipe_a));
+(FROM pipe_a EXCEPT ALL FROM before_failure) UNION ALL (FROM before_failure EXCEPT ALL FROM pipe_a);
 ----
-0	0
 
 statement ok
-UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET mode='after',hook_sql='INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_b'')' WHERE view_name='__openivm_mv_646c_6d61696e_706970655f62_';
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET mode='after',hook_sql='INSERT INTO temp.main.pipe_log(name) VALUES (''pipe_b'')' WHERE view_name='__openivm_mv_646c_6d61696e_706970655f62_';
 
 statement ok
-DELETE FROM memory.main.pipe_log;
+DELETE FROM temp.main.pipe_log;
 
 statement ok
 PRAGMA refresh_pipeline('pipe_tail');
 
 query T
-SELECT string_agg(name, ',' ORDER BY seq) FROM memory.main.pipe_log;
+SELECT string_agg(name, ',' ORDER BY seq) FROM temp.main.pipe_log;
 ----
-pipe_b,pipe_c,pipe_z,pipe_tail
+pipe_a,pipe_b,pipe_c,pipe_z,pipe_tail
 
 query II
 SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_a EXCEPT ALL SELECT id,SUM(v) AS v FROM pipe_src_a GROUP BY id)),
@@ -1567,10 +1566,10 @@ statement ok
 CREATE MATERIALIZED VIEW pipe_new AS SELECT id,v+99 AS v FROM pipe_a;
 
 statement ok
-INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f6e6577_','INSERT INTO memory.main.pipe_log(name) VALUES (''pipe_new'')','after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES ('__openivm_mv_646c_6d61696e_706970655f6e6577_','INSERT INTO temp.main.pipe_log(name) VALUES (''pipe_new'')','after');
 
 statement ok
-DELETE FROM memory.main.pipe_log;
+DELETE FROM temp.main.pipe_log;
 
 statement ok
 INSERT INTO pipe_src_a VALUES (1,51);
@@ -1579,7 +1578,7 @@ statement ok
 PRAGMA refresh_pipeline('pipe_a');
 
 query T
-SELECT string_agg(name, ',' ORDER BY seq) FROM memory.main.pipe_log;
+SELECT string_agg(name, ',' ORDER BY seq) FROM temp.main.pipe_log;
 ----
 pipe_a,pipe_c,pipe_new,pipe_z,pipe_tail
 
@@ -1622,7 +1621,7 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM pipe_new EXCEPT ALL SELECT id,v+99 A
 statement ok
 USE memory;
 
-# A staged after-hook failure remains pending even after its input changes were consumed.
+# A failed local after-hook leaves its input changes available after restart.
 load __TEST_DIR__/pipeline_hook_controller.db
 
 statement ok
@@ -1650,10 +1649,10 @@ statement ok
 CREATE MATERIALIZED VIEW dl.review_hook_child AS SELECT id,v*2 AS v FROM dl.review_hook_parent;
 
 statement ok
-CREATE TABLE pipeline_hook_controller.main.review_hook_log(message VARCHAR);
+CREATE TABLE dl.main.review_hook_log(message VARCHAR);
 
 statement ok
-INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES('__openivm_mv_646c_6d61696e_7265766965775f686f6f6b5f706172656e74_','INSERT INTO pipeline_hook_controller.main.review_hook_log SELECT error(''review staged after-hook failure'')','after');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks VALUES('__openivm_mv_646c_6d61696e_7265766965775f686f6f6b5f706172656e74_','INSERT INTO dl.main.review_hook_log SELECT error(''review after-hook failure'')','after');
 
 statement ok
 INSERT INTO dl.review_hook_source VALUES(1,5),(2,3);
@@ -1667,18 +1666,19 @@ DELETE FROM dl.review_hook_source WHERE id=2 AND v=20;
 statement error
 PRAGMA refresh_pipeline('review_hook_child');
 ----
-review staged after-hook failure
+review after-hook failure
 
 query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.review_hook_parent EXCEPT ALL SELECT id,SUM(v) AS v FROM dl.review_hook_source GROUP BY id)),
-       (SELECT COUNT(*) FROM (SELECT id,SUM(v) AS v FROM dl.review_hook_source GROUP BY id EXCEPT ALL SELECT * FROM dl.review_hook_parent));
+SELECT * FROM dl.review_hook_parent ORDER BY id;
 ----
-0	0
+1	10
+2	20
 
-query I
-SELECT pending_after_hook FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name='__openivm_mv_646c_6d61696e_7265766965775f686f6f6b5f706172656e74_';
+query II
+SELECT coalesce(pending_after_hook, false), (SELECT count(*) FROM dl.review_hook_log)
+FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'review_hook_parent';
 ----
-true
+false	0
 
 restart
 
@@ -1695,7 +1695,7 @@ statement ok
 SET openivm_cascade_refresh='upstream';
 
 statement ok
-UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql='INSERT INTO pipeline_hook_controller.main.review_hook_log VALUES (''done'')' WHERE view_name='__openivm_mv_646c_6d61696e_7265766965775f686f6f6b5f706172656e74_';
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql='INSERT INTO dl.main.review_hook_log VALUES (''done'')' WHERE view_name='__openivm_mv_646c_6d61696e_7265766965775f686f6f6b5f706172656e74_';
 
 statement ok
 PRAGMA refresh_pipeline('REVIEW_HOOK_CHILD');
@@ -1713,12 +1713,12 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.review_hook_child EXCEPT ALL SELE
 0	0
 
 query I
-SELECT COUNT(*) FROM pipeline_hook_controller.main.review_hook_log;
+SELECT COUNT(*) FROM dl.main.review_hook_log;
 ----
 1
 
 query I
-SELECT pending_after_hook FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name='__openivm_mv_646c_6d61696e_7265766965775f686f6f6b5f706172656e74_';
+SELECT coalesce(pending_after_hook, false) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name='__openivm_mv_646c_6d61696e_7265766965775f686f6f6b5f706172656e74_';
 ----
 false
 
@@ -1738,7 +1738,7 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.review_hook_child EXCEPT ALL SELE
 0	0
 
 query I
-SELECT COUNT(*) FROM pipeline_hook_controller.main.review_hook_log;
+SELECT COUNT(*) FROM dl.main.review_hook_log;
 ----
 1
 

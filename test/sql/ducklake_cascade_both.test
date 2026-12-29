@@ -148,7 +148,30 @@ FROM counts;
 ----
 5	5	1	1	3
 
-# The other views catch up once when a refresh does select them.
+# A hook on the last selected view blocks the entire staged cascade, even without pipeline preflight.
+statement ok
+DELETE FROM __ducklake_metadata_la.openivm.openivm_refresh_hooks;
+SET openivm_pipeline_preflight = false;
+
+foreach invocation refresh('la.p') refresh_pipeline('la.p','lb.z')
+
+statement error
+PRAGMA {invocation};
+----
+hook in stages
+
+query IIIII
+FROM counts;
+----
+5	5	1	1	3
+
+endloop
+
+# Without hooks the remaining views catch up.
+statement ok
+DELETE FROM __ducklake_metadata_lb.openivm.openivm_refresh_hooks;
+RESET openivm_pipeline_preflight;
+
 statement ok
 PRAGMA refresh('la.p');
 
@@ -167,7 +190,7 @@ query I
 query IIIII
 FROM counts;
 ----
-5	5	5	5	5
+5	5	5	5	3
 
 # j reads p1 and p2. A refresh of p1 leaves p2 alone. A pipeline refreshes both parents of j, but not what else reads p2.
 statement ok

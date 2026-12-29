@@ -274,7 +274,7 @@ SELECT count(*) FROM {first};
 statement error
 PRAGMA refresh('dl.h');
 ----
-in a transaction that has already modified database "dl"
+refresh hook cannot write to database
 
 statement maybe
 COMMIT;
@@ -287,55 +287,29 @@ SELECT * FROM hook_state();
 
 endloop
 
-# In autocommit the refresh commits first, and a refresh that fails leaves the hook out: it is only noted as pending.
+# Neither lake gets a commit attempt. Repair the hook locally and consume the same delta.
+foreach target dl lb
+
 statement ok
-CALL dl.set_option('require_commit_message', true);
+CALL {target}.set_option('require_commit_message', true);
 
 statement error
 PRAGMA refresh('dl.h');
 ----
-Commit Information
+refresh hook cannot write to database
 
 query III
 SELECT * FROM hook_state();
 ----
-1	0	true
+1	0	false
 
 statement ok
-CALL dl.set_option('require_commit_message', false);
-CALL lb.set_option('require_commit_message', true);
+CALL {target}.set_option('require_commit_message', false);
 
-# A hook that fails stays pending.
-statement error
-PRAGMA refresh('dl.h');
-----
-Commit Information
-
-query III
-SELECT * FROM hook_state();
-----
-2	0	true
-
-# Its delivery and the record of it are in two databases, so an explicit transaction refuses it.
-statement ok
-CALL lb.set_option('require_commit_message', false);
-BEGIN;
-
-statement error
-PRAGMA refresh('dl.h');
-----
-single transaction can only write to a single attached database
-
-statement maybe
-COMMIT;
-----
-
-query III
-SELECT * FROM hook_state();
-----
-2	0	true
+endloop
 
 statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELECT 1';
 PRAGMA refresh('dl.h');
 
 query II
@@ -343,11 +317,6 @@ SELECT (SELECT count(*) FROM (SELECT * FROM dl.h EXCEPT ALL SELECT count(*) FROM
        (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.h));
 ----
 0	0
-
-query III
-SELECT * FROM hook_state();
-----
-2	1	false
 
 # The target of a hook that is known only when its turn comes.
 statement ok
@@ -357,12 +326,12 @@ INSERT INTO dl.t VALUES (3);
 statement error
 PRAGMA refresh('dl.h');
 ----
-in a transaction that has already modified database "dl"
+refresh hook cannot write to database
 
 query III
 SELECT * FROM hook_state();
 ----
-2	1	false
+2	0	false
 
 # A hook that adds a file to the lake of the view stays in the transaction of the refresh.
 statement ok

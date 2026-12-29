@@ -8,6 +8,7 @@
 #include "core/parser_ddl.hpp"
 #include "core/parser_plan_helpers.hpp"
 #include "core/refresh_metadata.hpp"
+#include "core/transaction_program.hpp"
 #include "core/refresh_locks.hpp"
 #include "core/sql_utils.hpp"
 #include "rules/column_hider.hpp"
@@ -28,7 +29,6 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
-#include "duckdb/transaction/meta_transaction.hpp"
 
 namespace duckdb {
 
@@ -39,11 +39,26 @@ static void AlterDeltaInCallerTransaction(ClientContext &context, AlterTableInfo
 	delta_alter->SetQualifiedName(Identifier(catalog_name), Identifier(delta.schema.name.GetIdentifierName()),
 	                              Identifier(delta.name.GetIdentifierName()));
 	auto &catalog = Catalog::GetCatalog(context, Identifier(catalog_name));
-	MetaTransaction::Get(context).ModifyDatabase(catalog.GetAttached(), DatabaseModificationType::ALTER_TABLE);
+	RegisterProgramWrite(context, catalog.GetAttached(), DatabaseModificationType::ALTER_TABLE);
 	catalog.Alter(context, *delta_alter);
 }
 
 // The target table of a source DML operator, or null for any other operator.
+static optional_ptr<TableCatalogEntry> GetDMLTarget(LogicalOperator &dml) {
+	switch (dml.type) {
+	case LogicalOperatorType::LOGICAL_INSERT:
+		return &dml.Cast<LogicalInsert>().table;
+	case LogicalOperatorType::LOGICAL_DELETE:
+		return &dml.Cast<LogicalDelete>().table;
+	case LogicalOperatorType::LOGICAL_UPDATE:
+		return &dml.Cast<LogicalUpdate>().table;
+	case LogicalOperatorType::LOGICAL_MERGE_INTO:
+		return &dml.Cast<LogicalMergeInto>().table;
+	default:
+		return nullptr;
+	}
+}
+
 // Wrap the operator in slot with wrapper, returning the wrapper.
 template <class T>
 static T &WrapOperator(unique_ptr<LogicalOperator> &slot, unique_ptr<T> wrapper) {
@@ -55,7 +70,7 @@ static T &WrapOperator(unique_ptr<LogicalOperator> &slot, unique_ptr<T> wrapper)
 
 // Registry writes anywhere in a plan, not only the statement's top-level DML.
 static void MarkOwnershipRegistryWrites(ClientContext &context, LogicalOperator &op) {
-	auto target = RefreshInsertRule::GetDMLTarget(op);
+	auto target = GetDMLTarget(op);
 	if (target && TransactionalMVLockState::IsOwnershipRegistry(target->name.GetIdentifierName())) {
 		TransactionalMVLockState::Get(context).MarkOwnershipMetadataWrite();
 	}
@@ -65,7 +80,7 @@ static void MarkOwnershipRegistryWrites(ClientContext &context, LogicalOperator 
 }
 
 static optional_ptr<TableCatalogEntry> GetNativeDMLTable(LogicalOperator &dml) {
-	auto table = RefreshInsertRule::GetDMLTarget(dml);
+	auto table = GetDMLTarget(dml);
 	if (table->name.GetIdentifierName().empty() ||
 	    IncrementalTableNames::IsMaintenanceTable(table->name.GetIdentifierName()) || !table->catalog.IsDuckCatalog()) {
 		return nullptr;
@@ -551,7 +566,7 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 
 	auto dml_owner = &plan;
 	auto dml = dml_owner->get();
-	while (!RefreshInsertRule::GetDMLTarget(*dml)) {
+	while (!GetDMLTarget(*dml)) {
 		if (dml->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && dml->children.size() == 2) {
 			// WITH ... AS MATERIALIZED: the statement's DML is in the consumer side.
 			dml_owner = &dml->children[1];
@@ -646,21 +661,6 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 	// Put the execution marker in the DML input pipeline, before its native sink.
 	// Plain EXPLAIN builds this operator but never initializes its runtime state.
 	WrapOperator(dml->children[0], make_uniq<LogicalSourceWriteExecution>(*table, delta_table));
-}
-
-optional_ptr<TableCatalogEntry> RefreshInsertRule::GetDMLTarget(LogicalOperator &dml) {
-	switch (dml.type) {
-	case LogicalOperatorType::LOGICAL_INSERT:
-		return &dml.Cast<LogicalInsert>().table;
-	case LogicalOperatorType::LOGICAL_DELETE:
-		return &dml.Cast<LogicalDelete>().table;
-	case LogicalOperatorType::LOGICAL_UPDATE:
-		return &dml.Cast<LogicalUpdate>().table;
-	case LogicalOperatorType::LOGICAL_MERGE_INTO:
-		return &dml.Cast<LogicalMergeInto>().table;
-	default:
-		return nullptr;
-	}
 }
 
 void RefreshInsertRule::PostBind(PlannerExtensionInput &input, BoundStatement &statement) {

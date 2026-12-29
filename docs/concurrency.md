@@ -103,10 +103,14 @@ connections use unordered execution for materialization and refresh without chan
 
 A row in `openivm_refresh_hooks` makes the matching refresh execute its `hook_sql` as part of the refresh. Treat
 write access to that table like write access to a stored procedure: anyone who can insert there can make a refresh
-run any statement. See [refresh hooks](refresh_hooks.md).
+run SQL with the refreshing session's privileges. Hooks can read attached databases and write
+the view's database and temporary tables. External effects can survive a rollback. A refresh
+that needs independent database commits refuses selected hooks before it starts.
 
 ## Upgrading OpenIVM
 
+- Check [hook destinations and pending deliveries](refresh_hooks.md#migrating-existing-hooks).
+  Cross-database hook writes now fail the refresh.
 - OpenIVM must run with the DuckDB version it was built for; see
   [databases created by other DuckDB versions](build/building.md#databases-created-by-other-duckdb-versions) for file
   compatibility.

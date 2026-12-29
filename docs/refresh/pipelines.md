@@ -147,8 +147,10 @@ A pipeline over views of one database, native or a lake with its metadata inside
 when any refresh or hook fails, every view keeps its previous contents. DuckLake lists the changes of a table only once
 they committed, so a lake view over another view of the pipeline that was refreshed is recomputed. Other views stay
 incremental, unless an earlier hook, or an earlier statement of an explicit transaction, wrote to the lake or called a
-function of DuckLake such as `ducklake_add_data_files`. Pipelines that write more than one database (lakes
-beside native views, metadata outside the lake, or hooks that write elsewhere, unless the pipeline skips their views) are staged instead, and each view commits when it is done. For those,
+function of DuckLake such as `ducklake_add_data_files`. Pipelines that require writes to several
+databases, including independently stored metadata, run in stages. They require autocommit
+and no registered hooks on the selected views. Each completed view may survive a later error.
+For those pipelines,
 the default preflight binds all selected definitions and public views before the first
 refresh, so that a broken definition is found before anything commits. Set
 `openivm_pipeline_preflight = false` to skip that pass when binding large definitions is
@@ -158,11 +160,12 @@ The run uses sequential refreshes under the existing OpenIVM mutation gate. The 
 
 A run rejects unknown targets and dependency cycles before refreshing any node. The graph is rediscovered after DDL changes; compatible source schema evolution uses the existing schema-update machinery. A dropped target is an error, not silently omitted. Recreate invalidated MVs before retrying.
 
-Each selected node uses its normal refresh hooks, including cascaded dependencies. A refresh or hook failure stops the run and rolls back a run that is not staged. Inside an explicit transaction the run is part of that transaction.
+In a single database, each selected node runs its due hooks in the refresh transaction. A hook
+may read other databases. Writing another persistent database fails the entire pipeline.
+A staged pipeline rejects even a local hook on a selected node before it starts, regardless
+of empty deltas or the preflight setting. See [refresh hooks](../refresh_hooks.md).
 
 `DROP VIEW ... CASCADE` and `DROP TABLE ... CASCADE` follow dependent materialized views across attached metadata databases. Legacy metadata without a source catalog belongs to its own registry, so a same-named view in another database is not dropped. A cascade that must write multiple native databases drops each view in a transaction of its own, dependent views first, in autocommit mode. In an explicit transaction it fails before cleanup and names the dependent view in the other database; run that cascade in autocommit mode or drop the dependent view first. A cascade confined to one native database can run in the caller's transaction, including in a multi-statement batch.
-
-Native refreshes and after-hooks whose writes bind to the same database commit together. If an atomic after-hook fails, the refresh rolls back and can be retried. The same holds for a DuckLake view whose metadata is inside the lake. Hooks that certainly write to another database use staged execution. A hook whose target is not certain before the refresh starts stays in the refresh's transaction, where DuckDB refuses a write to another database and the refresh rolls back; see [refresh hooks](../refresh_hooks.md). OpenIVM persists a pending after-hook and retries it even when there are no remaining input changes. A process failure after the hook commits but before its pending flag is cleared can repeat that hook; use idempotent SQL for those hooks.
 
 Dropping a tracked native source records retractions for its existing rows. Recreating it under the same name with a compatible schema then contributes new insertions, so retained MVs can refresh correctly. A DuckLake source has no delta buffer: OpenIVM records its DuckLake table id, so a same-named replacement is detected as a new table and the next refresh recomputes the retained MVs.
 

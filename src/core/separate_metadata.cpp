@@ -40,7 +40,6 @@ void SeparateMetadata::Run(SessionConnection &con, const shared_ptr<SeparateMeta
 		separate->Abort();
 	}
 	result->ThrowIfError();
-	con.ReturnPrepared();
 	if (separate) {
 		MetadataLocator::FailPoint(*con.context, "after_data_commit");
 		MetadataLocator::ConcurrentCommit(*con.context, "concurrent_commit_after_data");

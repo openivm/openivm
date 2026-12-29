@@ -45,6 +45,11 @@ Each database that loads OpenIVM gets its own refresh daemon, a background `std:
 
 Views refreshed through a cascade earlier in the same cycle are not refreshed again. A failed refresh prints a warning and is retried on the next cycle.
 
+Scheduled [hooks](../refresh_hooks.md) run in the daemon's refresh transaction. They can write
+the view's own database and temporary tables on that connection. A cross-database write or a hook
+on a selected view in a staged refresh fails the request. Correct the registration before retrying.
+The daemon has no access to the scheduling user's prepared statements or temporary tables.
+
 The daemon reads settings through its own connection, so it sees global values only. Use `SET GLOBAL` for settings that should affect scheduled refreshes, for example `SET GLOBAL openivm_cascade_refresh = 'both'`.
 
 `PRAGMA refresh_start_daemon` stops the caller's database's daemon if it runs, starts a new one for that database, and wakes it immediately. Daemons of other databases are not affected. A daemon started this way runs even when `openivm_disable_daemon` is set. It returns `started = true` and cannot run inside a transaction.

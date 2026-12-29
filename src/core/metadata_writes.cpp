@@ -5,6 +5,7 @@
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/refresh_metadata.hpp"
+#include "core/transaction_program.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/planner/bound_constraint.hpp"
@@ -14,7 +15,7 @@
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/storage/table/update_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
-#include "duckdb/transaction/meta_transaction.hpp"
+#include "duckdb/common/enums/database_modification_type.hpp"
 
 namespace duckdb {
 
@@ -120,7 +121,7 @@ void MetadataUpdate::Apply(ClientContext &caller, const MetadataLocation &locati
 	}
 	Vector row_ids(LogicalType::ROW_TYPE);
 	row_ids.SetValue(0, row.GetValue(keys.size(), 0));
-	MetaTransaction::Get(context).ModifyDatabase(entry.catalog.GetAttached(), DatabaseModificationType::UPDATE_DATA);
+	RegisterProgramWrite(context, entry.catalog.GetAttached(), DatabaseModificationType::UPDATE_DATA);
 	vector<unique_ptr<BoundConstraint>> constraints;
 	auto state = storage.InitializeUpdate(entry, context, constraints);
 	storage.Update(*state, context, entry.Cast<DuckTableEntry>(), row_ids, columns, values);

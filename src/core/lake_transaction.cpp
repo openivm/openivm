@@ -7,6 +7,7 @@
 #include "core/openivm_debug.hpp"
 #include "core/refresh_locks.hpp"
 #include "core/separate_metadata.hpp"
+#include "core/scoped_optimizer_settings.hpp"
 #include "core/sql_utils.hpp"
 #include "core/transaction_program.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -99,12 +100,66 @@ private:
 	map<pair<idx_t, string>, weak_ptr<ClientContext>> connections;
 };
 
+// DuckLake flushes file deletions while binding, even for PREPARE, EXPLAIN or an empty result.
+// Observe the resolved function and its actual argument before that happens. A plan walk is too late.
+struct FlushInfo : TableFunctionInfo {
+	explicit FlushInfo(table_function_bind_operator_t bind) : bind(bind) {
+	}
+	table_function_bind_operator_t bind;
+};
+
+static unique_ptr<LogicalOperator> BindFlush(ClientContext &context, TableFunctionBindInput &input, TableIndex index,
+                                             vector<Identifier> &names) {
+	if (!input.inputs[0].IsNull()) {
+		auto lake = DatabaseManager::Get(context).GetDatabase(context, Identifier(StringValue::Get(input.inputs[0])));
+		if (lake && lake->GetCatalog().GetCatalogType() == "ducklake") {
+			LakeTransaction::RecordBindWrite(context, *lake);
+		}
+	}
+	return input.info->Cast<FlushInfo>().bind(context, input, index, names);
+}
+
 class LakeConnectionCallback : public ExtensionCallback {
 public:
+	void OnExtensionLoaded(DatabaseInstance &db, const string &name) override {
+		if (name != "ducklake") {
+			return;
+		}
+		// Publish a new catalog entry. Bound statements can still reference the original overload.
+		lock_guard<mutex> guard(lock);
+		auto &catalog = Catalog::GetSystemCatalog(db);
+		auto transaction = CatalogTransaction::GetSystemTransaction(db);
+		auto &schema = catalog.GetSchema(transaction, Identifier::DefaultSchema());
+		auto entry =
+		    schema.GetEntry(transaction, CatalogType::TABLE_FUNCTION_ENTRY, Identifier("ducklake_flush_inlined_data"));
+		if (!entry || entry->extension_name != Identifier("ducklake")) {
+			return;
+		}
+		auto &flush = entry->Cast<TableFunctionCatalogEntry>();
+		auto &function = *flush.functions.GetFunctionByOffset(0);
+		if (function.bind_operator == BindFlush) {
+			return;
+		}
+		if (flush.functions.Size() != 1 || !function.bind_operator || function.function_info) {
+			throw NotImplementedException("Unsupported DuckLake flush binder");
+		}
+		auto copy = function;
+		copy.function_info = make_shared_ptr<FlushInfo>(function.bind_operator);
+		copy.bind_operator = BindFlush;
+		CreateTableFunctionInfo info(std::move(copy));
+		info.extension_name = flush.extension_name;
+		info.descriptions = flush.descriptions;
+		info.on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
+		catalog.CreateFunction(transaction, info);
+	}
+
 	void OnConnectionOpened(ClientContext &context) override {
 		context.registered_state->GetOrCreate<LakeTransaction>(STATE);
 		LakeTransaction::Identify(context);
 	}
+
+private:
+	mutex lock;
 };
 
 bool IsLakeConnection(ClientContext &context) {
@@ -131,7 +186,11 @@ void LakeTransaction::Register(DatabaseInstance &db) {
 	for (auto &context : ConnectionManager::Get(db).GetConnectionList()) {
 		callback->OnConnectionOpened(*context);
 	}
-	ExtensionCallback::Register(config, std::move(callback));
+	// Either extension can load first. Register before checking so a concurrent load cannot be missed.
+	ExtensionCallback::Register(config, callback);
+	if (db.ExtensionIsLoaded("ducklake")) {
+		callback->OnExtensionLoaded(db, "ducklake");
+	}
 }
 
 void LakeTransaction::Identify(ClientContext &context) {
@@ -192,7 +251,7 @@ ClientContext &LakeTransaction::For(ClientContext &caller, const string &catalog
 	return *connection;
 }
 
-QualifiedName LakeTransaction::WrittenObject(const SQLStatement &statement) {
+static QualifiedName WrittenObject(const SQLStatement &statement) {
 	optional_ptr<const TableRef> table;
 	switch (statement.type) {
 	case StatementType::INSERT_STATEMENT:
@@ -320,8 +379,7 @@ void LakeTransaction::RecordWrite(ClientContext &caller, ClientContext &lake, co
 	Get(caller).written_lakes[&lake] = lake.shared_from_this();
 	// DuckLake commits this with the lake, so it is a write to the lake. DuckDB refuses one elsewhere, before or after.
 	auto name = table.Catalog().GetIdentifierName().substr(strlen(METADATA_PREFIX));
-	MetaTransaction::Get(caller).ModifyDatabase(Catalog::GetCatalog(caller, Identifier(name)).GetAttached(),
-	                                            LAKE_WRITE);
+	RegisterProgramWrite(caller, Catalog::GetCatalog(caller, Identifier(name)).GetAttached(), LAKE_WRITE);
 }
 
 void LakeTransaction::RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name) {
@@ -376,39 +434,15 @@ static bool OnlyPlans(LogicalOperator &op) {
 	}
 }
 
-// Whether an operator always runs its children.
-static bool RunsChildren(LogicalOperatorType type) {
-	switch (type) {
-	case LogicalOperatorType::LOGICAL_PROJECTION:
-	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
-	case LogicalOperatorType::LOGICAL_ORDER_BY:
-	case LogicalOperatorType::LOGICAL_DISTINCT:
-	case LogicalOperatorType::LOGICAL_UNION:
-	case LogicalOperatorType::LOGICAL_CREATE_TABLE:
-	case LogicalOperatorType::LOGICAL_INSERT:
-	case LogicalOperatorType::LOGICAL_EXPLAIN:
-	case LogicalOperatorType::LOGICAL_EXECUTE:
-		return true;
-	default:
-		return false;
-	}
-}
-
-// The lakes that a plan writes without declaring it, as ducklake_add_data_files does, and whether it does so whenever
-// it runs: a filter, a limit or a join above such a function can keep it from running. Within the caller's transaction
-// only DuckLake's own functions write like this. DuckDB plans them again for each EXECUTE.
-static void FindUndeclaredWrites(ClientContext &context, LogicalOperator &op, map<string, bool> &lakes, bool certain) {
+// Include every surviving call that may write a lake, even under a conditional operator.
+static void FindUndeclaredWrites(ClientContext &context, LogicalOperator &op, set<string> &lakes) {
 	if (OnlyPlans(op)) {
 		return;
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR &&
 	    StringUtil::StartsWith(op.GetName(), "DUCKLAKE_")) {
 		// Rewrites the files of the tables it reads.
-		set<string> catalogs;
-		FindTableCatalogs(op, catalogs);
-		for (auto &catalog : catalogs) {
-			lakes[catalog] |= certain;
-		}
+		FindTableCatalogs(op, lakes);
 		return;
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_GET && !op.Cast<LogicalGet>().parameters.empty()) {
@@ -425,19 +459,36 @@ static void FindUndeclaredWrites(ClientContext &context, LogicalOperator &op, ma
 			// Their first argument is the lake.
 			auto lake = DatabaseManager::Get(context).GetDatabase(context, Identifier(get.parameters[0].ToString()));
 			if (lake) {
-				lakes[lake->GetName().GetIdentifierName()] |= certain;
+				lakes.insert(lake->GetName().GetIdentifierName());
 			}
 		}
 	}
 	for (auto &child : op.children) {
-		FindUndeclaredWrites(context, *child, lakes, certain && RunsChildren(op.type));
+		FindUndeclaredWrites(context, *child, lakes);
 	}
 }
 
-static map<string, bool> FindUndeclaredWrites(ClientContext &context, LogicalOperator &plan) {
-	map<string, bool> lakes;
-	FindUndeclaredWrites(context, plan, lakes, true);
+static set<string> FindUndeclaredWrites(ClientContext &context, LogicalOperator &plan) {
+	set<string> lakes;
+	FindUndeclaredWrites(context, plan, lakes);
 	return lakes;
+}
+
+// A bind-time write belongs to the transaction even under PREPARE, EXPLAIN or LIMIT 0. Keep it out of
+// planned_writes, which RecordOptimized can prune and StatementBegin resets. DeclareWrites must see it
+// even if the first refresh comes in a later statement of this transaction.
+void LakeTransaction::RecordBindWrite(ClientContext &caller, AttachedDatabase &database) {
+	if (ScopedViewCompilation::IsActive(caller)) {
+		throw NotImplementedException("The query of a materialized view cannot flush DuckLake data");
+	}
+	auto &state = Get(caller);
+	state.other_writes = true;
+	if (state.declares_writes) {
+		RegisterProgramWrite(caller, database, LAKE_WRITE);
+	} else {
+		// Until OpenIVM joins, leave an ordinary transaction alone. This evidence outlives the plan.
+		state.undeclared_writes.insert(database.GetName().GetIdentifierName());
+	}
 }
 
 void LakeTransaction::RecordStatement(ClientContext &caller, LogicalOperator &plan, StatementProperties &properties) {
@@ -456,7 +507,8 @@ void LakeTransaction::RecordStatement(ClientContext &caller, LogicalOperator &pl
 	for (auto &modified : properties.modified_databases) {
 		// Temporary tables are no sources, and can join any transaction.
 		if (modified.first != Identifier(TEMP_CATALOG)) {
-			state.planned_writes.declared.insert(modified.first.GetIdentifierName());
+			state.planned_writes.declared = true;
+			break;
 		}
 	}
 	state.planned_writes.undeclared = FindUndeclaredWrites(caller, plan);
@@ -475,7 +527,7 @@ void LakeTransaction::RecordOptimized(ClientContext &caller, LogicalOperator &pl
 	}
 	auto left = FindUndeclaredWrites(caller, plan);
 	for (auto lake = lakes.begin(); lake != lakes.end();) {
-		lake = left.count(lake->first) ? std::next(lake) : lakes.erase(lake);
+		lake = left.count(*lake) ? std::next(lake) : lakes.erase(lake);
 	}
 }
 
@@ -485,7 +537,7 @@ void LakeTransaction::RecordPlanned(ClientContext &caller, StatementProperties &
 		return;
 	}
 	for (auto &lake : state.planned_writes.undeclared) {
-		properties.RegisterDBModify(Catalog::GetCatalog(caller, Identifier(lake.first)), caller, LAKE_WRITE);
+		properties.RegisterDBModify(Catalog::GetCatalog(caller, Identifier(lake)), caller, LAKE_WRITE);
 	}
 	if (RunsTransactionProgram(caller)) {
 		// It runs right away, and the next step of the program can depend on it.
@@ -504,27 +556,12 @@ RebindQueryInfo LakeTransaction::OnFinalizePrepare(ClientContext &context, Prepa
 	return RebindQueryInfo::DO_NOT_REBIND;
 }
 
-set<string> LakeTransaction::CertainWrites(ClientContext &caller) {
-	auto &writes = Get(caller).planned_writes;
-	auto certain = writes.declared;
-	for (auto &lake : writes.undeclared) {
-		if (lake.second) {
-			certain.insert(lake.first);
-		}
-	}
-	return certain;
-}
-
-bool LakeTransaction::MayWrite(ClientContext &caller) {
-	return Get(caller).planned_writes.Any();
-}
-
 void LakeTransaction::RejectWrites(ClientContext &context, LogicalOperator &plan) {
 	auto lakes = FindUndeclaredWrites(context, plan);
 	if (!lakes.empty()) {
 		throw NotImplementedException("The query of a materialized view cannot call a function that writes to a lake, "
 		                              "here '%s'",
-		                              lakes.begin()->first);
+		                              *lakes.begin());
 	}
 }
 
@@ -594,9 +631,7 @@ void LakeTransaction::StatementBegin(ClientContext &context) {
 
 void LakeTransaction::StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) {
 	// Also after an error: the transaction can go on, with what the statement wrote until then.
-	for (auto &lake : planned_writes.undeclared) {
-		undeclared_writes.insert(lake.first);
-	}
+	undeclared_writes.insert(planned_writes.undeclared.begin(), planned_writes.undeclared.end());
 	other_writes |= planned_writes.Any();
 	planned_writes = {};
 	// An autocommit statement commits right after this, and an explicit COMMIT is a later statement. So DuckLake starts
@@ -622,8 +657,9 @@ void LakeTransaction::StatementEnd(ClientContext &context, optional_ptr<ErrorDat
 	}
 }
 
-// To commit, DuckLake adds one row to its table of commits: the id of the new snapshot and a list of what changed. The
-// row is only in this transaction until then, and holds what this attempt commits. An error here fails the attempt.
+// The transaction-local row in ducklake_snapshot_changes identifies this commit attempt. Never infer it from
+// DuckLake's SQL text (which can include arbitrary commit messages) or another connection's latest snapshot.
+// On retry restore the metadata images and read the new attempt's row. Never run user hooks again for a retry.
 void LakeTransaction::ReadOwnCommit(ClientContext &context) {
 	auto &path = ClientData::Get(context).catalog_search_path->GetDefault();
 	auto &table = SqlUtils::GetTable(context, path.GetCatalog().GetIdentifierName(),

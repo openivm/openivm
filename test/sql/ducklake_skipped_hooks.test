@@ -56,20 +56,19 @@ SELECT * FROM state();
 ----
 0	1	1	0
 
-# With a change for a, its hook runs and commits apart from the views, which then commit one by one. The error only
-# undoes c.
+# With a change for a, the external hook is reached before the deliberate failure in c.
 statement ok
 INSERT INTO {catalog}.unchanged VALUES (1);
 
 statement error
 PRAGMA refresh_pipeline('{catalog}.a', '{catalog}.b', '{catalog}.c');
 ----
-stop
+refresh hook cannot write to database
 
 query IIII
 SELECT * FROM state();
 ----
-1	2	1	1
+0	1	1	0
 
 statement ok
 DELETE FROM lb.audit;
@@ -77,23 +76,44 @@ DROP MACRO memory.state;
 
 endloop
 
-# The hook of an earlier view changes the source of a later one, whose hook writes to another lake. Then that hook runs
-# too, and commits apart from the views.
+# An earlier hook changes a later source. Refusing the later hook must undo both views and that source change.
 statement ok
 CREATE MATERIALIZED VIEW dl.d AS SELECT count(*) AS n FROM dl.unchanged;
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'INSERT INTO dl.unchanged VALUES (2)' WHERE hook_sql LIKE '%error%';
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'd') WHERE hook_sql LIKE '%lb.audit%';
 INSERT INTO dl.t VALUES (3);
+
+statement error
+PRAGMA refresh_pipeline('dl.b', 'dl.c', 'dl.d');
+----
+refresh hook cannot write to database
+
+query IIII
+SELECT (SELECT n FROM dl.c), (SELECT n FROM dl.d), (SELECT count(*) FROM dl.unchanged), (SELECT count(*) FROM lb.audit);
+----
+1	1	1	0
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'INSERT INTO tmp SELECT n FROM dl.d' WHERE hook_sql LIKE '%lb.audit%';
 PRAGMA refresh_pipeline('dl.b', 'dl.c', 'dl.d');
 
 query III
-SELECT (SELECT n FROM dl.c), (SELECT n FROM dl.d), (SELECT count(*) FROM lb.audit);
+SELECT (SELECT n FROM dl.c), (SELECT n FROM dl.d), (SELECT list(i) FROM tmp);
 ----
-3	2	1
+3	2	[2]
 
-# A temporary table is no source of a view, so a hook that writes only there gives a later view nothing to refresh.
 statement ok
-UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = CASE WHEN hook_sql LIKE '%lb.audit%' THEN 'INSERT INTO tmp VALUES (1)' ELSE 'INSERT INTO tmp VALUES (3)' END;
+DELETE FROM tmp;
+
+# The last refresh changed a base table in the same lake transaction. Finish the required
+# recompute before testing whether a temporary write supplies any new changes.
+statement ok
+PRAGMA refresh('dl.d');
+DELETE FROM tmp;
+
+# A temporary write alone gives a later view nothing to refresh.
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = CASE WHEN hook_sql LIKE '%tmp%' THEN 'INSERT INTO tmp VALUES (1)' ELSE 'INSERT INTO tmp VALUES (3)' END;
 
 foreach transaction auto explicit
 
@@ -132,6 +152,8 @@ CREATE TABLE memory.hooks AS FROM (VALUES
     ('variable', 'SET VARIABLE v = 1; INSERT INTO tmp SELECT getvariable(''v'')'),
     ('explain', 'EXPLAIN INSERT INTO dl.unchanged VALUES (5)'),
     ('execute', 'EXECUTE harmless'),
+    ('set_execute', 'SET VARIABLE v = 2; EXECUTE harmless'),
+    ('pragma', 'PRAGMA version'),
     ('prepare', 'PREPARE later AS INSERT INTO dl.unchanged VALUES (5)'),
     ('source', 'EXECUTE harmful'),
     ('prepared_again', 'PREPARE harmless AS INSERT INTO dl.unchanged VALUES (5); EXECUTE harmless')) hooks(name, sql);
@@ -140,7 +162,7 @@ DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_hooks;
 INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT memory.hook_view(name), sql, 'after' FROM (VALUES ('b', ''), ('e', 'SELECT error(''stop'')'), ('d', 'INSERT INTO lb.audit VALUES (7)')) new_hooks(name, sql);
 DELETE FROM lb.audit;
 
-foreach hook read variable explain execute prepare
+foreach hook read variable explain execute prepare set_execute pragma
 
 statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = '{hook}') WHERE view_name = memory.hook_view('b');
@@ -159,7 +181,7 @@ SELECT (SELECT n FROM dl.b) - b, (SELECT n FROM dl.e) - e, (SELECT count(*) FROM
 
 endloop
 
-# These do change the source of d, so its hook runs, and the views commit one by one.
+# These change the source of d, so its hook runs and the external write aborts the whole refresh.
 foreach hook source prepared_again
 
 statement ok
@@ -169,14 +191,11 @@ INSERT INTO dl.t VALUES (5);
 statement error
 PRAGMA refresh_pipeline('dl.b', 'dl.d', 'dl.e');
 ----
-stop
+refresh hook cannot write to database
 
-query III
-SELECT (SELECT n FROM dl.b) = (SELECT count(*) FROM dl.t), (SELECT n FROM dl.d) = (SELECT count(*) FROM dl.unchanged), (SELECT count(*) FROM lb.audit);
+query IIII
+SELECT (SELECT n FROM dl.b) - b, (SELECT n FROM dl.d), (SELECT count(*) FROM dl.unchanged), (SELECT count(*) FROM lb.audit) FROM start;
 ----
-true	true	1
-
-statement ok
-DELETE FROM lb.audit;
+0	2	2	0
 
 endloop

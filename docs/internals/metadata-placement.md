@@ -267,7 +267,7 @@ The lease protocol is:
   time and spuriously fail each other.
 - A client whose step 3 fails after committing data bumps `refresh_epoch` and sets the
   marker, so the next refresh recomputes even if another client cleared it meanwhile.
-  Hooks and cascaded refreshes reuse the lease of the refresh that started them.
+  Refreshes with separately committed metadata reject selected hooks before taking the first per-view lease.
 - A crashed client leaves its lease. Other clients wait for it to expire, then take over
   and recover via full recompute.
 

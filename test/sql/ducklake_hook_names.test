@@ -1,5 +1,5 @@
 # name: test/sql/ducklake_hook_names.test
-# description: A refresh decides whether a hook commits apart from it by the tables that the hook really writes
+# description: Hooks may write only local or temporary tables, under the actual session bindings
 # group: [sql]
 
 require openivm
@@ -42,83 +42,55 @@ CREATE TABLE memory.hooks AS FROM (VALUES
     ('setting', 'SET VARIABLE v = 2; INSERT INTO audit VALUES (9)'),
     ('use_qualified', 'USE dl; INSERT INTO logs.main.audit VALUES (9)')) hooks(name, sql);
 
-# The caller has a temporary table with the name of a persistent one. Whether or not the hook commits apart, its
-# unqualified name is that of the temporary table.
+# Temporary shadowing is resolved on the caller. A subsequent external write undoes the temporary insert too.
 statement ok
 USE logs;
 CREATE TEMP TABLE audit(i INT);
+INSERT INTO dl.t VALUES (2);
 
-foreach hook unqualified qualified both
+foreach hook qualified both
 
 statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = '{hook}');
-INSERT INTO dl.t VALUES (2);
+
+statement error
 PRAGMA refresh('dl.a');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
 ----
-0	0
+refresh hook cannot write to database
 
-query I
-SELECT (SELECT count(*) FROM temp.main.audit) = CASE '{hook}' WHEN 'qualified' THEN 0 ELSE 1 END;
+query IIIIII
+SELECT *, (SELECT count(*) FROM temp.main.audit) FROM memory.state();
 ----
-true
+1	0	0	0	false	0
 
-query II
-SELECT (SELECT count(*) FROM logs.main.audit) = CASE '{hook}' WHEN 'unqualified' THEN 0 ELSE 1 END, (SELECT count(*) FROM memory.main.audit);
-----
-true	0
+endloop
 
 statement ok
-DELETE FROM temp.main.audit;
-DELETE FROM logs.main.audit;
-DELETE FROM dl.t WHERE i = 2;
-PRAGMA refresh('dl.a');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0	0
-
-statement ok
-DELETE FROM temp.main.audit;
-DELETE FROM logs.main.audit;
-
-# A failure undoes the refresh, unless the hook had to commit apart from it.
-statement ok
-UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = hook_sql || '; SELECT error(''stop'')';
-INSERT INTO dl.t VALUES (2);
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'INSERT INTO audit VALUES (9); SELECT error(''stop'')';
 
 statement error
 PRAGMA refresh('dl.a');
 ----
 stop
 
-query II
-SELECT (SELECT count(*) FROM temp.main.audit), (SELECT count(*) FROM logs.main.audit);
+query IIIIII
+SELECT *, (SELECT count(*) FROM temp.main.audit) FROM memory.state();
 ----
-0	0
+1	0	0	0	false	0
 
-query I
-SELECT (SELECT n FROM dl.a) = CASE '{hook}' WHEN 'unqualified' THEN 1 ELSE 2 END;
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = 'unqualified');
+PRAGMA refresh('dl.a');
+
+query IIIIII
+SELECT *, (SELECT count(*) FROM temp.main.audit) FROM memory.state();
 ----
-true
+2	0	0	0	false	1
 
 statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELECT 1';
 DELETE FROM dl.t WHERE i = 2;
 PRAGMA refresh('dl.a');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0	0
-
-endloop
 
 # Nothing of a temporary table is on disk.
 statement ok
@@ -181,70 +153,42 @@ SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM
 
 endloop
 
-# Neither another SET nor a USE changes these targets, so the hooks still commit apart from the refresh.
+# Neither SET nor USE permits a persistent write to another database.
+statement ok
+INSERT INTO dl.t VALUES (2);
+
 foreach hook setting use_qualified
 
 statement ok
-UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql || '; SELECT error(''stop'')' FROM memory.hooks WHERE name = '{hook}');
-INSERT INTO dl.t VALUES (2);
-
-statement error
-PRAGMA refresh('dl.a');
-----
-stop
-
-query IIIII
-SELECT * FROM state();
-----
-2	0	0	0	true
-
-statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = '{hook}');
-PRAGMA refresh('dl.a');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0	0
-
-query III
-SELECT n, logs_rows + memory_rows, owed FROM state() result(n, dl_rows, logs_rows, memory_rows, owed);
-----
-2	1	false
-
-statement ok
-UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELECT 1';
-DELETE FROM logs.audit;
-DELETE FROM memory.audit;
-DELETE FROM dl.t WHERE i = 2;
-PRAGMA refresh('dl.a');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0	0
-
-endloop
-
-# A write to another database whose name an earlier statement may have changed is refused, with nothing written.
-statement ok
-UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'USE logs; INSERT INTO audit VALUES (9)';
-INSERT INTO dl.t VALUES (2);
 
 statement error
 PRAGMA refresh('dl.a');
 ----
-already modified database "dl"
+refresh hook cannot write to database
 
 query IIIII
 SELECT * FROM state();
 ----
 1	0	0	0	false
 
-# Naming a lake says nothing when the function can be a macro of the user by then. Only a function in the system database
-# cannot: the last hook writes, commits apart, and stays owed.
+endloop
+
+# A write to another database whose name an earlier statement may have changed is refused, with nothing written.
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'USE logs; INSERT INTO audit VALUES (9)';
+
+statement error
+PRAGMA refresh('dl.a');
+----
+refresh hook cannot write to database
+
+query IIIII
+SELECT * FROM state();
+----
+1	0	0	0	false
+
+# The real system function is a write. The two macros run through to the deliberate error.
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/hook_names_other.db' AS lb (DATA_PATH '{TEST_DIR}/hook_names_other');
 CREATE TABLE lb.audit(i INT);
@@ -261,15 +205,22 @@ foreach hook macro path system
 statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql || '; SELECT error(''stop'')' FROM memory.hooks WHERE name = '{hook}');
 
+onlyif hook=system
+statement error
+PRAGMA refresh('dl.a');
+----
+refresh hook cannot write to database
+
+skipif hook=system
 statement error
 PRAGMA refresh('dl.a');
 ----
 stop
 
 query III
-SELECT n = CASE '{hook}' WHEN 'system' THEN 2 ELSE 1 END, owed = ('{hook}' = 'system'), (SELECT count(*) FROM lb.audit) FROM state() result(n, dl_rows, logs_rows, memory_rows, owed);
+SELECT n, owed, (SELECT count(*) FROM lb.audit) FROM state() result(n, dl_rows, logs_rows, memory_rows, owed);
 ----
-true	true	0
+1	false	0
 
 endloop
 

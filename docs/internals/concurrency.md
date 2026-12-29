@@ -35,8 +35,23 @@ Staged refreshes, which write more than one database, execute on helper connecti
 read committed changes. They commit on their own, so they are allowed only when nothing uncommitted
 precedes them: `OwnsTransaction` in `src/core/transaction_program.cpp` is true for an autocommit
 statement that is not itself a step of a refresh, such as a hook. DuckDB's own autocommit flag does
-not tell the two apart. `RefreshStaged` in `src/upsert/refresh.cpp` is the only way into them. A helper connection that runs SQL of the user is a
-`SessionConnection`, which continues the caller's session; the others keep DuckDB's defaults. The mutation gate prevents another tracked writer or refresh
+not tell the two apart. `RefreshStaged` in `src/upsert/refresh.cpp` is the only way into them.
+It checks all selected locations for hooks and pending deliveries before any upgrade or publication.
+Only generated work runs on the per-view helpers. In a single transaction, hooks run on the caller.
+`RegisterProgramWrite` checks the attached database of each write against the active hook's owner,
+including in nested programs and direct catalog changes. Before scheduling a program,
+OpenIVM checks the physical operators for transaction control and checkpoints, following
+the child plans of prepared statements and `EXPLAIN ANALYZE`.
+
+The optimizer can remove execution-time writes such as a DuckLake import.
+`ducklake_flush_inlined_data` can already register file deletions while binding, even if the
+resulting plan is empty. When both extensions are loaded, OpenIVM registers a copy of that
+table function in DuckDB's system catalog with a wrapper around its bind callback. The
+wrapper records the resolved lake before passing control to DuckLake. If the transaction
+has yet to run an OpenIVM program, the write is remembered until one starts. This also
+covers a flush bound before an explicit transaction's first refresh.
+
+The mutation gate prevents another tracked writer or refresh
 from changing OpenIVM state while the refresh is active. It is taken before the
 transaction first touches the database, so a refresh that waited sees what it waited for.
 When refresh runs in the caller's transaction, DuckDB snapshot isolation ensures:

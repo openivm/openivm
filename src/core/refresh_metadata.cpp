@@ -38,7 +38,7 @@
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
-#include "duckdb/transaction/meta_transaction.hpp"
+#include "duckdb/common/enums/database_modification_type.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/storage/table/delete_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
@@ -1323,8 +1323,7 @@ static void DeleteRegistryRows(ClientContext &context, TableCatalogEntry &entry,
 			}
 		}
 		if (count) {
-			MetaTransaction::Get(context).ModifyDatabase(entry.catalog.GetAttached(),
-			                                             DatabaseModificationType::DELETE_DATA);
+			RegisterProgramWrite(context, entry.catalog.GetAttached(), DatabaseModificationType::DELETE_DATA);
 			LocalAppendState append_state;
 			storage.InitializeLocalStorage(append_state, entry.Cast<DuckTableEntry>(), context, constraints);
 			deleted.SetCardinalityUnsafe(count);
@@ -2486,16 +2485,6 @@ string RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(const string &view_name,
 	update.Set("last_update", MetadataValue::Expression(openivm::UTC_NOW_SQL))
 	    .Set("last_refresh_ts", MetadataValue::Expression(openivm::UTC_NOW_SQL));
 	return update.ToSQL(metadata_table, dialect) + ";\n";
-}
-
-void RefreshMetadata::UpdateDuckLakeRefreshMetadata(const string &view_name, const string &table_name,
-                                                    int64_t snapshot_id, int64_t source_table_id) {
-	InvalidateView();
-	auto result = con.Query(BuildDuckLakeRefreshMetadataSQL(view_name, table_name, to_string(snapshot_id), "",
-	                                                        source_table_id < 0 ? "" : to_string(source_table_id)));
-	if (result->HasError()) {
-		throw Exception(ExceptionType::EXECUTOR, "Cannot update DuckLake refresh metadata: " + result->GetError());
-	}
 }
 
 // --- Refresh history (learned cost model) ---

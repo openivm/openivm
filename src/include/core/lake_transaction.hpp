@@ -50,21 +50,17 @@ public:
 	static void RecordWrite(ClientContext &caller, ClientContext &lake, const QualifiedName &table);
 	// The transaction of `caller` creates or refreshes a view with its metadata at `location`.
 	static void RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name);
+	// Binding itself can flush inlined deletions. That write survives even if no operator runs.
+	static void RecordBindWrite(ClientContext &caller, AttachedDatabase &database);
 	// A statement of the user is planned in the transaction of `caller`, by itself or in a hook. This finds what it
 	// writes. DuckLake's functions write to a lake without telling DuckDB.
 	static void RecordStatement(ClientContext &caller, LogicalOperator &plan, StatementProperties &properties);
-	// The plan of that statement after optimization, with the same `properties`. A call that DuckDB removed from it, as
-	// under WHERE false or LIMIT 0, does not run and writes nothing. Without an optimizer the call does run.
+	// The plan of that statement after optimization, with the same `properties`. Only execution-time writes can be
+	// eliminated by optimization, for instance an import under WHERE false or LIMIT 0.
 	static void RecordOptimized(ClientContext &caller, LogicalOperator &plan, const StatementProperties &properties);
 	// That statement is planned, and runs with these properties. Once OpenIVM takes part in the transaction, this adds
 	// the lakes that DuckLake's functions in it write, so that DuckDB refuses a second database before it runs.
 	static void RecordPlanned(ClientContext &caller, StatementProperties &properties);
-	// The databases that the statement `caller` planned last writes whenever it runs. It may write others too.
-	static set<string> CertainWrites(ClientContext &caller);
-	// Whether that statement may write anything but temporary tables.
-	static bool MayWrite(ClientContext &caller);
-	// The object that a statement creates, changes or writes rows to, as the statement names it.
-	static QualifiedName WrittenObject(const SQLStatement &statement);
 	// Throws when the query of a view, or a statement that contains it, calls a function that writes to a lake.
 	static void RejectWrites(ClientContext &context, LogicalOperator &plan);
 	// OpenIVM takes part in the transaction of `caller` from here on. Tells DuckDB which lakes it wrote before.
@@ -111,14 +107,13 @@ private:
 	// Whether a statement of the user may have changed the database that the transaction modifies. DuckDB also counts a
 	// database as modified by an EXPLAIN of a write, or by the metadata of a refresh.
 	bool other_writes = false;
-	// What the statement that is planned writes: the databases that DuckDB knows of, except the temporary one, and the
-	// lakes that it does not know of, each with whether the statement writes it whenever it runs.
+	// DuckDB already tracks the declared targets. Keep the names only for writes we need to register.
 	struct Writes {
-		set<string> declared;
-		map<string, bool> undeclared;
+		bool declared = false;
+		set<string> undeclared;
 
 		bool Any() const {
-			return !declared.empty() || !undeclared.empty();
+			return declared || !undeclared.empty();
 		}
 	};
 	Writes planned_writes;
