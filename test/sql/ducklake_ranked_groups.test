@@ -339,3 +339,93 @@ FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_' |
 true
 
 endloop
+
+# The event owner is the counted entity. Repair only its contributions and
+# re-number the visible groups, including when a winner changes group.
+statement ok
+CREATE TABLE dl.status_events(entity VARCHAR, m INT, k INT, amount INT, flag BOOLEAN, seq BIGINT);
+
+statement ok
+INSERT INTO dl.status_events VALUES
+    ('a',1,2,7,true,1),('a',1,3,8,false,2),('a',2,1,1,true,1),('b',1,3,4,false,1),('c',1,NULL,5,true,1);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.published_status AS SELECT * FROM dl.status_events;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.status_rollup AS WITH latest AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY entity,m ORDER BY seq DESC,k DESC,amount DESC,flag DESC) AS rn
+    FROM dl.published_status
+), totals AS (
+    SELECT m,k,SUM(CASE WHEN flag THEN 1 ELSE 0 END) AS active,COUNT(DISTINCT entity) AS n,SUM(amount) AS units
+    FROM latest WHERE rn = 1 GROUP BY m,k
+)
+SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY m ASC NULLS FIRST,k ASC NULLS FIRST) AS INT) AS id,m,k,
+       TRY_CAST(active AS INT) AS active,TRY_CAST(n AS INT) AS n,TRY_CAST(units AS INT) AS units
+FROM totals WHERE n > 0;
+
+statement ok
+CREATE VIEW status_expected AS
+WITH winners AS (
+    SELECT * FROM dl.status_events
+    QUALIFY row_number() OVER (PARTITION BY entity,m ORDER BY seq DESC,k DESC,amount DESC,flag DESC)=1
+)
+SELECT (row_number() OVER (ORDER BY m ASC NULLS FIRST,k ASC NULLS FIRST))::INT AS id,m,k,
+       sum(CASE WHEN flag THEN 1 ELSE 0 END)::INT AS active,count(DISTINCT entity)::INT AS n,
+       try_cast(sum(amount) AS INT) AS units
+FROM winners GROUP BY m,k HAVING count(DISTINCT entity)>0;
+
+# Publish an intermediate winner which disappears before the child reads it.
+statement ok
+INSERT INTO dl.status_events VALUES ('b',1,4,10,true,2);
+
+statement ok
+PRAGMA refresh('published_status');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.published_status EXCEPT ALL FROM dl.status_events)),
+       (SELECT count(*) FROM (FROM dl.status_events EXCEPT ALL FROM dl.published_status));
+----
+0	0
+
+# A deletion exposes a losing row, identical events do not count twice, and
+# the first group disappears. A later stored overflow must force scoped repair.
+foreach step 1 2 3 4 5
+
+statement ok
+DELETE FROM dl.status_events WHERE
+    ({step}=1 AND (seq=2 OR entity='c')) OR ({step}=3 AND entity='e');
+
+statement ok
+INSERT INTO dl.status_events
+SELECT entity,m,k,amount,flag,seq FROM (VALUES
+    (1,'a',1,2,7,true,1),(1,'a',2,NULL,3,false,2),
+    (2,'e',1,3,2147483647,true,1),(3,'b',1,3,2,true,2),
+    (4,'f',1,3,NULL,false,1),(5,NULL,1,3,1,true,1)
+) changes(step,entity,m,k,amount,flag,seq) WHERE step={step};
+
+statement ok
+PRAGMA refresh('published_status');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.published_status EXCEPT ALL FROM dl.status_events)),
+       (SELECT count(*) FROM (FROM dl.status_events EXCEPT ALL FROM dl.published_status));
+----
+0	0
+
+statement ok
+PRAGMA refresh('status_rollup');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.status_rollup EXCEPT ALL FROM status_expected)),
+       (SELECT count(*) FROM (FROM status_expected EXCEPT ALL FROM dl.status_rollup));
+----
+0	0
+
+query I
+SELECT contains(lower(content), 'openivm_rank_entities_') = ({step} <= 2)
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_' || lower(hex('status_rollup')) || '_.sql');
+----
+true
+
+endloop

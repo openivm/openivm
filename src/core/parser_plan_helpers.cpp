@@ -5089,6 +5089,89 @@ static bool UniqueRankedCount(const CreateMVPlanFacts &facts) {
 	       });
 }
 
+// An additive monthly rollup can subtract the old winners of changed entities
+// and add the new ones. A tie must agree on every column read from the scan.
+// Return the counted entity first, then the integer inputs that must be non-NULL.
+static vector<string> RankedSumInputs(const CreateMVPlanFacts &facts, LogicalGet &scan) {
+	if (facts.gets_by_index.size() != 1) {
+		return {};
+	}
+	auto column = [&](const Expression &expr, string &name) {
+		auto &e = WindowKeyExpression(expr, facts);
+		if (e.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+		    !IsGroupScopeTieSafeType(e.GetReturnType())) {
+			return false;
+		}
+		auto binding = e.Cast<BoundColumnRefExpression>().Binding();
+		return binding.table_index == scan.table_index && GetLogicalGetColumnName(scan, binding.column_index, name);
+	};
+	case_insensitive_set_t seen;
+	auto visit = [&](const Expression &e) {
+		string name;
+		if (column(e, name)) {
+			seen.insert(name);
+		}
+	};
+	for (auto *window : facts.windows) {
+		auto rank = GetLinearRowNumber(*window, true);
+		if (rank && !rank->Partitions().empty()) {
+			for (auto &expr : rank->Partitions()) {
+				visit(*expr);
+			}
+			for (auto &order : rank->OrderBy()) {
+				visit(*order.expression);
+			}
+		}
+	}
+	if (seen.size() != scan.GetColumnIds().size()) {
+		return {};
+	}
+	vector<string> inputs(1);
+	for (auto &expr : facts.aggregates.front()->expressions) {
+		auto &agg = expr->Cast<BoundAggregateExpression>();
+		if (agg.GetChildren().size() != 1 || agg.GetFilter() || agg.GetOrderBys()) {
+			return {};
+		}
+		auto &arg = WindowKeyExpression(*agg.GetChildren().front(), facts);
+		if (agg.IsDistinct()) {
+			// UniqueRankedCount proved there is just one COUNT(DISTINCT ...).
+			if (!column(arg, inputs[0])) {
+				return {};
+			}
+			continue;
+		}
+		if (agg.Function().GetName().GetIdentifierName() != "sum" || arg.GetReturnType() != LogicalType::INTEGER) {
+			return {};
+		}
+		if (arg.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+			auto &c = arg.Cast<BoundCaseExpression>();
+			auto non_null = [](const Expression &e) {
+				auto *v = &e;
+				if (BoundCastExpression::IsCast(e)) {
+					auto &cast = e.Cast<BoundFunctionExpression>();
+					if (BoundCastExpression::IsTryCast(cast)) {
+						return false;
+					}
+					v = &BoundCastExpression::Child(cast);
+				}
+				return v->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+				       !v->Cast<BoundConstantExpression>().GetValue().IsNull();
+			};
+			if (!non_null(c.Else()) || !std::all_of(c.CaseChecks().begin(), c.CaseChecks().end(),
+			                                        [&](auto &check) { return non_null(*check.then_expr); })) {
+				return {};
+			}
+		} else {
+			string name;
+			if (!column(arg, name)) {
+				return {};
+			}
+			inputs.push_back(name);
+		}
+	}
+	return inputs;
+}
+
 static void SimplifyRankedCount(string &query) {
 	// The raw query is attempt-local. Only change the aliased CTE
 	// projection, so users of that name keep the same output schema.
@@ -5125,7 +5208,7 @@ static void SimplifyRankedCount(string &query) {
 
 // Compare the values read by every occurrence of this input, before filters and normalization.
 string WindowInputKey(ClientContext &context, string &query, const string &source, bool &distinct,
-                      WindowRankedLookup *lookups) {
+                      WindowRankedLookup *lookups, vector<string> &sum_inputs) {
 	distinct = true;
 	auto statement = SqlUtils::TryParseSelect(query);
 	if (!statement) {
@@ -5138,7 +5221,8 @@ string WindowInputKey(ClientContext &context, string &query, const string &sourc
 	Optimizer optimizer(*planner.binder, context);
 	RemoveUnusedColumns(optimizer).VisitOperator(planner.plan);
 	auto facts = BuildCreateMVPlanFacts(planner.plan.get(), SqlUtils::SessionDefaultLocation(context).catalog);
-	if (UniqueRankedCount(facts)) {
+	const bool unique_count = UniqueRankedCount(facts);
+	if (unique_count) {
 		SimplifyRankedCount(query);
 	}
 	vector<string> keys;
@@ -5158,6 +5242,9 @@ string WindowInputKey(ClientContext &context, string &query, const string &sourc
 			    return StringUtil::CIEquals(name.GetIdentifierName(), openivm::MULTIPLICITY_COL);
 		    })) {
 			return "";
+		}
+		if (unique_count) {
+			sum_inputs = RankedSumInputs(facts, scan);
 		}
 		auto *node = facts.positions.at(&scan).parent;
 		while (node && (node->type == LogicalOperatorType::LOGICAL_FILTER ||

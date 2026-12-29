@@ -187,6 +187,8 @@ struct DeltaActivityResult {
 		string single_change;
 		// Signed changes cancel on all columns read by the current window query.
 		bool unchanged_projection = false;
+		// Counted entity and non-nullable inputs for additive winner repairs.
+		vector<string> ranked_sum_inputs;
 	};
 	vector<Source> sources;
 };

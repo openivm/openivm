@@ -12,9 +12,12 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/comparison_expression.hpp"
 #include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/qualified_name.hpp"
@@ -791,6 +794,156 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 	OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION DuckLake compact row diff for %s (%zu row keys)\n",
 	                    view_name.c_str(), row_keys.size());
 	return sql;
+}
+
+// Monthly rollups rank one event per entity and period, then sum integer
+// measures. Revisit all contenders for changed entities in both snapshots.
+// Subtract their old contributions from the stored groups and add their new
+// ones. Reuse the ordinary ranked diff to handle gaps and moved group ids.
+static string TryRankedSumRepair(Connection &con, const string &query, const string &data,
+                                 const RefreshMetadata::WindowPartitionLineage &lineage, const WindowOutput &output,
+                                 const DeltaActivityResult::Source &source,
+                                 RefreshPublicationScope *publication_scope) {
+	auto &inputs = source.ranked_sum_inputs;
+	auto &rank = *lineage.global_rank;
+	auto &order = rank.group_order;
+	auto visible = SqlUtils::WithoutMultiplicity(output.column_names);
+	if (inputs.empty() || !source.ok || source.backfill_source_table_id || source.last_snapshot_id < 0 ||
+	    lineage.ops.size() != 2 || lineage.ops.back().kind != WindowLineageKind::LOOKUP ||
+	    !StringUtil::CIEquals(inputs.front(), lineage.ops.back().source_col) || !rank.try_cast || order.empty() ||
+	    visible.size() <= 1 + order.size() || visible[0] != rank.rank_col ||
+	    output.column_types.size() < visible.size() || output.column_types[0] != LogicalType::INTEGER ||
+	    !std::equal(order.begin(), order.end(), visible.begin() + 1) || !output.default_collation.empty()) {
+		return "";
+	}
+	// The output must expose the complete group key, followed by direct
+	// TRY_CASTs of all the sums and the positive entity count.
+	auto statement = SqlUtils::TryParseSelect(query);
+	if (!statement || statement->node->type != QueryNodeType::SELECT_NODE) {
+		return "";
+	}
+	auto &root = statement->node->Cast<SelectNode>();
+	if (root.select_list.size() != visible.size() || !root.from_table ||
+	    root.from_table->type != TableReferenceType::BASE_TABLE || !root.modifiers.empty() || root.qualify ||
+	    root.sample || root.having || !root.where_clause ||
+	    root.where_clause->GetExpressionType() != ExpressionType::COMPARE_GREATERTHAN) {
+		return "";
+	}
+	auto &from = root.from_table->Cast<BaseTableRef>();
+	auto it = root.cte_map.map.find(from.Table());
+	if (!from.GetQualifiedName().Catalog().empty() || !from.GetQualifiedName().Schema().empty() ||
+	    !from.column_name_alias.empty() || from.at_clause || from.sample || it == root.cte_map.map.end() ||
+	    !it->second->aliases.empty() || !it->second->query_node ||
+	    it->second->query_node->type != QueryNodeType::SELECT_NODE) {
+		return "";
+	}
+	auto &agg = it->second->query_node->Cast<SelectNode>();
+	if (!agg.modifiers.empty() || agg.having || agg.qualify || agg.sample ||
+	    agg.select_list.size() + 1 != visible.size() || agg.groups.group_expressions.size() != order.size()) {
+		return "";
+	}
+	auto direct = [](const ParsedExpression &e, const string &name) {
+		return e.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		       e.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName() == name;
+	};
+	string count;
+	vector<string> null_measures, reverse, totals;
+	for (idx_t i = 1; i < visible.size(); i++) {
+		auto &name = visible[i];
+		auto &column = *root.select_list[i];
+		auto &input = *agg.select_list[i - 1];
+		if (i <= order.size()) {
+			if (!direct(column, name) || !direct(input, name) ||
+			    (!input.GetAlias().empty() && input.GetAlias().GetIdentifierName() != name)) {
+				return "";
+			}
+			continue;
+		}
+		if (column.GetExpressionClass() != ExpressionClass::CAST || !column.Cast<CastExpression>().IsTryCast() ||
+		    !direct(column.Cast<CastExpression>().Child(), name) || output.column_types[i] != LogicalType::INTEGER ||
+		    input.GetExpressionClass() != ExpressionClass::FUNCTION || input.GetAlias().GetIdentifierName() != name) {
+			return "";
+		}
+		auto &fn = input.Cast<FunctionExpression>();
+		if (fn.FunctionName().GetIdentifierName() == "count") {
+			count = name;
+		} else if (fn.FunctionName().GetIdentifierName() != "sum" || fn.Distinct()) {
+			return "";
+		}
+		auto col = SqlUtils::QuoteIdentifier(name);
+		null_measures.push_back(col + " IS NULL");
+		reverse.push_back("-" + col);
+		totals.push_back("TRY_CAST(sum(" + col + ") AS INTEGER) AS " + col);
+	}
+	auto &filter = root.where_clause->Cast<ComparisonExpression>();
+	if (count.empty() || !direct(filter.Left(), count) ||
+	    filter.Right().GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return "";
+	}
+	auto zero = filter.Right().Cast<ConstantExpression>().GetLiteral().ToValue();
+	if (zero.IsNull() || !zero.type().IsIntegral() || zero != Value::INTEGER(0)) {
+		return "";
+	}
+	// A NULL total can also mean the stored INT cast overflowed. Neither
+	// that total nor a group suppressed by a nullable count is invertible.
+	auto table = SqlUtils::FullName(source.catalog_name, source.schema_name, source.source_table_name);
+	auto feed = [&](const string &name) {
+		return SqlUtils::DuckLakeTableFunction(name, source.catalog_name, source.schema_name, source.source_table_name,
+		                                       source.last_snapshot_id + 1, source.current_snapshot_id);
+	};
+	auto removed = feed("ducklake_table_deletions");
+	auto now = table + " AT (VERSION => " + to_string(source.current_snapshot_id) + ")";
+	vector<string> null_fields;
+	for (auto &name : inputs) {
+		null_fields.push_back(SqlUtils::QuoteIdentifier(name) + " IS NULL");
+	}
+	auto missing = " WHERE " + StringUtil::Join(null_fields, " OR ");
+	auto guard = con.Query("SELECT 1 FROM " + removed + missing + " UNION ALL SELECT 1 FROM " + now + missing +
+	                       " UNION ALL SELECT 1 FROM " + data + " WHERE " + StringUtil::Join(null_measures, " OR ") +
+	                       " LIMIT 1");
+	if (guard->HasError() || guard->RowCount() != 0) {
+		return "";
+	}
+	// Compute partial sums before their final cast, even for the old groups.
+	root.select_list.clear();
+	root.select_list.push_back(make_uniq<StarExpression>());
+	root.where_clause.reset();
+	auto partial = statement->ToString();
+	auto entity = SqlUtils::QuoteIdentifier(inputs.front());
+	auto id = NewCompilationId(rank.rank_col);
+	auto stage = [&](const string &prefix) {
+		return SqlUtils::QuoteIdentifier("openivm_rank_" + prefix + "_" + id);
+	};
+	auto incoming = stage("incoming");
+	auto outgoing = stage("outgoing");
+	auto affected = stage("entities");
+	auto added = feed("ducklake_table_insertions");
+	string changed = incoming + " AS MATERIALIZED (SELECT * FROM " + added + "), " + outgoing +
+	                 " AS MATERIALIZED (SELECT * FROM " + removed + "), " + affected +
+	                 " AS MATERIALIZED (SELECT * FROM " + now + " WHERE " + entity + " IN (SELECT " + entity +
+	                 " FROM " + incoming + " UNION ALL SELECT " + entity + " FROM " + outgoing + "))";
+	// Reconstruct the prior bag for the affected entities only. Add all
+	// retractions first, including those cancelling intervening insertions.
+	auto prior = "((SELECT * FROM " + affected + " UNION ALL SELECT * FROM " + outgoing +
+	             ") EXCEPT ALL SELECT * FROM " + incoming + ")";
+	auto before = SqlUtils::ReplaceTableReferences(partial, table, prior);
+	auto after = SqlUtils::ReplaceTableReferences(partial, table, affected);
+	if (before == partial || after == partial) {
+		return "";
+	}
+	auto groups = SqlUtils::JoinQuotedColumns(order);
+	auto sort = StringUtil::Join(order, order.size(), ", ",
+	                             [&](auto &col) { return SqlUtils::QuoteIdentifier(col) + " ASC NULLS FIRST"; });
+	auto values = SqlUtils::JoinQuotedColumns(vector<string>(visible.begin() + 1, visible.end()));
+	auto current = "WITH " + changed + " SELECT TRY_CAST(row_number() OVER (ORDER BY " + sort + ") AS INTEGER) AS " +
+	               SqlUtils::QuoteIdentifier(rank.rank_col) + ", " + groups + ", " + StringUtil::Join(totals, ", ") +
+	               " FROM (SELECT " + values + " FROM " + data + " UNION ALL SELECT " + groups + ", " +
+	               StringUtil::Join(reverse, ", ") + " FROM (" + before + ") UNION ALL SELECT " + values + " FROM (" +
+	               after + ")) adjusted GROUP BY " + groups + " HAVING sum(" + SqlUtils::QuoteIdentifier(count) +
+	               ") > 0";
+	return BuildDuckLakeWindowRowDiffRefreshSQL(id, data, current, "", {},
+	                                            {RefreshMetadata::SerializeWindowColumn(rank.rank_col, rank.rank_col)},
+	                                            output, true, publication_scope);
 }
 
 // A group contributes at most one row per input row. An INT cast must retain
@@ -1845,6 +1998,13 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			    BuildLineageDuckLakeAffectedKeysSQL(metadata, target, delta_table_names, rank.key_col, rank.key_col,
 			                                        collation, stored_lineage, keys, nullptr,
 			                                        activity ? &con : nullptr)) {
+				if (activity && activity->sources.size() == 1 && !activity->current_source_query.empty()) {
+					auto delta = TryRankedSumRepair(con, view_query_sql, data_table, stored_lineage, output,
+					                                activity->sources.front(), publication_scope);
+					if (!delta.empty()) {
+						return delta;
+					}
+				}
 				TrackedSources sources {metadata, view_name, delta_table_names, target.SourceCatalog(),
 				                        target.SourceSchema()};
 				auto scoped = sources.KeyedWindowSourceQuery(view_query_sql, collation, stored_lineage.ops);

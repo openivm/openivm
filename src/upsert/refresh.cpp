@@ -1768,8 +1768,8 @@ static bool UnchangedRankedLookups(Connection &con, const WindowRankedLookup &lo
 
 // Check the projection as a bag unless every occurrence feeds a deduplication.
 static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata &metadata, Connection &con,
-                                         const string &view, const DeltaActivityResult::Source &source,
-                                         string &current_query, bool &distinct, bool ranked) {
+                                         const string &view, DeltaActivityResult::Source &source, string &current_query,
+                                         bool &distinct, bool ranked) {
 	if (!source.ok || source.backfill_source_table_id || source.last_snapshot_id < 0 ||
 	    source.current_snapshot_id <= source.last_snapshot_id) {
 		return false;
@@ -1777,6 +1777,7 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 	auto query = current_query.empty() ? metadata.GetViewQuery(view) : current_query;
 	auto table = SqlUtils::FullName(source.catalog_name, source.schema_name, source.source_table_name);
 	WindowRankedLookup lookups;
+	vector<string> sum_inputs;
 	string key;
 	try {
 		auto collation = metadata.GetRefreshCollation(view, context);
@@ -1786,9 +1787,11 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 		ScopedDefaultCollation creation_collation(*con.context, collation);
 		ScopedTimeZone timezone(*con.context, metadata.GetCreationTimeZone(view));
 		ScopedViewSearchPath path(*con.context, metadata.GetCreationSearchPath(view));
-		con.context->RunFunctionInTransaction(
-		    [&]() { key = WindowInputKey(*con.context, query, table, distinct, ranked ? &lookups : nullptr); });
+		con.context->RunFunctionInTransaction([&]() {
+			key = WindowInputKey(*con.context, query, table, distinct, ranked ? &lookups : nullptr, sum_inputs);
+		});
 		if (!current_query.empty() && !key.empty()) {
+			source.ranked_sum_inputs = std::move(sum_inputs);
 			current_query = std::move(query);
 		}
 	} catch (std::exception &) {
