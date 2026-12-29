@@ -599,6 +599,7 @@ struct WindowOutput {
 	// The view's own delta table when this refresh must emit its signed row changes, else empty.
 	string cascade_delta;
 	DuckLakeRefreshHints *lake_hints;
+	bool multiple_sources;
 
 	string KeyCollation(const string &column) const {
 		D_ASSERT(column_names.size() == column_types.size());
@@ -774,6 +775,35 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 	// Retain both row images from the diff already required for maintenance.
 	// Publication can then apply the exact signed bag without comparing again.
 	string old_publication_columns;
+	if (!publication_scope && output.lake_hints && output.multiple_sources && !by_rank && row_keys.size() == 1 &&
+	    output.dialect == SqlDialect::DUCKDB && output.default_collation.empty() &&
+	    std::all_of(visible_columns.begin(), visible_columns.end(),
+	                [&](const auto &col) { return output.KeyCollation(col) == "binary"; })) {
+		// In text dimensions a value can change multiplicity without entering
+		// or leaving the set. Check the two images while they are still here.
+		auto &hints = *output.lake_hints;
+		vector<string> checks;
+		for (auto &name : visible_columns) {
+			if (VectorContains(row_keys, name)) {
+				continue;
+			}
+			auto old_column = "openivm_old_value_" + to_string(checks.size());
+			if (ContainsCI(output.column_names, old_column)) {
+				break;
+			}
+			auto column = SqlUtils::QuoteIdentifier(name);
+			old_publication_columns += "openivm_old." + column + " AS " + old_column + ", ";
+			auto encoded = "system.main.encode(" + column + ")";
+			hints.set_columns.push_back(encoded);
+			checks.push_back(
+			    "NOT EXISTS (SELECT 1 FROM (SELECT system.main.encode(" + old_column + ") k, 0 side_id FROM " +
+			    changed_table + " WHERE openivm_old_rowid IS NOT NULL UNION ALL SELECT " + encoded + ", 1 FROM " +
+			    changed_table + " WHERE openivm_new_present) d GROUP BY k HAVING min(side_id) = max(side_id))");
+		}
+		if (!checks.empty()) {
+			hints.set_check = "SELECT " + StringUtil::Join(checks, ", ");
+		}
+	}
 	if (publication_scope) {
 		vector<string> old_projection;
 		vector<string> scope_projection;
@@ -1921,7 +1951,8 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		                           emit_cascade_delta ? internal_catalog_prefix +
 		                                                    SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name))
 		                                              : "",
-		                           lake_hints};
+		                           lake_hints,
+		                           delta_table_names.size() > 1};
 		optional<bool> saved_result_diff;
 		auto partition_cols = metadata.GetWindowPartitionColumns(view_name, &saved_result_diff);
 		auto order_cols = metadata.GetWindowOrderColumns(view_name);

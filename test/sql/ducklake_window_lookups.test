@@ -853,3 +853,92 @@ FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_627
 true	true
 
 endloop
+
+# A changed account can lose its old value while another gains it. Only
+# the single-column DISTINCT projection is insensitive to the copy counts.
+statement ok
+CREATE TABLE dl.plan_choices (account_id VARCHAR, offer VARCHAR, usage_type VARCHAR);
+
+statement ok
+INSERT INTO dl.plan_choices VALUES ('a','basic',NULL),('b','basic','x'),('c','pro','x');
+
+statement ok
+CREATE TABLE dl.plan_fallback (account_id VARCHAR);
+
+statement ok
+INSERT INTO dl.plan_fallback VALUES ('a'),('b'),('c');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.plan_pick AS
+WITH winners AS (
+ SELECT account_id, offer, usage_type, row_number() OVER (PARTITION BY account_id ORDER BY offer) AS rn
+ FROM dl.plan_choices
+), choices AS (
+ SELECT account_id, offer, usage_type, 1 AS priority FROM winners WHERE rn=1
+ UNION ALL SELECT DISTINCT account_id, NULL::VARCHAR, NULL::VARCHAR, 2 FROM dl.plan_fallback
+), ranked AS (
+ SELECT account_id, offer, usage_type, row_number() OVER (PARTITION BY account_id ORDER BY priority) AS rn FROM choices
+)
+SELECT account_id, offer, usage_type FROM ranked WHERE rn=1;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.plan_types AS
+WITH d AS (SELECT DISTINCT offer FROM dl.plan_pick)
+SELECT offer, row_number() OVER (ORDER BY offer) AS pos FROM d;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.plan_copies AS
+SELECT offer, row_number() OVER (PARTITION BY offer ORDER BY account_id) AS pos FROM dl.plan_pick;
+
+statement ok
+CREATE VIEW expected_plan_types AS
+WITH d AS (SELECT DISTINCT offer FROM dl.plan_choices)
+SELECT offer, row_number() OVER (ORDER BY offer) AS pos FROM d;
+
+statement ok
+CREATE VIEW expected_plan_copies AS
+SELECT offer, row_number() OVER (PARTITION BY offer ORDER BY account_id) AS pos FROM dl.plan_choices;
+
+# First swap values and change their counts. Then remove the last basic
+# offer and introduce NULL. The second change must reach the consumer.
+foreach step 1 2
+
+statement ok
+UPDATE dl.plan_choices SET offer = CASE
+ WHEN {step}=1 THEN CASE WHEN account_id='c' THEN 'basic' ELSE 'pro' END
+ WHEN account_id='c' THEN NULL ELSE 'pro' END;
+
+statement ok
+PRAGMA refresh('plan_pick');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.plan_pick EXCEPT ALL FROM dl.plan_choices)),
+       (SELECT count(*) FROM (FROM dl.plan_choices EXCEPT ALL FROM dl.plan_pick));
+----
+0	0
+
+statement ok
+PRAGMA refresh('plan_types');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.plan_types EXCEPT ALL FROM expected_plan_types)),
+       (SELECT count(*) FROM (FROM expected_plan_types EXCEPT ALL FROM dl.plan_types));
+----
+0	0
+
+statement ok
+PRAGMA refresh('plan_copies');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.plan_copies EXCEPT ALL FROM expected_plan_copies)),
+       (SELECT count(*) FROM (FROM expected_plan_copies EXCEPT ALL FROM dl.plan_copies));
+----
+0	0
+
+endloop
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE step_name='distinct_support' AND detail='columns=2';
+----
+1

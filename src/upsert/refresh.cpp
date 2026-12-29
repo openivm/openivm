@@ -696,6 +696,21 @@ static string ParameterizeRefreshDelta(Connection &con, const string &statement,
 	return insert.select_statement->ToString();
 }
 
+static vector<string> StableDistinctColumns(Connection &con, const DuckLakeRefreshHints &hints) {
+	vector<string> columns;
+	auto proof = con.Query(hints.set_check);
+	if (proof->HasError() || proof->RowCount() != 1 || proof->ColumnCount() != hints.set_columns.size()) {
+		return columns;
+	}
+	for (idx_t col = 0; col < proof->ColumnCount(); ++col) {
+		auto ok = proof->Collection().GetValue(col, 0);
+		if (!ok.IsNull() && ok.GetValue<bool>()) {
+			columns.push_back(hints.set_columns[col]);
+		}
+	}
+	return columns;
+}
+
 // Generate and execute refresh SQL for a single view while the caller owns the mutation gate.
 // When openivm_adaptive_refresh is on, also computes a cost estimate before execution
 // and records execution history for the learned cost model.
@@ -1103,9 +1118,11 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		auto backing = IncrementalTableNames::DataTableName(vn);
 		int64_t inserted = -1, deleted = -1, stage_rows = -1;
 		bool kept_ranks = false;
+		vector<string> stable_sets;
 		auto execute_program = [&](const string &program, const ProjectionDeleteRetryPlan *retry_plan) {
 			inserted = deleted = stage_rows = -1;
 			kept_ranks = false;
+			stable_sets.clear();
 			execution_started = true;
 			// Cross-catalog data statements outside a transaction commit individually.
 			effects_may_be_committed = effects_may_be_committed || !tx_open;
@@ -1240,6 +1257,11 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 					    StringUtil::StartsWith(statement, lake_hints.pair_stage)) {
 						auto count = program_result->Collection().GetValue(0, 0);
 						stage_rows = stage_rows == -1 && !count.IsNull() ? count.GetValue<int64_t>() : -2;
+						if (stage_rows > 0 && !lake_hints.set_check.empty()) {
+							auto checked = std::chrono::steady_clock::now();
+							stable_sets = StableDistinctColumns(exec_con, lake_hints);
+							profiler.AddStep("distinct_support", checked, "columns=" + to_string(stable_sets.size()));
+						}
 					}
 					auto insert = type == StatementType::INSERT_STATEMENT;
 					if ((insert || type == StatementType::DELETE_STATEMENT) &&
@@ -1454,7 +1476,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		    catalog_unchanged && view_record && !was_interrupted && !reclassified && skip_empty_refresh &&
 		    after_hook.empty() &&
 		    !StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full");
-		string nonempty_hint, stable_change, covered_key;
+		string nonempty_hint, stable_change, covered_key, set_change;
 		auto publication_start = std::chrono::steady_clock::now();
 		if (cross_system && !reuse_publication &&
 		    IsSnapshotPublication(*exec_con.context, view_catalog_name, internal_schema_name, vn)) {
@@ -1475,6 +1497,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 				// diff yields an insert unless it is an unmatched deletion.
 				if (deleted > 0 && deleted <= stage_rows && inserted == stage_rows) {
 					covered_key = change + ":paired:" + lake_hints.paired_key;
+					set_change = change;
 				}
 				if (kept_ranks) {
 					stable_change = std::move(change);
@@ -1502,6 +1525,11 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 				RememberDuckLakeProjection(context, stable_change + ":join:" + NetDeltaProbeSQL(pair, ""), true);
 				auto row = "ROW(" + StringUtil::Join(pair, ", ") + ")";
 				RememberDuckLakeProjection(context, stable_change + ":window:" + row, true);
+			}
+		}
+		if (!set_change.empty()) {
+			for (auto &key : stable_sets) {
+				RememberDuckLakeProjection(context, set_change + ":distinct:" + key, true);
 			}
 		}
 		RememberDuckLakeProjection(context, covered_key, true);
@@ -1851,6 +1879,12 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 		bool empty = result->RowCount() == 0;
 		RememberDuckLakeProjection(context, proof, empty);
 		return empty;
+	}
+	// Every value in this projection of the compact diff occurred on both
+	// sides of the very same commit. This proves set equality only.
+	if (!source.single_change.empty() &&
+	    LookupDuckLakeProjection(context, source.single_change + ":distinct:" + key, "").value_or(false)) {
+		return true;
 	}
 	// A count of zero means the last copy left. A count equal to the net
 	// increase means the first copy arrived. Both change the distinct set.
