@@ -238,15 +238,46 @@ string BuildStandardDeltaRowsSQL(const string &delta_table_sql, const string &la
 	       ") FROM " + delta_table_sql + where_clause + ")";
 }
 
+// Only a proof for this physical source and exact pending range can exclude before images.
+const DeltaActivityResult::Source *DuckLakeSourceActivity(optional_ptr<const DeltaActivityResult> activity,
+                                                          const DuckLakeSourceSpec &spec) {
+	if (activity && !activity->requires_full_refresh) {
+		for (auto &source : activity->sources) {
+			if (source.delta_table_name == spec.metadata_key && source.ducklake && source.ok &&
+			    !source.backfill_source_table_id && source.last_snapshot_id == spec.old_snap &&
+			    source.current_snapshot_id == spec.current_snap) {
+				return &source;
+			}
+		}
+	}
+	return nullptr;
+}
+
+string DuckLakeInsertions(optional_ptr<const DeltaActivityResult> activity, const DuckLakeSourceSpec &spec,
+                          bool keys_covered) {
+	auto source = DuckLakeSourceActivity(activity, spec);
+	if (!source || !source->has_changes || (source->has_deletes && !keys_covered) || spec.old_snap < 0 ||
+	    spec.old_snap >= spec.current_snap) {
+		return "";
+	}
+	return SqlUtils::DuckLakeTableFunction("ducklake_table_insertions", spec.loc.catalog_name, spec.loc.schema_name,
+	                                       spec.loc.table_name, spec.old_snap + 1, spec.current_snap);
+}
+
 string BuildGroupRecomputeDeltaRowsSQL(const GroupRecomputeDeltaSpec &spec, bool deleted_only) {
 	string predicate = deleted_only ? string(openivm::MULTIPLICITY_COL) + " < 0" : "";
 	if (!spec.is_ducklake) {
 		return BuildStandardDeltaRowsSQL(spec.delta_table_sql, spec.last_update, predicate);
 	}
-	auto rows = BuildStandardDeltaRowsSQL(
-	    BuildDuckLakeSignedDeltaRelation({spec.ducklake_catalog, spec.ducklake_schema, spec.base_table},
-	                                     spec.last_snapshot_id, spec.current_snapshot_id),
-	    "", predicate);
+	string rows;
+	if (!spec.ducklake_insertions.empty()) {
+		rows = "(SELECT * FROM " + spec.ducklake_insertions + (deleted_only ? " WHERE false)" : ")");
+	} else {
+		rows = BuildStandardDeltaRowsSQL(
+		    BuildDuckLakeSignedDeltaRelation({spec.ducklake_catalog, spec.ducklake_schema, spec.base_table},
+		                                     spec.last_snapshot_id, spec.current_snapshot_id),
+		    "", predicate);
+	}
 	if (spec.published_query.empty()) {
 		return rows;
 	}
@@ -1979,8 +2010,8 @@ DuckLakeSourceLocation ResolveDuckLakeSourceLocation(RefreshMetadata &metadata, 
 }
 
 vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &metadata, const RefreshTarget &target,
-                                                              Connection &con,
-                                                              const vector<string> &delta_table_names) {
+                                                              Connection &con, const vector<string> &delta_table_names,
+                                                              optional_ptr<const DeltaActivityResult> activity) {
 	const auto &view_name = target.view_name;
 	vector<GroupRecomputeDeltaSpec> delta_specs;
 	string ducklake_catalog;
@@ -2002,6 +2033,8 @@ vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &m
 			spec.ducklake_schema = loc.schema_name;
 			spec.last_snapshot_id = metadata.GetLastSnapshotId(view_name, dt);
 			spec.current_snapshot_id = metadata.GetDuckLakeSourceSnapshot(loc.catalog_name);
+			spec.ducklake_insertions =
+			    DuckLakeInsertions(activity, {dt, loc, spec.last_snapshot_id, spec.current_snapshot_id});
 			// A view over a snapshot-published parent names the publication, while the parent's changes are
 			// tracked on its maintenance table.
 			auto parent = PublishedSourceViewName(spec.base_table);

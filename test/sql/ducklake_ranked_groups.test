@@ -474,6 +474,7 @@ SELECT (SELECT count(*) FROM (FROM dl.products EXCEPT ALL FROM product_check)),
 query I
 SELECT contains(lower(content), 'openivm_group_input as materialized')
    AND contains(lower(content), 'openivm_aff.sku is not distinct from openivm_src.sku')
+   AND contains(lower(content), 'ducklake_table_deletions') = ({step} <> 2)
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_' || lower(hex('products')) || '_.sql');
 ----
 true

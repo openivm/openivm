@@ -1036,32 +1036,6 @@ static bool CanRepairWindowGroups(Connection &con, const DuckLakeSourceSpec &sou
 	return CanRepairDuckLakeGroups(con, source, lineage.exact_sum_input, check);
 }
 
-// Only a proof for this physical source and exact pending range can exclude before images.
-static const DeltaActivityResult::Source *WindowSourceActivity(optional_ptr<const DeltaActivityResult> activity,
-                                                               const DuckLakeSourceSpec &spec) {
-	if (activity && !activity->requires_full_refresh) {
-		for (auto &source : activity->sources) {
-			if (source.delta_table_name == spec.metadata_key && source.ducklake && source.ok &&
-			    !source.backfill_source_table_id && source.last_snapshot_id == spec.old_snap &&
-			    source.current_snapshot_id == spec.current_snap) {
-				return &source;
-			}
-		}
-	}
-	return nullptr;
-}
-
-static string WindowInsertions(optional_ptr<const DeltaActivityResult> activity, const DuckLakeSourceSpec &spec,
-                               bool keys_covered = false) {
-	auto source = WindowSourceActivity(activity, spec);
-	if (!source || !source->has_changes || (source->has_deletes && !keys_covered) || spec.old_snap < 0 ||
-	    spec.old_snap >= spec.current_snap) {
-		return "";
-	}
-	return SqlUtils::DuckLakeTableFunction("ducklake_table_insertions", spec.loc.catalog_name, spec.loc.schema_name,
-	                                       spec.loc.table_name, spec.old_snap + 1, spec.current_snap);
-}
-
 static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const RefreshTarget &target,
                                                 const vector<string> &delta_table_names, const string &proof_col,
                                                 const string &output_col, const string &key_collation,
@@ -1082,11 +1056,11 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 		return false;
 	}
 	auto witnessed = [&](const DuckLakeSourceSpec &spec) {
-		return lineage.keyed_sources ? WindowSourceActivity(activity, spec) : nullptr;
+		return lineage.keyed_sources ? DuckLakeSourceActivity(activity, spec) : nullptr;
 	};
 	vector<string> required_sources, feeds;
 	for (auto &spec : specs) {
-		auto source = WindowSourceActivity(activity, spec);
+		auto source = DuckLakeSourceActivity(activity, spec);
 		if (lineage.keyed_sources && source && (!source->has_changes || source->unchanged_projection)) {
 			continue;
 		}
@@ -1111,7 +1085,7 @@ static bool BuildLineageDuckLakeAffectedKeysSQL(RefreshMetadata &metadata, const
 		    source && group_probe && source->has_deletes && !source->single_change.empty() && columns.size() == 1 &&
 		    LookupDuckLakeProjection(*group_probe->context, source->single_change + ":paired:" + columns.front(), "")
 		        .value_or(false);
-		spec.key_feed = WindowInsertions(activity, spec, covered);
+		spec.key_feed = DuckLakeInsertions(activity, spec, covered);
 		if (references > 1) {
 			auto keys = SqlUtils::JoinQuotedColumns(columns);
 			auto feed = spec.key_feed.empty()
@@ -1327,7 +1301,7 @@ static bool BuildDerivedKeyScope(Connection &con, RefreshMetadata &metadata, con
 		auto &spec = specs.front();
 		auto &loc = spec.loc;
 		base_table = SqlUtils::FullName(loc.catalog_name, loc.schema_name, loc.table_name);
-		delta_table = WindowInsertions(activity, spec);
+		delta_table = DuckLakeInsertions(activity, spec);
 		inserted = !delta_table.empty();
 		if (delta_table.empty()) {
 			delta_table = BuildDuckLakeSignedDeltaRelation(loc, spec.old_snap, spec.current_snap);
@@ -1527,8 +1501,8 @@ static string BuildSingleSourceDuckLakeWindowRefresh(Connection &con, RefreshMet
 		                        output.KeyCollation(parsed.first));
 	});
 	DuckLakeSourceSpec spec {base_name, loc, old_snap, current_snap};
-	auto insertions = WindowInsertions(activity, spec);
-	auto parent = WindowSourceActivity(activity, spec);
+	auto insertions = DuckLakeInsertions(activity, spec);
+	auto parent = DuckLakeSourceActivity(activity, spec);
 	// A parent replacement may only change a hidden sort column. The row diff
 	// can pair duplicates by partition alone and compare every visible value.
 	const bool paired_parent = direct_key && parent && parent->has_deletes && !parent->single_change.empty() &&

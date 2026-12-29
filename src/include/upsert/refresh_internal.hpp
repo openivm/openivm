@@ -193,6 +193,11 @@ struct DeltaActivityResult {
 	vector<Source> sources;
 };
 
+const DeltaActivityResult::Source *DuckLakeSourceActivity(optional_ptr<const DeltaActivityResult> activity,
+                                                          const DuckLakeSourceSpec &spec);
+string DuckLakeInsertions(optional_ptr<const DeltaActivityResult> activity, const DuckLakeSourceSpec &spec,
+                          bool keys_covered = false);
+
 // The same physical table in the same immutable publication.
 string DuckLakePublicationKey(idx_t catalog_id, const string &table, int64_t snapshot);
 optional<bool> LookupDuckLakeProjection(ClientContext &context, const string &key, const string &change);
@@ -360,7 +365,8 @@ DuckLakeSourceLocation ResolveDuckLakeSourceLocation(RefreshMetadata &metadata, 
                                                      const string &table_name);
 // Resolves each active source's delta rows; DuckLake sources read their snapshot range.
 vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &metadata, const RefreshTarget &target,
-                                                              Connection &con, const vector<string> &delta_table_names);
+                                                              Connection &con, const vector<string> &delta_table_names,
+                                                              optional_ptr<const DeltaActivityResult> activity);
 optional<QualifiedName> ResolvePublicRefreshSource(RefreshMetadata &metadata, const string &source_name,
                                                    const string &catalog_name, const string &schema_name);
 openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const RefreshTarget &target, string &view_query_sql,

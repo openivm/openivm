@@ -35,6 +35,8 @@ struct GroupRecomputeDeltaSpec {
 	string source_key;
 	// The query publishing this source from its maintenance table; empty when the view reads the table itself.
 	string published_query;
+	// Only for a verified insert-only range of this physical source.
+	string ducklake_insertions = {};
 };
 
 using GroupRecomputeQueryRenderer = std::function<string(const string &, const vector<string> &)>;

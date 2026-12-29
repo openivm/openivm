@@ -1700,7 +1700,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		group_recompute_sources = delta_table_names;
 	}
 	auto build_group_recompute_specs = [&]() {
-		return BuildGroupRecomputeDeltaSpecs(metadata, target, con, group_recompute_sources);
+		return BuildGroupRecomputeDeltaSpecs(metadata, target, con, group_recompute_sources,
+		                                     duckdb_target && !active_facts.compile_only ? refresh_delta_activity
+		                                                                                 : nullptr);
 	};
 	auto compile_group_recompute = [&](vector<string> keys, GroupRecomputeAffectedMode affected_mode,
 	                                   const string &affected_query, bool emit_cascade,
