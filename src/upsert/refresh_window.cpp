@@ -833,7 +833,7 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 			auto column = SqlUtils::QuoteIdentifier(name);
 			old_publication_columns += "openivm_old." + column + " AS " + old_column + ", ";
 			auto encoded = "system.main.encode(" + column + ")";
-			hints.set_columns.push_back(encoded);
+			hints.set_check.columns.push_back(encoded);
 			checks.push_back("NOT EXISTS (SELECT k FROM (SELECT system.main.encode(" + old_column +
 			                 ") k, 0 side_id FROM " + changed_table +
 			                 " WHERE openivm_old_rowid IS NOT NULL UNION ALL SELECT " + encoded + ", 1 FROM " +
@@ -846,10 +846,10 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 			// A value on only one side of the diff also survives if an
 			// untouched physical row carries it. One vector can prove
 			// presence, never absence. A miss keeps the downstream check.
-			hints.set_check = "WITH openivm_untouched AS MATERIALIZED (SELECT s.* FROM (SELECT rowid, * FROM " +
-			                  data_table + " LIMIT " + to_string(STANDARD_VECTOR_SIZE) + ") s ANTI JOIN " +
-			                  changed_table + " d ON s.rowid = d.openivm_old_rowid) SELECT " +
-			                  StringUtil::Join(checks, ", ");
+			hints.set_check.query = "WITH openivm_untouched AS MATERIALIZED (SELECT s.* FROM (SELECT rowid, * FROM " +
+			                        data_table + " LIMIT " + to_string(STANDARD_VECTOR_SIZE) + ") s ANTI JOIN " +
+			                        changed_table + " d ON s.rowid = d.openivm_old_rowid) SELECT " +
+			                        StringUtil::Join(checks, ", ");
 		}
 	}
 	if (publication_scope) {
@@ -1986,7 +1986,7 @@ static string BuildGlobalRankRefresh(const string &id, const string &data_table,
 	// The scoped rank is local to the changed keys. While positions are stable, compare only
 	// the payload and keep the original position to avoid spurious DuckLake changes.
 	auto stored_columns = key + ", " + rank_col;
-	string changed;
+	string changed, flags;
 	if (lake_output) {
 		stored_columns = columns;
 		vector<string> payload;
@@ -1996,11 +1996,34 @@ static string BuildGlobalRankRefresh(const string &id, const string &data_table,
 			}
 		}
 		changed = " AND (" + lake_output->DistinctRows(payload) + ")";
+		// When each key retains its rank, the matched rows also tell us
+		// which text payloads stayed identical. Check only replacements.
+		if (stable_write && integral_key && !publication_scope && lake_output->lake_hints &&
+		    lake_output->default_collation.empty()) {
+			auto &proof = lake_output->lake_hints->rank_check;
+			vector<string> checks;
+			for (auto &name : payload) {
+				auto flag = "openivm_rank_equal_" + to_string(checks.size());
+				if (lake_output->KeyCollation(name) != "binary" || ContainsCI(visible, flag)) {
+					continue;
+				}
+				auto col = SqlUtils::QuoteIdentifier(name);
+				flags += ", (system.main.encode(openivm_old." + col +
+				         ") IS NOT DISTINCT FROM "
+				         "system.main.encode(openivm_new." +
+				         col + ")) AS " + flag;
+				proof.columns.push_back("system.main.encode(" + col + ")");
+				checks.push_back("system.main.bool_and(" + flag + ")");
+			}
+			if (!checks.empty()) {
+				proof.query = "SELECT " + StringUtil::Join(checks, ", ") + " FROM " + replaced;
+			}
+		}
 	}
 	sql += "CREATE TEMP TABLE " + replaced + " AS SELECT openivm_new.* REPLACE (openivm_old." + rank_col + " AS " +
-	       rank_col + ") FROM " + scoped + " openivm_new JOIN (SELECT " + stored_columns + " FROM " + stored_affected +
-	       ") openivm_old ON openivm_new." + key + " IS NOT DISTINCT FROM openivm_old." + key + " WHERE " + is_stable +
-	       changed + ";\n";
+	       rank_col + ")" + flags + " FROM " + scoped + " openivm_new JOIN (SELECT " + stored_columns + " FROM " +
+	       stored_affected + ") openivm_old ON openivm_new." + key + " IS NOT DISTINCT FROM openivm_old." + key +
+	       " WHERE " + is_stable + changed + ";\n";
 
 	auto numbered = string(rank.try_cast ? "TRY_CAST" : "CAST") + "(ROW_NUMBER() OVER (ORDER BY " + key +
 	                (rank.descending ? " DESC" : " ASC") + (rank.nulls_first ? " NULLS FIRST" : " NULLS LAST") +

@@ -1182,13 +1182,14 @@ endloop
 statement ok
 CREATE MATERIALIZED VIEW dl.ordered_stock AS
 WITH winners AS (
- SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY ts DESC) AS rn FROM dl.stock
+ SELECT k, v, ts, row_number() OVER (PARTITION BY k ORDER BY ts DESC) AS rn FROM dl.stock
 )
-SELECT CAST(row_number() OVER (ORDER BY k NULLS FIRST) AS INTEGER) AS pos, k, v FROM winners WHERE rn=1;
+SELECT CAST(row_number() OVER (ORDER BY k NULLS FIRST) AS INTEGER) AS pos, k, v,
+       NULLIF(ts::VARCHAR, '99999') AS label FROM winners WHERE rn=1;
 
 statement ok
 CREATE VIEW expected_stock AS
- SELECT CAST(row_number() OVER (ORDER BY k NULLS FIRST) AS INTEGER) AS pos, k, v
+ SELECT CAST(row_number() OVER (ORDER BY k NULLS FIRST) AS INTEGER) AS pos, k, v, NULLIF(ts::VARCHAR, '99999') AS label
  FROM (SELECT * FROM dl.stock QUALIFY row_number() OVER (PARTITION BY k ORDER BY ts DESC)=1);
 
 statement ok
@@ -1205,11 +1206,21 @@ statement ok
 CREATE MATERIALIZED VIEW dl.ranked_positions AS
  SELECT k, pos, row_number() OVER (ORDER BY k, pos) AS n FROM dl.ordered_stock;
 
-loop shift 0 2
+statement ok
+CREATE MATERIALIZED VIEW dl.ranked_labels AS
+ SELECT k, pos, label, row_number() OVER (ORDER BY k, pos) AS n FROM dl.ordered_stock;
 
 statement ok
-UPDATE dl.stock SET v=v+1 WHERE k=1;
-UPDATE dl.stock SET k=0 WHERE k=2 AND {shift}=1;
+CREATE VIEW expected_labels AS
+ SELECT k, pos, label, row_number() OVER (ORDER BY k, pos) AS n FROM expected_stock;
+
+# First only v changes, then a key moves, then a label becomes NULL.
+# The two children can reuse only the parts that stay unchanged.
+loop step 0 3
+
+statement ok
+UPDATE dl.stock SET v=v+1, ts=CASE WHEN {step}=2 THEN 99999 ELSE ts END WHERE k=1;
+UPDATE dl.stock SET k=0 WHERE k=2 AND {step}=1;
 
 statement ok
 PRAGMA refresh('ordered_stock');
@@ -1251,16 +1262,25 @@ SELECT (SELECT count(*) FROM (FROM dl.ranked_positions EXCEPT ALL FROM expected)
 0	0
 
 statement ok
+PRAGMA refresh('ranked_labels');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_labels EXCEPT ALL FROM expected_labels)),
+       (SELECT count(*) FROM (FROM expected_labels EXCEPT ALL FROM dl.ranked_labels));
+----
+0	0
+
+statement ok
 CALL disable_logging();
 
 query I
-SELECT count(*)={shift} FROM duckdb_logs WHERE type='QueryLog' AND starts_with(message, 'SELECT NOT EXISTS (SELECT 1 FROM')
+SELECT count(*)=({step}=1)::INTEGER FROM duckdb_logs WHERE type='QueryLog' AND starts_with(message, 'SELECT NOT EXISTS (SELECT 1 FROM')
  AND contains(message, 'ducklake_table_deletions');
 ----
 true
 
 query I
-SELECT count(*)={shift} FROM duckdb_logs WHERE type='QueryLog' AND starts_with(message, 'SELECT 1 FROM (SELECT *,')
+SELECT count(*)=CASE {step} WHEN 0 THEN 0 WHEN 1 THEN 2 ELSE 1 END FROM duckdb_logs WHERE type='QueryLog' AND starts_with(message, 'SELECT 1 FROM (SELECT *,')
     AND contains(message, 'ducklake_table_deletions') AND contains(message, 'GROUP BY');
 ----
 true

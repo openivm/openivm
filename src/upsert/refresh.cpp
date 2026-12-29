@@ -696,16 +696,16 @@ static string ParameterizeRefreshDelta(Connection &con, const string &statement,
 	return insert.select_statement->ToString();
 }
 
-static vector<string> StableDistinctColumns(Connection &con, const DuckLakeRefreshHints &hints) {
+static vector<string> StableDuckLakeColumns(Connection &con, const DuckLakeColumnCheck &check) {
 	vector<string> columns;
-	auto proof = con.Query(hints.set_check);
-	if (proof->HasError() || proof->RowCount() != 1 || proof->ColumnCount() != hints.set_columns.size()) {
+	auto proof = con.Query(check.query);
+	if (proof->HasError() || proof->RowCount() != 1 || proof->ColumnCount() != check.columns.size()) {
 		return columns;
 	}
 	for (idx_t col = 0; col < proof->ColumnCount(); ++col) {
 		auto ok = proof->Collection().GetValue(col, 0);
 		if (!ok.IsNull() && ok.GetValue<bool>()) {
-			columns.push_back(hints.set_columns[col]);
+			columns.push_back(check.columns[col]);
 		}
 	}
 	return columns;
@@ -1118,11 +1118,12 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		auto backing = IncrementalTableNames::DataTableName(vn);
 		int64_t inserted = -1, deleted = -1, stage_rows = -1;
 		bool kept_ranks = false;
-		vector<string> stable_sets;
+		vector<string> stable_sets, stable_payload;
 		auto execute_program = [&](const string &program, const ProjectionDeleteRetryPlan *retry_plan) {
 			inserted = deleted = stage_rows = -1;
 			kept_ranks = false;
 			stable_sets.clear();
+			stable_payload.clear();
 			execution_started = true;
 			// Cross-catalog data statements outside a transaction commit individually.
 			effects_may_be_committed = effects_may_be_committed || !tx_open;
@@ -1263,9 +1264,9 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 					    StringUtil::StartsWith(statement, lake_hints.pair_stage)) {
 						auto count = program_result->Collection().GetValue(0, 0);
 						stage_rows = stage_rows == -1 && !count.IsNull() ? count.GetValue<int64_t>() : -2;
-						if (stage_rows > 0 && !lake_hints.set_check.empty()) {
+						if (stage_rows > 0 && !lake_hints.set_check.query.empty()) {
 							auto checked = std::chrono::steady_clock::now();
-							stable_sets = StableDistinctColumns(exec_con, lake_hints);
+							stable_sets = StableDuckLakeColumns(exec_con, lake_hints.set_check);
 							profiler.AddStep("distinct_support", checked, "columns=" + to_string(stable_sets.size()));
 						}
 					}
@@ -1275,6 +1276,9 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 						auto count = program_result->Collection().GetValue(0, 0);
 						if (insert && statement == stable_write.statement && !count.IsNull()) {
 							kept_ranks = count.GetValue<int64_t>() > 0;
+							if (kept_ranks && !lake_hints.rank_check.query.empty()) {
+								stable_payload = StableDuckLakeColumns(exec_con, lake_hints.rank_check);
+							}
 						}
 						auto &rows = insert ? inserted : deleted;
 						// Use only an unambiguous single delete/insert pair.
@@ -1532,8 +1536,11 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			for (auto &pair : {vector<string> {stable_write.key, stable_write.rank},
 			                   vector<string> {stable_write.rank, stable_write.key}}) {
 				RememberDuckLakeProjection(context, stable_change + ":join:" + NetDeltaProbeSQL(pair, ""), true);
-				auto row = "ROW(" + StringUtil::Join(pair, ", ") + ")";
-				RememberDuckLakeProjection(context, stable_change + ":window:" + row, true);
+				auto prefix = stable_change + ":window:ROW(" + StringUtil::Join(pair, ", ");
+				RememberDuckLakeProjection(context, prefix + ")", true);
+				for (auto &value : stable_payload) {
+					RememberDuckLakeProjection(context, prefix + ", " + value + ")", true);
+				}
 			}
 		}
 		if (!set_change.empty()) {

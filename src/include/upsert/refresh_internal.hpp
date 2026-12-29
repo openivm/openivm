@@ -223,8 +223,14 @@ struct StableRankWrite {
 	string rank;
 };
 
+struct DuckLakeColumnCheck {
+	vector<string> columns;
+	string query;
+};
+
 struct DuckLakeRefreshHints {
 	StableRankWrite stable_rank;
+	DuckLakeColumnCheck rank_check;
 	bool transient_left_keys = false;
 	// In the compact window diff, a matched pair shares this exact key.
 	string paired_key;
@@ -236,8 +242,7 @@ struct DuckLakeRefreshHints {
 	string normalized_proof;
 	bool normalized = false;
 	// Binary text columns whose changed rows may already witness both sides of a DISTINCT.
-	vector<string> set_columns;
-	string set_check;
+	DuckLakeColumnCheck set_check;
 };
 
 struct RefreshCompileProfile {
