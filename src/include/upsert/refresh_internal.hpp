@@ -222,6 +222,7 @@ struct DuckLakeRefreshHints {
 	// In the compact window diff, a matched pair shares this exact key.
 	string paired_key;
 	string pair_stage;
+	string advanced_order;
 	// Binary text columns whose changed rows may already witness both sides of a DISTINCT.
 	vector<string> set_columns;
 	string set_check;

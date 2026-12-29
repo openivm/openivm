@@ -37,8 +37,8 @@ string WindowAppendColumn(ClientContext &context, const string &query, const vec
                           const string &partition, bool first_only);
 // Identity of the raw input columns read by the view. When lookups are requested,
 // every scan must also feed a rank-one lookup exposing one value per partition.
-string WindowInputKey(ClientContext &context, string &query, const string &source, bool &distinct,
-                      WindowRankedLookup *lookups, vector<string> &sum_inputs);
+vector<string> WindowInputColumns(ClientContext &context, string &query, const string &source, bool &distinct,
+                                  WindowRankedLookup *lookups, vector<string> &sum_inputs);
 // Throws when a bound, unoptimized plan reads a source's virtual rowid (issue #136).
 void RejectRowIdReferences(LogicalOperator &op);
 TableFunction SourceColumnsFunction();

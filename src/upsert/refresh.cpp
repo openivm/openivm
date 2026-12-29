@@ -1476,7 +1476,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		    catalog_unchanged && view_record && !was_interrupted && !reclassified && skip_empty_refresh &&
 		    after_hook.empty() &&
 		    !StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full");
-		string nonempty_hint, stable_change, covered_key, set_change;
+		string nonempty_hint, stable_change, covered_key, set_change, advanced_order;
 		auto publication_start = std::chrono::steady_clock::now();
 		if (cross_system && !reuse_publication &&
 		    IsSnapshotPublication(*exec_con.context, view_catalog_name, internal_schema_name, vn)) {
@@ -1498,6 +1498,9 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 				if (deleted > 0 && deleted <= stage_rows && inserted == stage_rows) {
 					covered_key = change + ":paired:" + lake_hints.paired_key;
 					set_change = change;
+					if (!lake_hints.advanced_order.empty()) {
+						advanced_order = change + ":newer:" + lake_hints.advanced_order;
+					}
 				}
 				if (kept_ranks) {
 					stable_change = std::move(change);
@@ -1532,6 +1535,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 				RememberDuckLakeProjection(context, set_change + ":distinct:" + key, true);
 			}
 		}
+		RememberDuckLakeProjection(context, advanced_order, true);
 		RememberDuckLakeProjection(context, covered_key, true);
 		if (!nonempty_hint.empty()) {
 			RememberDuckLakeProjection(context, nonempty_hint, false);
@@ -1829,8 +1833,7 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 	auto query = current_query.empty() ? metadata.GetViewQuery(view) : current_query;
 	auto table = SqlUtils::FullName(source.catalog_name, source.schema_name, source.source_table_name);
 	WindowRankedLookup lookups;
-	vector<string> sum_inputs;
-	string key;
+	vector<string> sum_inputs, columns;
 	try {
 		auto collation = metadata.GetRefreshCollation(view, context);
 		if (!collation.IsNull() && !collation.ToString().empty()) {
@@ -1840,18 +1843,19 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 		ScopedTimeZone timezone(*con.context, metadata.GetCreationTimeZone(view));
 		ScopedViewSearchPath path(*con.context, metadata.GetCreationSearchPath(view));
 		con.context->RunFunctionInTransaction([&]() {
-			key = WindowInputKey(*con.context, query, table, distinct, ranked ? &lookups : nullptr, sum_inputs);
+			columns = WindowInputColumns(*con.context, query, table, distinct, ranked ? &lookups : nullptr, sum_inputs);
 		});
-		if (!current_query.empty() && !key.empty()) {
+		if (!current_query.empty() && !columns.empty()) {
 			source.ranked_sum_inputs = std::move(sum_inputs);
 			current_query = std::move(query);
 		}
 	} catch (std::exception &) {
 		return false;
 	}
-	if (key.empty()) {
+	if (columns.empty()) {
 		return false;
 	}
+	auto key = columns.size() == 1 ? columns.front() : "ROW(" + StringUtil::Join(columns, ", ") + ")";
 	auto delta = BuildDuckLakeSignedDeltaRelation({source.catalog_name, source.schema_name, source.source_table_name},
 	                                              source.last_snapshot_id, source.current_snapshot_id);
 	if (ranked) {
@@ -1865,6 +1869,14 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 		}
 		string proof;
 		if (!source.single_change.empty()) {
+			// A staged winner with a date beyond the old maximum cannot
+			// cancel on a projection that includes that date. Keep the
+			// refresh and avoid rereading both images to prove it.
+			for (auto &column : columns) {
+				if (LookupDuckLakeProjection(context, source.single_change + ":newer:" + column, "").value_or(false)) {
+					return false;
+				}
+			}
 			proof = source.single_change + ":window:" + key;
 			auto cached = LookupDuckLakeProjection(context, proof, source.single_change);
 			if (cached) {

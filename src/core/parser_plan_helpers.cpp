@@ -5207,12 +5207,12 @@ static void SimplifyRankedCount(string &query) {
 }
 
 // Compare the values read by every occurrence of this input, before filters and normalization.
-string WindowInputKey(ClientContext &context, string &query, const string &source, bool &distinct,
-                      WindowRankedLookup *lookups, vector<string> &sum_inputs) {
+vector<string> WindowInputColumns(ClientContext &context, string &query, const string &source, bool &distinct,
+                                  WindowRankedLookup *lookups, vector<string> &sum_inputs) {
 	distinct = true;
 	auto statement = SqlUtils::TryParseSelect(query);
 	if (!statement) {
-		return "";
+		return {};
 	}
 	Planner planner(context);
 	PlanWithSourceColumns(planner, std::move(statement));
@@ -5230,7 +5230,7 @@ string WindowInputKey(ClientContext &context, string &query, const string &sourc
 		auto &scan = *entry.second;
 		auto table = scan.GetTable();
 		if (!table || scan.extra_info.sample_options) {
-			return "";
+			return {};
 		}
 		if (!StringUtil::CIEquals(source, SqlUtils::FullName(table->ParentCatalog().GetName(),
 		                                                     table->ParentSchema().name, table->name))) {
@@ -5241,7 +5241,7 @@ string WindowInputKey(ClientContext &context, string &query, const string &sourc
 		    std::any_of(scan.names.begin(), scan.names.end(), [](const auto &name) {
 			    return StringUtil::CIEquals(name.GetIdentifierName(), openivm::MULTIPLICITY_COL);
 		    })) {
-			return "";
+			return {};
 		}
 		if (unique_count) {
 			sum_inputs = RankedSumInputs(facts, scan);
@@ -5251,21 +5251,21 @@ string WindowInputKey(ClientContext &context, string &query, const string &sourc
 		                node->type == LogicalOperatorType::LOGICAL_PROJECTION ||
 		                node->type == LogicalOperatorType::LOGICAL_UNION)) {
 			if (!AllRowLocalDeterministic(node->expressions)) {
-				return "";
+				return {};
 			}
 			node = facts.positions.at(node).parent;
 		}
 		if (lookups && !RankedLookup(facts, scan, *lookups)) {
-			return "";
+			return {};
 		}
 		distinct = distinct && node && DeduplicatesInput(facts, *node);
 		for (auto &id : ids) {
 			if (id.IsVirtualColumn() || id.GetPrimaryIndex() >= scan.names.size()) {
-				return "";
+				return {};
 			}
 			auto type = scan.GetColumnType(id);
 			if (type.HasAlias() || (!type.IsFloating() && !IsGroupScopeTieSafeType(type))) {
-				return "";
+				return {};
 			}
 			auto name = SqlUtils::QuoteIdentifier(scan.names[id.GetPrimaryIndex()].GetIdentifierName());
 			if (type.id() == LogicalTypeId::VARCHAR) {
@@ -5281,10 +5281,7 @@ string WindowInputKey(ClientContext &context, string &query, const string &sourc
 			}
 		}
 	}
-	if (keys.empty()) {
-		return "";
-	}
-	return keys.size() == 1 ? keys.front() : "ROW(" + StringUtil::Join(keys, ", ") + ")";
+	return keys;
 }
 
 static bool ReadsWindow(const LogicalOperator &node) {

@@ -1299,6 +1299,9 @@ static string AppendedWinners(Connection &con, const string &query, const string
 		return "";
 	}
 	auto winners = SqlUtils::ReplaceTableReferences(query, table, "(SELECT * FROM " + incoming + ")");
+	if (output.lake_hints && winners != query) {
+		output.lake_hints->advanced_order = order;
+	}
 	return winners == query ? "" : winners;
 }
 

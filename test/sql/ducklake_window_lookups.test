@@ -579,6 +579,12 @@ WITH ranked AS (
 )
 SELECT raw_id, started, v FROM ranked WHERE rn = 1;
 
+# A projection of the advancing order date needs its new ranking even
+# when the parent replaces exactly as many rows as it deletes.
+statement ok
+CREATE MATERIALIZED VIEW dl.ordered_versions AS
+SELECT raw_id, started, row_number() OVER (ORDER BY started, raw_id) AS pos FROM dl.direct_latest;
+
 # New, overlapping normalized keys, order tie, late arrival, NULL, retraction.
 # Step 7 updates only one spelling. Step 8 covers both previous spellings,
 # a new spelling and the NULL partition. Duplicate arrivals count only once.
@@ -636,6 +642,18 @@ SELECT contains(content,'SELECT * FROM ducklake_table_insertions(') = ({step} IN
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6469726563745f6c6174657374_.sql');
 ----
 true
+
+statement ok
+PRAGMA refresh('ordered_versions');
+
+query II
+WITH expected AS (
+  SELECT raw_id, started, row_number() OVER (ORDER BY started, raw_id) AS pos FROM dl.direct_latest
+)
+SELECT (SELECT count(*) FROM (FROM dl.ordered_versions EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ordered_versions));
+----
+0	0
 
 endloop
 
