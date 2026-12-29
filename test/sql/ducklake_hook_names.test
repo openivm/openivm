@@ -82,6 +82,11 @@ statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = 'unqualified');
 PRAGMA refresh('dl.a');
 
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0
+
 query IIIIII
 SELECT *, (SELECT count(*) FROM temp.main.audit) FROM memory.state();
 ----
@@ -91,6 +96,11 @@ statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELECT 1';
 DELETE FROM dl.t WHERE i = 2;
 PRAGMA refresh('dl.a');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0
 
 # Nothing of a temporary table is on disk.
 statement ok

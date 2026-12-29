@@ -870,6 +870,11 @@ UPDATE openivm_refresh_hooks SET hook_sql = 'INSERT INTO observed VALUES (9)';
 PRAGMA refresh('first');
 PRAGMA refresh('first');
 
+query I
+SELECT count(*) FROM ((SELECT * FROM first EXCEPT ALL SELECT count(*) FROM us) UNION ALL (SELECT count(*) FROM us EXCEPT ALL SELECT * FROM first));
+----
+0
+
 query II
 SELECT (SELECT count(*) FROM observed WHERE i = 9), n FROM first;
 ----

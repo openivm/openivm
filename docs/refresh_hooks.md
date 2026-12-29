@@ -120,6 +120,8 @@ SELECT view_name, 'PRAGMA flush(''daily_steps'', ''duckdb'')', 'replace'
 FROM openivm_views WHERE view_sql_name = 'daily_steps';
 ```
 
+Like any hook, the flush can write only to the database of the view.
+
 ### Before-hook: Validate data before refresh
 ```sql
 INSERT INTO openivm_refresh_hooks

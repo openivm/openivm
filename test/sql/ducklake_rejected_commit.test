@@ -201,6 +201,11 @@ ROLLBACK;
 BEGIN;
 PRAGMA refresh('dl.a');
 
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0
+
 statement error
 EXPLAIN FROM ducklake_flush_inlined_data('lb');
 ----
@@ -227,6 +232,11 @@ CALL ducklake_flush_inlined_data('lb');
 CREATE TEMP MACRO ducklake_flush_inlined_data(x) AS TABLE SELECT x;
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'FROM ducklake_flush_inlined_data(''lb'')';
 PRAGMA refresh('dl.a');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
+----
+0
 
 query III
 SELECT (SELECT n FROM dl.a), (SELECT count(*) FROM __ducklake_metadata_lb.ducklake_delete_file) > n,

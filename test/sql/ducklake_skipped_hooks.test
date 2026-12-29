@@ -111,6 +111,11 @@ statement ok
 PRAGMA refresh('dl.d');
 DELETE FROM tmp;
 
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.d EXCEPT ALL SELECT count(*) FROM dl.unchanged) UNION ALL (SELECT count(*) FROM dl.unchanged EXCEPT ALL SELECT * FROM dl.d));
+----
+0
+
 # A temporary write alone gives a later view nothing to refresh.
 statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = CASE WHEN hook_sql LIKE '%tmp%' THEN 'INSERT INTO tmp VALUES (1)' ELSE 'INSERT INTO tmp VALUES (3)' END;

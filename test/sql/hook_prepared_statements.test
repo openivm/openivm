@@ -77,6 +77,11 @@ PRAGMA refresh('memory.main.a');
 EXECUTE mine;
 EXECUTE mine;
 
+query I
+SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+----
+0
+
 statement error
 EXECUTE other(1);
 ----
@@ -94,6 +99,11 @@ UPDATE memory.main.openivm_refresh_hooks SET hook_sql = 'EXECUTE q(11); EXECUTE 
 INSERT INTO memory.main.t VALUES (4);
 PRAGMA refresh('memory.main.a');
 
+query I
+SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+----
+0
+
 query IIIII
 SELECT * FROM memory.main.state();
 ----
@@ -105,6 +115,11 @@ PREPARE q AS INSERT INTO audit VALUES ($1::INT);
 UPDATE memory.main.openivm_refresh_hooks SET hook_sql = 'CREATE TEMP TABLE audit(i INT); EXECUTE q(13)';
 INSERT INTO memory.main.t VALUES (5);
 PRAGMA refresh('memory.main.a');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+----
+0
 
 query IIIII
 SELECT * FROM memory.main.state();
@@ -127,6 +142,11 @@ PRAGMA refresh('memory.main.a');
 DROP MACRO temp.main.allowed;
 EXECUTE later;
 
+query I
+SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+----
+0
+
 query IIIII
 SELECT * FROM memory.main.state();
 ----
@@ -140,6 +160,11 @@ INSERT INTO memory.main.t VALUES (7);
 PRAGMA refresh('memory.main.a');
 CREATE TEMP MACRO allowed() AS false;
 EXECUTE returned;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+----
+0
 
 query IIIII
 SELECT * FROM memory.main.state();

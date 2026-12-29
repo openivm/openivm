@@ -253,6 +253,11 @@ statement ok
 UPDATE s1.openivm_views SET pending_after_hook = false WHERE view_sql_name = 'c';
 PRAGMA refresh('s1.p');
 
+query I
+SELECT count(*) FROM ((SELECT * FROM s1.p EXCEPT ALL SELECT i FROM s1.t) UNION ALL (SELECT i FROM s1.t EXCEPT ALL SELECT * FROM s1.p));
+----
+0
+
 query II
 SELECT (SELECT count(*) FROM s1.p), (SELECT count(*) FROM s2.c);
 ----
