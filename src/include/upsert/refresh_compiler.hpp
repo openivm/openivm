@@ -62,6 +62,8 @@ struct GroupRecomputeOutputOptions {
 	GroupRecomputeQueryRenderer render_query;
 	// DIRECT_SOURCE_KEYS only: renders the recompute query with its source scans guarded.
 	GroupRecomputeGuardedRenderer render_guarded_query;
+	// Bind current publications only for direct UNION key repair. Variant substitution needs the original references.
+	string union_source_query;
 };
 
 struct WindowPartitionDeltaSpec {

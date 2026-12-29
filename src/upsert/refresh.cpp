@@ -840,7 +840,8 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		profiler.AddStep("check_empty_delta", delta_check_start);
 		if (!delta_activity.active_delta_table_names.empty() || delta_activity.requires_full_refresh) {
 			precomputed_delta_activity = &delta_activity;
-			if (view_record && !delta_activity.current_source_query.empty()) {
+			if (view_record && !delta_activity.current_source_query.empty() &&
+			    probe_meta.GetViewType(vn) != RefreshType::GROUP_RECOMPUTE) {
 				// ComputeDelta binds through the same attempt-local record as the
 				// data program. Never persist this resolution for a later attempt.
 				view_record->view["sql_string"] = Value(delta_activity.current_source_query);
@@ -1997,7 +1998,9 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 	const bool use_publications =
 	    active_activity && target.cross_system &&
 	    (type == RefreshType::WINDOW_PARTITION || type == RefreshType::SIMPLE_PROJECTION ||
-	     (type == RefreshType::AGGREGATE_GROUP && delta_tables.size() == 1 && !metadata.HasJoin(view_name)));
+	     (type == RefreshType::AGGREGATE_GROUP && delta_tables.size() == 1 && !metadata.HasJoin(view_name)) ||
+	     (type == RefreshType::GROUP_RECOMPUTE && delta_tables.size() > 1 && !metadata.HasJoin(view_name) &&
+	      StringUtil::Contains(metadata.GetViewQuery(view_name), "UNION ALL")));
 	auto activity = BuildDeltaActivityResult(metadata, con, target, delta_tables, use_publications);
 	if (active_activity && activity.all_ducklake && !activity.requires_full_refresh && activity.tables_with_changes &&
 	    type == RefreshType::WINDOW_PARTITION) {

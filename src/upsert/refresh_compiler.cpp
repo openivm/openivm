@@ -2790,9 +2790,10 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	    std::all_of(delta_table_specs.begin(), delta_table_specs.end(),
 	                [](const auto &spec) { return spec.is_ducklake; })) {
 		vector<string> projection;
+		auto &current = output.union_source_query.empty() ? view_query_sql : output.union_source_query;
 		try {
 			context.RunFunctionInTransaction(
-			    [&] { projection = DirectUnionGroupKeys(context, view_query_sql, group_columns); });
+			    [&] { projection = DirectUnionGroupKeys(context, current, group_columns); });
 		} catch (const Exception &ex) {
 			OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] skipped direct UNION keys: %s\n", ex.what());
 		}
@@ -2805,9 +2806,8 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 				arms.emplace_back("SELECT DISTINCT " + StringUtil::Join(projection, ", ") + " FROM " + delta +
 				                  " openivm_group_keys");
 			}
-			return BuildAffectedGroupRecomputeSQL(view_name, data_table, recompute_query,
-			                                      StringUtil::Join(arms, " UNION "), affected_temp_table, group_columns,
-			                                      output, dialect);
+			return BuildAffectedGroupRecomputeSQL(view_name, data_table, current, StringUtil::Join(arms, " UNION "),
+			                                      affected_temp_table, group_columns, output, dialect);
 		}
 	}
 	// DIRECT_SOURCE_KEYS embeds this relation in the recompute query as well as its final filter.

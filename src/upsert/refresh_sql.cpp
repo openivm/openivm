@@ -2494,6 +2494,10 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			}
 		}
 		GroupRecomputeOutputOptions output;
+		if (plan_snapshot && !refresh_delta_activity->current_source_query.empty()) {
+			output.union_source_query = refresh_delta_activity->current_source_query;
+			PrepareViewQuerySources(con, target, output.union_source_query, delta_sources);
+		}
 		// Every Spark query text is the target's own rendering of the stored plan: DIRECT_SOURCE_KEYS guards its
 		// source scans in the rendered AST, since its affected-key table cannot be bound at compile time.
 		if (target_dialect == SqlDialect::SPARK) {
