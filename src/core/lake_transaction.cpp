@@ -245,9 +245,6 @@ ClientContext &LakeTransaction::For(ClientContext &caller, const string &catalog
 		    "loaded, or this DuckLake version does not identify its metadata connection",
 		    lake);
 	}
-	// It works for the caller, which holds the mutation gate.
-	TransactionalMVLockState::Get(*connection)
-	    .SetMutationOwner(TransactionalMVLockState::Get(caller).GetMutationOwner());
 	return *connection;
 }
 
@@ -609,8 +606,16 @@ void LakeTransaction::TransactionBegin(MetaTransaction &transaction, ClientConte
 	}
 	Value caller;
 	if (context.TryGetCurrentSetting(CONNECTION_SETTING, caller) && !caller.IsNull()) {
+		auto id = caller.GetValue<idx_t>();
 		auto &path = ClientData::Get(context).catalog_search_path->GetDefault();
-		LakeConnections::Get(context).Add(caller.GetValue<idx_t>(), path.GetCatalog().GetIdentifierName(), context);
+		LakeConnections::Get(context).Add(id, path.GetCatalog().GetIdentifierName(), context);
+		// It works for the caller, so its locks are the caller's, from its first write on.
+		for (auto &connection : ConnectionManager::Get(context).GetConnectionList()) {
+			if (connection->GetConnectionId() == id) {
+				TransactionalMVLockState::Get(context).SetMutationOwner(
+				    TransactionalMVLockState::Get(*connection).GetMutationOwner());
+			}
+		}
 	}
 	// DuckLake uses a connection for one lake transaction, so another one repeats a commit that failed.
 	retried = !written_tables.empty();

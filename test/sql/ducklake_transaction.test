@@ -270,6 +270,24 @@ FROM v_diff;
 ----
 0
 
+# DuckLake writes its metadata during these calls, before OpenIVM first uses the connection that it does so on.
+foreach call dl.set_option('target_file_size','10MB') ducklake_expire_snapshots('dl',versions=>[1])
+
+statement ok
+BEGIN;
+CALL {call};
+INSERT INTO dl.t VALUES (4, 40);
+PRAGMA refresh('dl.v');
+COMMIT;
+
+query II
+(SELECT * FROM dl.v EXCEPT ALL SELECT a, SUM(b) FROM dl.t GROUP BY a)
+UNION ALL
+(SELECT a, SUM(b) FROM dl.t GROUP BY a EXCEPT ALL SELECT * FROM dl.v);
+----
+
+endloop
+
 statement ok
 DROP TABLE dl.t CASCADE;
 
