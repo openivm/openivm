@@ -474,7 +474,9 @@ INSERT INTO {db}.t VALUES (2);
             start += "PREPARE q AS INSERT INTO tmp VALUES (4);\n"
         run = f"PRAGMA refresh_pipeline('{db}.a','{db}.b','{db}.c');\n"
         run += check(*(value(db + "." + v) for v in "abc"), count("lb.audit"), count("tmp"))
-        yield db, registry, start, hook(WRITE_OTHER, name="b", registry=registry), hook(STOP, name="c", registry=registry), run
+        yield db, registry, start, hook(WRITE_OTHER, name="b", registry=registry), hook(
+            STOP, name="c", registry=registry
+        ), run
 
 
 def main(cases=None, description=__doc__):
