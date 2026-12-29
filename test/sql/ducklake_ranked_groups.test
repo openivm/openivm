@@ -429,3 +429,53 @@ FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_' |
 true
 
 endloop
+
+# The first group key is shared, often NULL. A move between products must
+# repair both products. NULL products still get their outer-join padding.
+statement ok
+CREATE TABLE dl.items(bucket INT, sku INT, tag VARCHAR, v DOUBLE, cap INT);
+
+statement ok
+INSERT INTO dl.items VALUES (NULL,1,'a',1,3),(NULL,1,'a',1,3),(NULL,2,'b',2,5),
+    (1,1,'a',4,8),(1,NULL,'a',8,9),(NULL,NULL,'z',1,7);
+
+statement ok
+CREATE VIEW product_check AS SELECT a.bucket, a.sku, a.n, a.units, b.cap
+FROM (SELECT bucket, sku, COUNT(DISTINCT tag) n, SUM(v) units FROM dl.items GROUP BY bucket, sku) a
+LEFT JOIN (SELECT bucket, sku, SUM(cap) cap FROM (SELECT DISTINCT bucket, sku, cap FROM dl.items)
+           GROUP BY bucket, sku) b ON a.bucket IS NOT DISTINCT FROM b.bucket AND a.sku=b.sku;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.products AS SELECT a.bucket, a.sku, a.n, a.units, b.cap
+FROM (SELECT bucket, sku, COUNT(DISTINCT tag) n, SUM(v) units FROM dl.items GROUP BY bucket, sku) a
+LEFT JOIN (SELECT bucket, sku, SUM(cap) cap FROM (SELECT DISTINCT bucket, sku, cap FROM dl.items)
+           GROUP BY bucket, sku) b ON a.bucket IS NOT DISTINCT FROM b.bucket AND a.sku=b.sku;
+
+loop step 1 4
+
+statement ok
+UPDATE dl.items SET sku=2 WHERE {step}=1 AND tag='a' AND bucket IS NULL;
+
+statement ok
+INSERT INTO dl.items SELECT NULL, NULL, 'b', 8, 8 WHERE {step}=2;
+
+statement ok
+DELETE FROM dl.items WHERE {step}=3 AND (sku IS NULL OR sku=2);
+
+statement ok
+PRAGMA refresh('products');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.products EXCEPT ALL FROM product_check)),
+       (SELECT count(*) FROM (FROM product_check EXCEPT ALL FROM dl.products));
+----
+0	0
+
+query I
+SELECT contains(lower(content), 'openivm_group_input as materialized')
+   AND contains(lower(content), 'openivm_aff.sku is not distinct from openivm_src.sku')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_' || lower(hex('products')) || '_.sql');
+----
+true
+
+endloop

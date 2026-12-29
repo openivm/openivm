@@ -2891,6 +2891,19 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			if (source_ref.empty()) {
 				throw InternalException("Missing group-recompute source %s in %s", source_full, view_name);
 			}
+			// Two summaries of the same DuckLake input can share the restricted rows.
+			// Use a semi join on the entire key to preserve NULLs and bag multiplicity.
+			if (dialect == SqlDialect::DUCKDB && spec.is_ducklake && spec.source_occurrences == 2 &&
+			    delta_table_specs.size() == 1 && group_columns.size() > 1 &&
+			    StringUtil::Lower(view_query_sql).find("openivm_group_input") == string::npos) {
+				auto match = SqlUtils::BuildNullSafeKeyPredicate(group_columns, "openivm_aff.", "openivm_src.");
+				auto shared = SqlUtils::ReplaceTableReferences(recompute_query, source_ref,
+				                                               "(SELECT * FROM openivm_group_input)");
+				recompute_query = "WITH openivm_group_input AS MATERIALIZED (SELECT * FROM " + source_ref +
+				                  " AS openivm_src SEMI JOIN " + affected_temp_table + " AS openivm_aff ON " + match +
+				                  ") SELECT * FROM (" + shared + ") AS openivm_group_result";
+				continue;
+			}
 			string restricted_source = "(SELECT * FROM " + source_ref + " AS openivm_src WHERE " +
 			                           affected_source_filter(spec.source_key, output_key, "openivm_src") + ")";
 			recompute_query = SqlUtils::ReplaceTableReferences(recompute_query, source_ref, restricted_source);

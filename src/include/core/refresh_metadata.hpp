@@ -371,6 +371,8 @@ public:
 		string source_key;
 		// With CURRENT_DIFF the source key is conditional on this sum being exact.
 		string exact_sum_input = {};
+		// Additional same-name keys proved on both sides of a grouped self-join.
+		vector<string> additional_keys = {};
 	};
 
 	GroupRecomputeAffectedMode GetGroupRecomputeAffectedMode(const string &view_name);

@@ -1729,6 +1729,12 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			    CanRepairDuckLakeGroups(con, sources.front(), occurrences.front().exact_sum_input)) {
 				affected_mode = GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS;
 				keys = {delta_specs.front().source_key};
+				auto &additional = occurrences.front().additional_keys;
+				if (!additional.empty()) {
+					keys.insert(keys.end(), additional.begin(), additional.end());
+					// No rename is needed. Use the existing multi-column key path.
+					delta_specs.front().source_key.clear();
+				}
 			}
 		}
 		bool has_source_deletes =

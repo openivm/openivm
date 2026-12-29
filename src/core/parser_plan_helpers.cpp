@@ -5905,9 +5905,14 @@ void SetJoinedGroupScope(const CreateMVPlanFacts &facts, const vector<string> &n
 		if (IsLinearWindowInput(*root, facts, inputs, scans, 0, bindings[i], columns, &scope) &&
 		    scans == source.count && scope.lookups.empty() && !sum_input.empty() &&
 		    StringUtil::CIEquals(columns[source.table_name], names[i])) {
-			source.source_key = names[i];
-			source.exact_sum_input = std::move(sum_input);
-			return;
+			// Each proof holds independently for both grouped inputs. Their
+			// intersection keeps a change to a common (or NULL) first key local.
+			if (source.exact_sum_input.empty()) {
+				source.source_key = names[i];
+				source.exact_sum_input = std::move(sum_input);
+			} else if (sum_input == source.exact_sum_input) {
+				source.additional_keys.push_back(names[i]);
+			}
 		}
 	}
 }
