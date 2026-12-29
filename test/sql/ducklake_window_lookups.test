@@ -404,6 +404,8 @@ SELECT contains(content, 'openivm_window_source_key') AND contains(content, 'ope
        AND len(regexp_extract_all(content, 'ducklake_table_insertions')) = 2
        AND len(regexp_extract_all(content, 'ducklake_table_deletions')) = 2
        AND len(regexp_extract_all(content, 'AT [(]VERSION')) <= 6
+       AND contains(content, 'openivm_peer_values_0 AS MATERIALIZED')
+       AND contains(content, 'openivm_peer_values_1 AS MATERIALIZED')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_706565725f7069636b_.sql');
 ----
 true

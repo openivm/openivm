@@ -73,7 +73,8 @@ struct TrackedSources {
 	string fallback_schema;
 
 	AffectedScopedQuery KeyedWindowSourceQuery(const string &view_query_sql, const string &key_collation,
-	                                           const vector<RefreshMetadata::WindowPartitionLineageOp> &key_ops) const;
+	                                           const vector<RefreshMetadata::WindowPartitionLineageOp> &key_ops,
+	                                           bool share_peers = false) const;
 
 	// The physical base or delta table of a source, or "" when it has none.
 	string Resolve(const string &table_name, bool delta_table) const {
@@ -438,7 +439,8 @@ static LineageAffectedKeysResult BuildLineageStandardAffectedKeysSQL(
 
 AffectedScopedQuery
 TrackedSources::KeyedWindowSourceQuery(const string &view_query_sql, const string &key_collation,
-                                       const vector<RefreshMetadata::WindowPartitionLineageOp> &key_ops) const {
+                                       const vector<RefreshMetadata::WindowPartitionLineageOp> &key_ops,
+                                       bool share_peers) const {
 	if (std::all_of(key_ops.begin(), key_ops.end(), [](const RefreshMetadata::WindowPartitionLineageOp &op) {
 		    return op.source_cast.empty() && !op.source_col.empty() &&
 		           (op.kind == WindowLineageKind::DIRECT || op.kind == WindowLineageKind::LINEAR ||
@@ -467,12 +469,28 @@ TrackedSources::KeyedWindowSourceQuery(const string &view_query_sql, const strin
 			keyed_sources.emplace_back(SqlUtils::SourceFilter {std::move(source), std::move(public_source), nullptr},
 			                           vector<RefreshMetadata::WindowPartitionLineageOp> {op});
 		}
+		// In the peer UNION every arm needs the same owner-to-peer sets.
+		// Build each repeated lookup once, retaining the null-safe membership
+		// tests and the original bag of rows in each arm.
+		const string peer_prefix = "openivm_peer_values_";
+		share_peers =
+		    share_peers && keyed_sources.size() > 1 &&
+		    std::all_of(keyed_sources.begin(), keyed_sources.end(),
+		                [](const auto &source) {
+			                return std::any_of(source.second.begin(), source.second.end(),
+			                                   [](const auto &op) { return op.kind == WindowLineageKind::DIRECT; }) &&
+			                       std::any_of(source.second.begin(), source.second.end(),
+			                                   [](const auto &op) { return op.kind == WindowLineageKind::LOOKUP; });
+		                }) &&
+		    StringUtil::Lower(view_query_sql).find(peer_prefix) == string::npos;
 		return [=](const string &affected_table) {
 			vector<SqlUtils::SourceFilter> filters;
+			vector<string> peers;
+			unordered_map<string, string> names;
 			for (auto &source : keyed_sources) {
 				filters.push_back(source.first);
 				auto ops = source.second;
-				filters.back().predicate = [=](const string &alias) {
+				filters.back().predicate = [=, &names, &peers](const string &alias) {
 					vector<string> needed;
 					for (auto &op : ops) {
 						if (op.kind != WindowLineageKind::LOOKUP) {
@@ -485,12 +503,22 @@ TrackedSources::KeyedWindowSourceQuery(const string &view_query_sql, const strin
 						    " AS openivm_lookup WHERE " +
 						    AffectedSourceKeyFilter("openivm_lookup", affected_table, op.lookup_out, key_collation) +
 						    ")";
+						if (share_peers) {
+							auto entry = names.emplace(join_values, peer_prefix + to_string(peers.size()));
+							if (entry.second) {
+								peers.push_back(entry.first->second + " AS MATERIALIZED " + join_values);
+							}
+							join_values = entry.first->second;
+						}
 						needed.push_back(AffectedSourceKeyFilter(alias, join_values, op.source_col, ""));
 					}
 					return "(" + StringUtil::Join(needed, " OR ") + ")";
 				};
 			}
-			return SqlUtils::AddSourceFilters(view_query_sql, filters);
+			auto filtered = SqlUtils::AddSourceFilters(view_query_sql, filters);
+			return peers.empty() ? filtered
+			                     : "WITH " + StringUtil::Join(peers, ", ") + " SELECT * FROM (" + filtered +
+			                           ") openivm_peer_rows";
 		};
 	}
 	return nullptr;
@@ -1655,7 +1683,8 @@ static string BuildDuckLakeWindowRefreshWithLineage(
 		    (lineage.keyed_sources || lineage.ops.front().kind == WindowLineageKind::LINEAR)) {
 			TrackedSources sources {metadata, view_name, delta_table_names, target.SourceCatalog(),
 			                        target.SourceSchema()};
-			scoped = sources.KeyedWindowSourceQuery(view_query_sql, output.KeyCollation(output_col), lineage.ops);
+			scoped = sources.KeyedWindowSourceQuery(view_query_sql, output.KeyCollation(output_col), lineage.ops,
+			                                        output.lake_hints && output.dialect == SqlDialect::DUCKDB);
 		}
 		auto query = scoped ? scoped("temp.main." + AffectedPartitionsTempTable(view_name)) : view_query_sql;
 		// Lookup changes can name many keys without changing any winners.
