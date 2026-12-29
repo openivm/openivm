@@ -19,6 +19,9 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/comparison_expression.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
@@ -1543,6 +1546,118 @@ static bool AllDuckLakeSources(RefreshMetadata &metadata, const string &view_nam
 	                   [&](const string &delta_table) { return metadata.IsDuckLakeTable(view_name, delta_table); });
 }
 
+// A scoped driver can be tiny even when DuckDB estimates that each LEFT JOIN
+// multiplies its cardinality. If two lookups consume exactly the same driver
+// column, reduce both with the same set of keys before building their hash tables.
+// A SEMI JOIN keeps every duplicate of a matching lookup row.
+static string RestrictSiblingLookups(const string &query) {
+	auto first_join = query.find(" LEFT JOIN ");
+	if (first_join == string::npos || query.find(" LEFT JOIN ", first_join + 1) == string::npos) {
+		return query;
+	}
+	auto statement = ParseScopeQuery(query);
+	auto &ctes = statement->node->cte_map.map;
+	auto relation = [&](TableRef &ref) -> Identifier {
+		if (ref.type != TableReferenceType::BASE_TABLE || !ref.alias.GetIdentifierName().empty() ||
+		    !ref.column_name_alias.empty() || ref.sample) {
+			return Identifier();
+		}
+		auto &table = ref.Cast<BaseTableRef>();
+		auto &name = table.GetQualifiedName();
+		if (table.at_clause || !name.Catalog().GetIdentifierName().empty() ||
+		    !name.Schema().GetIdentifierName().empty() || ctes.find(table.Table()) == ctes.end()) {
+			return Identifier();
+		}
+		return table.Table();
+	};
+	auto match = [&](const Identifier &name) -> optional_ptr<JoinRef> {
+		if (ctes.find(name) == ctes.end()) {
+			return nullptr;
+		}
+		auto &node = *ctes.at(name)->query_node;
+		if (node.type != QueryNodeType::SELECT_NODE || !node.cte_map.map.empty()) {
+			return nullptr;
+		}
+		auto &select = node.Cast<SelectNode>();
+		if (!select.from_table || select.from_table->type != TableReferenceType::JOIN || select.where_clause ||
+		    !node.modifiers.empty() || !select.groups.group_expressions.empty()) {
+			return nullptr;
+		}
+		auto &join = select.from_table->Cast<JoinRef>();
+		if (join.type != JoinType::LEFT || join.ref_type != JoinRefType::REGULAR || !join.condition ||
+		    join.condition->GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+			return nullptr;
+		}
+		return &join;
+	};
+	auto column = [&](const ParsedExpression &expr, const Identifier &table) -> Identifier {
+		if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF || ctes.find(table) == ctes.end()) {
+			return Identifier();
+		}
+		auto &ref = expr.Cast<ColumnRefExpression>();
+		auto &names = ref.ColumnNames();
+		auto &aliases = ctes.at(table)->aliases;
+		if ((names.size() != 1 && (names.size() != 2 || names.front() != table)) ||
+		    std::count(aliases.begin(), aliases.end(), ref.GetColumnName()) != 1) {
+			return Identifier();
+		}
+		return ref.GetColumnName();
+	};
+	// Prefer the latest pair. Estimates have accumulated the fan-out of all earlier joins there.
+	for (auto entry = ctes.rbegin(); entry != ctes.rend(); ++entry) {
+		auto second = match(entry->first);
+		if (!second) {
+			continue;
+		}
+		auto middle = relation(*second->left);
+		auto first = match(middle);
+		if (!first) {
+			continue;
+		}
+		auto driver = relation(*first->left);
+		// Only target repeated single-condition outer joins. Materializing a scan
+		// or an inner join can cost more than probing the small side directly.
+		if (!match(driver)) {
+			continue;
+		}
+		auto &a = first->condition->Cast<ComparisonExpression>();
+		auto &b = second->condition->Cast<ComparisonExpression>();
+		auto key = column(a.Left(), driver);
+		if (key.GetIdentifierName().empty() || column(b.Left(), middle) != key ||
+		    ctes.at(driver)->materialized == CTEMaterialize::CTE_MATERIALIZE_NEVER) {
+			continue;
+		}
+		// The second join must see the preserved column unchanged. A renamed
+		// or computed output at the same position is not sufficient.
+		auto &info = *ctes.at(middle);
+		auto &columns = info.query_node->Cast<SelectNode>().select_list;
+		auto index = idx_t(std::find(info.aliases.begin(), info.aliases.end(), key) - info.aliases.begin());
+		if (columns.size() != info.aliases.size() || index >= columns.size() ||
+		    column(*columns[index], driver) != key) {
+			continue;
+		}
+		auto right_a = column(a.Right(), relation(*first->right));
+		auto right_b = column(b.Right(), relation(*second->right));
+		if (right_a.GetIdentifierName().empty() || right_b.GetIdentifierName().empty()) {
+			continue;
+		}
+		auto quote = [](const Identifier &id) {
+			return SqlUtils::QuoteIdentifier(id.GetIdentifierName());
+		};
+		auto restrict_lookup = [&](JoinRef &join, const Identifier &lookup_key) {
+			auto lookup = relation(*join.right);
+			auto sql = "SELECT openivm_lookup.* FROM " + quote(lookup) + " openivm_lookup SEMI JOIN " + quote(driver) +
+			           " openivm_keys ON openivm_keys." + quote(key) + " = openivm_lookup." + quote(lookup_key);
+			join.right = make_uniq<SubqueryRef>(ParseScopeQuery(sql), lookup);
+		};
+		ctes.at(driver)->materialized = CTEMaterialize::CTE_MATERIALIZE_ALWAYS;
+		restrict_lookup(*first, right_a);
+		restrict_lookup(*second, right_b);
+		return statement->node->ToString();
+	}
+	return query;
+}
+
 static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const string &view_name,
                                               const vector<string> &delta_table_names, const string &data_table,
                                               const string &view_query_sql, const string &qdv,
@@ -1567,6 +1682,10 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 		return "";
 	}
 
+	if (all_ducklake && !retain_scope && identity.dialect == SqlDialect::DUCKDB &&
+	    !key_source.identity_columns.empty()) {
+		pushed_query = RestrictSiblingLookups(pushed_query);
+	}
 	string affected = "EXISTS (SELECT 1 FROM openivm_affected _d WHERE _d." + lk + " IS NOT DISTINCT FROM ";
 	string delete_match = "_d." + lk + " IS NOT DISTINCT FROM openivm_delete_target." + lk;
 	OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN affected-key pushdown for %s via %s[%llu].%s\n", view_name.c_str(),

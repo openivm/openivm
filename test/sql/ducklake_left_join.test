@@ -643,6 +643,7 @@ PRAGMA refresh('mv_star_projection');
 query I
 SELECT contains(content, 'openivm_lj_src INNER JOIN openivm_affected')
        AND NOT contains(content, 'openivm_lj_key_stats_')
+       AND len(regexp_extract_all(content, ' AS openivm_lookup SEMI JOIN ')) = 2
 FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d765f737461725f70726f6a656374696f6e_.sql');
 ----
 true
@@ -1079,13 +1080,16 @@ SELECT (SELECT count(*) FROM (FROM dl.probes EXCEPT ALL FROM expected)),
 ----
 0	0
 
-query II
+# When the driver is an inner join, keep the direct lookups.
+query III
 SELECT len(regexp_extract_all(keys, 'FROM\s+dl\.main\.star_events\b')),
-       len(regexp_extract_all(keys, 'FROM\s+dl\.main\.star_accounts\b'))
-FROM (SELECT split_part(content, ') openivm_scope;', 1) AS keys
+       len(regexp_extract_all(keys, 'FROM\s+dl\.main\.star_accounts\b')),
+       len(regexp_extract_all(repair, ' AS openivm_lookup SEMI JOIN '))
+FROM (SELECT split_part(content, ') openivm_scope;', 1) AS keys,
+             split_part(content, ') openivm_scope;', 2) AS repair
       FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_70726f626573_.sql'));
 ----
-2	2
+2	2	0
 
 statement ok
 DELETE FROM dl.star_dim6 WHERE event_id = 1000;
