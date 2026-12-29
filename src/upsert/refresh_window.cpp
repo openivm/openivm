@@ -765,6 +765,7 @@ static string BuildAffectedPartitionRefreshSQL(const string &view_name, const st
 	if (output.lake_hints && output_columns.size() == 1 && output.dialect == SqlDialect::DUCKDB &&
 	    view_query_sql == "SELECT * FROM temp.main." + affected_temp_table) {
 		output.TrackReplacementKeys(affected_temp_table, output_columns.front());
+		output.lake_hints->entire_partition = true;
 		recompute_match.clear();
 	}
 	return BuildAffectedKeyRefreshSQL(data_table, view_query_sql, affected_keys_sql, "openivm_target",
@@ -1565,6 +1566,35 @@ static string BuildSingleSourceDuckLakeWindowRefresh(Connection &con, RefreshMet
 			    SqlUtils::TryAddSingleSourceFilter(view_query_sql, source, public_source, [&](const string &alias) {
 				    return AffectedSourceKeyFilter(alias, affected, key.second, output.KeyCollation(key.first));
 			    });
+			// A parent's complete replacement contains every current row for every changed key.
+			// Use all those keys for deletion even if this child's predicate now rejects them.
+			if (paired_parent && output.lake_hints && output.KeyCollation(key.first) == "binary" &&
+			    view_query_sql.find('*') == string::npos &&
+			    !StringUtil::Contains(StringUtil::Lower(view_query_sql), "rowid") &&
+			    LookupDuckLakeProjection(
+			        *con.context, parent->single_change + ":partition:" + SqlUtils::QuoteIdentifier(key.second), "")
+			        .value_or(false)) {
+				auto statement = SqlUtils::TryParseSelect(view_query_sql);
+				idx_t references = 0;
+				bool direct = false;
+				if (statement) {
+					SqlUtils::VisitSourceReferences(*statement, [&](BaseTableRef &ref) {
+						references++;
+						direct = ref.GetQualifiedName() == source && !ref.at_clause && !ref.sample &&
+						         ref.column_name_alias.empty();
+					});
+				}
+				auto replaced = DuckLakeInsertions(activity, spec, true);
+				if (direct && references == 1 && !replaced.empty()) {
+					auto input = SqlUtils::ReplaceTableReferences(view_query_sql, source.ToString(),
+					                                              "(SELECT * FROM " + replaced + ")");
+					if (input != view_query_sql) {
+						filtered_query = std::move(input);
+						affected_keys = ChangedPartitionKeysSQL(
+						    affected_cols, {"(SELECT " + affected_select + " FROM " + replaced + ")"});
+					}
+				}
+			}
 			if (filtered_query && !insertions.empty()) {
 				if (!publication_scope && StringUtil::CIEquals(key.first, key.second)) {
 					auto append = AppendConstantRanks(

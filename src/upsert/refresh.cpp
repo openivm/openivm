@@ -1531,6 +1531,10 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			}
 		}
 		if (!set_change.empty()) {
+			if (lake_hints.entire_partition && !lake_hints.paired_key.empty()) {
+				RememberDuckLakeProjection(
+				    context, set_change + ":partition:" + SqlUtils::QuoteIdentifier(lake_hints.paired_key), true);
+			}
 			for (auto &key : stable_sets) {
 				RememberDuckLakeProjection(context, set_change + ":distinct:" + key, true);
 			}
@@ -1794,7 +1798,7 @@ static AuxCatalogTarget ResolveAuxCatalogTarget(RefreshMetadata &metadata, Conne
 // the bag of (partition, payload) is unchanged for every lookup. Then check
 // that no touched key has a different payload in the pinned current rows.
 static bool UnchangedRankedLookups(Connection &con, const WindowRankedLookup &lookups, const string &delta,
-                                   const string &current) {
+                                   const string &current, const string &change) {
 	// Constant per single key implies constant on each finer composite partition.
 	auto &value = lookups.value;
 	auto &keys = lookups.keys;
@@ -1808,7 +1812,16 @@ static bool UnchangedRankedLookups(Connection &con, const WindowRankedLookup &lo
 	// group in d had both a removal and an insertion, so it supplies
 	// exactly the witnesses needed to check the current rows.
 	vector<string> checks;
+	string replaced;
 	for (auto &key : keys) {
+		// A staged replacement deleted the entire partition. If the signed bag cancels
+		// and has a single tuple per touched key, the current payload is constant for
+		// that key. Other orderings still need the current rows, including unchanged peers.
+		if (replaced.empty() && !change.empty() &&
+		    LookupDuckLakeProjection(*con.context, change + ":partition:" + key, "").value_or(false)) {
+			replaced = " UNION ALL SELECT 1 FROM d GROUP BY " + key + " HAVING count(*) > 1";
+			continue;
+		}
 		checks.push_back("EXISTS (SELECT 1 FROM d WHERE c." + key + " IS NOT DISTINCT FROM d." + key + " AND c." +
 		                 value + " IS DISTINCT FROM d." + value + ")");
 	}
@@ -1816,8 +1829,8 @@ static bool UnchangedRankedLookups(Connection &con, const WindowRankedLookup &lo
 	auto weight = string(openivm::MULTIPLICITY_COL);
 	ScopedDefaultCollation binary(*con.context, Value(""));
 	auto result = con.Query("WITH d AS MATERIALIZED (SELECT " + names + ", sum(" + weight + ") AS " + weight +
-	                        " FROM " + delta + " GROUP BY " + names + ") SELECT 1 FROM d WHERE " + weight +
-	                        " <> 0 UNION ALL SELECT 1 FROM (SELECT * FROM " + current + ") c WHERE " +
+	                        " FROM " + delta + " GROUP BY " + names + ") SELECT 1 FROM d WHERE " + weight + " <> 0" +
+	                        replaced + " UNION ALL SELECT 1 FROM (SELECT * FROM " + current + ") c WHERE " +
 	                        StringUtil::Join(checks, " OR ") + " LIMIT 1");
 	return !result->HasError() && result->RowCount() == 0;
 }
@@ -1860,7 +1873,8 @@ static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata
 	                                              source.last_snapshot_id, source.current_snapshot_id);
 	if (ranked) {
 		return UnchangedRankedLookups(con, lookups, delta,
-		                              table + " AT (VERSION => " + to_string(source.current_snapshot_id) + ")");
+		                              table + " AT (VERSION => " + to_string(source.current_snapshot_id) + ")",
+		                              source.single_change);
 	}
 	auto weight = string(openivm::MULTIPLICITY_COL);
 	if (!distinct) {

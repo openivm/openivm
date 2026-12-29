@@ -226,6 +226,7 @@ struct DuckLakeRefreshHints {
 	bool transient_left_keys = false;
 	// In the compact window diff, a matched pair shares this exact key.
 	string paired_key;
+	bool entire_partition = false;
 	string pair_stage;
 	string advanced_order;
 	// Binary text columns whose changed rows may already witness both sides of a DISTINCT.

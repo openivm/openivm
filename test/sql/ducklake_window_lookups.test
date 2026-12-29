@@ -1018,3 +1018,96 @@ FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_726
 true
 
 endloop
+
+# The profile refresh replaces all rows of a changed id. Ranking by
+# group still needs peers outside that replacement, including NULL payloads.
+statement ok
+CREATE TABLE dl.pick_users(id VARCHAR, grp VARCHAR);
+INSERT INTO dl.pick_users VALUES ('x','a'), ('b_user','b'), ('a_user','a');
+CREATE TABLE dl.pick_log(id VARCHAR, grp VARCHAR, val INTEGER, score INTEGER, seq INTEGER DEFAULT 0, active BOOLEAN DEFAULT true);
+INSERT INTO dl.pick_log(id, grp, val, score) VALUES ('x','a',20,10),('y','a',20,20),('z','b',NULL,10),('w','b',30,20);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.pick_current AS
+WITH ranked AS (
+  SELECT id, grp, val, score, row_number() OVER (PARTITION BY id ORDER BY score DESC, seq DESC, val DESC) AS rn
+  FROM dl.pick_log WHERE active=true
+)
+SELECT id, grp, val, score FROM ranked WHERE rn=1;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.pick_label AS
+SELECT DISTINCT id, first_value(val IGNORE NULLS) OVER (
+  PARTITION BY id ORDER BY score DESC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+) AS val
+FROM dl.pick_current p WHERE score < 25;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.pick_member AS
+WITH direct_choice AS (
+  SELECT id, val FROM (
+    SELECT id, val, row_number() OVER (PARTITION BY id ORDER BY score DESC) AS rn FROM dl.pick_current
+  ) t WHERE rn=1
+), group_choice AS (
+  SELECT grp, val FROM (
+    SELECT grp, val, row_number() OVER (PARTITION BY grp ORDER BY score DESC) AS rn FROM dl.pick_current
+  ) t WHERE rn=1
+)
+SELECT id, val FROM (
+  SELECT m.id, coalesce(d.val, g.val) AS val,
+    row_number() OVER (PARTITION BY m.id ORDER BY m.grp) AS rn
+  FROM dl.pick_users m LEFT JOIN direct_choice d ON m.id=d.id LEFT JOIN group_choice g ON m.grp=g.grp
+) z WHERE rn=1;
+
+foreach pass 1 2
+
+statement ok
+INSERT INTO dl.pick_log(id, grp, val, score) SELECT id, grp, val, 25 + {pass}
+FROM dl.pick_current WHERE id=CASE WHEN {pass}=1 THEN 'x' ELSE 'z' END;
+PRAGMA refresh('pick_current');
+
+query II
+WITH expected AS (SELECT id, grp, val, score FROM dl.pick_log WHERE active QUALIFY row_number() OVER (PARTITION BY id ORDER BY score DESC, seq DESC, val DESC)=1)
+SELECT (SELECT count(*) FROM (FROM dl.pick_current EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.pick_current));
+----
+0	0
+
+# A replaced key may have no surviving row in the child's filtered input.
+statement ok
+PRAGMA refresh('pick_label');
+
+query II
+WITH expected AS (SELECT id, val FROM dl.pick_current WHERE score < 25)
+SELECT (SELECT count(*) FROM (FROM dl.pick_label EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.pick_label));
+----
+0	0
+
+query II
+SELECT contains(content,'ducklake_table_insertions('), contains(content,'ducklake_table_deletions(')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_7069636b5f6c6162656c_.sql');
+----
+true	false
+
+statement ok
+PRAGMA refresh('pick_member');
+
+query II
+WITH expected AS (
+  SELECT m.id, (SELECT val FROM dl.pick_current c WHERE c.grp=m.grp ORDER BY score DESC LIMIT 1) AS val
+  FROM dl.pick_users m
+)
+SELECT (SELECT count(*) FROM (FROM dl.pick_member EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.pick_member));
+----
+0	0
+
+endloop
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE step_name='check_empty_delta' AND detail='unchanged ranked lookups'
+  AND view_name LIKE '%7069636b5f6d656d626572_';
+----
+1
