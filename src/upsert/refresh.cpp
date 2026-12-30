@@ -1134,6 +1134,7 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	step.flag = needs_repair;
 	auto files_path = SqlUtils::GetStringSetting(context, "openivm_files_path");
 	string query_file;
+	const bool transient_left_keys = hints.transient_left_keys;
 	shared_ptr<DuckLakePublication> window;
 	if (!run->has_hook && context.transaction.IsAutoCommit() && view_record && !facts.compile_only &&
 	    LakeTransaction::KeepsMetadataOf(metadata_location.catalog, target.view_catalog_name)) {
@@ -1194,7 +1195,7 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	}
 	// A key-only CTAS guards the following delete and insert. Metadata writes and
 	// cleanup must still execute even when no key matched.
-	if (hints.transient_left_keys) {
+	if (transient_left_keys) {
 		auto &stmts = step.statements;
 		for (idx_t i = 0; i + 3 < stmts.size(); ++i) {
 			if (stmts[i]->type == StatementType::CREATE_STATEMENT &&
