@@ -26,6 +26,9 @@ struct DeltaJoinKeyProbe {
 	string other_column;
 };
 
+// Trace a key through projections. Without a computed output, only direct column references qualify.
+LogicalOperator *TraceKeyInput(LogicalOperator *input, ColumnBinding &binding,
+                               optional_ptr<unique_ptr<Expression>> computed = nullptr);
 // The scan at the bottom of node's unary chain, or nullptr when the chain branches first. When chain is given, the
 // operators above the scan are appended to it, outermost first.
 LogicalGet *FindGetInSubtree(LogicalOperator *node, vector<LogicalOperator *> *chain = nullptr);

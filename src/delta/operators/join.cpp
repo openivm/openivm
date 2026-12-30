@@ -2333,8 +2333,8 @@ static bool IsKeyEquality(const LogicalComparisonJoin &join) {
 	       condition.GetRHS().GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
 }
 
-static LogicalOperator *TraceKeyInput(LogicalOperator *input, ColumnBinding &binding,
-                                      optional_ptr<unique_ptr<Expression>> computed = nullptr) {
+LogicalOperator *TraceKeyInput(LogicalOperator *input, ColumnBinding &binding,
+                               optional_ptr<unique_ptr<Expression>> computed) {
 	while (input->type == LogicalOperatorType::LOGICAL_PROJECTION) {
 		auto &projection = input->Cast<LogicalProjection>();
 		if (binding.table_index != projection.table_index ||

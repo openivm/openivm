@@ -550,7 +550,15 @@ def run_wide_projected_exists(binary: Path, root: Path) -> None:
     query = setup_projected_lookup_chain(binary, database, [0, 0, 0, 1, 2, 3, 4, 5])
     if run_duckdb(binary, database, "SELECT type FROM openivm_views WHERE view_sql_name = 'mv';") != "2":
         raise AssertionError("the wide lookup chain must stay incremental")
-    program = compile_program(binary, database, "mv", "spark", {})
+
+    def compile_bounded():
+        program = compile_program(binary, database, "mv", "spark", {})
+        largest = max(len(sql.encode()) for sql in program)
+        if largest > 150_000:
+            raise AssertionError(f"wide_projected_exists: statement exceeded 150 KB ({largest} bytes)")
+        return program
+
+    program = compile_bounded()
     parity_query = (
         f"SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL ({query}))), "
         f"(SELECT count(*) FROM (({query}) EXCEPT ALL SELECT * FROM mv));"
@@ -576,6 +584,8 @@ DELETE FROM f WHERE id = 3;
 INSERT INTO f VALUES (6, NULL, 'a', '-1', 'z', 'a', NULL, 'a', 'z');
 PRAGMA refresh('fact_stage');
 """,
+        # Only k5 changes membership. Its fact rows now have different k0 and k5 values.
+        "DELETE FROM dsrc7 WHERE k = 'a'; PRAGMA refresh('dim7');",
         """
 DELETE FROM dsrc2 WHERE k = 'z';
 DELETE FROM dsrc0 WHERE k = 'a';
@@ -590,12 +600,8 @@ PRAGMA refresh('fact_stage'); PRAGMA refresh('dim0'); PRAGMA refresh('dim1'); PR
     replay(program, "DELETE FROM f; PRAGMA refresh('fact_stage');")
 
     # With no fact rows, DuckDB can swap the preserved side of the lookup joins.
-    empty_program = compile_program(binary, database, "mv", "spark", {})
-    largest = max(len(sql.encode()) for sql in empty_program)
-    if largest > 150_000:
-        raise AssertionError(f"wide_projected_exists: empty-fact compile exceeded 150 KB ({largest} bytes)")
     replay(
-        empty_program,
+        compile_bounded(),
         """
 INSERT INTO f VALUES (8, NULL, 'a', '-1', 'z', 'a', NULL, 'a', 'z'), (9, 'z', 'a', 'a', 'a', 'a', 'a', 'a', 'a');
 INSERT INTO dsrc0 VALUES ('z', 10, 1), ('z', 11, 1);

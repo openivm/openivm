@@ -377,12 +377,18 @@ std::optional<DeltaPlanFragment> TryCompileAffectedLookupDelta(DeltaOperatorInpu
 		}
 		node = node->children[keys.back().fact_child].get();
 	}
-	auto fact = LookupScan(*node);
+	// AddScopeIdentity projects the fact columns alongside a row hash. Restrict the scan
+	// below that projection so both the old and current selections keep the hash.
+	const bool projected = node->type == LogicalOperatorType::LOGICAL_PROJECTION;
+	auto fact = LookupScan(projected ? *node->children[0] : *node);
 	if (!fact || keys.empty()) {
 		return {};
 	}
 	vector<idx_t> fact_keys;
 	for (auto &key : keys) {
+		if (TraceKeyInput(node, key.fact) != fact) {
+			return {};
+		}
 		auto position = FindLookupColumn(*fact, key.fact);
 		if (!position.IsValid()) {
 			return {};
@@ -426,6 +432,9 @@ std::optional<DeltaPlanFragment> TryCompileAffectedLookupDelta(DeltaOperatorInpu
 		auto *scan = &selection;
 		for (auto &key : keys) {
 			scan = &(*scan)->children[key.fact_child];
+		}
+		if (projected) {
+			scan = &(*scan)->children[0];
 		}
 		auto candidates = renumber_and_rebind_subtree(affected->Copy(context), binder).op;
 		*scan = MatchKey(std::move(*scan), anchor, std::move(candidates), 0, ExpressionType::COMPARE_NOT_DISTINCT_FROM);
