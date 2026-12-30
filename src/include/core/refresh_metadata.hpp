@@ -31,6 +31,10 @@ public:
 		string view_name;
 		case_insensitive_map_t<Value> view;
 		vector<case_insensitive_map_t<Value>> deltas;
+		// Filled by the refresh owner before sharing the record with SQL generation.
+		unordered_map<string, int64_t> source_snapshots;
+		unordered_map<string, case_insensitive_map_t<Value>> parent_locations;
+		bool standalone_ducklake = false;
 		mutable std::atomic<bool> invalidated {false};
 	};
 
@@ -39,6 +43,15 @@ private:
 	// Explicit refreshes plan using a helper but execute at the caller's DuckLake snapshot.
 	optional_ptr<ClientContext> snapshot_context;
 	shared_ptr<const ViewRecord> view_record;
+	struct DuckLakeTableVersion {
+		int64_t table_id = -1;
+		int64_t begin_snapshot = -1;
+		int64_t snapshot = -1;
+	};
+	// Pinning and change detection resolve the same table at the same snapshot.
+	unordered_map<string, DuckLakeTableVersion> pinned_tables;
+	DuckLakeTableVersion ReadDuckLakeTableAt(const string &catalog_name, const string &schema_name,
+	                                         const string &table_name, int64_t snapshot_id);
 	// The record serving reads of `view_name`, or null when they go to SQL.
 	const ViewRecord *Record(const string &view_name) const;
 	// A missing delta row reads as SQL NULL. An absent optional requires a live read.
@@ -61,7 +74,7 @@ public:
 
 	// Reads `view_name`'s record through this connection and serves later reads of that view from it.
 	// Returns null (reads keep going to SQL) when the view is not registered; throws when the read fails.
-	shared_ptr<const ViewRecord> LoadView(const string &view_name);
+	shared_ptr<ViewRecord> LoadView(const string &view_name);
 	// Serve reads of the record's view from `record` (read earlier in the same refresh); null clears it.
 	void UseView(shared_ptr<const ViewRecord> record);
 	// Every method that immediately writes openivm_views or openivm_delta_tables columns a record serves
@@ -107,9 +120,14 @@ public:
 
 	void SnapshotTransaction(ClientContext &context);
 	string ResolveViewName(const string &view_name, const string &catalog = "", const string &schema = "");
+	struct StoredViewLocation {
+		string catalog_name;
+		string schema_name;
+	};
 	// The key of the materialized view named catalog.schema.name, or "" when none. A failed lookup also yields ""
 	// unless strict, which then throws unless the selected metadata location has no views table.
-	string FindViewKey(const string &catalog, const string &schema, const string &name, bool strict = false);
+	string FindViewKey(const string &catalog, const string &schema, const string &name, bool strict = false,
+	                   optional_ptr<StoredViewLocation> location = nullptr);
 	string GetViewSQLName(const string &view_key);
 	unordered_map<string, QualifiedName> GetPublicViewNames(const vector<string> &view_keys);
 	string AllocateViewKey(const string &catalog, const string &schema, const string &name);
@@ -179,10 +197,6 @@ public:
 		string table_name;
 		string delta_schema_name;
 		string delta_table_name;
-	};
-	struct StoredViewLocation {
-		string catalog_name;
-		string schema_name;
 	};
 	struct DeltaSource {
 		string table_name;
@@ -355,6 +369,10 @@ public:
 		string table_name;
 		idx_t count = 0;
 		string source_key;
+		// With CURRENT_DIFF the source key is conditional on this sum being exact.
+		string exact_sum_input = {};
+		// Additional same-name keys proved on both sides of a grouped self-join.
+		vector<string> additional_keys = {};
 	};
 
 	GroupRecomputeAffectedMode GetGroupRecomputeAffectedMode(const string &view_name);
@@ -374,6 +392,8 @@ public:
 	bool IsNativeCatalog(const string &catalog_name);
 
 	int64_t GetCurrentDuckLakeSnapshot(const string &catalog_name);
+	// Planning uses the attempt's pin. Commit verification always reads the live catalog.
+	int64_t GetDuckLakeSourceSnapshot(const string &catalog_name);
 
 	// Get the DuckLake snapshot ID at last refresh. Returns -1 if not set.
 	int64_t GetLastSnapshotId(const string &view_name, const string &table_name);
@@ -381,6 +401,7 @@ public:
 	struct DuckLakeSourceIdentity {
 		int64_t stored_table_id = -1;
 		int64_t current_table_id = -1;
+		int64_t begin_snapshot = -1;
 		bool resolved = false;
 		bool changed = false;
 	};
@@ -389,10 +410,15 @@ public:
 	DuckLakeSourceIdentity ResolveDuckLakeSourceIdentity(const string &view_name, const string &table_name,
 	                                                     const string &catalog_name, const string &schema_name,
 	                                                     int64_t last_snapshot_id, int64_t current_snapshot_id);
+	// Prime the attempt's source identities together. Unknown names still use the individual lookup.
+	void PrefetchDuckLakeTableIds(const string &catalog_name, const string &schema_name,
+	                              const vector<string> &table_names, int64_t snapshot_id);
 	// The DuckLake table id that `catalog.schema.table` named at `snapshot_id`; -1 if unknown.
 	int64_t GetDuckLakeTableIdAt(const string &catalog_name, const string &schema_name, const string &table_name,
 	                             int64_t snapshot_id);
 
+	// Return the attached SQLite metadata catalog, or an empty string for other DuckLake stores.
+	static string DuckLakeSQLiteCatalog(Connection &con, const string &catalog_name);
 	static string BuildDuckLakeTableIdAtSQL(const string &catalog_name, const string &schema_name,
 	                                        const string &table_name, const string &snapshot_expr);
 	//! The stored keys are already canonical. Application collation must not alias metadata rows.
@@ -400,11 +426,11 @@ public:
 	                               SqlDialect dialect = SqlDialect::DUCKDB);
 	static string DeltaSourceKeyPredicate(const string &view_name, const string &table_name,
 	                                      SqlDialect dialect = SqlDialect::DUCKDB);
-	static string BuildDuckLakeRefreshMetadataSQL(const string &view_name, const string &table_name,
+	static string BuildDuckLakeRefreshMetadataSQL(const string &view_name, const vector<string> &table_names,
 	                                              const string &snapshot_expr, const string &delta_metadata_table = "",
 	                                              const string &source_table_id_expr = "",
 	                                              SqlDialect dialect = SqlDialect::DUCKDB);
-	void UpdateDuckLakeRefreshMetadata(const string &view_name, const string &table_name, int64_t snapshot_id,
+	void UpdateDuckLakeRefreshMetadata(const string &view_name, const vector<string> &table_names, int64_t snapshot_id,
 	                                   int64_t source_table_id = -1);
 
 	// --- Refresh history (learned cost model) ---
@@ -541,15 +567,18 @@ public:
 		// a key whose changed rows all order strictly after the materialized rank-1 row is not affected.
 		string order_col;
 		string order_out;
+		// Derived key of a latest-row partition COALESCE(source_col, null_fallback_col).
+		string null_fallback_col;
 		// Lookup arm only: match changed source values to lookup values with IS NOT DISTINCT FROM.
 		bool null_safe = false;
 	};
 
-	// A view whose only unpartitioned window numbers its rows by the unique key of the linear window below.
-	// Every other output column of a key depends only on source rows of that key.
+	// An unpartitioned ROW_NUMBER over winners or groups. A group can have hidden
+	// order columns after its visible prefix. Preserve their order via the stored rank.
 	struct WindowGlobalRank {
 		string rank_col;
 		string key_col;
+		vector<string> group_order;
 		bool try_cast = false;
 		bool descending = false;
 		bool nulls_first = false;
@@ -559,6 +588,8 @@ public:
 		vector<WindowPartitionLineageOp> ops;
 		// Absent in older databases and for every other shape.
 		optional<WindowGlobalRank> global_rank;
+		// If present, a scoped group repair first checks that SUM is exact on this input.
+		string exact_sum_input;
 		// Absent in older databases. An empty proof covers no output columns.
 		optional<vector<string>> proven_columns;
 		// Older DELTA records did not prove that the window input could be replayed.

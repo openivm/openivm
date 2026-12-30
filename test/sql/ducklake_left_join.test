@@ -621,6 +621,13 @@ DELETE FROM dl.star_accounts WHERE account_id = 40;
 statement ok
 INSERT INTO dl.star_accounts VALUES (40, 4001);
 
+# Rewriting a lookup with identical rows must not create another key probe.
+statement ok
+DELETE FROM dl.star_dim6 WHERE event_id = 1;
+
+statement ok
+INSERT INTO dl.star_dim6 VALUES (1, 61);
+
 statement ok
 UPDATE dl.star_dim8 SET dim8_key = 181 WHERE event_id = 1;
 
@@ -636,7 +643,27 @@ PRAGMA refresh('mv_star_projection');
 query I
 SELECT contains(content, 'openivm_lj_src INNER JOIN openivm_affected')
        AND NOT contains(content, 'openivm_lj_key_stats_')
+       AND len(regexp_extract_all(content, ' AS openivm_lookup SEMI JOIN ')) = 2
 FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d765f737461725f70726f6a656374696f6e_.sql');
+----
+true
+
+# The delta is used only for the set of affected event keys. Reading star_dim6
+# cannot change that set. The repair still reads it to produce the result.
+query I
+SELECT contains(content, ' AS SELECT openivm_left_key, ') AND NOT contains(split_part(content, ') openivm_scope;', 1), 'star_dim6')
+       AND contains(split_part(content, ') openivm_scope;', 2), 'star_dim6')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d765f737461725f70726f6a656374696f6e_.sql');
+----
+true
+
+# A changed lookup with only additions needs no retractions for key discovery.
+# The same refresh must still read both images of a changed lookup.
+query I
+SELECT contains(content, $$ducklake_table_insertions('dl', 'main', 'star_dim10'$$)
+   AND NOT contains(content, $$ducklake_table_deletions('dl', 'main', 'star_dim10'$$)
+   AND contains(content, $$ducklake_table_deletions('dl', 'main', 'star_dim8'$$)
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d765f737461725f70726f6a656374696f6e_.sql');
 ----
 true
 
@@ -854,3 +881,560 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# A change to the driver predates the lookup watermark. Both sources
+# have a live change, so neither can inherit the other source's range.
+statement ok
+INSERT INTO dl.customers VALUES (7, 'Eve');
+
+statement ok
+UPDATE openivm_delta_tables SET last_snapshot_id = (SELECT id FROM dl.current_snapshot())
+WHERE table_name = 'orders'
+  AND view_name IN (SELECT view_name FROM openivm_views WHERE view_sql_name = 'mv_cust_orders');
+
+query I
+SELECT COUNT(DISTINCT last_snapshot_id) FROM openivm_delta_tables
+WHERE view_name IN (SELECT view_name FROM openivm_views WHERE view_sql_name = 'mv_cust_orders');
+----
+2
+
+statement ok
+DELETE FROM dl.orders WHERE cust_id = 1;
+
+statement ok
+SET default_order = 'DESC';
+
+statement ok
+PRAGMA refresh('mv_cust_orders');
+
+# The two ranges started at different versions but finish on a common snapshot.
+query II
+SELECT COUNT(*), COUNT(DISTINCT last_snapshot_id)
+FROM openivm_delta_tables
+WHERE view_name IN (SELECT view_name FROM openivm_views WHERE view_sql_name = 'mv_cust_orders');
+----
+2	1
+
+query II
+WITH expected AS (SELECT c.name, SUM(o.amount) AS total, COUNT(o.amount) AS cnt
+FROM dl.customers c LEFT JOIN dl.orders o ON c.id=o.cust_id GROUP BY c.name)
+SELECT (SELECT count(*) FROM (FROM dl.mv_cust_orders EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.mv_cust_orders));
+----
+0	0
+
+statement ok
+INSERT INTO dl.customers VALUES (8, 'Faye');
+
+statement ok
+PRAGMA refresh('mv_cust_orders');
+
+query II
+WITH expected AS (SELECT c.name, SUM(o.amount) AS total, COUNT(o.amount) AS cnt
+FROM dl.customers c LEFT JOIN dl.orders o ON c.id=o.cust_id GROUP BY c.name)
+SELECT (SELECT count(*) FROM (FROM dl.mv_cust_orders EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.mv_cust_orders));
+----
+0	0
+
+statement ok
+RESET default_order;
+
+# Keep the driver's identity while a replacement lookup, stored under different casing,
+# acquires a new ID at the same pinned snapshot.
+statement ok
+DROP TABLE dl.orders;
+CREATE TABLE dl."Orders" (id INTEGER, cust_id INTEGER, amount DECIMAL(10,2));
+INSERT INTO dl."Orders" VALUES (21, 8, 77.00),(22, 8, 31.00);
+INSERT INTO dl.customers VALUES (9, 'Keith');
+
+statement ok
+PRAGMA refresh('mv_cust_orders');
+
+query II
+WITH expected AS (SELECT c.name, SUM(o.amount) AS total, COUNT(o.amount) AS cnt
+FROM dl.customers c LEFT JOIN dl.orders o ON c.id=o.cust_id GROUP BY c.name)
+SELECT (SELECT count(*) FROM (FROM dl.mv_cust_orders EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.mv_cust_orders));
+----
+0	0
+
+query I
+SELECT count(*)
+FROM openivm_delta_tables d JOIN openivm_views v USING (view_name)
+JOIN __ducklake_metadata_dl.ducklake_table t ON t.table_id = d.source_table_id
+WHERE v.view_sql_name = 'mv_cust_orders' AND t.end_snapshot IS NULL
+  AND lower(t.table_name) = lower(d.table_name);
+----
+2
+
+# Use existence checks to find affected event keys. The repaired output
+# must still include duplicate accounts and duplicate lookup matches.
+statement ok
+CREATE MATERIALIZED VIEW dl.mv_account_keys AS
+SELECT e.event_id, a.customer_key, o.operating_system_key, d.dim6_key
+  FROM dl.star_events e
+  JOIN dl.star_accounts a ON e.account_id = a.account_id
+  LEFT JOIN dl.star_os o ON e.os_name = o.os_type
+  LEFT JOIN dl.star_dim6 d ON a.customer_key = d.event_id;
+
+statement ok
+INSERT INTO dl.star_accounts VALUES (10, 1000), (10, 1000), (10, NULL);
+
+statement ok
+INSERT INTO dl.star_dim6 VALUES (1000, 101), (1000, 101), (NULL, 102);
+
+statement ok
+PRAGMA refresh('mv_account_keys');
+
+query II
+WITH expected AS (SELECT e.event_id, a.customer_key, o.operating_system_key, d.dim6_key
+  FROM dl.star_events e
+  JOIN dl.star_accounts a ON e.account_id = a.account_id
+  LEFT JOIN dl.star_os o ON e.os_name = o.os_type
+  LEFT JOIN dl.star_dim6 d ON a.customer_key = d.event_id)
+SELECT (SELECT count(*) FROM (FROM dl.mv_account_keys EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.mv_account_keys));
+----
+0	0
+
+query I
+SELECT contains(split_part(content, ') openivm_scope;', 1), 'SEMI JOIN')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d765f6163636f756e745f6b657973_.sql');
+----
+true
+
+# Inserted driver rows cover their own repair keys, including unmatched and
+# duplicate rows. The lookup change still needs to discover its matches.
+statement ok
+INSERT INTO dl.star_events VALUES (601, 10, 'a', 'linux', 'a', 1, 7),
+  (602, 110, 'a', 'linux', 'a', 1, 8), (602, 110, 'a', 'linux', 'a', 1, 8),
+  (603, NULL, 'b', 'linux', 'a', 1, 9);
+DELETE FROM dl.star_dim6 WHERE event_id = 1000;
+
+statement ok
+PRAGMA refresh('mv_account_keys');
+
+query II
+WITH expected AS (SELECT e.event_id, a.customer_key, o.operating_system_key, d.dim6_key
+  FROM dl.star_events e
+  JOIN dl.star_accounts a ON e.account_id = a.account_id
+  LEFT JOIN dl.star_os o ON e.os_name = o.os_type
+  LEFT JOIN dl.star_dim6 d ON a.customer_key = d.event_id)
+SELECT (SELECT count(*) FROM (FROM dl.mv_account_keys EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.mv_account_keys));
+----
+0	0
+
+# A later account must produce both previously unmatched events.
+statement ok
+INSERT INTO dl.star_accounts VALUES (110, 1100);
+
+statement ok
+PRAGMA refresh('mv_account_keys');
+
+query II
+WITH expected AS (SELECT e.event_id, a.customer_key, o.operating_system_key, d.dim6_key
+  FROM dl.star_events e
+  JOIN dl.star_accounts a ON e.account_id = a.account_id
+  LEFT JOIN dl.star_os o ON e.os_name = o.os_type
+  LEFT JOIN dl.star_dim6 d ON a.customer_key = d.event_id)
+SELECT (SELECT count(*) FROM (FROM dl.mv_account_keys EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.mv_account_keys));
+----
+0	0
+
+# Two changing lookups probe account_id. A third probes event_id of the same
+# driver. Read each driver once per probe key. The event probe retains its
+# own account join, while both customer lookups share the other account scan.
+statement ok
+INSERT INTO dl.star_dim7 VALUES (1000, 25);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.probes AS
+SELECT e.event_id, e.account_id, a.dim6_key, b.dim7_key, c.dim8_key
+  FROM dl.star_events e
+  JOIN dl.star_accounts r ON e.account_id = r.account_id
+  LEFT JOIN dl.star_dim6 a ON r.customer_key = a.event_id
+  LEFT JOIN dl.star_dim7 b ON r.customer_key = b.event_id
+  LEFT JOIN dl.star_dim8 c ON e.event_id = c.event_id;
+
+statement ok
+DELETE FROM dl.star_dim7 WHERE dim7_key = 25;
+INSERT INTO dl.star_dim6 VALUES (1000, 88), (1000, 88), (NULL, 4);
+INSERT INTO dl.star_dim7 VALUES (1100, 11), (1000, 99);
+INSERT INTO dl.star_dim8 VALUES (602, 31), (NULL, 3);
+
+statement ok
+PRAGMA refresh('probes');
+
+query II
+WITH expected AS (SELECT e.event_id, e.account_id, a.dim6_key, b.dim7_key, c.dim8_key
+  FROM dl.star_events e
+  JOIN dl.star_accounts r ON e.account_id = r.account_id
+  LEFT JOIN dl.star_dim6 a ON r.customer_key = a.event_id
+  LEFT JOIN dl.star_dim7 b ON r.customer_key = b.event_id
+  LEFT JOIN dl.star_dim8 c ON e.event_id = c.event_id)
+SELECT (SELECT count(*) FROM (FROM dl.probes EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.probes));
+----
+0	0
+
+# When the driver is an inner join, keep the direct lookups.
+query III
+SELECT len(regexp_extract_all(keys, 'FROM\s+dl\.main\.star_events\b')),
+       len(regexp_extract_all(keys, 'FROM\s+dl\.main\.star_accounts\b')),
+       len(regexp_extract_all(repair, ' AS openivm_lookup SEMI JOIN '))
+FROM (SELECT split_part(content, ') openivm_scope;', 1) AS keys,
+             split_part(content, ') openivm_scope;', 2) AS repair
+      FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_70726f626573_.sql'));
+----
+2	2	0
+
+statement ok
+DELETE FROM dl.star_dim6 WHERE event_id = 1000;
+UPDATE dl.star_dim7 SET event_id = 1000 WHERE event_id = 1100;
+DELETE FROM dl.star_dim8 WHERE event_id = 602;
+DELETE FROM dl.star_events WHERE event_id = 602;
+
+statement ok
+PRAGMA refresh('probes');
+
+query II
+WITH expected AS (SELECT e.event_id, e.account_id, a.dim6_key, b.dim7_key, c.dim8_key
+  FROM dl.star_events e
+  JOIN dl.star_accounts r ON e.account_id = r.account_id
+  LEFT JOIN dl.star_dim6 a ON r.customer_key = a.event_id
+  LEFT JOIN dl.star_dim7 b ON r.customer_key = b.event_id
+  LEFT JOIN dl.star_dim8 c ON e.event_id = c.event_id)
+SELECT (SELECT count(*) FROM (FROM dl.probes EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.probes));
+----
+0	0
+
+# Group lookup probes on the same driver column, even across a normalized key.
+# Check both NULL keys and duplicate matches after changes on either side.
+statement ok
+CREATE TABLE dl.tag_accounts (account_id INTEGER, customer_key INTEGER, code VARCHAR);
+INSERT INTO dl.tag_accounts VALUES (110, 1100, 'First'), (110, 1100, NULL);
+CREATE TABLE dl.tags (k INTEGER, tag VARCHAR);
+CREATE TABLE dl.tag_prices (slug VARCHAR, amount INTEGER);
+INSERT INTO dl.tags VALUES (1100, 'First'), (1100, NULL);
+INSERT INTO dl.tag_prices VALUES ('first', 2), ('missing', 4);
+INSERT INTO dl.star_events VALUES (901, 110, 'a', 'linux', 'a', 1, 8);
+
+statement ok
+CREATE VIEW expected_tags AS
+SELECT a.event_id, a.account_id, a.tag, b.amount
+FROM (
+  SELECT e.event_id, e.account_id, s.tag, lower(coalesce(r.code, 'MISSING')) AS slug
+  FROM dl.star_events e
+  JOIN dl.tag_accounts r ON e.account_id = r.account_id
+  LEFT JOIN dl.tags s ON r.customer_key = s.k
+) a LEFT JOIN dl.tag_prices b ON a.slug = b.slug;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.tagged AS
+SELECT a.event_id, a.account_id, a.tag, b.amount
+FROM (
+  SELECT e.event_id, e.account_id, s.tag, lower(coalesce(r.code, 'MISSING')) AS slug
+  FROM dl.star_events e
+  JOIN dl.tag_accounts r ON e.account_id = r.account_id
+  LEFT JOIN dl.tags s ON r.customer_key = s.k
+) a LEFT JOIN dl.tag_prices b ON a.slug = b.slug;
+
+statement ok
+DELETE FROM dl.tag_prices WHERE amount = 2;
+INSERT INTO dl.star_events VALUES (902, 120, 'a', 'linux', 'a', 1, 9);
+INSERT INTO dl.tag_accounts VALUES (120, 1200, 'SECOND'), (110, 1100, NULL);
+INSERT INTO dl.tags VALUES (1200, 'SECOND');
+INSERT INTO dl.tag_prices VALUES ('second', 6), ('second', 6), ('first', 3), ('missing', 1);
+
+statement ok
+PRAGMA refresh('tagged');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.tagged EXCEPT ALL FROM expected_tags)),
+       (SELECT count(*) FROM (FROM expected_tags EXCEPT ALL FROM dl.tagged));
+----
+0	0
+
+query I
+SELECT len(regexp_extract_all(split_part(content, ') openivm_scope;', 1),
+                              'FROM\s+dl\.main\.star_events\b'))
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_746167676564_.sql');
+----
+1
+
+statement ok
+DELETE FROM dl.tags WHERE k = 1200;
+UPDATE dl.tag_accounts SET code = NULL WHERE account_id = 120;
+DELETE FROM dl.tag_accounts WHERE account_id = 110;
+DELETE FROM dl.tag_prices WHERE amount = 6;
+INSERT INTO dl.tag_prices VALUES ('missing', 11);
+
+statement ok
+PRAGMA refresh('tagged');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.tagged EXCEPT ALL FROM expected_tags)),
+       (SELECT count(*) FROM (FROM expected_tags EXCEPT ALL FROM dl.tagged));
+----
+0	0
+
+# Two changes can find the same driver through different lookup columns.
+# The shared scan is for membership only. The final join retains duplicates.
+statement ok
+SET openivm_snapshot_publication=true;
+
+statement ok
+INSERT INTO dl.tag_accounts VALUES (110, 1100, 'paired'), (110, 1100, 'paired'), (110, NULL, 'paired');
+INSERT INTO dl.tag_prices VALUES ('paired', 5);
+CREATE VIEW expected_paired_tags AS
+SELECT e.event_id, e.account_id, s.tag, b.amount
+FROM dl.star_events e
+JOIN dl.tag_accounts r ON e.account_id = r.account_id
+LEFT JOIN dl.tags s ON r.customer_key = s.k
+LEFT JOIN dl.tag_prices b ON r.code = b.slug;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.paired_tags AS
+SELECT e.event_id, e.account_id, s.tag, b.amount
+FROM dl.star_events e
+JOIN dl.tag_accounts r ON e.account_id = r.account_id
+LEFT JOIN dl.tags s ON r.customer_key = s.k
+LEFT JOIN dl.tag_prices b ON r.code = b.slug;
+
+statement ok
+DELETE FROM dl.tag_prices WHERE amount = 5;
+INSERT INTO dl.tags VALUES (1100, 'dupe'), (1100, 'dupe'), (NULL, 'missing');
+INSERT INTO dl.tag_prices VALUES ('paired', 10), ('paired', 10), (NULL, 4);
+INSERT INTO dl.star_events VALUES (903, 110, 'a', 'linux', 'a', 1, 10);
+
+statement ok
+PRAGMA refresh('paired_tags');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.paired_tags EXCEPT ALL FROM expected_paired_tags)),
+       (SELECT count(*) FROM (FROM expected_paired_tags EXCEPT ALL FROM dl.paired_tags));
+----
+0	0
+
+query I
+SELECT lower(split_part(content, ') openivm_scope;', 1)) LIKE '%= any(select % or (%= any(select %'
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_' || lower(hex('paired_tags')) || '_.sql');
+----
+true
+
+statement ok
+DELETE FROM dl.tags WHERE k=1100;
+DELETE FROM dl.tag_prices WHERE slug='paired';
+
+statement ok
+PRAGMA refresh('paired_tags');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.paired_tags EXCEPT ALL FROM expected_paired_tags)),
+       (SELECT count(*) FROM (FROM expected_paired_tags EXCEPT ALL FROM dl.paired_tags));
+----
+0	0
+
+# A changed normalized price can apply to a real NULL tag or a missing tag.
+# Only the missing tag needs the anti join. Overlapping lookup keys and duplicate
+# driver rows must not change the multiplicity of the repaired result.
+statement ok
+CREATE TABLE dl.fees (slug VARCHAR, fee INTEGER);
+INSERT INTO dl.tag_accounts VALUES (130, 1300, 'blue'), (130, 1300, 'blue'), (140, 1400, 'red'),
+                                   (150, 1500, 'green'), (160, NULL, 'none');
+INSERT INTO dl.tags VALUES (1300, 'Blue'), (1300, 'Blue'), (1400, NULL);
+INSERT INTO dl.star_events VALUES (904, 130, 'x', 'y', 'z', 1, 0), (905, 140, 'x', 'y', 'z', 1, 0),
+                                  (906, 150, 'x', 'y', 'z', 1, 0), (907, 160, 'x', 'y', 'z', 1, 0);
+CREATE VIEW expected_padded_prices AS
+WITH joined AS (
+    SELECT x.event_id, r.code, lower(coalesce(s.tag, 'MISSING')) AS slug
+    FROM dl.star_events x
+    JOIN dl.tag_accounts r ON x.account_id = r.account_id
+    LEFT JOIN dl.tags s ON r.customer_key = s.k
+)
+SELECT e.event_id, e.slug, b.amount, f.fee
+FROM joined e
+LEFT JOIN dl.tag_prices b ON e.slug = b.slug
+LEFT JOIN dl.fees f ON e.code = f.slug;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.padded_prices AS
+WITH joined AS (
+    SELECT x.event_id, r.code, lower(coalesce(s.tag, 'MISSING')) AS slug
+    FROM dl.star_events x
+    JOIN dl.tag_accounts r ON x.account_id = r.account_id
+    LEFT JOIN dl.tags s ON r.customer_key = s.k
+)
+SELECT e.event_id, e.slug, b.amount, f.fee
+FROM joined e
+LEFT JOIN dl.tag_prices b ON e.slug = b.slug
+LEFT JOIN dl.fees f ON e.code = f.slug;
+
+statement ok
+DELETE FROM dl.tag_prices WHERE amount = 4;
+INSERT INTO dl.tag_prices VALUES ('blue', 2), ('blue', 3), ('missing', 4), (NULL, 5);
+INSERT INTO dl.fees VALUES ('blue', 6), ('blue', 7);
+INSERT INTO dl.star_events VALUES (908, 130, 'x', 'y', 'z', 1, 0);
+PRAGMA refresh('padded_prices');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.padded_prices EXCEPT ALL FROM expected_padded_prices)),
+       (SELECT count(*) FROM (FROM expected_padded_prices EXCEPT ALL FROM dl.padded_prices));
+----
+0	0
+
+query I
+SELECT contains(lower(split_part(content, ') openivm_scope;', 1)), 'anti join')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_' || lower(hex('padded_prices')) || '_.sql');
+----
+true
+
+statement ok
+DELETE FROM dl.tag_prices WHERE slug IN ('missing', 'blue');
+DELETE FROM dl.fees WHERE fee = 7;
+PRAGMA refresh('padded_prices');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.padded_prices EXCEPT ALL FROM expected_padded_prices)),
+       (SELECT count(*) FROM (FROM expected_padded_prices EXCEPT ALL FROM dl.padded_prices));
+----
+0	0
+
+statement ok
+INSERT INTO dl.tag_prices VALUES ('blue', 18), (NULL, 2);
+UPDATE dl.fees SET fee = 1;
+PRAGMA refresh('padded_prices');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.padded_prices EXCEPT ALL FROM expected_padded_prices)),
+       (SELECT count(*) FROM (FROM expected_padded_prices EXCEPT ALL FROM dl.padded_prices));
+----
+0	0
+
+# Two scoped repairs can share matching rows from the same three publications.
+# Duplicate matches survive. NULL is not an equality match, and each new
+# publication invalidates the previously retained rows.
+statement ok
+SET openivm_profile_refresh = true;
+CREATE TABLE dl.lk_events AS SELECT * FROM (VALUES (1, 21), (2, 22), (3, 23), (4, 24)) t(i, n);
+CREATE TABLE dl.lk_registry AS SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, NULL)) t(i, k);
+CREATE TABLE dl.lk_flags AS SELECT 1 AS i, 9 AS x;
+CREATE TABLE dl.lk_left AS SELECT * FROM (VALUES ('a', 1), ('a', 1), ('b', 2), (NULL, 4)) t(k, a);
+CREATE TABLE dl.lk_right AS SELECT * FROM (VALUES ('a', 11), ('c', 13), ('c', 13), (NULL, 14)) t(k, b);
+
+# Only sparse keys match across the lookup row groups. The packed matches
+# fit in one block even if the parallel scan returns many partial vectors.
+statement ok
+INSERT INTO dl.lk_registry SELECT i+10, 'extra-' || repeat('x', 1700) || i FROM range(100) r(i);
+INSERT INTO dl.lk_left
+SELECT IF(i%5200=0, 'extra-' || repeat('x', 1700) || (i//5200), 'unused'), i FROM range(520000) r(i);
+CREATE MATERIALIZED VIEW dl.lk_reg AS SELECT * FROM dl.lk_registry;
+CREATE MATERIALIZED VIEW dl.lk_a AS SELECT * FROM dl.lk_left;
+CREATE MATERIALIZED VIEW dl.lk_b AS SELECT * FROM dl.lk_right;
+CREATE MATERIALIZED VIEW dl.lk_first AS
+SELECT e.i, e.n, r.k, h.x, a.a, b.b
+FROM dl.lk_events e JOIN dl.lk_reg r ON e.i = r.i
+LEFT JOIN dl.lk_flags h ON h.i = e.i
+LEFT JOIN dl.lk_a a ON r.k = a.k
+LEFT JOIN dl.lk_b b ON r.k = b.k;
+CREATE MATERIALIZED VIEW dl.lk_second AS
+SELECT e.i, e.n, r.k, h.x, a.a, b.b
+FROM dl.lk_events e JOIN dl.lk_reg r ON e.i = r.i
+LEFT JOIN dl.lk_flags h ON h.i = e.i
+LEFT JOIN dl.lk_a a ON r.k = a.k
+LEFT JOIN dl.lk_b b ON r.k = b.k;
+CREATE VIEW lk_expected AS
+SELECT e.i, e.n, r.k, h.x, a.a, b.b
+FROM dl.lk_events e JOIN dl.lk_registry r ON e.i = r.i
+LEFT JOIN dl.lk_flags h ON h.i = e.i
+LEFT JOIN dl.lk_left a ON r.k = a.k
+LEFT JOIN dl.lk_right b ON r.k = b.k;
+
+statement ok
+INSERT INTO dl.lk_events VALUES (1, 10), (3, 30), (4, 40), (10, 100);
+UPDATE dl.lk_left SET a = 6 WHERE k = 'a';
+PRAGMA refresh('lk_a');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.lk_a EXCEPT ALL FROM dl.lk_left)),
+       (SELECT count(*) FROM (FROM dl.lk_left EXCEPT ALL FROM dl.lk_a));
+----
+0	0
+
+statement ok
+PRAGMA refresh('lk_first');
+PRAGMA refresh('lk_second');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM lk_expected EXCEPT ALL FROM dl.lk_first)),
+       (SELECT count(*) FROM (FROM dl.lk_first EXCEPT ALL FROM lk_expected)),
+       (SELECT count(*) FROM (FROM lk_expected EXCEPT ALL FROM dl.lk_second)),
+       (SELECT count(*) FROM (FROM dl.lk_second EXCEPT ALL FROM lk_expected));
+----
+0	0	0	0
+
+query II
+SELECT count(*) FILTER (step_name = 'ducklake_lookup_rows_build'),
+       count(*) FILTER (step_name = 'ducklake_lookup_rows_reuse')
+FROM openivm_refresh_profile;
+----
+1	1
+
+statement ok
+DELETE FROM dl.lk_right WHERE k = 'a';
+PRAGMA refresh('lk_b');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.lk_b EXCEPT ALL FROM dl.lk_right)),
+       (SELECT count(*) FROM (FROM dl.lk_right EXCEPT ALL FROM dl.lk_b));
+----
+0	0
+
+statement ok
+PRAGMA refresh('lk_first');
+PRAGMA refresh('lk_second');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM lk_expected EXCEPT ALL FROM dl.lk_first)),
+       (SELECT count(*) FROM (FROM dl.lk_first EXCEPT ALL FROM lk_expected)),
+       (SELECT count(*) FROM (FROM lk_expected EXCEPT ALL FROM dl.lk_second)),
+       (SELECT count(*) FROM (FROM dl.lk_second EXCEPT ALL FROM lk_expected));
+----
+0	0	0	0
+
+# Exceeding the result bound falls back without dropping any duplicates.
+statement ok
+UPDATE dl.lk_registry SET k = 'd' WHERE i = 3;
+INSERT INTO dl.lk_left SELECT 'd', 8 FROM range(2050);
+PRAGMA refresh('lk_reg');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.lk_reg EXCEPT ALL FROM dl.lk_registry)),
+       (SELECT count(*) FROM (FROM dl.lk_registry EXCEPT ALL FROM dl.lk_reg));
+----
+0	0
+
+statement ok
+PRAGMA refresh('lk_a');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.lk_a EXCEPT ALL FROM dl.lk_left)),
+       (SELECT count(*) FROM (FROM dl.lk_left EXCEPT ALL FROM dl.lk_a));
+----
+0	0
+
+statement ok
+PRAGMA refresh('lk_first');
+PRAGMA refresh('lk_second');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM lk_expected EXCEPT ALL FROM dl.lk_first)),
+       (SELECT count(*) FROM (FROM dl.lk_first EXCEPT ALL FROM lk_expected)),
+       (SELECT count(*) FROM (FROM lk_expected EXCEPT ALL FROM dl.lk_second)),
+       (SELECT count(*) FROM (FROM dl.lk_second EXCEPT ALL FROM lk_expected));
+----
+0	0	0	0

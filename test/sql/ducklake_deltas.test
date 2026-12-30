@@ -1370,3 +1370,57 @@ endloop
 statement ok
 RESET openivm_stateful_auxstate;
 RESET openivm_profile_refresh;
+
+# The bounded manifest accepts ordinary writes. A catalog entry with
+# punctuation must go through DuckLake's parser, never look like DML.
+statement ok
+CREATE TABLE dl.change_feed (k BIGINT, v VARCHAR);
+INSERT INTO dl.change_feed VALUES (10,'before'), (20,NULL);
+CREATE MATERIALIZED VIEW dl.checked_feed AS SELECT k, v FROM dl.change_feed;
+UPDATE dl.change_feed SET v='after' WHERE k=10;
+INSERT INTO dl.change_feed VALUES (10,'after'), (20,NULL);
+
+statement ok
+CALL enable_logging('QueryLog', storage='memory');
+
+statement ok
+PRAGMA refresh('checked_feed');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.change_feed EXCEPT ALL FROM dl.checked_feed)),
+       (SELECT count(*) FROM (FROM dl.checked_feed EXCEPT ALL FROM dl.change_feed));
+----
+0	0
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs
+WHERE type = 'QueryLog' AND starts_with(message, 'SELECT snapshot_id, changes_made FROM ')
+  AND contains(message, 'ducklake_snapshot_changes');
+----
+true
+
+# The preceding intent has its own commit. The two completion writes
+# must be atomic, including when metadata lives in the default database.
+query II
+SELECT count(*), count(DISTINCT transaction_id) FROM duckdb_logs
+WHERE type = 'QueryLog' AND regexp_matches(message, '^\s*UPDATE ')
+  AND (contains(message, 'openivm_delta_tables') OR contains(message, 'refresh_in_progress = false'));
+----
+2	1
+
+statement ok
+CREATE TABLE dl."tag,inserted_into_table:10" (id INTEGER);
+DELETE FROM dl.change_feed WHERE k=20;
+INSERT INTO dl.change_feed VALUES (30,'final');
+
+statement ok
+PRAGMA refresh('checked_feed');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.change_feed EXCEPT ALL FROM dl.checked_feed)),
+       (SELECT count(*) FROM (FROM dl.checked_feed EXCEPT ALL FROM dl.change_feed));
+----
+0	0

@@ -35,6 +35,8 @@ struct GroupRecomputeDeltaSpec {
 	string source_key;
 	// The query publishing this source from its maintenance table; empty when the view reads the table itself.
 	string published_query;
+	// Only for a verified insert-only range of this physical source.
+	string ducklake_insertions = {};
 };
 
 using GroupRecomputeQueryRenderer = std::function<string(const string &, const vector<string> &)>;
@@ -60,6 +62,8 @@ struct GroupRecomputeOutputOptions {
 	GroupRecomputeQueryRenderer render_query;
 	// DIRECT_SOURCE_KEYS only: renders the recompute query with its source scans guarded.
 	GroupRecomputeGuardedRenderer render_guarded_query;
+	// Bind current publications only for direct UNION key repair. Variant substitution needs the original references.
+	string union_source_query;
 };
 
 struct WindowPartitionDeltaSpec {

@@ -1110,15 +1110,59 @@ statement ok
 INSERT INTO dl.snap_dimension VALUES (4,'four');
 
 statement ok
+CREATE TEMP VIEW snap_join_expected AS
+SELECT p.k,p.v,d.label FROM dl.snap_source p JOIN dl.snap_dimension d ON p.k=d.k;
+
+statement ok
+SET openivm_profile_refresh = true;
 PRAGMA refresh('snap_join');
 
+# The signed changes stay in this refresh while readers use snapshot publication.
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'snap_join')
+  AND step_name = 'execute_refresh_sql_stmt' AND contains(detail, 'CREATE OR REPLACE TEMP TABLE openivm_refresh_delta_');
+----
+1
+
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.snap_join EXCEPT ALL SELECT p.k,p.v,d.label FROM dl.snap_source p JOIN dl.snap_dimension d ON p.k=d.k)),
-       (SELECT count(*) FROM (SELECT p.k,p.v,d.label FROM dl.snap_source p JOIN dl.snap_dimension d ON p.k=d.k EXCEPT ALL SELECT * FROM dl.snap_join));
+SELECT (SELECT count(*) FROM (FROM dl.snap_join EXCEPT ALL FROM snap_join_expected)),
+       (SELECT count(*) FROM (FROM snap_join_expected EXCEPT ALL FROM dl.snap_join));
 ----
 0	0
 
+# The same join now only appends two identical matches. No delta table is necessary.
 statement ok
+INSERT INTO dl.snap_dimension VALUES (4, NULL), (4, NULL);
+PRAGMA refresh('snap_join');
+SET openivm_profile_refresh = false;
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.snap_join EXCEPT ALL FROM snap_join_expected)),
+       (SELECT count(*) FROM (FROM snap_join_expected EXCEPT ALL FROM dl.snap_join));
+----
+0	0
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'snap_join')
+  AND step_name = 'execute_refresh_sql_stmt' AND contains(detail, 'statement=1/1,')
+  AND contains(detail, 'INSERT INTO dl.main.openivm_data_');
+----
+1
+
+# A verified append must not read the deletion feed.
+query II
+SELECT count(*) FILTER (contains(sql, 'ducklake_table_insertions')),
+       count(*) FILTER (contains(sql, 'ducklake_table_deletions'))
+FROM openivm_compiled_statements
+WHERE operation = 'refresh' AND starts_with(sql, 'INSERT INTO dl.main.openivm_data_')
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'snap_join');
+----
+1	0
+
+statement ok
+DROP VIEW snap_join_expected;
 DROP VIEW dl.snap_join;
 
 statement error

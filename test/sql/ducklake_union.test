@@ -114,3 +114,122 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# The two branches read different rows, but probe the same pinned key domain.
+# An empty probe on the first refresh must not hide a match in the next one.
+statement ok
+CREATE TABLE dl.traffic AS SELECT i AS k, i AS value FROM range(10) t(i);
+
+statement ok
+CREATE TABLE dl.modes AS SELECT * FROM (VALUES (1, 'direct'), (2, 'reported')) t(k, kind);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.traffic_modes AS
+SELECT a.k, a.value AS v FROM dl.traffic a JOIN dl.modes b ON a.k = b.k WHERE b.kind = 'direct'
+UNION ALL
+SELECT a.k, -a.value AS v FROM dl.traffic a JOIN dl.modes b ON a.k = b.k WHERE b.kind = 'reported';
+
+statement ok
+CREATE VIEW expected_traffic AS
+SELECT a.k, IF(b.kind='direct',a.value,-a.value) AS v FROM dl.traffic a JOIN dl.modes b ON a.k = b.k;
+
+foreach key 20 2
+
+statement ok
+INSERT INTO dl.traffic VALUES ({key}, 7), ({key}, 7);
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+CALL enable_logging('QueryLog', storage='memory');
+
+statement ok
+PRAGMA refresh('traffic_modes');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.traffic_modes EXCEPT ALL FROM expected_traffic)),
+       (SELECT count(*) FROM (FROM expected_traffic EXCEPT ALL FROM dl.traffic_modes));
+----
+0	0
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE type='QueryLog'
+    AND starts_with(message, 'SELECT EXISTS(SELECT 1 FROM ') AND contains(message, 'openivm_delta_keys JOIN');
+----
+1
+
+endloop
+
+# The direct group key is renamed above two published UNION arms.
+# The idle arm still contributes when only the other parent changes.
+statement ok
+SET openivm_snapshot_publication=true;
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.online_lines AS SELECT product, amount FROM dl.sales_online;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.store_lines AS SELECT product, amount FROM dl.sales_store;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.by_item AS
+SELECT product AS item, sum(subtotal) AS total FROM (
+  SELECT product, sum(amount) AS subtotal FROM dl.online_lines GROUP BY product
+  UNION ALL
+  SELECT product, sum(amount) AS subtotal FROM dl.store_lines GROUP BY product
+) t GROUP BY product;
+
+statement ok
+CREATE VIEW sales_ref AS SELECT product, sum(amount) FROM (
+  SELECT product, amount FROM dl.sales_online UNION ALL SELECT product, amount FROM dl.sales_store
+) t GROUP BY product;
+
+foreach side online store
+
+statement ok
+INSERT INTO dl.sales_{side} VALUES (85, 'Widget', 5), (86, NULL, 7);
+
+statement ok
+PRAGMA refresh('{side}_lines');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.{side}_lines EXCEPT ALL SELECT product, amount FROM dl.sales_{side})),
+       (SELECT count(*) FROM (SELECT product, amount FROM dl.sales_{side} EXCEPT ALL FROM dl.{side}_lines));
+----
+0	0
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+CALL enable_logging('QueryLog', storage='memory');
+
+statement ok
+PRAGMA refresh('by_item');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.by_item EXCEPT ALL FROM sales_ref)),
+       (SELECT count(*) FROM (FROM sales_ref EXCEPT ALL FROM dl.by_item));
+----
+0	0
+
+statement ok
+CALL disable_logging();
+
+query II
+SELECT count(*) FILTER (WHERE contains(message, 'openivm_group_keys')),
+       count(*) FILTER (WHERE starts_with(message, 'INSERT INTO dl.main.openivm_data_')
+                         AND contains(message, 'FROM dl.main.openivm_data_')
+                         AND NOT contains(message, 'FROM dl.main.openivm_visible_'))
+FROM duckdb_logs WHERE type='QueryLog';
+----
+1	1
+
+endloop

@@ -1504,6 +1504,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	auto group_recompute_affected_mode = view_model.group_recompute_affected_mode;
 	auto group_recompute_source_occurrences =
 	    BuildGroupRecomputeSourceOccurrences(facts, view_model.group_recompute_source_key);
+	if (target_is_ducklake && refresh_type == RefreshType::GROUP_RECOMPUTE && !lpts_fallback &&
+	    group_recompute_affected_mode == GroupRecomputeAffectedMode::CURRENT_DIFF &&
+	    group_recompute_source_occurrences.size() == 1 && group_recompute_source_occurrences.front().count == 2) {
+		SetJoinedGroupScope(facts, output_names, aggregate_columns, group_recompute_source_occurrences.front());
+	}
 	string full_outer_join_cols = std::move(view_model.full_outer_join_cols);
 
 	const bool ducklake_original_window = target_is_ducklake && ducklake_window_partition;

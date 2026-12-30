@@ -1,0 +1,482 @@
+# name: test/sql/ducklake_ranked_groups.test
+# description: Repair DuckLake grouped global ranks across changing groups and winners
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+ATTACH '{TEST_DIR}/ducklake_ranked_groups.db' AS dl (TYPE ducklake);
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+SET openivm_snapshot_publication=true;
+
+statement ok
+SET openivm_files_path='{TEST_DIR}';
+
+# Even with descending session order, ties within the visible prefix
+# must follow the original rank including its hidden sort column.
+statement ok
+SET default_order = 'DESC';
+
+statement ok
+CREATE TABLE dl.sales(m INT, k INT, hidden VARCHAR, v DOUBLE);
+
+statement ok
+INSERT INTO dl.sales VALUES (2,1,'x',9),(2,1,'y',1),(3,2,'z',2),(1,3,'b',2),(NULL,NULL,NULL,3);
+
+statement ok
+CREATE VIEW sales_expected AS SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY m ASC NULLS FIRST, k ASC NULLS FIRST, hidden ASC NULLS FIRST) AS INT) AS id,
+       m, k, units FROM (
+    SELECT m, k, hidden, SUM(v) AS units FROM dl.sales GROUP BY m, k, hidden
+) g;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ranked_sales AS SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY m ASC NULLS FIRST, k ASC NULLS FIRST, hidden ASC NULLS FIRST) AS INT) AS id,
+       m, k, units FROM (
+    SELECT m, k, hidden, SUM(v) AS units FROM dl.sales GROUP BY m, k, hidden
+) g;
+
+statement ok
+INSERT INTO dl.sales VALUES (1,2,'a',5),(3,2,'z',-1),(NULL,NULL,NULL,3);
+
+statement ok
+PRAGMA refresh('ranked_sales');
+
+query II
+WITH expected AS (FROM sales_expected)
+SELECT (SELECT count(*) FROM (FROM dl.ranked_sales EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ranked_sales));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_ranked_groups')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b65645f73616c6573_.sql');
+----
+true
+
+statement ok
+DELETE FROM dl.sales WHERE k = 1 OR k IS NULL;
+
+statement ok
+PRAGMA refresh('ranked_sales');
+
+query II
+WITH expected AS (FROM sales_expected)
+SELECT (SELECT count(*) FROM (FROM dl.ranked_sales EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ranked_sales));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_ranked_groups')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b65645f73616c6573_.sql');
+----
+true
+
+# Fractional inputs do not prove that the sum is insensitive to order.
+statement ok
+INSERT INTO dl.sales VALUES (1,2,'a',0.5);
+
+statement ok
+PRAGMA refresh('ranked_sales');
+
+query II
+WITH expected AS (FROM sales_expected)
+SELECT (SELECT count(*) FROM (FROM dl.ranked_sales EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ranked_sales));
+----
+0	0
+
+query I
+SELECT NOT contains(content, 'openivm_ranked_groups')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b65645f73616c6573_.sql');
+----
+true
+
+statement ok
+RESET default_order;
+
+# Changing a winner can move rows between groups. The losing row is
+# still needed if the winner disappears or moves to another month.
+statement ok
+CREATE TABLE dl.events(m INT, entity VARCHAR, k INT, score INT);
+
+statement ok
+INSERT INTO dl.events VALUES (2,'e',1,3),(2,'e',2,2),(1,'f',2,1),(3,'g',3,2),(2,NULL,NULL,1);
+
+statement ok
+CREATE VIEW events_expected AS WITH latest AS (
+    SELECT m, entity, k, score,
+           ROW_NUMBER() OVER (PARTITION BY entity, m ORDER BY score DESC, k) AS rn
+    FROM dl.events
+), totals AS (
+    SELECT m, k, COUNT(DISTINCT entity) AS n, SUM(score) AS total
+    FROM latest WHERE rn = 1 GROUP BY m, k
+)
+SELECT ROW_NUMBER() OVER (ORDER BY m NULLS FIRST, k NULLS FIRST) AS id, m, k, n, total
+FROM totals WHERE n > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ranked_events AS WITH latest AS (
+    SELECT m, entity, k, score,
+           ROW_NUMBER() OVER (PARTITION BY entity, m ORDER BY score DESC, k) AS rn
+    FROM dl.events
+), totals AS (
+    SELECT m, k, COUNT(DISTINCT entity) AS n, SUM(score) AS total
+    FROM latest WHERE rn = 1 GROUP BY m, k
+)
+SELECT ROW_NUMBER() OVER (ORDER BY m NULLS FIRST, k NULLS FIRST) AS id, m, k, n, total
+FROM totals WHERE n > 0;
+
+statement ok
+INSERT INTO dl.events VALUES (2,'e',4,4),(2,NULL,3,7);
+
+statement ok
+PRAGMA refresh('ranked_events');
+
+query II
+WITH expected AS (FROM events_expected)
+SELECT (SELECT count(*) FROM (FROM dl.ranked_events EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ranked_events));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_ranked_groups')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b65645f6576656e7473_.sql');
+----
+true
+
+statement ok
+DELETE FROM dl.events WHERE k IN (3,4);
+
+statement ok
+PRAGMA refresh('ranked_events');
+
+query II
+WITH expected AS (FROM events_expected)
+SELECT (SELECT count(*) FROM (FROM dl.ranked_events EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ranked_events));
+----
+0	0
+
+# The deleted group keys come directly from the feed. Surviving peers
+# need one lookup, even when the deleted winner had a different key.
+query I
+SELECT contains(content, 'openivm_ranked_groups')
+   AND len(regexp_extract_all(content, 'events AS l AT')) = 1
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b65645f6576656e7473_.sql');
+----
+true
+
+# The same key feeds both arms. Empty and NULL tags can match more than
+# one group, so rank by the joined measure as well as the left groups.
+statement ok
+CREATE TABLE dl.readings(d TIMESTAMP, k INT, tag VARCHAR, v DOUBLE, cap INT);
+
+statement ok
+INSERT INTO dl.readings VALUES ('2026-01-02',1,NULL,2,5),('2026-01-03',1,'',4,7),
+    ('2026-01-01',2,'x',9,9),('2026-01-01',NULL,'z',1,5);
+
+statement ok
+CREATE VIEW joined_check AS SELECT
+    TRY_CAST(ROW_NUMBER() OVER (ORDER BY a.d NULLS FIRST, a.k NULLS FIRST, a.tag NULLS FIRST, b.cap NULLS FIRST) AS INT) AS id,
+    a.k, a.tag, a.v, b.cap
+FROM (SELECT DATE '2026-01-01' d, k, tag, SUM(v) v FROM dl.readings GROUP BY k, tag) a
+LEFT JOIN (SELECT k, tag, SUM(cap) cap FROM (SELECT DISTINCT k, tag, cap FROM dl.readings) GROUP BY k, tag) b
+    ON a.k = b.k AND COALESCE(a.tag, '') = COALESCE(b.tag, '');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.joined_rank AS SELECT
+    TRY_CAST(ROW_NUMBER() OVER (ORDER BY a.d NULLS FIRST, a.k NULLS FIRST, a.tag NULLS FIRST, b.cap NULLS FIRST) AS INT) AS id,
+    a.k, a.tag, a.v, b.cap
+FROM (SELECT DATE '2026-01-01' d, k, tag, SUM(v) v FROM dl.readings GROUP BY k, tag) a
+LEFT JOIN (SELECT k, tag, SUM(cap) cap FROM (SELECT DISTINCT k, tag, cap FROM dl.readings) GROUP BY k, tag) b
+    ON a.k = b.k AND COALESCE(a.tag, '') = COALESCE(b.tag, '');
+
+statement ok
+CREATE VIEW history_check AS WITH daily AS (
+    SELECT d, k, COUNT(DISTINCT tag) n, SUM(v) v FROM dl.readings GROUP BY d, k
+), running AS (
+    SELECT *, SUM(n) OVER (PARTITION BY k ORDER BY d RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) r FROM daily
+)
+SELECT a.d, a.k, a.v, a.r, b.cap FROM running a
+LEFT JOIN (SELECT d, k, SUM(cap) cap FROM dl.readings GROUP BY d, k) b ON a.k = b.k AND a.d = b.d;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.joined_history AS WITH daily AS (
+    SELECT d, k, COUNT(DISTINCT tag) n, SUM(v) v FROM dl.readings GROUP BY d, k
+), running AS (
+    SELECT *, SUM(n) OVER (PARTITION BY k ORDER BY d RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) r FROM daily
+)
+SELECT a.d, a.k, a.v, a.r, b.cap FROM running a
+LEFT JOIN (SELECT d, k, SUM(cap) cap FROM dl.readings GROUP BY d, k) b ON a.k = b.k AND a.d = b.d;
+
+# Inserting an earlier day changes later running values. Moving an
+# existing key changes the positions of rows that were not updated.
+statement ok
+INSERT INTO dl.readings VALUES ('2026-01-01',1,'a',1,3);
+
+statement ok
+UPDATE dl.readings SET k=3 WHERE tag='';
+
+statement ok
+PRAGMA refresh('joined_rank');
+
+query II
+WITH expected AS (FROM joined_check)
+SELECT (SELECT count(*) FROM (FROM dl.joined_rank EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.joined_rank));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_ranked_groups')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6a6f696e65645f72616e6b_.sql');
+----
+true
+
+statement ok
+PRAGMA refresh('joined_history');
+
+query II
+WITH expected AS (FROM history_check)
+SELECT (SELECT count(*) FROM (FROM dl.joined_history EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.joined_history));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6a6f696e65645f686973746f7279_.sql');
+----
+true
+
+# No scoped sum for a source containing a fraction.
+statement ok
+INSERT INTO dl.readings VALUES ('2026-01-03',2,'new',0.5,4);
+
+statement ok
+PRAGMA refresh('joined_history');
+
+query II
+WITH expected AS (FROM history_check)
+SELECT (SELECT count(*) FROM (FROM dl.joined_history EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.joined_history));
+----
+0	0
+
+query I
+SELECT NOT contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6a6f696e65645f686973746f7279_.sql');
+----
+true
+
+# The winning rows are unique on (entity, m), including NULL entities.
+# Counting within m can drop DISTINCT. Counting within k still needs it
+# since the same entity can win in several months.
+statement ok
+CREATE MATERIALIZED VIEW dl.published_events AS SELECT * FROM dl.events;
+
+foreach col m k
+
+statement ok
+CREATE MATERIALIZED VIEW dl.report_{col} AS WITH winners AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY entity, m ORDER BY score DESC, k) AS rn
+    FROM dl.published_events
+), totals AS (
+    SELECT {col}, COUNT(DISTINCT entity) AS n FROM winners WHERE rn = 1 GROUP BY {col}
+)
+SELECT ROW_NUMBER() OVER (ORDER BY {col} NULLS FIRST) AS id, {col}, n FROM totals;
+
+endloop
+
+statement ok
+INSERT INTO dl.events VALUES (5,'f',2,1),(5,'f',1,2),(6,'f',1,3),(5,NULL,1,1);
+
+statement ok
+PRAGMA refresh('published_events');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.published_events EXCEPT ALL FROM dl.events)),
+       (SELECT count(*) FROM (FROM dl.events EXCEPT ALL FROM dl.published_events));
+----
+0	0
+
+foreach col m k
+
+statement ok
+PRAGMA refresh('report_{col}');
+
+query II
+WITH winners AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY entity, m ORDER BY score DESC, k) AS rn FROM dl.events
+), expected AS (
+    SELECT ROW_NUMBER() OVER (ORDER BY {col} NULLS FIRST) AS id, {col}, COUNT(DISTINCT entity) AS n
+    FROM winners WHERE rn=1 GROUP BY {col}
+)
+SELECT (SELECT count(*) FROM (FROM dl.report_{col} EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.report_{col}));
+----
+0	0
+
+query I
+SELECT contains(lower(content), 'count(distinct entity)') = ('{col}' = 'k')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_' || lower(hex('report_{col}')) || '_.sql');
+----
+true
+
+endloop
+
+# The event owner is the counted entity. Repair only its contributions and
+# re-number the visible groups, including when a winner changes group.
+statement ok
+CREATE TABLE dl.status_events(entity VARCHAR, m INT, k INT, amount INT, flag BOOLEAN, seq BIGINT);
+
+statement ok
+INSERT INTO dl.status_events VALUES
+    ('a',1,2,7,true,1),('a',1,3,8,false,2),('a',2,1,1,true,1),('b',1,3,4,false,1),('c',1,NULL,5,true,1);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.published_status AS SELECT * FROM dl.status_events;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.status_rollup AS WITH latest AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY entity,m ORDER BY seq DESC,k DESC,amount DESC,flag DESC) AS rn
+    FROM dl.published_status
+), totals AS (
+    SELECT m,k,SUM(CASE WHEN flag THEN 1 ELSE 0 END) AS active,COUNT(DISTINCT entity) AS n,SUM(amount) AS units
+    FROM latest WHERE rn = 1 GROUP BY m,k
+)
+SELECT TRY_CAST(ROW_NUMBER() OVER (ORDER BY m ASC NULLS FIRST,k ASC NULLS FIRST) AS INT) AS id,m,k,
+       TRY_CAST(active AS INT) AS active,TRY_CAST(n AS INT) AS n,TRY_CAST(units AS INT) AS units
+FROM totals WHERE n > 0;
+
+statement ok
+CREATE VIEW status_expected AS
+WITH winners AS (
+    SELECT * FROM dl.status_events
+    QUALIFY row_number() OVER (PARTITION BY entity,m ORDER BY seq DESC,k DESC,amount DESC,flag DESC)=1
+)
+SELECT (row_number() OVER (ORDER BY m ASC NULLS FIRST,k ASC NULLS FIRST))::INT AS id,m,k,
+       sum(CASE WHEN flag THEN 1 ELSE 0 END)::INT AS active,count(DISTINCT entity)::INT AS n,
+       try_cast(sum(amount) AS INT) AS units
+FROM winners GROUP BY m,k HAVING count(DISTINCT entity)>0;
+
+# Publish an intermediate winner which disappears before the child reads it.
+statement ok
+INSERT INTO dl.status_events VALUES ('b',1,4,10,true,2);
+
+statement ok
+PRAGMA refresh('published_status');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.published_status EXCEPT ALL FROM dl.status_events)),
+       (SELECT count(*) FROM (FROM dl.status_events EXCEPT ALL FROM dl.published_status));
+----
+0	0
+
+# A deletion exposes a losing row, identical events do not count twice, and
+# the first group disappears. A later stored overflow must force scoped repair.
+foreach step 1 2 3 4 5
+
+statement ok
+DELETE FROM dl.status_events WHERE
+    ({step}=1 AND (seq=2 OR entity='c')) OR ({step}=3 AND entity='e');
+
+statement ok
+INSERT INTO dl.status_events
+SELECT entity,m,k,amount,flag,seq FROM (VALUES
+    (1,'a',1,2,7,true,1),(1,'a',2,NULL,3,false,2),
+    (2,'e',1,3,2147483647,true,1),(3,'b',1,3,2,true,2),
+    (4,'f',1,3,NULL,false,1),(5,NULL,1,3,1,true,1)
+) changes(step,entity,m,k,amount,flag,seq) WHERE step={step};
+
+statement ok
+PRAGMA refresh('published_status');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.published_status EXCEPT ALL FROM dl.status_events)),
+       (SELECT count(*) FROM (FROM dl.status_events EXCEPT ALL FROM dl.published_status));
+----
+0	0
+
+statement ok
+PRAGMA refresh('status_rollup');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.status_rollup EXCEPT ALL FROM status_expected)),
+       (SELECT count(*) FROM (FROM status_expected EXCEPT ALL FROM dl.status_rollup));
+----
+0	0
+
+query I
+SELECT contains(lower(content), 'openivm_rank_entities_') = ({step} <= 2)
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_' || lower(hex('status_rollup')) || '_.sql');
+----
+true
+
+endloop
+
+# The first group key is shared, often NULL. A move between products must
+# repair both products. NULL products still get their outer-join padding.
+statement ok
+CREATE TABLE dl.items(bucket INT, sku INT, tag VARCHAR, v DOUBLE, cap INT);
+
+statement ok
+INSERT INTO dl.items VALUES (NULL,1,'a',1,3),(NULL,1,'a',1,3),(NULL,2,'b',2,5),
+    (1,1,'a',4,8),(1,NULL,'a',8,9),(NULL,NULL,'z',1,7);
+
+statement ok
+CREATE VIEW product_check AS SELECT a.bucket, a.sku, a.n, a.units, b.cap
+FROM (SELECT bucket, sku, COUNT(DISTINCT tag) n, SUM(v) units FROM dl.items GROUP BY bucket, sku) a
+LEFT JOIN (SELECT bucket, sku, SUM(cap) cap FROM (SELECT DISTINCT bucket, sku, cap FROM dl.items)
+           GROUP BY bucket, sku) b ON a.bucket IS NOT DISTINCT FROM b.bucket AND a.sku=b.sku;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.products AS SELECT a.bucket, a.sku, a.n, a.units, b.cap
+FROM (SELECT bucket, sku, COUNT(DISTINCT tag) n, SUM(v) units FROM dl.items GROUP BY bucket, sku) a
+LEFT JOIN (SELECT bucket, sku, SUM(cap) cap FROM (SELECT DISTINCT bucket, sku, cap FROM dl.items)
+           GROUP BY bucket, sku) b ON a.bucket IS NOT DISTINCT FROM b.bucket AND a.sku=b.sku;
+
+loop step 1 4
+
+statement ok
+UPDATE dl.items SET sku=2 WHERE {step}=1 AND tag='a' AND bucket IS NULL;
+
+statement ok
+INSERT INTO dl.items SELECT NULL, NULL, 'b', 8, 8 WHERE {step}=2;
+
+statement ok
+DELETE FROM dl.items WHERE {step}=3 AND (sku IS NULL OR sku=2);
+
+statement ok
+PRAGMA refresh('products');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.products EXCEPT ALL FROM product_check)),
+       (SELECT count(*) FROM (FROM product_check EXCEPT ALL FROM dl.products));
+----
+0	0
+
+query I
+SELECT contains(lower(content), 'openivm_group_input as materialized')
+   AND contains(lower(content), 'openivm_aff.sku is not distinct from openivm_src.sku')
+   AND contains(lower(content), 'ducklake_table_deletions') = ({step} <> 2)
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_' || lower(hex('products')) || '_.sql');
+----
+true
+
+endloop

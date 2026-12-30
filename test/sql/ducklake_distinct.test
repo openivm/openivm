@@ -391,3 +391,298 @@ SELECT (SELECT count(*) FROM (FROM {db}.distinct_left_mv EXCEPT ALL FROM distinc
 0	0
 
 endloop
+
+# The ranked set does not change until the first or the last copy of
+# a value changes. The value read below DISTINCT may itself be nullable.
+statement ok
+CREATE TABLE dl.value_history(id INT, label VARCHAR);
+
+statement ok
+INSERT INTO dl.value_history VALUES (1, 'a'), (2, NULL), (3, 'b'), (4, 'b');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ranked_set AS
+SELECT row_number() OVER (ORDER BY label NULLS FIRST) AS pos, label
+FROM (SELECT DISTINCT label FROM dl.value_history);
+
+statement ok
+CREATE VIEW expected_ranked_set AS
+SELECT row_number() OVER (ORDER BY label NULLS FIRST) AS pos, label
+FROM (SELECT DISTINCT label FROM dl.value_history);
+
+statement ok
+SET openivm_profile_refresh = true;
+
+statement ok
+DELETE FROM dl.value_history WHERE id = 4;
+
+statement ok
+INSERT INTO dl.value_history VALUES (5, NULL), (6, 'a');
+
+statement ok
+PRAGMA refresh('ranked_set');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_set EXCEPT ALL FROM expected_ranked_set)),
+       (SELECT count(*) FROM (FROM expected_ranked_set EXCEPT ALL FROM dl.ranked_set));
+----
+0	0
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE step_name = 'check_empty_delta' AND detail = 'unchanged distinct input';
+----
+1
+
+statement ok
+DELETE FROM dl.value_history WHERE label IS NULL;
+
+statement ok
+INSERT INTO dl.value_history VALUES (7, 'A');
+
+statement ok
+PRAGMA refresh('ranked_set');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_set EXCEPT ALL FROM expected_ranked_set)),
+       (SELECT count(*) FROM (FROM expected_ranked_set EXCEPT ALL FROM dl.ranked_set));
+----
+0	0
+
+# Both labels gain one copy. Only the second is a new distinct value.
+statement ok
+INSERT INTO dl.value_history VALUES (8, 'a'), (9, 'new');
+
+statement ok
+PRAGMA refresh('ranked_set');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_set EXCEPT ALL FROM expected_ranked_set)),
+       (SELECT count(*) FROM (FROM expected_ranked_set EXCEPT ALL FROM dl.ranked_set));
+----
+0	0
+
+# A fully ordered rank-one picks one row per key. A rank without the
+# rank-one filter must still publish duplicates.
+statement ok
+CREATE MATERIALIZED VIEW dl.ranked_pair AS
+SELECT row_number() OVER (ORDER BY id) AS pos, id, label FROM (
+    SELECT id, label, row_number() OVER (PARTITION BY id ORDER BY label DESC) AS r
+    FROM dl.value_history
+) WHERE r = 1;
+
+statement ok
+CREATE VIEW expected_ranked_pair AS
+SELECT row_number() OVER (ORDER BY id) AS pos, id, label FROM (
+    SELECT id, label, row_number() OVER (PARTITION BY id ORDER BY label DESC) AS r
+    FROM dl.value_history
+) WHERE r = 1;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.all_copies AS
+SELECT row_number() OVER (ORDER BY id, label) AS pos, id, label FROM dl.value_history;
+
+statement ok
+INSERT INTO dl.value_history VALUES (1, 'a');
+
+statement ok
+PRAGMA refresh('ranked_pair');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_pair EXCEPT ALL FROM expected_ranked_pair)),
+       (SELECT count(*) FROM (FROM expected_ranked_pair EXCEPT ALL FROM dl.ranked_pair));
+----
+0	0
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE step_name = 'check_empty_delta' AND detail = 'unchanged distinct input';
+----
+2
+
+statement ok
+PRAGMA refresh('all_copies');
+
+query II
+WITH expected AS (SELECT row_number() OVER (ORDER BY id, label) AS pos, id, label FROM dl.value_history)
+SELECT (SELECT count(*) FROM (FROM dl.all_copies EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.all_copies));
+----
+0	0
+
+statement ok
+INSERT INTO dl.value_history VALUES (1, 'z');
+
+statement ok
+PRAGMA refresh('ranked_pair');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_pair EXCEPT ALL FROM expected_ranked_pair)),
+       (SELECT count(*) FROM (FROM expected_ranked_pair EXCEPT ALL FROM dl.ranked_pair));
+----
+0	0
+
+# Over several publications, an insertion and a deletion for the same key
+# do not imply that the key was present at both endpoints.
+statement ok
+CREATE TABLE dl.items(id INTEGER, x INTEGER);
+
+statement ok
+INSERT INTO dl.items VALUES (1,5),(2,8);
+
+statement ok
+SET openivm_snapshot_publication = true;
+
+statement ok
+SET openivm_profile_refresh = true;
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+DELETE FROM openivm_refresh_profile;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ready AS SELECT id, x FROM dl.items;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ranked_values AS
+SELECT row_number() OVER (ORDER BY x) AS pos, x FROM (SELECT DISTINCT x FROM dl.ready);
+
+statement ok
+CREATE VIEW expected_ranked_values AS
+SELECT row_number() OVER (ORDER BY x) AS pos, x FROM (SELECT DISTINCT x FROM dl.items);
+
+statement ok
+INSERT INTO dl.items VALUES (3,11),(4,11);
+
+statement ok
+PRAGMA refresh('ready');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ready EXCEPT ALL FROM dl.items)),
+       (SELECT count(*) FROM (FROM dl.items EXCEPT ALL FROM dl.ready));
+----
+0	0
+
+statement ok
+DELETE FROM dl.items WHERE id=4;
+
+statement ok
+PRAGMA refresh('ready');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ready EXCEPT ALL FROM dl.items)),
+       (SELECT count(*) FROM (FROM dl.items EXCEPT ALL FROM dl.ready));
+----
+0	0
+
+statement ok
+PRAGMA refresh('ranked_values');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_values EXCEPT ALL FROM expected_ranked_values)),
+       (SELECT count(*) FROM (FROM expected_ranked_values EXCEPT ALL FROM dl.ranked_values));
+----
+0	0
+
+# In one publication both 8 and 11 are replaced and 8 gains a copy.
+statement ok
+UPDATE dl.items SET x=19-x WHERE id IN (2,3);
+
+statement ok
+INSERT INTO dl.items VALUES (4,8);
+
+statement ok
+PRAGMA refresh('ready');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ready EXCEPT ALL FROM dl.items)),
+       (SELECT count(*) FROM (FROM dl.items EXCEPT ALL FROM dl.ready));
+----
+0	0
+
+statement ok
+PRAGMA refresh('ranked_values');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_values EXCEPT ALL FROM expected_ranked_values)),
+       (SELECT count(*) FROM (FROM expected_ranked_values EXCEPT ALL FROM dl.ranked_values));
+----
+0	0
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE step_name='check_empty_delta' AND detail='unchanged distinct input';
+----
+1
+
+# The first and last copies of NULL change the set. Adding or removing
+# another pair in between only changes the multiplicity.
+foreach step 1 2 3 4
+
+statement ok
+INSERT INTO dl.items SELECT 100 + 2 * {step} + i, NULL FROM range(2) t(i) WHERE {step} <= 2;
+DELETE FROM dl.items WHERE {step} >= 3 AND id BETWEEN 96 + 2 * {step} AND 97 + 2 * {step};
+
+statement ok
+PRAGMA refresh('ready');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ready EXCEPT ALL FROM dl.items)),
+       (SELECT count(*) FROM (FROM dl.items EXCEPT ALL FROM dl.ready));
+----
+0	0
+
+statement ok
+PRAGMA refresh('ranked_values');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_values EXCEPT ALL FROM expected_ranked_values)),
+       (SELECT count(*) FROM (FROM expected_ranked_values EXCEPT ALL FROM dl.ranked_values));
+----
+0	0
+
+query I
+SELECT count(*) = 1 + least({step} - 1, 2) FROM openivm_refresh_profile
+WHERE step_name='check_empty_delta' AND detail='unchanged distinct input';
+----
+true
+
+endloop
+
+# Both values already exist. The first batch overflows the vector budget
+# and the second overflows a row group. Both need a larger witness set.
+foreach copies 5000 130000
+
+statement ok
+DELETE FROM openivm_refresh_profile;
+
+statement ok
+INSERT INTO dl.items SELECT {copies} + i, IF(i = 0, 5, 8) FROM range({copies}) t(i);
+
+statement ok
+PRAGMA refresh('ready');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ready EXCEPT ALL FROM dl.items)),
+       (SELECT count(*) FROM (FROM dl.items EXCEPT ALL FROM dl.ready));
+----
+0	0
+
+statement ok
+PRAGMA refresh('ranked_values');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_values EXCEPT ALL FROM expected_ranked_values)),
+       (SELECT count(*) FROM (FROM expected_ranked_values EXCEPT ALL FROM dl.ranked_values));
+----
+0	0
+
+query I
+SELECT count(*) FROM openivm_refresh_profile
+WHERE step_name='check_empty_delta' AND detail='unchanged distinct input';
+----
+1
+
+endloop

@@ -99,8 +99,16 @@ string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const
 	if (snapshot->HasError() || snapshot->RowCount() != 1 || snapshot->Collection().GetValue(0, 0).IsNull()) {
 		throw CatalogException("Could not resolve committed snapshot for publication '%s'", published);
 	}
-	auto pinned = SqlUtils::ReplaceTableReferences(
-	    query, data_table, data_table + " AT (VERSION => " + snapshot->Collection().GetValue(0, 0).ToString() + ")");
+	return BuildSnapshotPublicationSQL(published, data_table, query,
+	                                   snapshot->Collection().GetValue(0, 0).GetValue<int64_t>());
+}
+
+string BuildSnapshotPublicationSQL(const string &published, const string &data_table, const string &query, int64_t id) {
+	if (id < 0) {
+		throw CatalogException("Could not resolve committed snapshot for publication '%s'", published);
+	}
+	auto pinned =
+	    SqlUtils::ReplaceTableReferences(query, data_table, data_table + " AT (VERSION => " + to_string(id) + ")");
 	if (pinned == query) {
 		throw InternalException("Snapshot publication query does not reference its maintenance table");
 	}

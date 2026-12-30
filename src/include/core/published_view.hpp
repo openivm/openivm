@@ -16,8 +16,10 @@ bool IsSnapshotPublication(ClientContext &context, const string &catalog, const 
                            const string &view_name);
 bool SharesNativePublicationStorage(ClientContext &context, const string &catalog, const string &schema,
                                     const string &view_name);
+int64_t ReadDuckLakeRefreshSnapshot(Connection &con, const string &catalog_name, bool prefer_committed = false);
 string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const string &published,
                                    const string &data_table, const string &query);
+string BuildSnapshotPublicationSQL(const string &published, const string &data_table, const string &query, int64_t id);
 string BuildPublishViewSQL(const string &view_name, const string &prefix, const string &query,
                            const vector<string> &columns, const vector<LogicalType> &column_types, bool ducklake,
                            const string &metadata_table, const vector<string> &scope_columns = {},

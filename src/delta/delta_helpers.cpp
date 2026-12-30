@@ -389,11 +389,17 @@ static DeltaPlanFragment CreateDuckLakeDeltaNode(ClientContext &context, Connect
 	};
 
 	auto ins_get = make_change_scan(DuckLakeScanType::SCAN_INSERTIONS, binder.GenerateTableIndex());
-	auto del_get = make_change_scan(DuckLakeScanType::SCAN_DELETIONS, binder.GenerateTableIndex());
-
-	// Wrap each scan in a projection that appends a constant multiplicity column.
-	// mul_value is the signed Z-set weight: +1 for inserts, -1 for deletes.
 	auto ins_proj = AppendConstantMultiplicity(binder, std::move(ins_get), 1);
+	// A key-only term only needs the support of the delta. With no negative
+	// weights, neither a deletion scan nor grouping identical rows changes it.
+	// Append projections need the inserted bag, including duplicate rows.
+	if (cur_snap >= 0 && (state.insert_only_through == cur_snap ||
+	                      openivm::CompileFactsContextSlot::CanAppendDuckLakeProjection(
+	                          context, table_ref->Cast<TableCatalogEntry>(), last_snap, cur_snap))) {
+		auto mul = ins_proj->GetColumnBindings().back();
+		return RemapDeltaNode(context, std::move(ins_proj), old_get->table_index, mul);
+	}
+	auto del_get = make_change_scan(DuckLakeScanType::SCAN_DELETIONS, binder.GenerateTableIndex());
 	auto del_proj = AppendConstantMultiplicity(binder, std::move(del_get), -1);
 
 	// UNION ALL the insertions and deletions.

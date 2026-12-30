@@ -26,6 +26,19 @@ class Planner;
 
 // Compiler-only source boundary; generated columns retain their logical identity.
 void PlanWithSourceColumns(Planner &planner, unique_ptr<SQLStatement> statement);
+struct WindowRankedLookup {
+	vector<string> keys;
+	vector<string> composite;
+	string value;
+};
+// A single deterministic ROW_NUMBER. Return the leading order column for a
+// rank-one filter, or the bare rank column if the projection keeps all rows.
+string WindowAppendColumn(ClientContext &context, const string &query, const vector<string> &outputs,
+                          const string &partition, bool first_only);
+// Identity of the raw input columns read by the view. When lookups are requested,
+// every scan must also feed a rank-one lookup exposing one value per partition.
+vector<string> WindowInputColumns(ClientContext &context, string &query, const string &source, bool &distinct,
+                                  WindowRankedLookup *lookups, vector<string> &sum_inputs);
 // Throws when a bound, unoptimized plan reads a source's virtual rowid (issue #136).
 void RejectRowIdReferences(LogicalOperator &op);
 TableFunction SourceColumnsFunction();
@@ -250,6 +263,9 @@ bool BuildProjectionKeyLineage(const CreateMVPlanFacts &facts, const vector<stri
 /// The output key and, when it is renamed, the source column it reads, for a single-source,
 /// key-local plan; empty if unproven. The source column is empty when both names match.
 pair<string, string> DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names);
+void SetJoinedGroupScope(const CreateMVPlanFacts &facts, const vector<string> &names,
+                         const vector<string> &group_columns, RefreshMetadata::GroupRecomputeSourceOccurrence &source);
+vector<string> DirectUnionGroupKeys(ClientContext &context, const string &query, const vector<string> &keys);
 pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts, const vector<string> &output_names);
 bool BuildLeftJoinKeySource(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinKeySource &out);
 /// Records in `out` the lookups of an identity-scoped LEFT JOIN projection `plan` whose changes can rewrite the

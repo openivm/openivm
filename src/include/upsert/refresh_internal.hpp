@@ -119,12 +119,16 @@ struct DuckLakeSourceSpec {
 	DuckLakeSourceLocation loc;
 	int64_t old_snap = -1;
 	int64_t current_snap = -1;
+	// Either a verified insertion feed or a shared relation of changed key columns.
+	string key_feed = {};
 };
 
 string StripOpenIVMDataPrefix(const string &name);
 const DuckLakeSourceSpec *FindDuckLakeSourceSpec(const vector<DuckLakeSourceSpec> &specs, const string &table_name);
-bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, const RefreshTarget &target,
                               const vector<string> &delta_table_names, vector<DuckLakeSourceSpec> &specs);
+bool CanRepairDuckLakeGroups(Connection &con, const DuckLakeSourceSpec &source, const string &exact_sum_input,
+                             string check = "true");
 string BuildDuckLakeChangedValuesSQL(const DuckLakeSourceSpec &spec, const string &source_col,
                                      const string &source_cast, const string &output_col);
 
@@ -152,6 +156,9 @@ struct DuckLakeSnapshotAdvance {
 };
 
 struct DeltaActivityResult {
+	// Attempt-local equivalent of the stored query, after proving the publication pins are current.
+	string current_source_query;
+	bool published_preserved_input = false;
 	bool has_join = false;
 	idx_t tables_with_changes = 0;
 	bool any_has_deletes = false;
@@ -177,9 +184,27 @@ struct DeltaActivityResult {
 		int64_t last_snapshot_id = -1;
 		int64_t current_snapshot_id = -1;
 		bool backfill_source_table_id = false;
+		// Identity of a published parent with exactly one pending data commit.
+		string single_change;
+		// Publication verified current through current_snapshot_id, even for an unchanged input.
+		string current_publication;
+		// Signed changes cancel on all columns read by the current window query.
+		bool unchanged_projection = false;
+		// Counted entity and non-nullable inputs for additive winner repairs.
+		vector<string> ranked_sum_inputs;
 	};
 	vector<Source> sources;
 };
+
+const DeltaActivityResult::Source *DuckLakeSourceActivity(optional_ptr<const DeltaActivityResult> activity,
+                                                          const DuckLakeSourceSpec &spec);
+string DuckLakeInsertions(optional_ptr<const DeltaActivityResult> activity, const DuckLakeSourceSpec &spec,
+                          bool keys_covered = false);
+
+// The same physical table in the same immutable publication.
+string DuckLakePublicationKey(idx_t catalog_id, const string &table, int64_t snapshot);
+optional<bool> LookupDuckLakeProjection(ClientContext &context, const string &key, const string &change);
+void RememberDuckLakeProjection(ClientContext &context, const string &key, bool empty);
 
 struct DuckLakeTableActivity {
 	bool ok = false;
@@ -187,9 +212,39 @@ struct DuckLakeTableActivity {
 	bool has_deletes = false;
 	bool requires_full_refresh = false;
 	int64_t source_table_id_to_backfill = -1;
+	string single_change;
 };
 
 struct RefreshCostEstimate;
+
+// A nonempty write by this statement preserves the exact (key, rank) bag.
+struct StableRankWrite {
+	string statement;
+	string key;
+	string rank;
+};
+
+struct DuckLakeColumnCheck {
+	vector<string> columns;
+	string query;
+};
+
+struct DuckLakeRefreshHints {
+	StableRankWrite stable_rank;
+	DuckLakeColumnCheck rank_check;
+	bool transient_left_keys = false;
+	// In the compact window diff, a matched pair shares this exact key.
+	string paired_key;
+	bool entire_partition = false;
+	string pair_stage;
+	string advanced_order;
+	// Tie a normalized key check to the verified source watermark.
+	string normalized_catalog;
+	string normalized_proof;
+	bool normalized = false;
+	// Binary text columns whose changed rows may already witness both sides of a DISTINCT.
+	DuckLakeColumnCheck set_check;
+};
 
 struct RefreshCompileProfile {
 	vector<MVProfileStep> steps;
@@ -220,7 +275,8 @@ struct ProjectionDeleteRetryPlan {
 void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to);
 // Rewrites DuckDB-only casts, now() and IS NOT DISTINCT FROM into Spark-portable SQL.
 string SparkPortableRefreshSQL(string sql);
-string BuildDeltaTimestampFilter(Connection &con, const string &view_name, bool has_ts_col);
+string BuildDeltaTimestampFilter(Connection &con, const string &view_name, bool has_ts_col,
+                                 const RefreshMetadata::ViewRecord *record);
 bool IsEmptyDeltaPlan(LogicalOperator *op);
 string BuildEmptyDeltaInsert(const string &insert_target, const vector<string> &column_names,
                              const vector<LogicalType> &column_types, SqlDialect dialect = SqlDialect::DUCKDB);
@@ -312,17 +368,22 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
                                 bool skip_proj_delete, bool insert_only, const vector<string> &active_delta_table_names,
                                 bool can_use_runtime_delta_shape, ProjectionDeleteRetryPlan *delete_retry_plan,
                                 string *appended_rows, const RowIdentity &identity,
-                                RefreshPublicationScope *left_join_signed_scope = nullptr);
-bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+                                RefreshPublicationScope *left_join_signed_scope, bool *scratch_keys_only);
+string CombineDuckLakeLookupScans(const string &query);
+unique_ptr<SQLStatement> BindSharedDuckLakeLookups(ClientContext &caller, Connection &con, const string &statement,
+                                                   const DeltaActivityResult &activity, MVProfiler &profiler);
+bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, const RefreshTarget &target,
                                           const vector<string> &delta_table_names, const string &data_table,
                                           const string &view_query_sql, string &upsert_query,
+                                          optional_ptr<const DeltaActivityResult> activity,
                                           RefreshPublicationScope *publication_scope = nullptr);
 
-DuckLakeSourceLocation ResolveDuckLakeSourceLocation(Connection &con, const RefreshTarget &target,
+DuckLakeSourceLocation ResolveDuckLakeSourceLocation(RefreshMetadata &metadata, const RefreshTarget &target,
                                                      const string &table_name);
 // Resolves each active source's delta rows; DuckLake sources read their snapshot range.
 vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &metadata, const RefreshTarget &target,
-                                                              Connection &con, const vector<string> &delta_table_names);
+                                                              Connection &con, const vector<string> &delta_table_names,
+                                                              optional_ptr<const DeltaActivityResult> activity);
 optional<QualifiedName> ResolvePublicRefreshSource(RefreshMetadata &metadata, const string &source_name,
                                                    const string &catalog_name, const string &schema_name);
 openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const RefreshTarget &target, string &view_query_sql,
@@ -335,27 +396,27 @@ DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMeta
                                              const DeltaActivityResult *precomputed_delta_activity = nullptr,
                                              const openivm::CompileFacts *facts = nullptr);
 DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
-                                             const vector<string> &delta_table_names);
+                                             const vector<string> &delta_table_names,
+                                             bool resolve_publications = false);
 DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, Connection &con, const string &view_name,
                                                     const string &table_name, const string &catalog_name,
                                                     const string &schema_name, int64_t last_snapshot_id,
                                                     int64_t current_snapshot_id);
-// Whether the DuckLake table at `loc` (id `table_id`, -1 if unknown) changed in a snapshot
+// Whether any table in this catalog (or just `loc` with id -1) changed in a snapshot
 // after `after_snapshot_id` up to `through_snapshot_id`. `ok` is false when unverifiable.
-DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeSourceLocation &loc, int64_t table_id,
-                                                int64_t after_snapshot_id, int64_t through_snapshot_id);
+DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeSourceLocation &loc,
+                                                const vector<int64_t> &table_ids, int64_t after_snapshot_id,
+                                                int64_t through_snapshot_id);
 
-string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
-                                   const string &view_query_sql, const vector<string> &delta_table_names,
-                                   const vector<string> &column_names, const vector<LogicalType> &column_types,
-                                   const string &data_table, const string &delta_ts_filter,
-                                   const string &internal_catalog_prefix, bool has_join,
-                                   optional_ptr<const DeltaActivityResult> activity, bool caller_transaction,
-                                   bool emit_cascade_delta = false, bool running_window_incremental = false,
-                                   bool *uses_running_suffix = nullptr,
-                                   RefreshPublicationScope *publication_scope = nullptr,
-                                   const string &views_metadata_table = "", const RowIdentity &identity = {},
-                                   const std::function<string()> &window_input_delta_keys = nullptr);
+string BuildWindowPartitionRefresh(
+    RefreshMetadata &metadata, Connection &con, const RefreshTarget &target, const string &view_query_sql,
+    const vector<string> &delta_table_names, const vector<string> &column_names,
+    const vector<LogicalType> &column_types, const string &data_table, const string &delta_ts_filter,
+    const string &internal_catalog_prefix, bool has_join, optional_ptr<const DeltaActivityResult> activity,
+    bool caller_transaction, bool emit_cascade_delta = false, bool running_window_incremental = false,
+    bool *uses_running_suffix = nullptr, RefreshPublicationScope *publication_scope = nullptr,
+    const string &views_metadata_table = "", const RowIdentity &identity = {},
+    const std::function<string()> &window_input_delta_keys = nullptr, DuckLakeRefreshHints *lake_hints = nullptr);
 string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, string *out_pre_meta = nullptr,
                           string *out_post_meta = nullptr, RefreshCompileProfile *compile_profile = nullptr,
                           const DeltaActivityResult *precomputed_delta_activity = nullptr,
@@ -365,7 +426,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
                           vector<string> *deferred_cleanup = nullptr,
                           shared_ptr<const RefreshMetadata::ViewRecord> view_record = nullptr,
                           bool guard_nonfinite_repair = false, bool *disable_row_group_pruner = nullptr,
-                          bool reuse_execution_connection = false);
+                          bool reuse_execution_connection = false, DuckLakeRefreshHints *lake_hints = nullptr,
+                          Connection *pinned_reader = nullptr);
 
 } // namespace duckdb
 

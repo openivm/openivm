@@ -242,6 +242,40 @@ SELECT (SELECT count(*) FROM (SELECT * FROM dl.main.weighted
 ----
 0
 
+# The post-commit catalog check must catch a write to just the second
+# source, even if the first source did not change after its pin.
+statement ok
+UPDATE dl.main.dims SET w = w + 1 WHERE k = 1;
+
+statement ok
+SET openivm_test_concurrent_sql = 'INSERT INTO dl.main.facts VALUES (991, 1, 200)';
+
+statement ok
+SET openivm_test_fail_point = 'concurrent_commit_after_data';
+
+statement ok
+DELETE FROM openivm_refresh_profile;
+
+statement ok
+PRAGMA refresh('dl.main.weighted');
+
+query II
+WITH expected AS (SELECT f.k, SUM(f.v * d.w), COUNT(*)
+                  FROM dl.main.facts f JOIN dl.main.dims d ON f.k = d.k GROUP BY f.k)
+SELECT (SELECT count(*) FROM (FROM dl.main.weighted EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.main.weighted));
+----
+0	0
+
+query I
+SELECT count(DISTINCT refresh_id) FROM openivm_refresh_profile
+WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'weighted');
+----
+2
+
+statement ok
+SET openivm_test_fail_point = '';
+
 # The other view also missed every change committed above; its refresh catches up.
 statement ok
 PRAGMA refresh('dl.main.totals');
