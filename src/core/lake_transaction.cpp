@@ -438,10 +438,15 @@ void LakeTransaction::RecordWrite(ClientContext &caller, ClientContext &lake, co
 	RegisterProgramWrite(caller, Catalog::GetCatalog(caller, Identifier(name)).GetAttached(), LAKE_WRITE);
 }
 
-void LakeTransaction::RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name) {
+void LakeTransaction::RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name,
+                                    OnPublication publish) {
 	auto &lake = For(caller, location.catalog);
 	if (&lake != &caller) {
-		TouchLake(caller, lake).refreshed.emplace_back(location, view_name);
+		auto &state = TouchLake(caller, lake);
+		state.refreshed.emplace_back(location, view_name);
+		if (caller.transaction.IsAutoCommit() && state.refreshed.size() == 1) {
+			state.on_publication = std::move(publish);
+		}
 	}
 }
 
@@ -677,6 +682,18 @@ void LakeTransaction::TransactionBegin(MetaTransaction &transaction, ClientConte
 	recorded = false;
 }
 
+void LakeTransaction::TransactionCommit(MetaTransaction &, ClientContext &context) {
+	if (recorded && on_publication && refreshed.size() == 1) {
+		// Cache admission is best-effort. The durable commit has already succeeded.
+		try {
+			on_publication(context, commit_snapshot);
+		} catch (const std::exception &ex) {
+			OPENIVM_DEBUG_PRINT("[DuckLake] Skipped caching publication: %s\n", ex.what());
+		}
+		on_publication = {};
+	}
+}
+
 void LakeTransaction::QueryBegin(ClientContext &context) {
 	if (retried) {
 		retried = false;
@@ -703,6 +720,10 @@ void LakeTransaction::StatementEnd(ClientContext &context, optional_ptr<ErrorDat
 			continue;
 		}
 		auto &state = Get(*lake);
+		// Only now do we know all writes by the enclosing statement.
+		if (other_writes || (error && error->HasError())) {
+			state.on_publication = {};
+		}
 		if (error && error->HasError()) {
 			state.refreshed.resize(written.second.refresh_start);
 			state.metadata_tables.resize(written.second.metadata_start);
@@ -766,6 +787,7 @@ void LakeTransaction::ReadOwnCommit(ClientContext &context) {
 	RecordOwnChanges(context, rows.GetValue(0, 0), changes.IsNull() ? string() : StringValue::Get(changes));
 	MetadataLocator::ConcurrentCommit(context, "concurrent_commit_after_own_changes");
 	MetadataLocator::FailPoint(context, "after_own_changes");
+	commit_snapshot = rows.GetValue(0, 0).GetValue<int64_t>();
 	recorded = true;
 }
 

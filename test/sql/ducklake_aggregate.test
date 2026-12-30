@@ -1634,6 +1634,38 @@ SELECT COUNT(*) FROM (
 ----
 0
 
+# The SQLite catalog path must preserve case-insensitive lookup, schema, literal quotes
+# and multiplicity when it pins inputs and reads the change interval.
+statement ok
+CREATE SCHEMA dlsql."S'mix";
+CREATE TABLE dlsql."S'mix"."P'arts"(i INT, v INT);
+INSERT INTO dlsql."S'mix"."P'arts" VALUES (1, 4), (1, 4), (3, 5);
+CREATE MATERIALIZED VIEW dlsql.quantity AS
+SELECT t.i, p.v FROM dlsql.lock_t t JOIN dlsql."s'MIX"."p'ARTS" p ON t.i = p.i;
+
+statement ok
+INSERT INTO dlsql."S'mix"."P'arts" VALUES (2, 8);
+DELETE FROM dlsql.lock_t WHERE i = 3;
+PRAGMA refresh('dlsql.quantity');
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT i, v FROM dlsql.quantity
+    EXCEPT ALL
+    SELECT t.i, p.v FROM dlsql.lock_t t JOIN dlsql."s'MIX"."p'ARTS" p ON t.i = p.i
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT t.i, p.v FROM dlsql.lock_t t JOIN dlsql."s'MIX"."p'ARTS" p ON t.i = p.i
+    EXCEPT ALL
+    SELECT i, v FROM dlsql.quantity
+);
+----
+0
+
 # SUM NULL-state transitions use the same incremental aggregate state for DuckLake.
 statement ok
 CREATE TABLE dl.sum_null_state (id INT, grp INT, amount INT);

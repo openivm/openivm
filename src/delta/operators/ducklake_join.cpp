@@ -4,6 +4,8 @@
 #include "core/openivm_debug.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/sql_utils.hpp"
+#include "core/mv_profiler.hpp"
+#include "core/transaction_program.hpp"
 #include "upsert/refresh_index_regen.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/main/connection.hpp"
@@ -12,6 +14,7 @@
 #include "upsert/refresh_internal.hpp"
 
 #include <algorithm>
+#include <map>
 
 namespace duckdb {
 
@@ -95,14 +98,128 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 	// building the term so unchanged tables do not force a full plan copy/rewrite.
 	vector<bool> empty_table_delta(N, false);
 	vector<bool> activity_known(N, false);
+	vector<bool> covered(N, false);
 	if (skip_empty_enabled) {
 		auto compile_facts = openivm::CompileFactsContextSlot::Get(context);
+		struct Probe {
+			vector<idx_t> leaves;
+			string proof;
+		};
+		std::map<string, Probe> net_probes;
 		// Compile facts are an optimization cache; skipping this scan falls back to authoritative metadata probes.
 		for (size_t i = 0; i < N; i++) { // mull-ignore: cxx_lt_to_ge
-			auto shape = FactDeltaShape(compile_facts, *GetLeafScan(leaves[i])->GetTable());
+			auto &get = *GetLeafScan(leaves[i]);
+			auto shape = FactDeltaShape(compile_facts, *get.GetTable());
 			empty_table_delta[i] = StringUtil::CIEquals(shape, "UNCHANGED");
+			// A quiet lookup has the same rows at both pins. Prefer the
+			// bound snapshot for key probes and telescoping inner joins.
+			if (!compile_facts.compile_only && !has_left_join && empty_table_delta[i] && old_snapshots[i] >= 0 &&
+			    current_snapshots[i] > old_snapshots[i]) {
+				old_snapshots[i] = current_snapshots[i];
+			}
+			if (!compile_facts.compile_only &&
+			    (compile_facts.left_join_scope_keys_only ||
+			     (!has_left_join && compile_facts.append_projection_delta)) &&
+			    StringUtil::CIEquals(shape, "INSERT_ONLY")) {
+				source_cache[get.GetTable().get()].insert_only_through = current_snapshots[i];
+			}
+			// A published lookup can rewrite a row while the join keys and
+			// payload it exposes to this leaf stay identical. Only a net change
+			// on those columns can affect the set of keys to repair.
+			if (compile_facts.left_join_scope_keys_only && !compile_facts.compile_only &&
+			    StringUtil::CIEquals(shape, "MIXED") && old_snapshots[i] >= 0 &&
+			    current_snapshots[i] > old_snapshots[i] &&
+			    std::none_of(get.names.begin(), get.names.end(), [](const auto &name) {
+				    return StringUtil::CIEquals(name.GetIdentifierName(), openivm::MULTIPLICITY_COL);
+			    })) {
+				auto delta = BuildDuckLakeSignedDeltaRelation({table_catalogs[i], table_schemas[i], table_names[i]},
+				                                              old_snapshots[i], current_snapshots[i]);
+				vector<string> columns;
+				if (NetDeltaProbeColumns(con, get, columns)) {
+					string proof;
+					bool partial = false;
+					auto change = compile_facts.ducklake_single_changes.find(delta);
+					if (change != compile_facts.ducklake_single_changes.end()) {
+						auto column = DuckLakeScopeLookupColumn(input, leaves, i);
+						covered[i] =
+						    !column.empty() &&
+						    LookupDuckLakeProjection(context, change->second + ":paired:" + column, "").value_or(false);
+						bool complete = get.GetColumnIds().size() == get.GetTable()->GetColumns().LogicalColumnCount();
+						partial = covered[i] && !complete;
+						proof = change->second + (partial ? ":join_groups:" : ":join:") + NetDeltaProbeSQL(columns, "");
+						auto cached = LookupDuckLakeProjection(context, proof, partial ? "" : change->second);
+						// The same partial projection can feed several joins.
+						// A mix of changed and cancelled groups is nonempty,
+						// but must keep both signs in every consumer.
+						if (partial && !cached &&
+						    LookupDuckLakeProjection(context, proof + ":signed", "").value_or(false)) {
+							covered[i] = false;
+							cached = false;
+						}
+						// No projection can hide the changed field if the leaf
+						// reads every column. Keep the term for a compact write.
+						if (!cached && complete) {
+							cached = LookupDuckLakeProjection(context, change->second + ":compact", change->second);
+						}
+						if (cached) {
+							empty_table_delta[i] = *cached;
+							activity_known[i] = true;
+							continue;
+						}
+					}
+					// An entire parent row can change without changing this join's
+					// projection. For a partially cancelled feed, retain the signed
+					// grouping so those keys cannot trigger a downstream rewrite.
+					string probe;
+					if (partial && !columns.empty()) {
+						probe = "(SELECT CASE WHEN count(*) FILTER (WHERE n <> 0) = 0 THEN TRUE "
+						        "WHEN bool_and(n <> 0) THEN FALSE END FROM (SELECT sum(" +
+						        string(openivm::MULTIPLICITY_COL) + ") AS n FROM " + delta + " GROUP BY " +
+						        StringUtil::Join(columns, ", ") + ") groups_)";
+					} else {
+						probe = "NOT EXISTS (" + NetDeltaProbeSQL(columns, delta) + ")";
+					}
+					auto &check = net_probes[probe];
+					check.leaves.push_back(i);
+					check.proof = std::move(proof);
+				}
+			}
 			activity_known[i] = empty_table_delta[i] || StringUtil::CIEquals(shape, "INSERT_ONLY") ||
 			                    StringUtil::CIEquals(shape, "MIXED");
+		}
+		// Run independent probes together so DuckLake resolves one catalog snapshot.
+		// A failed probe must keep all its terms. Repeated scans can share a verdict
+		// only if the range and the projected columns agree.
+		if (!net_probes.empty()) {
+			vector<string> checks;
+			for (auto &probe : net_probes) {
+				checks.push_back(probe.first);
+			}
+			auto start = std::chrono::steady_clock::now();
+			auto result = QueryRefreshTransaction(context, con, "SELECT " + StringUtil::Join(checks, ", "));
+			if (compile_facts.profiler) {
+				compile_facts.profiler->AddStep("join_input_probe", start);
+			}
+			if (result && result->Count() == 1) {
+				idx_t column = 0;
+				for (auto &probe : net_probes) {
+					auto empty = result->GetValue(column++, 0);
+					if (empty.IsNull()) {
+						if (!probe.second.proof.empty()) {
+							RememberDuckLakeProjection(context, probe.second.proof + ":signed", true);
+						}
+						for (auto leaf : probe.second.leaves) {
+							covered[leaf] = false;
+						}
+					} else {
+						auto verdict = empty.GetValue<bool>();
+						RememberDuckLakeProjection(context, probe.second.proof, verdict);
+						for (auto leaf : probe.second.leaves) {
+							empty_table_delta[leaf] = verdict;
+						}
+					}
+				}
+			}
 		}
 		OPENIVM_DEBUG_PRINT("[DuckLakeJoin] Reused source activity for %zu/%zu leaves\n",
 		                    (size_t)std::count(activity_known.begin(), activity_known.end(), true), N);
@@ -169,11 +286,20 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 				    table_schemas[i], table_names[i], old_snapshots[i], current_snapshots[i]);
 				auto other_relation = DuckLakeQualifiedTable(table_catalogs[other], table_schemas[other],
 				                                             table_names[other], other_snapshot);
-				if (!DeltaJoinProbeExists(con,
-				                          "(" + changes + ") openivm_delta_keys JOIN (SELECT * FROM " + other_relation +
-				                              ") openivm_other ON openivm_delta_keys.openivm_key = openivm_other." +
-				                              SqlUtils::QuoteIdentifier(probe.other_column),
-				                          "DuckLakeJoin")) {
+				auto relation = "(" + changes + ") openivm_delta_keys JOIN (SELECT * FROM " + other_relation +
+				                ") openivm_other ON openivm_delta_keys.openivm_key = openivm_other." +
+				                SqlUtils::QuoteIdentifier(probe.other_column);
+				// UNION arms can probe the same join even when their filters differ.
+				// Reuse a result within this compilation only when the SQL pins
+				// both the delta interval and the other table's snapshot.
+				auto &known = input.context.empty_changes;
+				auto previous = known.find(relation);
+				bool empty =
+				    previous == known.end() ? !DeltaJoinProbeExists(con, relation, "DuckLakeJoin") : previous->second;
+				if (other_snapshot >= 0 && previous == known.end()) {
+					known.emplace(std::move(relation), empty);
+				}
+				if (empty) {
 					key_domain_empty = true;
 					OPENIVM_DEBUG_PRINT("[DuckLakeJoin] Skipping term %zu: delta key %s.%s has no match in %s.%s\n", i,
 					                    table_names[i].c_str(), probe.delta_column.c_str(), table_names[other].c_str(),
@@ -201,7 +327,17 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 		// Replace leaf[i] with its delta: a bare GET directly, a GET wrapped in projections/filters by rewriting the
 		// entire subtree. Flattened leaves are always bare GETs under pass-through wrappers.
 		auto kind = flattened_leaves ? JoinLeafPath::FLATTENED : JoinLeafPath::REGULAR;
-		auto mul_binding = ReplaceLeafWithDelta(input, context, binder, term, term_root, leaves[i], source_cache, kind);
+		// When every deletion has an insertion with the same lookup key,
+		// the insertions cover this term's probe. Never transfer that proof
+		// to another alias of the same table.
+		DeltaSourceCache local;
+		if (covered[i]) {
+			auto table = leaves[i].get->GetTable().get();
+			local[table] = source_cache.at(table);
+			local[table].insert_only_through = current_snapshots[i];
+		}
+		auto mul_binding = ReplaceLeafWithDelta(input, context, binder, term, term_root, leaves[i],
+		                                        covered[i] ? local : source_cache, kind);
 
 		// Telescoping: pin leaves j > i to old snapshot (AT VERSION).
 		// Leaves j < i stay at current state (already the default).

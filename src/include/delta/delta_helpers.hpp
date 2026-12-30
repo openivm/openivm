@@ -20,6 +20,7 @@ struct DeltaSourceState {
 	optional_ptr<TableCatalogEntry> delta_entry;
 	bool has_last_snapshot = false; // DuckLake: last applied snapshot
 	int64_t last_snapshot = -1;
+	int64_t insert_only_through = -1; // Verified append bound for projection rows or LEFT JOIN keys.
 };
 
 // Per-compile memo keyed by source table, so join terms do not re-read metadata for every term and leaf.

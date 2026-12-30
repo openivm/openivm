@@ -1,0 +1,1244 @@
+# name: test/sql/ducklake_window_lookups.test
+# description: Check DuckLake ranked lookups with changed and unchanged dimension tables
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+ATTACH '{TEST_DIR}/ducklake_window_lookups.db' AS dl (TYPE ducklake);
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+SET openivm_snapshot_publication=true;
+
+statement ok
+SET openivm_files_path='{TEST_DIR}';
+
+statement ok
+CREATE TABLE dl.recent(day INT, k INT, v INT, score INT);
+
+statement ok
+CREATE TABLE dl.archive(day INT, k INT, v INT, score INT);
+
+statement ok
+CREATE TABLE dl.owners(k INT, dim_id INT);
+
+statement ok
+CREATE TABLE dl.codes(v INT, label VARCHAR);
+
+statement ok
+CREATE TABLE dl.dims(id INT, kind VARCHAR, unused INT DEFAULT 0);
+
+statement ok
+INSERT INTO dl.recent VALUES (1,1,7,10),(2,1,9,10),(1,2,7,1);
+
+statement ok
+INSERT INTO dl.archive VALUES (1,1,8,2),(1,2,8,5);
+
+statement ok
+INSERT INTO dl.owners VALUES (1, NULL),(2,42);
+
+statement ok
+INSERT INTO dl.codes VALUES (7,'A'),(8,'B');
+
+statement ok
+INSERT INTO dl.dims(id,kind) VALUES (-1,'other'),(42,'answer');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.picks AS
+SELECT r.day, r.k, r.score, c.label, d.kind
+FROM (
+  SELECT day, k, v, score, row_number() OVER (PARTITION BY day, k ORDER BY score DESC, v) AS rn
+  FROM (SELECT * FROM dl.recent UNION ALL SELECT * FROM dl.archive) s
+) r
+INNER JOIN dl.owners o ON o.k = r.k
+LEFT JOIN dl.codes c ON c.v = r.v
+LEFT JOIN dl.dims d ON d.id = coalesce(o.dim_id, -1)
+WHERE r.rn = 1;
+
+statement ok
+CREATE VIEW expected_picks AS
+SELECT r.day, r.k, r.score, c.label, d.kind
+FROM (
+  SELECT day, k, v, score, row_number() OVER (PARTITION BY day, k ORDER BY score DESC, v) AS rn
+  FROM (SELECT * FROM dl.recent UNION ALL SELECT * FROM dl.archive) s
+) r
+INNER JOIN dl.owners o ON o.k = r.k
+LEFT JOIN dl.codes c ON c.v = r.v
+LEFT JOIN dl.dims d ON d.id = coalesce(o.dim_id, -1)
+WHERE r.rn = 1;
+
+# A lookup change can reach either arm of the union.
+statement ok
+UPDATE dl.codes SET label = label || '!' WHERE v IN (7,8);
+
+statement ok
+PRAGMA refresh('picks');
+
+query II
+WITH expected AS (SELECT * FROM expected_picks)
+SELECT (SELECT count(*) FROM (FROM dl.picks EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.picks));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_7069636b73_.sql');
+----
+true
+
+statement ok
+DELETE FROM dl.recent WHERE k=1 AND day=1;
+
+statement ok
+PRAGMA refresh('picks');
+
+query II
+WITH expected AS (SELECT * FROM expected_picks)
+SELECT (SELECT count(*) FROM (FROM dl.picks EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.picks));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_7069636b73_.sql');
+----
+true
+
+# The lookup was physically rewritten, but neither visible column changed.
+statement ok
+UPDATE dl.dims SET unused=5;
+
+statement ok
+INSERT INTO dl.recent VALUES (1,1,7,30);
+
+statement ok
+PRAGMA refresh('picks');
+
+query II
+WITH expected AS (SELECT * FROM expected_picks)
+SELECT (SELECT count(*) FROM (FROM dl.picks EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.picks));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_source_key')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_7069636b73_.sql');
+----
+true
+
+# A change on the coalesced lookup must not disappear behind a keyed refresh.
+statement ok
+UPDATE dl.dims SET kind='changed' WHERE id=-1;
+
+statement ok
+PRAGMA refresh('picks');
+
+query II
+WITH expected AS (SELECT * FROM expected_picks)
+SELECT (SELECT count(*) FROM (FROM dl.picks EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.picks));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_current_')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_7069636b73_.sql');
+----
+true
+
+# Signed changes cancel on the projected bag. Signed zero, unlike a change
+# to an unreferenced column, can affect the window's output.
+statement ok
+CREATE TABLE dl.events(k INT, score DOUBLE, unused INT);
+
+statement ok
+INSERT INTO dl.events VALUES (1,0.0,1),(2,10.0,2);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ranks AS
+SELECT k, signbit(score) AS negative, row_number() OVER (ORDER BY k, score) AS pos FROM dl.events;
+
+statement ok
+SET openivm_profile_refresh = true;
+
+statement ok
+UPDATE dl.events SET unused = 0;
+
+statement ok
+PRAGMA refresh('ranks');
+
+query II
+WITH expected AS (SELECT k, signbit(score) AS negative, row_number() OVER (ORDER BY k, score) AS pos FROM dl.events)
+SELECT (SELECT count(*) FROM (FROM dl.ranks EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ranks));
+----
+0	0
+
+query I
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile
+WHERE step_name='check_empty_delta' AND detail='unchanged window input';
+----
+1
+
+statement ok
+UPDATE dl.events SET score='-0'::DOUBLE WHERE k=1;
+
+statement ok
+PRAGMA refresh('ranks');
+
+query II
+WITH expected AS (SELECT k, signbit(score) AS negative, row_number() OVER (ORDER BY k, score) AS pos FROM dl.events)
+SELECT (SELECT count(*) FROM (FROM dl.ranks EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ranks));
+----
+0	0
+
+# A NULL-padded owner cannot match the next lookup by equality. With a
+# null-safe condition the same shortcut would miss unmatched owners.
+statement ok
+INSERT INTO dl.owners VALUES (3,42);
+
+statement ok
+CREATE VIEW expected_chain AS
+SELECT o.k, r.score, t.label
+FROM dl.owners o
+LEFT JOIN (SELECT k, score FROM (
+  SELECT k, score, row_number() OVER (PARTITION BY k ORDER BY score DESC) AS rn FROM dl.recent
+) WHERE rn=1) r ON o.k=r.k
+LEFT JOIN dl.archive a ON o.k=a.k
+LEFT JOIN (SELECT v, label FROM (
+  SELECT v, label, row_number() OVER (PARTITION BY v ORDER BY label DESC) AS rn FROM dl.codes
+) WHERE rn=1) t ON a.v=t.v
+WHERE coalesce(t.label, '') <> 'excluded';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.chain AS
+SELECT o.k, r.score, t.label
+FROM dl.owners o
+LEFT JOIN (SELECT k, score FROM (
+  SELECT k, score, row_number() OVER (PARTITION BY k ORDER BY score DESC) AS rn FROM dl.recent
+) WHERE rn=1) r ON o.k=r.k
+LEFT JOIN dl.archive a ON o.k=a.k
+LEFT JOIN (SELECT v, label FROM (
+  SELECT v, label, row_number() OVER (PARTITION BY v ORDER BY label DESC) AS rn FROM dl.codes
+) WHERE rn=1) t ON a.v=t.v
+WHERE coalesce(t.label, '') <> 'excluded';
+
+statement ok
+CREATE VIEW expected_nullchain AS
+SELECT o.k, r.score, t.label
+FROM dl.owners o
+LEFT JOIN (SELECT k, score FROM (
+  SELECT k, score, row_number() OVER (PARTITION BY k ORDER BY score DESC) AS rn FROM dl.recent
+) WHERE rn=1) r ON o.k=r.k
+LEFT JOIN dl.archive a ON o.k=a.k
+LEFT JOIN (SELECT v, label FROM (
+  SELECT v, label, row_number() OVER (PARTITION BY v ORDER BY label DESC) AS rn FROM dl.codes
+) WHERE rn=1) t ON a.v IS NOT DISTINCT FROM t.v
+WHERE coalesce(t.label, '') <> 'excluded';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.nullchain AS
+SELECT o.k, r.score, t.label
+FROM dl.owners o
+LEFT JOIN (SELECT k, score FROM (
+  SELECT k, score, row_number() OVER (PARTITION BY k ORDER BY score DESC) AS rn FROM dl.recent
+) WHERE rn=1) r ON o.k=r.k
+LEFT JOIN dl.archive a ON o.k=a.k
+LEFT JOIN (SELECT v, label FROM (
+  SELECT v, label, row_number() OVER (PARTITION BY v ORDER BY label DESC) AS rn FROM dl.codes
+) WHERE rn=1) t ON a.v IS NOT DISTINCT FROM t.v
+WHERE coalesce(t.label, '') <> 'excluded';
+
+statement ok
+INSERT INTO dl.codes VALUES (NULL,'missing'),(8,'excluded');
+
+statement ok
+PRAGMA refresh('chain');
+
+query II
+WITH expected AS (SELECT * FROM expected_chain)
+SELECT (SELECT count(*) FROM (FROM dl.chain EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.chain));
+----
+0	0
+
+# No row was removed from the owner lookup. Its current snapshot covers
+# the prior one, even though the ranked codes changed.
+query I
+SELECT contains(content, 'openivm_window_source_key')
+   AND len(regexp_extract_all(content, 'archive AS l AT')) = 1
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_636861696e_.sql');
+----
+true
+
+statement ok
+PRAGMA refresh('nullchain');
+
+query II
+WITH expected AS (SELECT * FROM expected_nullchain)
+SELECT (SELECT count(*) FROM (FROM dl.nullchain EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.nullchain));
+----
+0	0
+
+statement ok
+DELETE FROM dl.archive WHERE k=1;
+
+statement ok
+INSERT INTO dl.codes VALUES (8,'new');
+
+statement ok
+PRAGMA refresh('chain');
+
+query II
+WITH expected AS (SELECT * FROM expected_chain)
+SELECT (SELECT count(*) FROM (FROM dl.chain EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.chain));
+----
+0	0
+
+# A deletion requires both snapshots when the ranked codes change.
+query I
+SELECT contains(content, 'openivm_window_source_key')
+   AND len(regexp_extract_all(content, 'archive AS l AT')) = 2
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_636861696e_.sql');
+----
+true
+
+statement ok
+PRAGMA refresh('nullchain');
+
+query II
+WITH expected AS (SELECT * FROM expected_nullchain)
+SELECT (SELECT count(*) FROM (FROM dl.nullchain EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.nullchain));
+----
+0	0
+
+# The winning pair can live in either arm. A change to a peer on one
+# arm also changes the count for a winner on the other arm.
+statement ok
+CREATE MATERIALIZED VIEW dl.peer_pick AS
+WITH pair AS (
+  SELECT k, v, score, row_number() OVER (PARTITION BY k,v ORDER BY score DESC) AS r
+  FROM (SELECT k,v,score FROM dl.recent UNION SELECT k,v,score FROM dl.archive)
+), peers AS (
+  SELECT k, v, score, SUM(1) OVER (PARTITION BY v) AS n FROM pair WHERE r=1
+)
+SELECT k, v, n FROM (
+  SELECT k, v, n, row_number() OVER (PARTITION BY k ORDER BY score DESC,v) AS r FROM peers
+) WHERE r=1;
+
+statement ok
+CREATE VIEW expected_peer_pick AS
+WITH pair AS (
+  SELECT k, v, score, row_number() OVER (PARTITION BY k,v ORDER BY score DESC) AS r
+  FROM (SELECT k,v,score FROM dl.recent UNION SELECT k,v,score FROM dl.archive)
+), peers AS (
+  SELECT k, v, score, SUM(1) OVER (PARTITION BY v) AS n FROM pair WHERE r=1
+)
+SELECT k, v, n FROM (
+  SELECT k, v, n, row_number() OVER (PARTITION BY k ORDER BY score DESC,v) AS r FROM peers
+) WHERE r=1;
+
+statement ok
+INSERT INTO dl.archive VALUES (1,4,7,50),(1,5,NULL,4);
+
+# Many changed rows can share a peer key, including NULL.
+statement ok
+INSERT INTO dl.recent VALUES (1,6,NULL,3),(1,2,7,100),(1,7,NULL,9),(1,8,7,42);
+
+statement ok
+PRAGMA refresh('peer_pick');
+
+query II
+WITH expected AS (SELECT * FROM expected_peer_pick)
+SELECT (SELECT count(*) FROM (FROM dl.peer_pick EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.peer_pick));
+----
+0	0
+
+query I
+SELECT contains(content, 'openivm_window_source_key') AND contains(content, 'SEMI JOIN')
+       AND len(regexp_extract_all(content, 'ducklake_table_insertions')) = 2
+       AND NOT contains(content, 'ducklake_table_deletions')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_706565725f7069636b_.sql');
+----
+true
+
+statement ok
+UPDATE dl.archive SET v=8 WHERE k=4;
+
+statement ok
+DELETE FROM dl.recent WHERE k=2;
+
+statement ok
+PRAGMA refresh('peer_pick');
+
+query II
+WITH expected AS (SELECT * FROM expected_peer_pick)
+SELECT (SELECT count(*) FROM (FROM dl.peer_pick EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.peer_pick));
+----
+0	0
+
+# The two change feeds already include removed keys. Only cross-arm
+# lookups need both snapshots, so at most six peer scans remain.
+query I
+SELECT contains(content, 'openivm_window_source_key') AND contains(content, 'openivm_key_feed_')
+       AND len(regexp_extract_all(content, 'ducklake_table_insertions')) = 2
+       AND len(regexp_extract_all(content, 'ducklake_table_deletions')) = 2
+       AND len(regexp_extract_all(content, 'AT [(]VERSION')) <= 6
+       AND contains(content, 'openivm_peer_values_0 AS MATERIALIZED')
+       AND contains(content, 'openivm_peer_values_1 AS MATERIALIZED')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_706565725f7069636b_.sql');
+----
+true
+
+# The region filter precedes the ranking. A row leaving the region must
+# invalidate its old key, and a row entering it must add its new key.
+statement ok
+CREATE TABLE dl.staff(path VARCHAR, ts INTEGER, active BOOLEAN, region VARCHAR);
+
+statement ok
+INSERT INTO dl.staff VALUES ('A',1,true,'west'),('A',2,true,'west'),('B',3,true,'east'),('C',4,true,'east');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.west AS
+WITH latest AS (
+  SELECT path, ts, row_number() OVER (PARTITION BY path ORDER BY ts DESC) AS rn
+  FROM dl.staff WHERE active = true AND region = 'west'
+)
+SELECT lower(trim(path)) AS path, ts FROM latest WHERE rn = 1;
+
+# On a proven insert-only range both direct and derived keys need just the after images.
+statement ok
+CREATE MATERIALIZED VIEW dl.staff_latest AS
+SELECT path, ts FROM dl.staff QUALIFY row_number() OVER (PARTITION BY path ORDER BY ts DESC) = 1;
+
+statement ok
+INSERT INTO dl.staff VALUES ('A',5,true,'west'),('D',6,true,'east');
+
+statement ok
+PRAGMA refresh('west');
+
+query II
+WITH expected AS (SELECT lower(trim(path)) AS path, max(ts) AS ts
+  FROM dl.staff WHERE active = true AND region = 'west' GROUP BY path)
+SELECT (SELECT count(*) FROM (FROM dl.west EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.west));
+----
+0	0
+
+statement ok
+PRAGMA refresh('staff_latest');
+
+query II
+WITH expected AS (SELECT path, max(ts) AS ts FROM dl.staff GROUP BY path)
+SELECT (SELECT count(*) FROM (FROM dl.staff_latest EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.staff_latest));
+----
+0	0
+
+query I
+SELECT count(*) FROM read_text([
+    '{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_77657374_.sql',
+    '{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_73746166665f6c6174657374_.sql'])
+WHERE contains(content, 'ducklake_table_insertions') AND NOT contains(content, 'ducklake_table_deletions');
+----
+2
+
+statement ok
+UPDATE dl.staff SET region = CASE ts WHEN 2 THEN 'east' WHEN 3 THEN 'west' ELSE 'north' END WHERE ts > 1;
+
+statement ok
+PRAGMA refresh('west');
+
+query II
+WITH expected AS (SELECT lower(trim(path)) AS path, max(ts) AS ts
+  FROM dl.staff WHERE active = true AND region = 'west' GROUP BY path)
+SELECT (SELECT count(*) FROM (FROM dl.west EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.west));
+----
+0	0
+
+query I
+SELECT contains(split_part(content, ';', 2), 'region = ''west''') AND contains(content, 'ducklake_table_deletions')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_77657374_.sql');
+----
+true
+
+# The same ranked input supplies direct and indirect household keys. A score
+# change is harmless only when every touched partition has a constant payload.
+statement ok
+CREATE TABLE dl.members(id INTEGER, grp VARCHAR);
+
+statement ok
+INSERT INTO dl.members VALUES (1,'a'),(8,'b'),(9,'a');
+
+statement ok
+CREATE TABLE dl.choices(id INTEGER, grp VARCHAR, val INTEGER, score INTEGER);
+
+statement ok
+INSERT INTO dl.choices VALUES (1,'a',20,10),(2,'a',20,20),(3,'b',NULL,10),(4,'b',30,20);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.choices_mv AS SELECT * FROM dl.choices;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.chosen AS
+WITH direct_choice AS (
+  SELECT id, val FROM (
+    SELECT id, val, row_number() OVER (PARTITION BY id ORDER BY score DESC) AS rn FROM dl.choices_mv
+  ) t WHERE rn=1
+), group_choice AS (
+  SELECT grp, val FROM (
+    SELECT grp, val, row_number() OVER (PARTITION BY grp ORDER BY score DESC) AS rn FROM dl.choices_mv
+  ) t WHERE rn=1
+)
+SELECT id, val FROM (
+  SELECT m.id, coalesce(d.val, g.val) AS val,
+    row_number() OVER (PARTITION BY m.id ORDER BY m.grp) AS rn
+  FROM dl.members m LEFT JOIN direct_choice d ON m.id=d.id LEFT JOIN group_choice g ON m.grp=g.grp
+) z WHERE rn=1;
+
+# First change only the score in a constant group. Then the score in
+# group b changes the winner to NULL. Finally change the payload itself.
+foreach step 1 2 3
+
+statement ok
+UPDATE dl.choices SET score=40, val=CASE WHEN {step}=3 THEN 50 ELSE val END
+WHERE id=CASE WHEN {step}=2 THEN 3 ELSE 1 END;
+
+statement ok
+PRAGMA refresh('choices_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.choices_mv EXCEPT ALL FROM dl.choices)),
+       (SELECT count(*) FROM (FROM dl.choices EXCEPT ALL FROM dl.choices_mv));
+----
+0	0
+
+statement ok
+PRAGMA refresh('chosen');
+
+query II
+WITH expected AS (
+  SELECT m.id, coalesce(
+    (SELECT val FROM dl.choices c WHERE c.id=m.id ORDER BY score DESC LIMIT 1),
+    (SELECT val FROM dl.choices c WHERE c.grp=m.grp ORDER BY score DESC LIMIT 1)) AS val
+  FROM dl.members m
+)
+SELECT (SELECT count(*) FROM (FROM dl.chosen EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.chosen));
+----
+0	0
+
+endloop
+
+query I
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile
+WHERE step_name='check_empty_delta' AND detail='unchanged ranked lookups';
+----
+1
+
+# IVM-DS latest-current histories. Strictly newer arrivals can replace their
+# partitions directly. A second spelling of the same output key must survive.
+statement ok
+CREATE TABLE dl.versions(raw_id VARCHAR, started TIMESTAMP, v INTEGER, active BOOLEAN);
+INSERT INTO dl.versions VALUES ('A','2020-01-01',1,true), ('B','2020-01-01',2,true);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.latest AS
+WITH ranked AS (
+  SELECT raw_id, started, v, row_number() OVER (PARTITION BY raw_id ORDER BY started DESC, v DESC) AS rn
+  FROM dl.versions WHERE active = true
+)
+SELECT lower(trim(raw_id)) AS raw_id, started, v FROM ranked WHERE rn = 1;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.direct_latest AS
+WITH ranked AS (
+  SELECT raw_id, started, v, row_number() OVER (PARTITION BY raw_id ORDER BY started DESC, v DESC) AS rn
+  FROM dl.versions WHERE active = true
+)
+SELECT raw_id, started, v FROM ranked WHERE rn = 1;
+
+# A projection of the advancing order date needs its new ranking even
+# when the parent replaces exactly as many rows as it deletes.
+statement ok
+CREATE MATERIALIZED VIEW dl.ordered_versions AS
+SELECT raw_id, started, row_number() OVER (ORDER BY started, raw_id) AS pos FROM dl.direct_latest;
+
+# New, overlapping normalized keys, order tie, late arrival, NULL, retraction.
+# Step 7 updates only one spelling. Step 8 covers both previous spellings,
+# a new spelling and the NULL partition. Duplicate arrivals count only once.
+foreach step 1 2 3 4 5 6 7 8
+
+statement ok
+INSERT INTO dl.versions
+SELECT raw_id, started::TIMESTAMP, v, active FROM (VALUES
+  (1,'A','2020-02-01',3,true), (1,'A','2020-02-01',4,true),
+  (1,'B','2020-02-01',5,false), (1,NULL,'2020-02-01',6,true),
+  (2,' a ','2020-03-01',7,true), (3,'A','2020-02-01',0,true),
+  (4,'B','2019-01-01',8,true), (5,'B',NULL,9,true),
+  (7,'A','2020-04-01',10,true), (7,'A','2020-04-01',11,true),
+  (8,'A','2020-05-01',12,true), (8,' a ','2020-05-01',13,true),
+  (8,'a','2020-05-01',14,true), (8,NULL,'2020-05-01',15,true)
+) t(seq, raw_id, started, v, active) WHERE seq = {step};
+DELETE FROM dl.versions WHERE {step} = 6 AND v = 4;
+
+statement ok
+PRAGMA refresh('latest');
+
+query II
+WITH expected AS (
+  SELECT lower(trim(raw_id)) AS k, started, v FROM dl.versions WHERE active
+  QUALIFY row_number() OVER (PARTITION BY raw_id ORDER BY started DESC, v DESC) = 1
+)
+SELECT (SELECT count(*) FROM (FROM dl.latest EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.latest));
+----
+0	0
+
+# The winning rows themselves are the stage, including the NULL key.
+query II
+SELECT contains(content,'SELECT * FROM ducklake_table_insertions(') = ({step} IN (1, 8)),
+       {step} NOT IN (1, 8) OR NOT contains(content, 'SEMI JOIN')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6c6174657374_.sql');
+----
+true	true
+
+statement ok
+PRAGMA refresh('direct_latest');
+
+query II
+WITH expected AS (
+  SELECT raw_id, started, v FROM dl.versions WHERE active
+  QUALIFY row_number() OVER (PARTITION BY raw_id ORDER BY started DESC, v DESC) = 1
+)
+SELECT (SELECT count(*) FROM (FROM dl.direct_latest EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.direct_latest));
+----
+0	0
+
+query I
+SELECT contains(content,'SELECT * FROM ducklake_table_insertions(') = ({step} IN (1, 2, 7, 8))
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6469726563745f6c6174657374_.sql');
+----
+true
+
+statement ok
+PRAGMA refresh('ordered_versions');
+
+query II
+WITH expected AS (
+  SELECT raw_id, started, row_number() OVER (ORDER BY started, raw_id) AS pos FROM dl.direct_latest
+)
+SELECT (SELECT count(*) FROM (FROM dl.ordered_versions EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.ordered_versions));
+----
+0	0
+
+endloop
+
+# The order tuple is not part of the view. A replacement which changes
+# only the sort time must not publish the same winning rows to consumers.
+statement ok
+CREATE TABLE dl.signals(k INTEGER, v INTEGER, ts INTEGER, id INTEGER);
+INSERT INTO dl.signals VALUES (1,10,1,1),(1,20,2,2),(1,30,2,3),(NULL,40,1,4),(NULL,50,2,5);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.signals_projected AS SELECT k, v, ts, id FROM dl.signals;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.pick AS
+SELECT k, v FROM dl.signals_projected
+QUALIFY row_number() OVER (PARTITION BY k ORDER BY ts DESC, id DESC) = 1;
+
+statement ok
+CREATE VIEW expected_pick AS
+SELECT k, v FROM dl.signals
+QUALIFY row_number() OVER (PARTITION BY k ORDER BY ts DESC, id DESC) = 1;
+
+foreach step 1 2 3
+
+statement ok
+UPDATE dl.signals SET ts=3 WHERE {step}=1 AND id IN (3,5);
+UPDATE dl.signals SET v=NULL WHERE {step}=2 AND id IN (3,5);
+DELETE FROM dl.signals WHERE {step}=3 AND id IN (3,5);
+
+statement ok
+PRAGMA refresh('signals_projected');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.signals_projected EXCEPT ALL FROM dl.signals)),
+       (SELECT count(*) FROM (FROM dl.signals EXCEPT ALL FROM dl.signals_projected));
+----
+0	0
+
+statement ok
+SET VARIABLE pick_version = (SELECT id FROM dl.current_snapshot());
+
+statement ok
+PRAGMA refresh('pick');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.pick EXCEPT ALL FROM expected_pick)),
+       (SELECT count(*) FROM (FROM expected_pick EXCEPT ALL FROM dl.pick));
+----
+0	0
+
+query I
+SELECT (id=getvariable('pick_version')) = ({step}=1) FROM dl.current_snapshot();
+----
+true
+
+query I
+SELECT contains(content,'openivm_window_changed_')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_7069636b_.sql');
+----
+true
+
+endloop
+
+# Every visible payload is constant per registry key in the first
+# insert. Older and newer rows both extend its bag of ranks. A different
+# payload, an already heterogeneous partition, and a delete need repair.
+statement ok
+CREATE TABLE dl.registry(k VARCHAR, path VARCHAR, ts INTEGER, active BOOLEAN);
+INSERT INTO dl.registry VALUES ('a', 'Ab',2,true), (NULL,NULL,3,true), ('z','x',4,false);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.registry_ranks AS
+SELECT k, lower(trim(path)) AS p, row_number() OVER (PARTITION BY k ORDER BY ts DESC, path) AS rn
+FROM dl.registry WHERE active;
+
+loop step 1 5
+
+statement ok
+INSERT INTO dl.registry SELECT k, p, ts, active FROM (VALUES
+ (1,'a','AB',1,true), (1,'a',' ab ',4,true), (1,NULL,NULL,5,true), (1,'z','zz',7,true),
+ (1,'a','different',3,false), (2,'a','another',6,true), (3,'a','AB',8,true)
+) t(seq,k,p,ts,active) WHERE seq={step};
+DELETE FROM dl.registry WHERE {step}=4 AND ts=1;
+
+statement ok
+PRAGMA refresh('registry_ranks');
+
+query II
+WITH expected AS (
+ SELECT k, lower(trim(path)) AS p, row_number() OVER (PARTITION BY k ORDER BY ts DESC, path) AS rn
+ FROM dl.registry WHERE active
+)
+SELECT (SELECT count(*) FROM (FROM dl.registry_ranks EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.registry_ranks));
+----
+0	0
+
+query I
+SELECT contains(content,'WITH arrivals AS MATERIALIZED') = ({step}=1)
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72656769737472795f72616e6b73_.sql');
+----
+true
+
+endloop
+
+# The parent pairs replacements by grp. The child needs only those
+# changed keys for its lookup, even when the parent gains another group.
+statement ok
+CREATE TABLE dl.scores(grp VARCHAR, score INT, payload INT);
+INSERT INTO dl.scores VALUES ('a',2,3), ('b',3,4);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.live_scores AS SELECT * FROM dl.scores;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.winners AS
+SELECT grp, score, payload FROM (
+  SELECT *, row_number() OVER (PARTITION BY grp ORDER BY score DESC) AS rn FROM dl.live_scores
+) r WHERE rn=1;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.by_member AS
+WITH ranked AS (
+  SELECT id, grp, row_number() OVER (PARTITION BY id ORDER BY grp) AS rn FROM dl.members
+)
+SELECT m.id, w.payload FROM ranked m LEFT JOIN dl.winners w ON m.grp=w.grp WHERE m.rn=1;
+
+# A changed winner can be probed by key alone even if a later LEFT JOIN
+# reads its payload. The second use below filters that payload, so it
+# needs the before-image when 'a' stops qualifying.
+statement ok
+CREATE TABLE dl.score_tags(payload INT, label VARCHAR);
+INSERT INTO dl.score_tags VALUES (3,'old'),(7,'new'),(7,'duplicate');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.member_labels AS
+SELECT m.id, w.payload, t.label FROM dl.members m
+LEFT JOIN dl.winners w ON m.grp=w.grp LEFT JOIN dl.score_tags t ON w.payload=t.payload;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.member_filtered AS
+SELECT m.id, w.payload, t.label FROM dl.members m
+LEFT JOIN dl.winners w ON m.grp=w.grp AND w.payload<6 LEFT JOIN dl.score_tags t ON w.payload=t.payload;
+
+# Moving b to d removes an old lookup key despite equal insert and delete counts.
+loop pass 0 2
+
+statement ok
+UPDATE dl.scores SET payload=7 WHERE grp='a' AND {pass}=0;
+INSERT INTO dl.scores SELECT 'c',1,5 WHERE {pass}=0;
+UPDATE dl.scores SET grp='d' WHERE grp='b' AND {pass}=1;
+
+statement ok
+PRAGMA refresh('live_scores');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.live_scores EXCEPT ALL FROM dl.scores)),
+       (SELECT count(*) FROM (FROM dl.scores EXCEPT ALL FROM dl.live_scores));
+----
+0	0
+
+statement ok
+PRAGMA refresh('winners');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.winners EXCEPT ALL FROM dl.scores)),
+       (SELECT count(*) FROM (FROM dl.scores EXCEPT ALL FROM dl.winners));
+----
+0	0
+
+statement ok
+PRAGMA refresh('member_labels');
+
+query II
+WITH expected AS (SELECT m.id, w.payload, t.label FROM dl.members m
+ LEFT JOIN dl.scores w ON m.grp=w.grp LEFT JOIN dl.score_tags t ON w.payload=t.payload)
+SELECT (SELECT count(*) FROM (FROM dl.member_labels EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.member_labels));
+----
+0	0
+
+query II
+SELECT contains(content,'ducklake_table_insertions('),
+       contains(content,'ducklake_table_deletions(') = {pass}::BOOLEAN
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d656d6265725f6c6162656c73_.sql');
+----
+true	true
+
+statement ok
+PRAGMA refresh('member_filtered');
+
+query II
+WITH expected AS (SELECT m.id, w.payload, t.label FROM dl.members m
+ LEFT JOIN dl.scores w ON m.grp=w.grp AND w.payload<6 LEFT JOIN dl.score_tags t ON w.payload=t.payload)
+SELECT (SELECT count(*) FROM (FROM dl.member_filtered EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.member_filtered));
+----
+0	0
+
+statement ok
+PRAGMA refresh('by_member');
+
+query II
+WITH expected AS (SELECT m.id, s.payload FROM dl.members m LEFT JOIN dl.scores s ON m.grp=s.grp)
+SELECT (SELECT count(*) FROM (FROM dl.by_member EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.by_member));
+----
+0	0
+
+query II
+SELECT regexp_matches(content, 'ducklake_table_insertions\([^)]*openivm_data_'),
+       regexp_matches(content, 'ducklake_table_deletions\([^)]*openivm_data_') = {pass}::BOOLEAN
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_62795f6d656d626572_.sql');
+----
+true	true
+
+endloop
+
+# A sibling reads the same projection of winners but a different payload
+# from the last lookup.
+statement ok
+CREATE MATERIALIZED VIEW dl.member_tag_ids AS
+SELECT m.id, w.payload, t.payload AS tag_id FROM dl.members m
+LEFT JOIN dl.winners w ON m.grp=w.grp LEFT JOIN dl.score_tags t ON w.payload=t.payload;
+
+# A score-only replacement for 'a' must not rewrite its member rows.
+# The same commit changes a visible payload for 'd', which has no members.
+statement ok
+UPDATE dl.scores SET score=score+1 WHERE grp='a';
+UPDATE dl.scores SET payload=8 WHERE grp='d';
+
+statement ok
+PRAGMA refresh('live_scores');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.live_scores EXCEPT ALL FROM dl.scores)),
+       (SELECT count(*) FROM (FROM dl.scores EXCEPT ALL FROM dl.live_scores));
+----
+0	0
+
+statement ok
+PRAGMA refresh('winners');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.winners EXCEPT ALL FROM dl.scores)),
+       (SELECT count(*) FROM (FROM dl.scores EXCEPT ALL FROM dl.winners));
+----
+0	0
+
+statement ok
+CREATE TEMP TABLE before_labels AS SELECT id FROM dl.current_snapshot();
+
+statement ok
+PRAGMA refresh('member_labels');
+
+query II
+WITH expected AS (SELECT m.id, w.payload, t.label FROM dl.members m
+ LEFT JOIN dl.scores w ON m.grp=w.grp LEFT JOIN dl.score_tags t ON w.payload=t.payload)
+SELECT (SELECT count(*) FROM (FROM dl.member_labels EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.member_labels));
+----
+0	0
+
+# Keep both signs for the cancelled key in the second consumer too.
+statement ok
+PRAGMA refresh('member_tag_ids');
+
+query II
+WITH expected AS (SELECT m.id, w.payload, t.payload AS tag_id FROM dl.members m
+ LEFT JOIN dl.scores w ON m.grp=w.grp LEFT JOIN dl.score_tags t ON w.payload=t.payload)
+SELECT (SELECT count(*) FROM (FROM dl.member_tag_ids EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.member_tag_ids));
+----
+0	0
+
+query I
+SELECT id=(SELECT id FROM before_labels) FROM dl.current_snapshot();
+----
+true
+
+# A changed account can lose its old value while another gains it. Only
+# the single-column DISTINCT projection is insensitive to the copy counts.
+statement ok
+CREATE TABLE dl.plan_choices (account_id VARCHAR, offer VARCHAR, usage_type VARCHAR);
+
+statement ok
+INSERT INTO dl.plan_choices VALUES ('a','basic',NULL),('b','basic','x'),('c','pro','x');
+
+statement ok
+CREATE TABLE dl.plan_fallback (account_id VARCHAR);
+
+statement ok
+INSERT INTO dl.plan_fallback VALUES ('a'),('b'),('c');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.plan_pick AS
+WITH winners AS (
+ SELECT account_id, offer, usage_type, row_number() OVER (PARTITION BY account_id ORDER BY offer) AS rn
+ FROM dl.plan_choices
+), choices AS (
+ SELECT account_id, offer, usage_type, 1 AS priority FROM winners WHERE rn=1
+ UNION ALL SELECT DISTINCT account_id, NULL::VARCHAR, NULL::VARCHAR, 2 FROM dl.plan_fallback
+), ranked AS (
+ SELECT account_id, offer, usage_type, row_number() OVER (PARTITION BY account_id ORDER BY priority) AS rn FROM choices
+)
+SELECT account_id, offer, usage_type FROM ranked WHERE rn=1;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.plan_types AS
+WITH d AS (SELECT DISTINCT offer FROM dl.plan_pick)
+SELECT offer, row_number() OVER (ORDER BY offer) AS pos FROM d;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.plan_copies AS
+SELECT offer, row_number() OVER (PARTITION BY offer ORDER BY account_id) AS pos FROM dl.plan_pick;
+
+statement ok
+CREATE VIEW expected_plan_types AS
+WITH d AS (SELECT DISTINCT offer FROM dl.plan_choices)
+SELECT offer, row_number() OVER (ORDER BY offer) AS pos FROM d;
+
+statement ok
+CREATE VIEW expected_plan_copies AS
+SELECT offer, row_number() OVER (PARTITION BY offer ORDER BY account_id) AS pos FROM dl.plan_choices;
+
+# Swap values, then replace the last basic offer with NULL. In step 3
+# only a changes; b and c still witness pro and NULL. In step 4, b
+# loses the last pro. A row being deleted cannot witness its own value.
+foreach step 1 2 3 4
+
+statement ok
+UPDATE dl.plan_choices SET offer = CASE
+ WHEN {step}=1 THEN CASE WHEN account_id='c' THEN 'basic' ELSE 'pro' END
+ WHEN {step}=2 THEN CASE WHEN account_id='c' THEN NULL ELSE 'pro' END
+ WHEN {step}=3 AND account_id='b' THEN 'pro' ELSE NULL END;
+
+statement ok
+PRAGMA refresh('plan_pick');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.plan_pick EXCEPT ALL FROM dl.plan_choices)),
+       (SELECT count(*) FROM (FROM dl.plan_choices EXCEPT ALL FROM dl.plan_pick));
+----
+0	0
+
+statement ok
+PRAGMA refresh('plan_types');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.plan_types EXCEPT ALL FROM expected_plan_types)),
+       (SELECT count(*) FROM (FROM expected_plan_types EXCEPT ALL FROM dl.plan_types));
+----
+0	0
+
+statement ok
+PRAGMA refresh('plan_copies');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.plan_copies EXCEPT ALL FROM expected_plan_copies)),
+       (SELECT count(*) FROM (FROM expected_plan_copies EXCEPT ALL FROM dl.plan_copies));
+----
+0	0
+
+endloop
+
+query I
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile
+WHERE step_name='distinct_support' AND detail='columns=2';
+----
+2
+
+# The date arms and their later lookups read one owner bag for the affected keys.
+statement ok
+CREATE TABLE dl.pit_events(id VARCHAR, ts INT, val INT);
+CREATE TABLE dl.pit_owners(id VARCHAR, lk INT, rk INT, flag BOOLEAN);
+CREATE TABLE dl.pit_left(k INT, label VARCHAR);
+CREATE TABLE dl.pit_right(k INT, label VARCHAR);
+INSERT INTO dl.pit_events VALUES ('a',1,5), ('b',3,6), ('c',4,7);
+INSERT INTO dl.pit_owners VALUES ('a',1,1,true), ('b',2,1,false), ('c',3,NULL,false);
+INSERT INTO dl.pit_left VALUES (1,'one'), (2,'two'), (3,'three');
+INSERT INTO dl.pit_right VALUES (1,'right');
+
+statement ok
+CREATE MATERIALIZED VIEW dl.ranked_owner AS
+SELECT pick.id, pick.val, l.label, r.label AS second_label
+FROM (SELECT ev.id, ev.val, row_number() OVER (PARTITION BY ev.id ORDER BY ev.ts DESC, ev.val) AS rn
+      FROM (SELECT p.id, p.val, p.ts FROM dl.pit_events p JOIN dl.pit_owners o ON p.id=o.id WHERE o.flag
+            UNION ALL
+            SELECT p.id, p.val, p.ts FROM dl.pit_events p JOIN dl.pit_owners o ON p.id=o.id WHERE NOT o.flag) ev) pick
+JOIN dl.pit_owners a ON pick.id=a.id
+LEFT JOIN dl.pit_left l ON a.lk=l.k
+LEFT JOIN dl.pit_right r ON a.rk=r.k
+WHERE pick.rn=1;
+
+statement ok
+CREATE VIEW expected_owner AS
+SELECT pick.id, pick.val, l.label, r.label AS second_label
+FROM (SELECT ev.id, ev.val, row_number() OVER (PARTITION BY ev.id ORDER BY ev.ts DESC, ev.val) AS rn
+      FROM (SELECT p.id, p.val, p.ts FROM dl.pit_events p JOIN dl.pit_owners o ON p.id=o.id WHERE o.flag
+            UNION ALL
+            SELECT p.id, p.val, p.ts FROM dl.pit_events p JOIN dl.pit_owners o ON p.id=o.id WHERE NOT o.flag) ev) pick
+JOIN dl.pit_owners a ON pick.id=a.id
+LEFT JOIN dl.pit_left l ON a.lk=l.k
+LEFT JOIN dl.pit_right r ON a.rk=r.k
+WHERE pick.rn=1;
+
+loop stage 0 2
+
+statement ok
+INSERT INTO dl.pit_events SELECT 'a', 5, 9 WHERE {stage}=0;
+INSERT INTO dl.pit_left SELECT 1, 'one' WHERE {stage}=0;
+UPDATE dl.pit_owners SET flag=true, rk=NULL WHERE id='b' AND {stage}=1;
+DELETE FROM dl.pit_right WHERE {stage}=1;
+PRAGMA refresh('ranked_owner');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.ranked_owner EXCEPT ALL FROM expected_owner)),
+       (SELECT count(*) FROM (FROM expected_owner EXCEPT ALL FROM dl.ranked_owner));
+----
+0	0
+
+query I
+SELECT contains(content,'openivm_peer_values_0 AS MATERIALIZED') AND contains(content,'openivm_owner')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_72616e6b65645f6f776e6572_.sql');
+----
+true
+
+endloop
+
+# The profile refresh replaces all rows of a changed id. Ranking by
+# group still needs peers outside that replacement, including NULL payloads.
+statement ok
+CREATE TABLE dl.pick_users(id VARCHAR, grp VARCHAR);
+INSERT INTO dl.pick_users VALUES ('x','a'), ('b_user','b'), ('a_user','a');
+CREATE TABLE dl.pick_log(id VARCHAR, grp VARCHAR, val INTEGER, score INTEGER, seq INTEGER DEFAULT 0, active BOOLEAN DEFAULT true);
+INSERT INTO dl.pick_log(id, grp, val, score) VALUES ('x','a',20,10),('y','a',20,20),('z','b',NULL,10),('w','b',30,20);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.pick_current AS
+WITH ranked AS (
+  SELECT id, grp, val, score, row_number() OVER (PARTITION BY id ORDER BY score DESC, seq DESC, val DESC) AS rn
+  FROM dl.pick_log WHERE active=true
+)
+SELECT id, grp, val, score FROM ranked WHERE rn=1;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.pick_label AS
+SELECT DISTINCT id, first_value(val IGNORE NULLS) OVER (
+  PARTITION BY id ORDER BY score DESC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+) AS val
+FROM dl.pick_current p WHERE score < 25;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.pick_member AS
+WITH direct_choice AS (
+  SELECT id, val FROM (
+    SELECT id, val, row_number() OVER (PARTITION BY id ORDER BY score DESC) AS rn FROM dl.pick_current
+  ) t WHERE rn=1
+), group_choice AS (
+  SELECT grp, val FROM (
+    SELECT grp, val, row_number() OVER (PARTITION BY grp ORDER BY score DESC) AS rn FROM dl.pick_current
+  ) t WHERE rn=1
+)
+SELECT id, val FROM (
+  SELECT m.id, coalesce(d.val, g.val) AS val,
+    row_number() OVER (PARTITION BY m.id ORDER BY m.grp) AS rn
+  FROM dl.pick_users m LEFT JOIN direct_choice d ON m.id=d.id LEFT JOIN group_choice g ON m.grp=g.grp
+) z WHERE rn=1;
+
+statement ok
+CREATE TABLE dl.pick_race(i INT);
+
+foreach pass 1 2
+
+statement ok
+INSERT INTO dl.pick_log(id, grp, val, score) SELECT id, grp, val, 25 + {pass}
+FROM dl.pick_current WHERE id=CASE WHEN {pass}=1 THEN 'x' ELSE 'z' END;
+
+# Discard the first publication. A racing writer then claims its snapshot
+# number. Only the committed retry may supply facts to pick_label below.
+statement ok
+CREATE OR REPLACE TEMP TABLE previous_pick AS FROM dl.pick_current;
+SET openivm_test_fail_point='after_own_changes';
+
+statement error
+PRAGMA refresh('pick_current');
+----
+after_own_changes
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.pick_current EXCEPT ALL FROM previous_pick)),
+       (SELECT count(*) FROM (FROM previous_pick EXCEPT ALL FROM dl.pick_current));
+----
+0	0
+
+statement ok
+SET openivm_test_fail_point='concurrent_commit_after_own_changes';
+SET openivm_test_concurrent_sql='INSERT INTO dl.pick_race SELECT {pass} WHERE NOT EXISTS (FROM dl.pick_race WHERE i={pass})';
+PRAGMA refresh('pick_current');
+SET openivm_test_fail_point='';
+SET openivm_test_concurrent_sql='';
+
+query I
+SELECT count(*) FROM dl.pick_race WHERE i={pass};
+----
+1
+
+query II
+WITH expected AS (SELECT id, grp, val, score FROM dl.pick_log WHERE active QUALIFY row_number() OVER (PARTITION BY id ORDER BY score DESC, seq DESC, val DESC)=1)
+SELECT (SELECT count(*) FROM (FROM dl.pick_current EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.pick_current));
+----
+0	0
+
+# A replaced key may have no surviving row in the child's filtered input.
+statement ok
+PRAGMA refresh('pick_label');
+
+query II
+WITH expected AS (SELECT id, val FROM dl.pick_current WHERE score < 25)
+SELECT (SELECT count(*) FROM (FROM dl.pick_label EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.pick_label));
+----
+0	0
+
+query III
+SELECT contains(content,'ducklake_table_insertions('), contains(content,'ducklake_table_deletions('),
+       contains(content,'openivm_delta___openivm_mv_')
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_7069636b5f6c6162656c_.sql');
+----
+true	false	false
+
+statement ok
+PRAGMA refresh('pick_member');
+
+query II
+WITH expected AS (
+  SELECT m.id, (SELECT val FROM dl.pick_current c WHERE c.grp=m.grp ORDER BY score DESC LIMIT 1) AS val
+  FROM dl.pick_users m
+)
+SELECT (SELECT count(*) FROM (FROM dl.pick_member EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.pick_member));
+----
+0	0
+
+endloop
+
+query I
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile
+WHERE step_name='check_empty_delta' AND detail='unchanged ranked lookups'
+  AND view_name LIKE '%7069636b5f6d656d626572_';
+----
+1
+
+# A key check can be reused across insert-only batches, including NULL.
+# A later space, case change or Unicode space can introduce a distinct raw
+# partition that collides with an earlier output key. Keep both winners.
+statement ok
+CREATE TABLE dl.paths (path VARCHAR, ts TIMESTAMP, in_scope BOOLEAN);
+INSERT INTO dl.paths VALUES ('a','2020-01-01',true),('b','2020-01-01',true),(' B ','2020-01-01',false);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.latest_paths AS
+WITH ranked AS (
+  SELECT path, ts, row_number() OVER (PARTITION BY path ORDER BY ts DESC) AS rn
+  FROM dl.paths WHERE in_scope = true
+)
+SELECT lower(trim(path)) AS path, ts FROM ranked WHERE rn = 1;
+
+foreach step 1 2 3 4 5 6
+
+statement ok
+INSERT INTO dl.paths
+SELECT k, make_date(2020, {step}+1, 1), true FROM (VALUES
+ (1,'a'),(1,NULL),(2,'b'),(2,'new'),(3,'a '),(4,'a'),(5,'B'),(6,chr(160)||'new')
+) t(seq,k) WHERE seq={step};
+
+statement ok
+PRAGMA refresh('latest_paths');
+
+query II
+WITH expected AS (SELECT lower(trim(path)) AS k, max(ts) AS ts FROM dl.paths WHERE in_scope GROUP BY path)
+SELECT (SELECT count(*) FROM (FROM dl.latest_paths EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.latest_paths));
+----
+0	0
+
+endloop

@@ -531,7 +531,8 @@ static void RequireStoredAlias(const string &stored, const string &lake) {
 	}
 }
 
-string RefreshMetadata::FindViewKey(const string &catalog, const string &schema, const string &name, bool strict) {
+string RefreshMetadata::FindViewKey(const string &catalog, const string &schema, const string &name, bool strict,
+                                    optional_ptr<StoredViewLocation> stored) {
 	auto views = ReadMetadata(
 	    con, MetadataRead {openivm::VIEWS_TABLE, {"view_name", "view_sql_name", "view_catalog", "view_schema"}, {}});
 	if (views.error.HasError()) {
@@ -564,6 +565,10 @@ string RefreshMetadata::FindViewKey(const string &catalog, const string &schema,
 			throw CatalogException("Ambiguous materialized view '%s'", SqlUtils::FullName(catalog, schema, name));
 		}
 		key = std::move(stored_key);
+		if (stored) {
+			stored->catalog_name = StringOr(view[2], catalog);
+			stored->schema_name = StringOr(view[3], DEFAULT_SCHEMA);
+		}
 	}
 	return key;
 }
@@ -671,8 +676,9 @@ bool IsVolatileDeltaColumn(const string &column) {
 
 } // namespace
 
-shared_ptr<const RefreshMetadata::ViewRecord> RefreshMetadata::LoadView(const string &view_name) {
+shared_ptr<RefreshMetadata::ViewRecord> RefreshMetadata::LoadView(const string &view_name) {
 	view_record.reset();
+	pinned_tables.clear();
 	// canonical_plan_blob is matcher-only and can be large.
 	auto read = ReadMetadata(con, vector<MetadataRead> {
 	                                  {openivm::VIEWS_TABLE, {}, {{"view_name", view_name}}, "canonical_plan_blob"},
@@ -709,11 +715,12 @@ shared_ptr<const RefreshMetadata::ViewRecord> RefreshMetadata::LoadView(const st
 	          });
 	OPENIVM_DEBUG_PRINT("[METADATA] Loaded view record for %s (%zu columns, %zu sources)\n", view_name.c_str(),
 	                    record->view.size(), record->deltas.size());
-	view_record = std::move(record);
-	return view_record;
+	view_record = record;
+	return record;
 }
 
 void RefreshMetadata::UseView(shared_ptr<const ViewRecord> record) {
+	pinned_tables.clear();
 	view_record = std::move(record);
 }
 
@@ -722,10 +729,6 @@ const RefreshMetadata::ViewRecord *RefreshMetadata::Record(const string &view_na
 }
 
 optional<Value> RefreshMetadata::CachedValue(const string &view_name, const string &column, const string *delta) const {
-	auto record = Record(view_name);
-	if (!record || (delta ? IsVolatileDeltaColumn(column) : IsVolatileViewColumn(column))) {
-		return {};
-	}
 	auto lookup = [&](const case_insensitive_map_t<Value> &row) -> optional<Value> {
 		auto entry = row.find(column);
 		if (entry == row.end()) {
@@ -733,6 +736,10 @@ optional<Value> RefreshMetadata::CachedValue(const string &view_name, const stri
 		}
 		return entry->second;
 	};
+	auto record = Record(view_name);
+	if (!record || (delta ? IsVolatileDeltaColumn(column) : IsVolatileViewColumn(column))) {
+		return {};
+	}
 	if (!delta) {
 		return lookup(record->view);
 	}
@@ -2188,10 +2195,10 @@ bool RefreshMetadata::IsNativeCatalog(const string &catalog_name) {
 
 // Bind and read DuckLake's snapshot function directly so the query pragma can use
 // the caller's transaction without re-entering the locked SQL query interface.
-static int64_t GetTransactionalDuckLakeSnapshot(ClientContext &context, const string &catalog_name) {
+static int64_t GetTransactionalDuckLakeSnapshot(ClientContext &context, const string &catalog_name,
+                                                const char *function_name = "ducklake_current_snapshot") {
 	auto &entry = Catalog::GetEntry<TableFunctionCatalogEntry>(
-	    context,
-	    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier("ducklake_current_snapshot")));
+	    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(function_name)));
 	BoundTableFunction function(*entry.functions.GetFunctionByOffset(0));
 	vector<Value> arguments {Value(catalog_name)};
 	named_argument_map_t named_arguments;
@@ -2218,7 +2225,7 @@ int64_t RefreshMetadata::GetCurrentDuckLakeSnapshot(const string &catalog_name) 
 		return GetTransactionalDuckLakeSnapshot(*snapshot_context, catalog_name);
 	}
 	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
-	    con, "SELECT id FROM " + SqlUtils::QuoteIdentifier(catalog_name) + ".current_snapshot()",
+	    con, "SELECT id FROM system.main.ducklake_current_snapshot(" + Value(catalog_name).ToSQLString() + ")",
 	    "Could not read current snapshot of catalog '%s': %s", catalog_name);
 	if (result->RowCount() == 0 || result->Collection().GetValue(0, 0).IsNull()) {
 		return -1;
@@ -2231,38 +2238,111 @@ int64_t RefreshMetadata::GetLastSnapshotId(const string &view_name, const string
 	return value.IsNull() ? -1 : value.GetValue<int64_t>();
 }
 
-static string BuildDuckLakeTableAtSQL(const string &catalog_name, const string &schema_name, const string &table_name,
-                                      const string &snapshot_expr, const char *projection) {
+string RefreshMetadata::DuckLakeSQLiteCatalog(Connection &con, const string &catalog_name) {
+	auto name = "__ducklake_metadata_" + catalog_name;
+	auto db = DatabaseManager::Get(*con.context->db).GetDatabase(Identifier(name));
+	return db && db->GetCatalog().GetCatalogType() == "sqlite" ? name : string();
+}
+
+static string DuckLakeTablesAt(const string &catalog_name, const string &schema_name, const string &snapshot_expr) {
 	string catalog_prefix = SqlUtils::QuoteIdentifier("__ducklake_metadata_" + catalog_name) + ".";
 	string schema_filter = schema_name.empty() ? "main" : schema_name;
 	auto visible = [&](const string &alias) {
 		return alias + ".begin_snapshot <= " + snapshot_expr + " AND (" + alias + ".end_snapshot IS NULL OR " + alias +
 		       ".end_snapshot > " + snapshot_expr + ")";
 	};
-	return string("SELECT ") + projection + " FROM " + catalog_prefix + "ducklake_table t JOIN " + catalog_prefix +
+	return catalog_prefix + "ducklake_table t JOIN " + catalog_prefix +
 	       "ducklake_schema s ON t.schema_id = s.schema_id WHERE " + visible("t") + " AND " + visible("s") + " AND " +
-	       SqlUtils::IdentifierEqualsSQL("t.table_name", Value(table_name).ToSQLString()) + " AND " +
-	       SqlUtils::IdentifierEqualsSQL("s.schema_name", Value(schema_filter).ToSQLString()) +
+	       SqlUtils::IdentifierEqualsSQL("s.schema_name", Value(schema_filter).ToSQLString());
+}
+
+static string BuildDuckLakeTableAtSQL(const string &catalog_name, const string &schema_name, const string &table_name,
+                                      const string &snapshot_expr, const char *projection) {
+	return string("SELECT ") + projection + " FROM " + DuckLakeTablesAt(catalog_name, schema_name, snapshot_expr) +
+	       " AND " + SqlUtils::IdentifierEqualsSQL("t.table_name", Value(table_name).ToSQLString()) +
 	       " ORDER BY t.table_id DESC LIMIT 1";
 }
 
-struct DuckLakeTableVersion {
-	int64_t table_id = -1;
-	int64_t begin_snapshot = -1;
-};
+static string LookupDuckLakeTableVersions(Connection &con, const string &catalog_name, const string &schema_name,
+                                          const vector<string> &table_names, int64_t snapshot_id) {
+	auto at = to_string(snapshot_id);
+	auto sqlite = RefreshMetadata::DuckLakeSQLiteCatalog(con, catalog_name);
+	vector<string> requested;
+	if (!sqlite.empty()) {
+		// Push name and validity tests into SQLite. Its NOCASE only folds ASCII, just like catalog lookup.
+		// Bind user names as data, and keep each caller's spelling in case sources differ only in case.
+		vector<string> params;
+		for (auto &table : table_names) {
+			requested.push_back("(?)");
+			params.push_back(Value(table).ToSQLString());
+		}
+		params.push_back(Value(schema_name.empty() ? "main" : schema_name).ToSQLString());
+		auto query = "WITH p(requested) AS (VALUES " + StringUtil::Join(requested, ", ") +
+		             ") SELECT t.table_id, t.begin_snapshot, p.requested FROM p JOIN main.ducklake_table t "
+		             "ON t.table_name = p.requested COLLATE NOCASE JOIN main.ducklake_schema s USING (schema_id) "
+		             "WHERE s.schema_name = ? COLLATE NOCASE AND t.begin_snapshot <= " +
+		             at + " AND (t.end_snapshot IS NULL OR t.end_snapshot > " + at + ") AND s.begin_snapshot <= " + at +
+		             " AND (s.end_snapshot IS NULL OR s.end_snapshot > " + at + ") ORDER BY t.table_id DESC";
+		return "SELECT table_id::BIGINT, begin_snapshot::BIGINT, requested FROM system.main.sqlite_query(" +
+		       Value(sqlite).ToSQLString() + ", " + Value(query).ToSQLString() + ", params = row(" +
+		       StringUtil::Join(params, ", ") + "))";
+	}
+	if (table_names.size() == 1) {
+		return BuildDuckLakeTableAtSQL(catalog_name, schema_name, table_names.front(), at,
+		                               "t.table_id, t.begin_snapshot");
+	}
+	for (auto &table : table_names) {
+		requested.push_back("(" + Value(table).ToSQLString() + ")");
+	}
+	return "SELECT t.table_id, t.begin_snapshot, p.requested FROM (VALUES " + StringUtil::Join(requested, ", ") +
+	       ") p(requested), " + DuckLakeTablesAt(catalog_name, schema_name, at) + " AND " +
+	       SqlUtils::IdentifierEqualsSQL("t.table_name", "p.requested") + " ORDER BY t.table_id DESC";
+}
 
-static DuckLakeTableVersion ReadDuckLakeTableAt(Connection &con, const string &catalog_name, const string &schema_name,
-                                                const string &table_name, int64_t snapshot_id) {
+void RefreshMetadata::PrefetchDuckLakeTableIds(const string &catalog_name, const string &schema_name,
+                                               const vector<string> &table_names, int64_t snapshot_id) {
+	if (table_names.size() < 2 || snapshot_id < 0 || !view_record) {
+		return;
+	}
+	auto result = con.Query(LookupDuckLakeTableVersions(con, catalog_name, schema_name, table_names, snapshot_id));
+	if (result->HasError()) {
+		return;
+	}
+	for (auto &row : result->Collection().GetRows()) {
+		if (row.GetValue(0).IsNull() || row.GetValue(1).IsNull()) {
+			continue;
+		}
+		auto key = SqlUtils::FullName(catalog_name, schema_name, row.GetValue(2).ToString());
+		// First match wins, just like ORDER BY table_id DESC LIMIT 1 in the individual lookup.
+		pinned_tables.emplace(key, DuckLakeTableVersion {row.GetValue(0).GetValue<int64_t>(),
+		                                                 row.GetValue(1).GetValue<int64_t>(), snapshot_id});
+	}
+}
+
+RefreshMetadata::DuckLakeTableVersion RefreshMetadata::ReadDuckLakeTableAt(const string &catalog_name,
+                                                                           const string &schema_name,
+                                                                           const string &table_name,
+                                                                           int64_t snapshot_id) {
 	if (catalog_name.empty() || table_name.empty() || snapshot_id < 0) {
 		return {};
 	}
-	auto result = con.Query(BuildDuckLakeTableAtSQL(catalog_name, schema_name, table_name, to_string(snapshot_id),
-	                                                "t.table_id, t.begin_snapshot"));
+	auto name = SqlUtils::FullName(catalog_name, schema_name, table_name);
+	if (view_record) {
+		auto version = pinned_tables.find(name);
+		if (version != pinned_tables.end() && version->second.snapshot == snapshot_id) {
+			return version->second;
+		}
+	}
+	auto result = con.Query(LookupDuckLakeTableVersions(con, catalog_name, schema_name, {table_name}, snapshot_id));
 	if (result->HasError() || result->RowCount() == 0 || result->Collection().GetValue(0, 0).IsNull()) {
 		return {};
 	}
-	return {result->Collection().GetValue(0, 0).GetValue<int64_t>(),
-	        result->Collection().GetValue(1, 0).GetValue<int64_t>()};
+	DuckLakeTableVersion current {result->Collection().GetValue(0, 0).GetValue<int64_t>(),
+	                              result->Collection().GetValue(1, 0).GetValue<int64_t>(), snapshot_id};
+	if (view_record) {
+		pinned_tables[name] = current;
+	}
+	return current;
 }
 
 RefreshMetadata::DuckLakeSourceIdentity
@@ -2279,8 +2359,9 @@ RefreshMetadata::ResolveDuckLakeSourceIdentity(const string &view_name, const st
 		identity.stored_table_id = stored.rows[0][0].GetValue<int64_t>();
 	}
 	auto source_name = SourceTableName(table_name, catalog_name, schema_name);
-	auto current = ReadDuckLakeTableAt(con, catalog_name, schema_name, source_name, current_snapshot_id);
+	auto current = ReadDuckLakeTableAt(catalog_name, schema_name, source_name, current_snapshot_id);
 	identity.current_table_id = current.table_id;
+	identity.begin_snapshot = current.begin_snapshot;
 	identity.resolved = identity.current_table_id >= 0;
 	if (identity.resolved) {
 		auto previous_id = identity.stored_table_id;
@@ -2301,7 +2382,7 @@ RefreshMetadata::ResolveDuckLakeSourceIdentity(const string &view_name, const st
 
 int64_t RefreshMetadata::GetDuckLakeTableIdAt(const string &catalog_name, const string &schema_name,
                                               const string &table_name, int64_t snapshot_id) {
-	return ReadDuckLakeTableAt(con, catalog_name, schema_name, table_name, snapshot_id).table_id;
+	return ReadDuckLakeTableAt(catalog_name, schema_name, table_name, snapshot_id).table_id;
 }
 
 string RefreshMetadata::BuildDuckLakeTableIdAtSQL(const string &catalog_name, const string &schema_name,
@@ -2408,6 +2489,10 @@ static void Fields(IO &io, typename IO::template Field<RefreshMetadata::GroupRec
 	io.Str("table", m.table_name);
 	io.Index("count", m.count);
 	io.Str("source_key", m.source_key, Presence::OPTIONAL);
+	io.Str("exact_sum_input", m.exact_sum_input, Presence::OMIT_EMPTY);
+	if (!m.exact_sum_input.empty()) {
+		io.Arr("additional_keys", m.additional_keys, Presence::OPTIONAL);
+	}
 }
 
 template <class IO>
@@ -2477,6 +2562,7 @@ static void Fields(IO &io, typename IO::template Field<RefreshMetadata::WindowPa
 	io.Str("source", m.source);
 	io.Str("source_col", m.source_col);
 	io.Str("source_cast", m.source_cast, Presence::OMIT_EMPTY);
+	io.Str("null_fallback_col", m.null_fallback_col, Presence::OMIT_EMPTY);
 	if (m.kind == WindowLineageKind::LOOKUP) {
 		io.Str("lookup", m.lookup);
 		io.Str("lookup_col", m.lookup_col);
@@ -2753,7 +2839,11 @@ bool RefreshMetadata::GetWindowPartitionLineage(const string &view_name, WindowP
 	out.input_delta_proven = proof_version == 2;
 	MetadataJson::Reader(json).Bool("keyed_sources", out.keyed_sources, MetadataJson::Presence::OPTIONAL);
 	WindowGlobalRank rank;
-	if (MetadataJson::ExtractJsonString(json, "rank_col", rank.rank_col) &&
+	bool ranked_groups = MetadataJson::ExtractJsonString(json, "group_rank_col", rank.rank_col) &&
+	                     MetadataJson::ExtractJsonStringArray(json, "group_rank_order", rank.group_order) &&
+	                     !rank.group_order.empty() &&
+	                     MetadataJson::ExtractJsonString(json, "group_rank_sum", out.exact_sum_input);
+	if ((ranked_groups || MetadataJson::ExtractJsonString(json, "rank_col", rank.rank_col)) &&
 	    MetadataJson::ExtractJsonString(json, "rank_key", rank.key_col)) {
 		MetadataJson::Reader reader(json);
 		reader.Bool("rank_try_cast", rank.try_cast, MetadataJson::Presence::OPTIONAL);
@@ -2761,14 +2851,24 @@ bool RefreshMetadata::GetWindowPartitionLineage(const string &view_name, WindowP
 		reader.Bool("rank_nulls_first", rank.nulls_first, MetadataJson::Presence::OPTIONAL);
 		out.global_rank = std::move(rank);
 	}
-	bool derived = ReadLineagePath(json, "derived_keys", out.derived_keys);
+	bool derived = ReadLineagePath(json, "derived_keys", out.derived_keys) ||
+	               ReadLineagePath(json, "nullable_derived_keys", out.derived_keys);
+	if (MetadataJson::ExtractJsonString(json, "window_group_sum", out.exact_sum_input)) {
+		return !out.exact_sum_input.empty() && ReadLineagePath(json, "summed_ops", out.ops);
+	}
 	return ReadLineagePath(json, "ops", out.ops) || derived;
 }
 
 string RefreshMetadata::WindowPartitionLineageToJson(const WindowPartitionLineage &lineage) {
 	MetadataJson::Writer writer;
 	writer.Tag("k", "window_partition");
-	writer.Objects("ops", WriteEach(lineage.ops));
+	// A reader without the sum check must not use these partition keys.
+	if (!lineage.global_rank && !lineage.exact_sum_input.empty()) {
+		writer.Str("window_group_sum", lineage.exact_sum_input);
+		writer.Objects("summed_ops", WriteEach(lineage.ops));
+	} else {
+		writer.Objects("ops", WriteEach(lineage.ops));
+	}
 	writer.Bool("input_delta_proven", lineage.input_delta_proven, MetadataJson::Presence::OMIT_EMPTY);
 	if (lineage.input_delta_proven) {
 		// Earlier proofs did not check whether a pre-cutoff aggregate could observe row order.
@@ -2783,10 +2883,19 @@ string RefreshMetadata::WindowPartitionLineageToJson(const WindowPartitionLineag
 		writer.Str("coalesce_preserved_source", lineage.coalesce_preserved_source);
 	}
 	if (!lineage.derived_keys.empty()) {
-		writer.Objects("derived_keys", WriteEach(lineage.derived_keys));
+		// Older readers cannot account for both branches of a COALESCE partition.
+		auto name = lineage.derived_keys.front().null_fallback_col.empty() ? "derived_keys" : "nullable_derived_keys";
+		writer.Objects(name, WriteEach(lineage.derived_keys));
 	}
 	if (lineage.global_rank) {
-		writer.Str("rank_col", lineage.global_rank->rank_col);
+		// Older engines must never interpret multiple groups per key as one winner.
+		if (!lineage.global_rank->group_order.empty()) {
+			writer.Str("group_rank_col", lineage.global_rank->rank_col);
+			writer.Arr("group_rank_order", lineage.global_rank->group_order);
+			writer.Str("group_rank_sum", lineage.exact_sum_input);
+		} else {
+			writer.Str("rank_col", lineage.global_rank->rank_col);
+		}
 		writer.Str("rank_key", lineage.global_rank->key_col);
 		writer.Bool("rank_try_cast", lineage.global_rank->try_cast);
 		writer.Bool("rank_descending", lineage.global_rank->descending);

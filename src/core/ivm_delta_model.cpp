@@ -232,10 +232,18 @@ void PopulateDeltaViewModelLineage(ClientContext &context, DeltaViewModel &model
 		}
 		vector<string> lookup_scope;
 		if (!has_lineage && lineage_partition_columns.empty()) {
-			// Lookups partition by their own join columns. The top window's key scopes the view only when
-			// every source row is proven to reach the keys it changes.
 			has_lineage = BuildLinearWindowPartitionLineageOps(facts, lineage_partition_columns, output_names,
 			                                                   model.window_lineage, false, &lookup_scope);
+		} else if (has_ducklake_source && model.window_lineage.proven_columns &&
+		           model.window_lineage.proven_columns->empty()) {
+			// A single preserved key suffices if every window partitions by it.
+			for (auto &partition : lineage_partition_columns) {
+				if (BuildLinearWindowPartitionLineageOps(facts, {partition}, output_names, model.window_lineage, false,
+				                                         &lookup_scope)) {
+					has_lineage = true;
+					break;
+				}
+			}
 		}
 		// Linear lineage proves the visible binding even when the key is computed above a UNION ALL.
 		model.window_partition_columns =

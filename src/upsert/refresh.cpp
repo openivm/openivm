@@ -2,6 +2,7 @@
 #include "core/lake_transaction.hpp"
 #include "core/metadata_writes.hpp"
 #include "core/mv_profiler.hpp"
+#include "delta/operators/join.hpp"
 
 #include "core/compiled_sql_archive.hpp"
 #include "core/incremental_checker.hpp"
@@ -11,6 +12,7 @@
 #include "core/parser.hpp"
 #include "core/parser_ddl.hpp"
 #include "core/metadata_rows.hpp"
+#include "core/parser_plan_helpers.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/separate_metadata.hpp"
 #include "core/published_view.hpp"
@@ -34,6 +36,8 @@
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/extension_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
@@ -644,12 +648,134 @@ static string ReadTransactionalPlanSignature(ClientContext &context, RefreshMeta
 	return ReadFullRefreshPlanSignature(context, metadata, target.view_name, target.view_catalog_name);
 }
 
+// Ignore order-only churn when all winners are interchangeable. First prove
+// the bag of (partition, payload) is unchanged for every lookup. Then check
+// that no touched key has a different payload in the pinned current rows.
+static bool UnchangedRankedLookups(ClientContext &context, Connection &con, const WindowRankedLookup &lookups,
+                                   const string &delta, const string &current) {
+	// Constant per single key implies constant on each finer composite partition.
+	auto &value = lookups.value;
+	auto &keys = lookups.keys;
+	if (value.empty() || keys.size() < 2 || std::find(keys.begin(), keys.end(), value) != keys.end() ||
+	    !std::all_of(lookups.composite.begin(), lookups.composite.end(),
+	                 [&](auto &col) { return std::find(keys.begin(), keys.end(), col) != keys.end(); })) {
+		return false;
+	}
+	// Use a single scan of the current rows, with a mark join per key.
+	// If any group changed multiplicity we cannot skip. Otherwise every
+	// group in d had both a removal and an insertion, so it supplies
+	// exactly the witnesses needed to check the current rows.
+	vector<string> checks;
+	for (auto &key : keys) {
+		checks.push_back("EXISTS (SELECT 1 FROM d WHERE c." + key + " IS NOT DISTINCT FROM d." + key + " AND c." +
+		                 value + " IS DISTINCT FROM d." + value + ")");
+	}
+	auto names = StringUtil::Join(keys, ", ") + ", " + value;
+	auto weight = string(openivm::MULTIPLICITY_COL);
+	return QueryFindsNoRow(context, con,
+	                       "WITH d AS MATERIALIZED (SELECT " + names + ", sum(" + weight + ") AS " + weight + " FROM " +
+	                           delta + " GROUP BY " + names + ") SELECT 1 FROM d WHERE " + weight +
+	                           " <> 0 UNION ALL SELECT 1 FROM (SELECT * FROM " + current + ") c WHERE " +
+	                           StringUtil::Join(checks, " OR ") + " LIMIT 1");
+}
+
+// Check the projection as a bag unless every occurrence feeds a deduplication.
+static bool UnchangedDuckLakeWindowInput(ClientContext &context, RefreshMetadata &metadata, Connection &con,
+                                         const string &view, DeltaActivityResult::Source &source, string &current_query,
+                                         bool &distinct, bool ranked, MVProfiler &profiler) {
+	if (!source.ok || source.backfill_source_table_id || source.last_snapshot_id < 0 ||
+	    source.current_snapshot_id <= source.last_snapshot_id) {
+		return false;
+	}
+	auto query = current_query.empty() ? metadata.GetViewQuery(view) : current_query;
+	auto table = SqlUtils::FullName(source.catalog_name, source.schema_name, source.source_table_name);
+	WindowRankedLookup lookups;
+	vector<string> sum_inputs, columns;
+	try {
+		auto collation = metadata.GetRefreshCollation(view, context);
+		if (!collation.IsNull() && !collation.ToString().empty()) {
+			return false;
+		}
+		ScopedDefaultCollation creation_collation(context, collation);
+		ScopedTimeZone timezone(context, metadata.GetCreationTimeZone(view));
+		ScopedViewSearchPath path(context, metadata.GetCreationSearchPath(view));
+		columns = WindowInputColumns(context, query, table, distinct, ranked ? &lookups : nullptr, sum_inputs);
+		if (!current_query.empty() && !columns.empty()) {
+			source.ranked_sum_inputs = std::move(sum_inputs);
+			current_query = std::move(query);
+		}
+	} catch (std::exception &) {
+		return false;
+	}
+	if (columns.empty()) {
+		return false;
+	}
+	ScopedDefaultCollation binary(context, Value(""));
+	auto key = columns.size() == 1 ? columns.front() : "ROW(" + StringUtil::Join(columns, ", ") + ")";
+	auto delta = BuildDuckLakeSignedDeltaRelation({source.catalog_name, source.schema_name, source.source_table_name},
+	                                              source.last_snapshot_id, source.current_snapshot_id);
+	if (ranked) {
+		return UnchangedRankedLookups(context, con, lookups, delta,
+		                              table + " AT (VERSION => " + to_string(source.current_snapshot_id) + ")");
+	}
+	auto weight = string(openivm::MULTIPLICITY_COL);
+	if (!distinct) {
+		if (!source.has_deletes) {
+			return false;
+		}
+		string proof;
+		if (!source.single_change.empty()) {
+			// A staged winner with a date beyond the old maximum cannot
+			// cancel on a projection that includes that date. Keep the
+			// refresh and avoid rereading both images to prove it.
+			for (auto &column : columns) {
+				if (LookupDuckLakeProjection(context, source.single_change + ":newer:" + column, "").value_or(false)) {
+					return false;
+				}
+			}
+			proof = source.single_change + ":window:" + key;
+			auto cached = LookupDuckLakeProjection(context, proof, source.single_change);
+			if (cached) {
+				return *cached;
+			}
+		}
+		auto start = std::chrono::steady_clock::now();
+		auto empty = QueryFindsNoRow(
+		    context, con, "SELECT 1 FROM " + delta + " GROUP BY " + key + " HAVING sum(" + weight + ") <> 0 LIMIT 1");
+		profiler.AddStep("window_input_probe", start);
+		RememberDuckLakeProjection(context, proof, empty);
+		return empty;
+	}
+	if (!source.single_change.empty() &&
+	    LookupDuckLakeProjection(context, source.single_change + ":distinct:" + key, "").value_or(false)) {
+		return true;
+	}
+	// A count of zero means the last copy left. A count equal to the net
+	// increase means the first copy arrived. Both change the distinct set.
+	// A delete and an insert for the same key in one commit prove that the
+	// key was present on both sides, even if its multiplicity changed. This
+	// is not true over several commits: a key can appear and disappear.
+	auto changed = "sum(" + weight + ") <> 0";
+	if (!source.single_change.empty() && source.has_deletes) {
+		changed += " AND min(" + weight + ") = max(" + weight + ")";
+	}
+	auto current = table + " AT (VERSION => " + to_string(source.current_snapshot_id) + ")";
+	auto counts = "SELECT " + key + " AS k, sum(" + weight + ") AS n FROM " + delta + " GROUP BY 1 HAVING " + changed;
+	// Check the surviving copies in the same statement. Never create scratch
+	// tables in the caller's session while deciding whether a hook should run.
+	return QueryFindsNoRow(context, con,
+	                       "WITH d AS (" + counts + "), copies AS (SELECT " + key + " AS k, count(*) AS n FROM " +
+	                           current +
+	                           " GROUP BY 1) SELECT 1 FROM d LEFT JOIN copies c ON "
+	                           "c.k IS NOT DISTINCT FROM d.k WHERE coalesce(c.n, 0) <= greatest(d.n, 0) LIMIT 1");
+}
+
 // Whether the caller's transaction sees no pending change for a view, so its refresh and its hooks do not run. The
 // activity describes the snapshot advances to record even on a skip.
 static bool CanSkipTransactionalRefresh(ClientContext &context, RefreshMetadata &metadata, Connection &metadata_con,
                                         const RefreshTarget &target, const RefreshMetadata::ViewRecord &record,
                                         const RefreshHook &hook, DeltaActivityResult &activity,
-                                        DeltaStatsBySource &stats) {
+                                        DeltaStatsBySource &stats, string &reason, MVProfiler &profiler) {
 	const auto &view_name = target.view_name;
 	if (!SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) ||
 	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
@@ -672,6 +798,57 @@ static bool CanSkipTransactionalRefresh(ClientContext &context, RefreshMetadata 
 	if (!full_refresh && !hook.Is("before")) {
 		stats = std::move(counts);
 	}
+	if (!hook.Exists() && activity.all_ducklake && !activity.requires_full_refresh && activity.tables_with_changes &&
+	    metadata.GetViewType(view_name) == RefreshType::WINDOW_PARTITION) {
+		auto delta_tables = metadata.GetDeltaTables(view_name);
+		RefreshMetadata::WindowPartitionLineage lineage;
+		metadata.GetWindowPartitionLineage(view_name, lineage);
+		auto unscoped =
+		    activity.tables_with_changes == 1 && (metadata.GetWindowPartitionColumns(view_name).empty() ||
+		                                          !lineage.proven_columns || lineage.proven_columns->empty());
+		for (auto &source : activity.sources) {
+			if (!source.has_changes) {
+				continue;
+			}
+			// A changed lookup outside the keyed plan forces a whole-view comparison.
+			// Recheck keyed inputs only when the same parent feeds direct and lookup keys.
+			bool ranked = false;
+			if (!unscoped) {
+				if (!lineage.keyed_sources || !source.has_deletes) {
+					continue;
+				}
+				bool covered = false, direct = false, lookup = false;
+				for (auto &op : lineage.ops) {
+					if (ResolveDeltaMetadataKey(metadata, view_name, op.source, delta_tables) ==
+					    source.delta_table_name) {
+						covered = true;
+						direct |= op.kind == WindowLineageKind::DIRECT;
+						lookup |= op.kind == WindowLineageKind::LOOKUP;
+					}
+				}
+				ranked =
+				    direct && lookup && activity.tables_with_changes == 1 && !activity.current_source_query.empty();
+				if (covered && !ranked) {
+					continue;
+				}
+			}
+			bool distinct = false;
+			if (!UnchangedDuckLakeWindowInput(context, metadata, metadata_con, view_name, source,
+			                                  activity.current_source_query, distinct, ranked, profiler)) {
+				continue;
+			}
+			source.unchanged_projection = !distinct;
+			if (activity.tables_with_changes == 1) {
+				activity.ducklake_snapshot_advances.emplace_back(source.delta_table_name, source.current_snapshot_id,
+				                                                 -1);
+				reason = ranked     ? "unchanged ranked lookups"
+				         : distinct ? "unchanged distinct input"
+				                    : "unchanged window input";
+				activity.active_delta_table_names.clear();
+				break;
+			}
+		}
+	}
 	if (sources.empty() || !activity.active_delta_table_names.empty() || activity.requires_full_refresh) {
 		return false;
 	}
@@ -692,6 +869,8 @@ struct TransactionalRefreshRun {
 
 	// Only the skip check and the immediately following compilation may share these native counts.
 	DeltaStatsBySource stats;
+	DeltaActivityResult activity;
+	LakeTransaction::OnPublication publish;
 	MVProfiler profiler;
 	RefreshCostEstimate estimate = {};
 	std::chrono::steady_clock::time_point execution_start;
@@ -709,6 +888,94 @@ static std::function<string(const string &)> DescribeRefreshError(const shared_p
 		                           target.view_name, metadata.GetViewSQLName(target.view_name));
 	};
 }
+
+// Accumulate facts from the exact program that produced this publication.
+// A later refresh can use them only for a verified single change of this table.
+struct DuckLakePublication {
+	idx_t catalog_id;
+	string table;
+	DuckLakeRefreshHints hints;
+	int64_t stage = -1, inserted = -1, deleted = -1;
+	bool kept_ranks = false, compact = false;
+	vector<string> stable_payload, stable_sets;
+	optional_idx stage_index, stable_index;
+	set<idx_t> inserts, deletes;
+
+	static vector<string> StableColumns(ClientContext &context, const DuckLakeColumnCheck &check) {
+		vector<string> columns;
+		if (check.query.empty()) {
+			return columns;
+		}
+		auto proof = QueryTransactionProgram(context, check.query);
+		for (idx_t col = 0; col < check.columns.size(); col++) {
+			auto ok = proof->GetValue(col, 0);
+			if (!ok.IsNull() && ok.GetValue<bool>()) {
+				columns.push_back(check.columns[col]);
+			}
+		}
+		return columns;
+	}
+
+	void Observe(ClientContext &context, MVProfiler &profiler, idx_t i, int64_t rows) {
+		if (stage_index.IsValid() && i == stage_index.GetIndex()) {
+			stage = rows;
+			if (rows && !hints.set_check.query.empty()) {
+				auto start = std::chrono::steady_clock::now();
+				stable_sets = StableColumns(context, hints.set_check);
+				profiler.AddStep("distinct_support", start, "columns=" + to_string(stable_sets.size()));
+			}
+		}
+		if (stable_index.IsValid() && i == stable_index.GetIndex() && rows) {
+			kept_ranks = true;
+			stable_payload = StableColumns(context, hints.rank_check);
+		}
+		if (inserts.count(i)) {
+			inserted = inserted < 0 ? rows : inserted + rows;
+		}
+		if (deletes.count(i)) {
+			deleted = deleted < 0 ? rows : deleted + rows;
+		}
+	}
+
+	void Publish(ClientContext &context, int64_t version) {
+		auto change = DuckLakePublicationKey(catalog_id, table, version);
+		if (kept_ranks) {
+			auto &stable_write = hints.stable_rank;
+			// A join looking up only these columns need not reread both
+			// change feeds. The consumer must prove this is its sole change.
+			for (auto &pair : {vector<string> {stable_write.key, stable_write.rank},
+			                   vector<string> {stable_write.rank, stable_write.key}}) {
+				RememberDuckLakeProjection(context, change + ":join:" + NetDeltaProbeSQL(pair, ""), true);
+				auto prefix = change + ":window:ROW(" + StringUtil::Join(pair, ", ");
+				RememberDuckLakeProjection(context, prefix + ")", true);
+				for (auto &value : stable_payload) {
+					RememberDuckLakeProjection(context, prefix + ", " + value + ")", true);
+				}
+			}
+		}
+		if (inserts.size() != 1 || deletes.size() != 1 || inserted < 0 || deleted <= 0) {
+			return;
+		}
+		if (inserted != deleted) {
+			RememberDuckLakeProjection(context, change, false);
+		} else if (compact) {
+			RememberDuckLakeProjection(context, change + ":compact", false);
+		}
+		if (deleted <= stage && inserted == stage && !hints.paired_key.empty()) {
+			RememberDuckLakeProjection(context, change + ":paired:" + hints.paired_key, true);
+			if (!hints.advanced_order.empty()) {
+				RememberDuckLakeProjection(context, change + ":newer:" + hints.advanced_order, true);
+			}
+			if (hints.entire_partition) {
+				RememberDuckLakeProjection(context,
+				                           change + ":partition:" + SqlUtils::QuoteIdentifier(hints.paired_key), true);
+			}
+			for (auto &key : stable_sets) {
+				RememberDuckLakeProjection(context, change + ":distinct:" + key, true);
+			}
+		}
+	}
+};
 
 static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context, const shared_ptr<Connection> &session,
                                                           const RefreshTarget &target,
@@ -766,30 +1033,46 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 		OPENIVM_DEBUG_PRINT("[REFRESH] Read %zu caller-transaction delta shapes for %s\n", facts.delta_shape.size(),
 		                    view_name.c_str());
 	}
-	auto delta_activity = CallerTransactionActivity(context, metadata, metadata_con, target, stats);
+	auto &delta_activity = run->activity;
+	if (delta_activity.sources.empty() || run->has_hook) {
+		delta_activity = CallerTransactionActivity(context, metadata, metadata_con, target, stats);
+	}
 	facts.compile_only = !reads_deltas || delta_activity.requires_full_refresh ||
 	                     std::any_of(delta_activity.sources.begin(), delta_activity.sources.end(),
 	                                 [](const DeltaActivityResult::Source &source) { return !source.ok; });
+	if (view_record && !facts.compile_only && !delta_activity.current_source_query.empty() &&
+	    metadata.GetViewType(view_name) != RefreshType::GROUP_RECOMPUTE) {
+		// Resolve publications for this invocation only. A later refresh must check again.
+		view_record->view["sql_string"] = Value(delta_activity.current_source_query);
+	}
 	ScopedDisabledOptimizers disabled_optimizers(context, openivm::TEMPLATE_DATA_DEPENDENT_OPTIMIZERS);
 	bool disable_row_group_pruner = false;
 	auto generate_start = std::chrono::steady_clock::now();
-	auto program = GenerateRefreshSQL(context, target, facts, run->profiler.Enabled() ? &run->profiler : nullptr,
-	                                  &delta_activity, &run->estimate, &metadata_con,
-	                                  /*write_query_file=*/false, &run->deferred_cleanup, view_record,
-	                                  /*guard_nonfinite_repair=*/true, &disable_row_group_pruner);
+	DuckLakeRefreshHints hints;
+	auto program =
+	    GenerateRefreshSQL(context, target, facts, run->profiler.Enabled() ? &run->profiler : nullptr, &delta_activity,
+	                       &run->estimate, &metadata_con,
+	                       /*write_query_file=*/false, &run->deferred_cleanup, view_record,
+	                       /*guard_nonfinite_repair=*/true, &disable_row_group_pruner, nullptr, nullptr, &hints);
 	run->profiler.AddStep("generate_refresh_sql", generate_start, "sql_bytes=" + to_string(program.size()));
 	step.disabled_optimizers = RefreshExecutionDisabledOptimizers(disable_row_group_pruner);
 	step.describe_error = DescribeRefreshError(session, target);
 	auto separate = SeparateMetadata::TryGet(context);
 	const bool test_view_delta = MetadataLocator::TestPoint(context, "after_view_delta");
 	const bool test_data_error = MetadataLocator::TestPoint(context, "concurrent_commit_then_data_error");
+	auto needs_repair = make_shared_ptr<bool>(true);
 	if (run->profiler.Enabled() || test_view_delta || test_data_error || separate) {
-		step.statement_finished = [&context, run, separate, view_name, test_view_delta,
-		                           test_data_error](const string &sql, std::chrono::steady_clock::time_point start) {
+		step.statement_finished = [&context, run, separate, view_name, test_view_delta, test_data_error, needs_repair,
+		                           transient = hints.transient_left_keys](const string &sql,
+		                                                                  std::chrono::steady_clock::time_point start) {
 			if (run->profiler.Enabled()) {
 				run->profiler.AddStep("execute_refresh_sql_stmt", start,
 				                      "statement=" + to_string(++run->statement_count) + ", bytes=" +
 				                          to_string(sql.size()) + ", sql=" + SqlUtils::SQLStatementPreview(sql));
+			}
+			if (run->profiler.Enabled() && transient && !*needs_repair &&
+			    StringUtil::Contains(sql, "openivm_execute_drop_table")) {
+				run->profiler.AddMeasuredStep("empty_left_join_keys", 0);
 			}
 			if (test_view_delta && WritesViewDelta(sql, view_name)) {
 				MetadataLocator::FailPoint(context, "after_view_delta");
@@ -846,12 +1129,27 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 		};
 	}
 	vector<ProgramStep> steps;
-	// Whether the aggregate step left non-finite values that the marked repair statement must recompute.
-	auto needs_repair = make_shared_ptr<bool>(true);
+	// Nonfinite aggregate repair and transient join key repair are mutually exclusive.
 	step.flag_column = NONFINITE_REPAIR_FLAG;
 	step.flag = needs_repair;
 	auto files_path = SqlUtils::GetStringSetting(context, "openivm_files_path");
 	string query_file;
+	shared_ptr<DuckLakePublication> window;
+	if (!run->has_hook && context.transaction.IsAutoCommit() && view_record && !facts.compile_only &&
+	    LakeTransaction::KeepsMetadataOf(metadata_location.catalog, target.view_catalog_name)) {
+		window = make_shared_ptr<DuckLakePublication>();
+		window->compact = program.find("openivm_window_changed_" + view_name) != string::npos;
+		window->hints = std::move(hints);
+		window->catalog_id = Catalog::GetCatalog(context, Identifier(target.view_catalog_name)).GetOid();
+		window->table = SqlUtils::FullName(target.view_catalog_name, view_schema_name,
+		                                   IncrementalTableNames::DataTableName(view_name));
+		step.changed_rows = [&context, window, run](idx_t i, int64_t count) {
+			window->Observe(context, run->profiler, i, count);
+		};
+		run->publish = [window](ClientContext &lake, int64_t snapshot) {
+			window->Publish(lake, snapshot);
+		};
+	}
 	for (auto &statement_sql : SqlUtils::SplitSQLStatements(program)) {
 		Parser parser(options);
 		parser.ParseQuery(statement_sql);
@@ -866,6 +1164,26 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 			D_ASSERT(!step.guarded_statement.IsValid());
 			step.guarded_statement = step.statements.size();
 		}
+		if (window) {
+			auto index = step.statements.size();
+			auto &info = window->hints;
+			if (!info.pair_stage.empty() && StringUtil::StartsWith(sql, info.pair_stage)) {
+				window->stage_index = index;
+			}
+			if (sql == info.stable_rank.statement) {
+				window->stable_index = index;
+			}
+			if (statement->type == StatementType::INSERT_STATEMENT &&
+			    statement->Cast<InsertStatement>().node->qualified_name.ToString() == window->table) {
+				window->inserts.insert(index);
+			} else if (statement->type == StatementType::DELETE_STATEMENT) {
+				auto &table = statement->Cast<DeleteStatement>().node->table;
+				if (table->type == TableReferenceType::BASE_TABLE &&
+				    table->Cast<BaseTableRef>().GetQualifiedName().ToString() == window->table) {
+					window->deletes.insert(index);
+				}
+			}
+		}
 		step.statements.push_back(std::move(statement));
 		if (!files_path.empty()) {
 			query_file += sql + ";\n";
@@ -874,6 +1192,27 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 			archived->statements.push_back(std::move(sql));
 		}
 	}
+	// A key-only CTAS guards the following delete and insert. Metadata writes and
+	// cleanup must still execute even when no key matched.
+	if (hints.transient_left_keys) {
+		auto &stmts = step.statements;
+		for (idx_t i = 0; i + 3 < stmts.size(); ++i) {
+			if (stmts[i]->type == StatementType::CREATE_STATEMENT &&
+			    stmts[i + 1]->type == StatementType::DELETE_STATEMENT &&
+			    stmts[i + 2]->type == StatementType::INSERT_STATEMENT &&
+			    stmts[i + 3]->type == StatementType::DROP_STATEMENT) {
+				step.guarded_statement = i + 1;
+				step.guarded_count = 2;
+				step.flag_column = "Count";
+				ScopedDefaultCollation collation(context, step.collation);
+				if (Settings::Get<DefaultCollationSetting>(context).empty()) {
+					BindSharedDuckLakeLookups(context, *stmts[i + 2], delta_activity, run->profiler);
+				}
+				break;
+			}
+		}
+	}
+	auto archived_count = step.guarded_count;
 	auto archived_repair = step.guarded_statement;
 	steps.push_back(std::move(step));
 	if (!files_path.empty()) {
@@ -885,10 +1224,12 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	// The archive write joins the caller's transaction: it commits with the refresh,
 	// a failure aborts it, and a rollback leaves no archive row.
 	ProgramStep archive;
-	archive.expand = [archived, archived_repair, needs_repair, metadata_location,
+	archive.expand = [archived, archived_repair, archived_count, needs_repair, metadata_location,
 	                  describe = steps.back().describe_error](ClientContext &client) {
 		if (archived_repair.IsValid() && !*needs_repair) {
-			archived->statements.erase_at(archived_repair.GetIndex());
+			for (idx_t i = 0; i < archived_count; i++) {
+				archived->statements.erase_at(archived_repair.GetIndex());
+			}
 		}
 		ProgramStep write;
 		for (auto &statement : BuildCompiledSQLArchiveStatements(client, *archived, CompiledProgramOutcome::COMMITTED,
@@ -909,7 +1250,7 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 static void CompleteRefresh(ClientContext &client, const MetadataLocation &location, const string &view_name,
                             TransactionalRefreshRun &run) {
 	// Only completed data steps justify cleanup or a consumer watermark.
-	LakeTransaction::RecordRefresh(client, location, view_name);
+	LakeTransaction::RecordRefresh(client, location, view_name, std::move(run.publish));
 	if (auto separate = SeparateMetadata::TryGet(client)) {
 		separate->DeferDeltaCleanup(std::move(run.deferred_cleanup));
 	} else {
@@ -988,12 +1329,13 @@ static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context, const
 			                            display_name);
 		}
 		auto check_start = std::chrono::steady_clock::now();
-		DeltaActivityResult activity;
+		auto &activity = run->activity;
+		string reason = "no pending source changes";
 		if (CanSkipTransactionalRefresh(context, metadata, metadata_con, target, *view_record, hook, activity,
-		                                run->stats)) {
+		                                run->stats, reason, run->profiler)) {
 			OPENIVM_DEBUG_PRINT("[REFRESH] No pending changes in the caller transaction for %s\n",
 			                    target.view_name.c_str());
-			run->profiler.AddStep("check_empty_delta", check_start, "no pending source changes");
+			run->profiler.AddStep("check_empty_delta", check_start, reason);
 			ProgramStep advance;
 			for (auto &source : activity.ducklake_snapshot_advances) {
 				advance.sql += RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(

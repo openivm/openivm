@@ -419,7 +419,8 @@ private:
 			statements.push_back(statement->Copy());
 		}
 		for (idx_t i = 0; i < statements.size(); i++) {
-			if (step.guarded_statement.IsValid() && i == step.guarded_statement.GetIndex() && !*step.flag) {
+			if (step.guarded_statement.IsValid() && i >= step.guarded_statement.GetIndex() &&
+			    i < step.guarded_statement.GetIndex() + step.guarded_count && !*step.flag) {
 				continue;
 			}
 			auto &statement = statements[i];
@@ -433,12 +434,22 @@ private:
 			}
 			auto sql = step.statement_finished ? statement->ToString() : string();
 			auto start = std::chrono::steady_clock::now();
-			auto flags = RunGenerated(client, state, std::move(statement), step.flag_column);
-			if (flags) {
+			auto capture = step.guarded_statement.IsValid() && i + 1 == step.guarded_statement.GetIndex();
+			auto flags = RunGenerated(client, state, std::move(statement),
+			                          capture             ? step.flag_column
+			                          : step.changed_rows ? "Count"
+			                                              : "");
+			if (flags && step.changed_rows && flags->Count() == 1 && flags->Types()[0] == LogicalType::BIGINT) {
+				auto count = flags->GetValue(0, 0);
+				if (!count.IsNull()) {
+					step.changed_rows(i, count.GetValue<int64_t>());
+				}
+			}
+			if (capture && flags) {
 				*step.flag = false;
 				for (auto &row : flags->Rows()) {
 					auto value = row.GetValue(0);
-					*step.flag |= !value.IsNull() && BooleanValue::Get(value);
+					*step.flag |= !value.IsNull() && value.GetValue<bool>();
 				}
 			}
 			if (step.statement_finished) {

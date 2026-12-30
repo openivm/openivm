@@ -43,6 +43,14 @@ CREATE MATERIALIZED VIEW dl.big_regions AS SELECT region, total, cnt FROM dl.reg
 CREATE MATERIALIZED VIEW side.main.side_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
 CREATE MATERIALIZED VIEW local_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
 
+# The registry check must also catch a later parent of a join.
+statement ok
+CREATE TABLE dl.areas(region VARCHAR);
+INSERT INTO dl.areas VALUES ('east'), ('west'), ('south'), ('north'), ('centre');
+CREATE MATERIALIZED VIEW dl.area_names AS SELECT region FROM dl.areas;
+CREATE MATERIALIZED VIEW dl.paired_regions AS
+SELECT t.region, t.total, t.cnt FROM dl.area_names a JOIN dl.region_totals t ON a.region=t.region WHERE t.total > 100;
+
 # The parent stops after its data commit, before its watermark commits.
 statement ok
 INSERT INTO dl.sales VALUES (1000, 'east', 1000), (1001, 'west', 7), (1002, 'centre', 500);
@@ -64,7 +72,7 @@ true
 
 # The lake committed the parent's rows, their change history and their publication together, so the children can use
 # them at once.
-foreach view dl.big_regions side.main.side_regions local_regions
+foreach view dl.big_regions dl.paired_regions side.main.side_regions local_regions
 
 statement ok
 PRAGMA refresh('{view}');
@@ -103,7 +111,7 @@ SELECT (SELECT count(*) FROM (SELECT * FROM dl.region_totals EXCEPT ALL SELECT r
 ----
 0	0
 
-foreach view dl.big_regions side.main.side_regions local_regions dl.late_regions
+foreach view dl.big_regions dl.paired_regions side.main.side_regions local_regions dl.late_regions
 
 statement ok
 PRAGMA refresh('{view}');

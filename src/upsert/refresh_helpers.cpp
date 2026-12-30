@@ -19,9 +19,20 @@
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/main/client_context_state.hpp"
+#include "duckdb/parser/tableref/column_data_ref.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/storage/storage_info.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/comparison_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/operator_expression.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
@@ -242,15 +253,46 @@ string BuildStandardDeltaRowsSQL(const string &delta_table_sql, const string &la
 	       ") FROM " + delta_table_sql + where_clause + ")";
 }
 
+// Only a proof for this physical source and exact pending range can exclude before images.
+const DeltaActivityResult::Source *DuckLakeSourceActivity(optional_ptr<const DeltaActivityResult> activity,
+                                                          const DuckLakeSourceSpec &spec) {
+	if (activity && !activity->requires_full_refresh) {
+		for (auto &source : activity->sources) {
+			if (source.delta_table_name == spec.metadata_key && source.ducklake && source.ok &&
+			    !source.backfill_source_table_id && source.last_snapshot_id == spec.old_snap &&
+			    source.current_snapshot_id == spec.current_snap) {
+				return &source;
+			}
+		}
+	}
+	return nullptr;
+}
+
+string DuckLakeInsertions(optional_ptr<const DeltaActivityResult> activity, const DuckLakeSourceSpec &spec,
+                          bool keys_covered) {
+	auto source = DuckLakeSourceActivity(activity, spec);
+	if (!source || !source->has_changes || (source->has_deletes && !keys_covered) || spec.old_snap < 0 ||
+	    spec.old_snap >= spec.current_snap) {
+		return "";
+	}
+	return SqlUtils::DuckLakeTableFunction("ducklake_table_insertions", spec.loc.catalog_name, spec.loc.schema_name,
+	                                       spec.loc.table_name, spec.old_snap + 1, spec.current_snap);
+}
+
 string BuildGroupRecomputeDeltaRowsSQL(const GroupRecomputeDeltaSpec &spec, bool deleted_only) {
 	string predicate = deleted_only ? string(openivm::MULTIPLICITY_COL) + " < 0" : "";
 	if (!spec.is_ducklake) {
 		return BuildStandardDeltaRowsSQL(spec.delta_table_sql, spec.last_update, predicate);
 	}
-	auto rows = BuildStandardDeltaRowsSQL(
-	    BuildDuckLakeSignedDeltaRelation({spec.ducklake_catalog, spec.ducklake_schema, spec.base_table},
-	                                     spec.last_snapshot_id, spec.current_snapshot_id),
-	    "", predicate);
+	string rows;
+	if (!spec.ducklake_insertions.empty()) {
+		rows = "(SELECT * FROM " + spec.ducklake_insertions + (deleted_only ? " WHERE false)" : ")");
+	} else {
+		rows = BuildStandardDeltaRowsSQL(
+		    BuildDuckLakeSignedDeltaRelation({spec.ducklake_catalog, spec.ducklake_schema, spec.base_table},
+		                                     spec.last_snapshot_id, spec.current_snapshot_id),
+		    "", predicate);
+	}
 	if (spec.published_query.empty()) {
 		return rows;
 	}
@@ -542,8 +584,16 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
 		// Joins, not EXISTS: refreshes run without the deliminator, which a correlated subquery needs.
 		auto affected = affected_source + " AS " + affected_alias;
 		result += "DELETE FROM " + data_table + " AS " + target_alias + "\nUSING " + affected + "\nWHERE " +
-		          target_match + ";\n\nINSERT INTO " + data_table + "\nSELECT * FROM (" + view_query_sql + ") " +
-		          recompute_alias + "\nSEMI JOIN " + affected + " ON " + recompute_match + ";\n";
+		          target_match + ";\n\nINSERT INTO " + data_table + "\n";
+		if (recompute_match.empty()) {
+			if (affected_temp_table.empty() || view_query_sql != "SELECT * FROM temp.main." + affected_temp_table) {
+				throw InternalException("An unfiltered replacement must read the affected stage itself");
+			}
+			result += view_query_sql + ";\n";
+		} else {
+			result += "SELECT * FROM (" + view_query_sql + ") " + recompute_alias + "\nSEMI JOIN " + affected + " ON " +
+			          recompute_match + ";\n";
+		}
 	} else {
 		result += "DELETE FROM " + data_table + " AS " + target_alias + "\nWHERE " + delete_where + ";\n\n" +
 		          "INSERT INTO " + data_table + "\nSELECT * FROM (" + view_query_sql + ") " + recompute_alias +
@@ -588,7 +638,7 @@ const DuckLakeSourceSpec *FindDuckLakeSourceSpec(const vector<DuckLakeSourceSpec
 	return nullptr;
 }
 
-bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, const RefreshTarget &target,
                               const vector<string> &delta_table_names, vector<DuckLakeSourceSpec> &specs) {
 	const auto &view_name = target.view_name;
 	for (auto &dt : delta_table_names) {
@@ -597,7 +647,7 @@ bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, Connection &con, const 
 		}
 		DuckLakeSourceSpec spec;
 		spec.metadata_key = dt;
-		spec.loc = ResolveDuckLakeSourceLocation(con, target, dt);
+		spec.loc = ResolveDuckLakeSourceLocation(metadata, target, dt);
 		spec.old_snap = metadata.GetLastSnapshotId(view_name, dt);
 		spec.current_snap = metadata.GetCurrentDuckLakeSnapshot(spec.loc.catalog_name);
 		if (spec.loc.catalog_name.empty() || spec.loc.schema_name.empty() || spec.loc.table_name.empty() ||
@@ -609,13 +659,35 @@ bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, Connection &con, const 
 	return !specs.empty();
 }
 
+// A DOUBLE SUM is order independent only under a separate exactness proof:
+// integer terms with total absolute mass <= 2^53 have exact partial sums.
+bool CanRepairDuckLakeGroups(Connection &con, const DuckLakeSourceSpec &source, const string &exact_sum_input,
+                             string check) {
+	auto table = SqlUtils::FullName(source.loc.catalog_name, source.loc.schema_name, source.loc.table_name);
+	if (!exact_sum_input.empty()) {
+		auto value = SqlUtils::QuoteIdentifier(exact_sum_input);
+		check += " AND COUNT(*) FILTER (WHERE " + value + " IS NOT NULL AND (NOT isfinite(" + value + ") OR trunc(" +
+		         value + ") <> " + value + " OR abs(" + value +
+		         ") > 9007199254740992)) = 0"
+		         " AND COALESCE(SUM(ABS(TRY_CAST(" +
+		         value + " AS BIGINT)::HUGEINT)), 0) <= 9007199254740992";
+	}
+	auto result = QueryRefreshTransaction(RefreshMetadata::CatalogContext(con), con,
+	                                      "SELECT " + check + " FROM " + table + " AT (VERSION => " +
+	                                          to_string(source.current_snap) + ")");
+	return result && result->Count() == 1 && result->GetValue(0, 0).GetValue<bool>();
+}
+
 string BuildDuckLakeChangedValuesSQL(const DuckLakeSourceSpec &spec, const string &source_col,
                                      const string &source_cast, const string &output_col) {
 	string source_expr = SqlUtils::ApplyCastSpec(SqlUtils::QuoteIdentifier(source_col), source_cast);
+	auto projection = source_expr + " AS " + SqlUtils::QuoteIdentifier(output_col);
+	if (!spec.key_feed.empty()) {
+		return "(SELECT " + projection + " FROM " + spec.key_feed + ")";
+	}
 	return "(" +
-	       SqlUtils::DuckLakeChangesSQL(source_expr + " AS " + SqlUtils::QuoteIdentifier(output_col),
-	                                    spec.loc.catalog_name, spec.loc.schema_name, spec.loc.table_name, spec.old_snap,
-	                                    spec.current_snap) +
+	       SqlUtils::DuckLakeChangesSQL(projection, spec.loc.catalog_name, spec.loc.schema_name, spec.loc.table_name,
+	                                    spec.old_snap, spec.current_snap) +
 	       ")";
 }
 
@@ -642,9 +714,10 @@ static string BuildProjectionLineageArmSQL(const RefreshMetadata::ProjectionKeyL
 	return "SELECT openivm_lineage_key AS " + SqlUtils::QuoteIdentifier(output_col) + " FROM (" + sql + ") openivm_k";
 }
 
-bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, const RefreshTarget &target,
                                           const vector<string> &delta_table_names, const string &data_table,
                                           const string &view_query_sql, string &upsert_query,
+                                          optional_ptr<const DeltaActivityResult> activity,
                                           RefreshPublicationScope *publication_scope) {
 	const auto &view_name = target.view_name;
 	RefreshMetadata::ProjectionKeyLineage lineage;
@@ -653,11 +726,17 @@ bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection 
 	}
 
 	vector<DuckLakeSourceSpec> specs;
-	if (!BuildDuckLakeSourceSpecs(metadata, con, target, delta_table_names, specs)) {
+	if (!BuildDuckLakeSourceSpecs(metadata, target, delta_table_names, specs)) {
 		return false;
 	}
 	auto *key_spec = FindDuckLakeSourceSpec(specs, lineage.key_source);
 	if (!key_spec) {
+		return false;
+	}
+	// Binding a current publication exposes the physical key table. Keep the
+	// signed join delta that the original published scan would have used.
+	auto key_source = DuckLakeSourceActivity(activity, *key_spec);
+	if (key_source && !key_source->current_publication.empty()) {
 		return false;
 	}
 
@@ -1227,6 +1306,22 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
 	auto source_parts = ParseLineageSourceName(key_source.table, BaseTableNameFromDeltaKey(source.table_name));
 	auto source_table = source_parts.size() == 1 ? SqlUtils::QuoteIdentifier(source_parts[0]) : key_source.table;
 	string source_ref = SqlUtils::FindTableReferenceOccurrence(view_query_sql, source_table, key_source.occurrence);
+	// A DuckLake parent records changes against its backing table, but the
+	// compiled SELECT reads the snapshot-pinned publication. Keep that pin
+	// and restrict the published rows before joining the other inputs.
+	if (source_ref.empty() && require_complete_scope && key_source.occurrence == 0 &&
+	    !key_source.identity_columns.empty() && StringUtil::StartsWith(source.table_name, openivm::DATA_TABLE_PREFIX)) {
+		auto parent = PublishedSourceViewName(source.table_name);
+		auto loc = metadata.GetInternalLocation(parent, source.catalog_name, source.schema_name);
+		auto published = SqlUtils::FullName(loc.catalog_name, loc.schema_name, PublishedViewName(parent));
+		if (!metadata.GetPublishedQuery(parent).IsNull() &&
+		    SqlUtils::FindTableReferenceOccurrence(view_query_sql, published, 1).empty() &&
+		    std::none_of(key_source.identity_columns.begin(), key_source.identity_columns.end(),
+		                 [](const string &column) { return IncrementalTableNames::IsInternalColumn(column); })) {
+			source_table = published;
+			source_ref = SqlUtils::FindTableReferenceOccurrence(view_query_sql, source_table, 0);
+		}
+	}
 	if (source_ref.empty()) {
 		return "";
 	}
@@ -1448,6 +1543,621 @@ static bool AllDuckLakeSources(RefreshMetadata &metadata, const string &view_nam
 	                   [&](const string &delta_table) { return metadata.IsDuckLakeTable(view_name, delta_table); });
 }
 
+struct SharedKeyPair {
+	optional_ptr<JoinRef> first, second;
+	Identifier driver, key;
+};
+
+// LPTS emits a named column list at every step. Follow only direct references
+// to those names, without guessing through casts, aliases or nested scopes.
+struct JoinScopeCTEs {
+	explicit JoinScopeCTEs(QueryNode &node) : ctes(node.cte_map.map) {
+	}
+	decltype(CommonTableExpressionMap::map) &ctes;
+	Identifier Relation(TableRef &ref, const Identifier &alias = Identifier()) {
+		if (ref.type != TableReferenceType::BASE_TABLE || ref.alias != alias || !ref.column_name_alias.empty() ||
+		    ref.sample) {
+			return Identifier();
+		}
+		auto &table = ref.Cast<BaseTableRef>();
+		auto &name = table.GetQualifiedName();
+		if (table.at_clause || !name.Catalog().GetIdentifierName().empty() ||
+		    !name.Schema().GetIdentifierName().empty() || ctes.find(table.Table()) == ctes.end()) {
+			return Identifier();
+		}
+		return table.Table();
+	}
+	Identifier Column(const ParsedExpression &expr, const Identifier &table) {
+		if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF || ctes.find(table) == ctes.end()) {
+			return Identifier();
+		}
+		auto &ref = expr.Cast<ColumnRefExpression>();
+		auto &names = ref.ColumnNames();
+		auto &aliases = ctes.at(table)->aliases;
+		if ((names.size() != 1 && (names.size() != 2 || names.front() != table)) ||
+		    std::count(aliases.begin(), aliases.end(), ref.GetColumnName()) != 1) {
+			return Identifier();
+		}
+		return ref.GetColumnName();
+	}
+	optional_ptr<SelectNode> Select(QueryNode &node, bool filtered = false) {
+		if (node.type != QueryNodeType::SELECT_NODE || !node.cte_map.map.empty() || !node.modifiers.empty()) {
+			return nullptr;
+		}
+		auto &s = node.Cast<SelectNode>();
+		if (!s.from_table || (!filtered && s.where_clause) || s.having || s.qualify || s.sample ||
+		    !s.groups.group_expressions.empty() || !s.groups.grouping_sets.empty()) {
+			return nullptr;
+		}
+		return &s;
+	}
+	optional_ptr<SelectNode> Select(const Identifier &name, bool filtered = false) {
+		return ctes.find(name) == ctes.end() ? nullptr : Select(*ctes.at(name)->query_node, filtered);
+	}
+	optional_ptr<JoinRef> Join(const Identifier &name, JoinType type) {
+		auto select = Select(name);
+		if (!select || select->from_table->type != TableReferenceType::JOIN) {
+			return nullptr;
+		}
+		auto &join = select->from_table->Cast<JoinRef>();
+		if (join.type != type || join.ref_type != JoinRefType::REGULAR || !join.condition ||
+		    join.condition->GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+			return nullptr;
+		}
+		return &join;
+	}
+	Identifier InputColumn(const Identifier &step, const Identifier &alias, const Identifier &input) {
+		auto select = Select(step);
+		if (!select || alias.empty()) {
+			return Identifier();
+		}
+		auto &names = ctes.at(step)->aliases;
+		auto pos = idx_t(std::find(names.begin(), names.end(), alias) - names.begin());
+		return names.size() == select->select_list.size() && pos < names.size()
+		           ? Column(*select->select_list[pos], input)
+		           : Identifier();
+	}
+	bool SiblingLookups(const Identifier &step, SharedKeyPair &pair) {
+		pair.second = Join(step, JoinType::LEFT);
+		if (!pair.second) {
+			return false;
+		}
+		auto middle = Relation(*pair.second->left);
+		pair.first = Join(middle, JoinType::LEFT);
+		if (!pair.first) {
+			return false;
+		}
+		pair.driver = Relation(*pair.first->left);
+		auto &a = pair.first->condition->Cast<ComparisonExpression>();
+		auto &b = pair.second->condition->Cast<ComparisonExpression>();
+		pair.key = Column(a.Left(), pair.driver);
+		// The driver key must reach the second join unchanged, even if a CTE
+		// assigned a computed column the same name.
+		return !pair.key.empty() && Column(b.Left(), middle) == pair.key &&
+		       InputColumn(middle, pair.key, pair.driver) == pair.key;
+	}
+};
+
+// A chain of projections and joins cannot invent new non-null values for
+// a column passed through unchanged. Follow that column to a published scan.
+// Its complete key domain is a superset for every scoped repair using it.
+static Identifier LookupDomain(JoinScopeCTEs &scope, Identifier step, const Identifier &key) {
+	for (idx_t depth = 0; depth < scope.ctes.size(); depth++) {
+		auto s = scope.Select(step, true);
+		if (!s) {
+			break;
+		}
+		auto &aliases = scope.ctes.at(step)->aliases;
+		auto pos = idx_t(std::find(aliases.begin(), aliases.end(), key) - aliases.begin());
+		if (pos == aliases.size() || s->select_list.size() != aliases.size() ||
+		    s->select_list[pos]->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			break;
+		}
+		if (s->from_table->type == TableReferenceType::SUBQUERY ||
+		    (s->from_table->type == TableReferenceType::BASE_TABLE &&
+		     !s->from_table->Cast<BaseTableRef>().GetQualifiedName().Catalog().empty())) {
+			return step;
+		}
+		auto &ref = s->select_list[pos]->Cast<ColumnRefExpression>();
+		if (ref.GetColumnName() != key) {
+			break;
+		}
+		if (s->from_table->type == TableReferenceType::JOIN) {
+			auto &join = s->from_table->Cast<JoinRef>();
+			if (ref.ColumnNames().size() != 2 || join.ref_type != JoinRefType::REGULAR ||
+			    (join.type != JoinType::INNER && join.type != JoinType::LEFT)) {
+				break;
+			}
+			auto &name = ref.ColumnNames().front();
+			if (name != scope.Relation(*join.left) && name != scope.Relation(*join.right)) {
+				break;
+			}
+			step = name;
+		} else {
+			step = scope.Relation(*s->from_table);
+			if (scope.Column(ref, step) != key) {
+				break;
+			}
+		}
+	}
+	return Identifier();
+}
+
+struct PublishedLookup {
+	string table;
+	string key;
+	string projection;
+	unique_ptr<TableRef> *input = nullptr;
+	optional_ptr<const DeltaActivityResult::Source> source;
+
+	bool Bind(JoinScopeCTEs &scope, const Identifier &name, const Identifier &alias,
+	          const DeltaActivityResult &activity) {
+		auto s = scope.Select(name);
+		if (!s || alias.empty() ||
+		    (s->from_table->type != TableReferenceType::SUBQUERY &&
+		     s->from_table->type != TableReferenceType::BASE_TABLE) ||
+		    !s->from_table->column_name_alias.empty() || s->from_table->sample) {
+			return false;
+		}
+		auto &aliases = scope.ctes.at(name)->aliases;
+		if (aliases.size() != s->select_list.size() || std::count(aliases.begin(), aliases.end(), alias) != 1) {
+			return false;
+		}
+		vector<string> columns;
+		for (idx_t i = 0; i < aliases.size(); i++) {
+			auto &item = *s->select_list[i];
+			if (item.GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+			    item.Cast<ColumnRefExpression>().ColumnNames().size() != 1) {
+				return false;
+			}
+			auto &col = item.Cast<ColumnRefExpression>().GetColumnName();
+			if (col == Identifier("openivm_ordinal")) {
+				return false;
+			}
+			columns.push_back(col.GetIdentifierName());
+			if (aliases[i] == alias) {
+				key = col.GetIdentifierName();
+			}
+		}
+		projection = SqlUtils::JoinQuotedColumns(columns);
+		bool direct = s->from_table->type == TableReferenceType::BASE_TABLE;
+		auto body = direct ? s->from_table->ToString() : s->from_table->Cast<SubqueryRef>().subquery->node->ToString();
+		for (auto &candidate : activity.sources) {
+			if (candidate.current_publication.empty()) {
+				continue;
+			}
+			table = SqlUtils::FullName(candidate.catalog_name, candidate.schema_name, candidate.source_table_name);
+			if (direct ? body == table : body == "SELECT *, CAST(0 AS BIGINT) AS openivm_ordinal FROM " + table) {
+				source = &candidate;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool BindRight(JoinScopeCTEs &scope, JoinRef &join, const DeltaActivityResult &activity) {
+		// Replace only this reference. Keep the optional semi join from
+		// RestrictSiblingLookups, and leave all other uses of the lookup alone.
+		input = &join.right;
+		auto name = scope.Relation(*join.right);
+		if (join.right->type == TableReferenceType::SUBQUERY && join.right->column_name_alias.empty()) {
+			auto s = scope.Select(*join.right->Cast<SubqueryRef>().subquery->node);
+			if (!s || s->from_table->type != TableReferenceType::JOIN || s->select_list.size() != 1 ||
+			    s->select_list.front()->ToString() != "openivm_lookup.*") {
+				return false;
+			}
+			auto &semi = s->from_table->Cast<JoinRef>();
+			if (semi.type != JoinType::SEMI ||
+			    scope.Relation(*semi.left, Identifier("openivm_lookup")) != join.right->alias) {
+				return false;
+			}
+			input = &semi.left;
+			name = join.right->alias;
+		}
+		auto right = scope.Column(join.condition->Cast<ComparisonExpression>().Right(), name);
+		return Bind(scope, name, right, activity);
+	}
+};
+
+// Retain just the last pair on this client. Both the domain and each result
+// must fit a single vector and block. Never truncate a set or deduplicate matches.
+struct SharedLookupRows : public ClientContextState {
+	mutex guard;
+	vector<string> identity;
+	vector<shared_ptr<ColumnDataCollection>> rows;
+
+	int64_t snapshot = -1;
+	static shared_ptr<ColumnDataCollection> SmallRows(shared_ptr<ColumnDataCollection> data) {
+		if (data->Count() > STANDARD_VECTOR_SIZE) {
+			return nullptr;
+		}
+		auto bytes = data->SizeInBytes();
+		if (bytes <= DEFAULT_BLOCK_ALLOC_SIZE) {
+			return data;
+		}
+		// A parallel scan may allocate one nearly empty vector per worker.
+		// Allow one block per input chunk during compaction, but keep only
+		// one packed vector, including its string heap.
+		if (bytes > data->ChunkCount() * DEFAULT_BLOCK_ALLOC_SIZE) {
+			return nullptr;
+		}
+		auto packed = make_shared_ptr<ColumnDataCollection>(data->GetAllocator(), data->Types());
+		packed->Append(*data);
+		if (packed->SizeInBytes() > DEFAULT_BLOCK_ALLOC_SIZE) {
+			return nullptr;
+		}
+		return packed;
+	}
+
+	bool Load(ClientContext &caller, const PublishedLookup &domain, const PublishedLookup (&lookups)[2],
+	          MVProfiler &profiler) {
+		int64_t since = -1;
+		vector<string> requested;
+		for (auto p : {&domain, &lookups[0], &lookups[1]}) {
+			auto &src = *p->source;
+			if (domain.source->catalog_name != src.catalog_name ||
+			    domain.source->current_snapshot_id != src.current_snapshot_id) {
+				return false;
+			}
+			since = MaxValue(since, src.unchanged_since);
+			auto entry = SqlUtils::TryGetTable(caller, src.catalog_name, src.schema_name, src.source_table_name);
+			if (!entry || !entry->ColumnExists(Identifier(p->key))) {
+				return false;
+			}
+			auto type = entry->GetColumn(Identifier(p->key)).GetType();
+			if (type != LogicalType::VARCHAR || !StringType::GetCollation(type).empty()) {
+				return false;
+			}
+			requested.push_back(src.current_publication);
+			requested.push_back(p->key);
+			requested.push_back(p == &domain ? "" : p->projection);
+		}
+		auto current = domain.source->current_snapshot_id;
+		if (identity == requested && snapshot >= since && snapshot <= current) {
+			profiler.AddMeasuredStep("ducklake_lookup_rows_reuse", 0);
+			return true;
+		}
+		auto limit = " LIMIT " + to_string(STANDARD_VECTOR_SIZE + 1);
+		auto key = SqlUtils::QuoteIdentifier(domain.key);
+		// Keep keys as typed data, including strings with embedded NULs. Each
+		// lookup sees the same domain in the caller's transaction.
+		auto domain_keys = "SELECT DISTINCT " + key + " FROM " + domain.table + " WHERE " + key + " IS NOT NULL";
+		if (!SmallRows(QueryTransactionProgram(caller, domain_keys + limit))) {
+			return false;
+		}
+		vector<shared_ptr<ColumnDataCollection>> replacement;
+		for (auto &lookup : lookups) {
+			auto small = SmallRows(QueryTransactionProgram(
+			    caller, "SELECT " + lookup.projection + " FROM " + lookup.table + " WHERE " +
+			                SqlUtils::QuoteIdentifier(lookup.key) + " IN (" + domain_keys + ")" + limit));
+			if (!small) {
+				return false;
+			}
+			replacement.emplace_back(std::move(small));
+		}
+		rows = std::move(replacement);
+		identity = std::move(requested);
+		snapshot = current;
+		profiler.AddMeasuredStep("ducklake_lookup_rows_build", 0);
+		return true;
+	}
+};
+
+void BindSharedDuckLakeLookups(ClientContext &caller, SQLStatement &statement, const DeltaActivityResult &activity,
+                               MVProfiler &profiler) {
+	auto &insert = statement.Cast<InsertStatement>().node->select_statement;
+	if (!insert || insert->node->type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &from = insert->node->Cast<SelectNode>().from_table;
+	if (!from || from->type != TableReferenceType::SUBQUERY) {
+		return;
+	}
+	JoinScopeCTEs scope(*from->Cast<SubqueryRef>().subquery->node);
+	for (auto &entry : scope.ctes) {
+		SharedKeyPair pair;
+		if (!scope.SiblingLookups(entry.first, pair)) {
+			continue;
+		}
+		auto parent = scope.Select(pair.driver);
+		if (!parent || parent->from_table->type != TableReferenceType::JOIN ||
+		    parent->from_table->Cast<JoinRef>().type != JoinType::LEFT) {
+			continue;
+		}
+		PublishedLookup domain, lookups[2];
+		if (!domain.Bind(scope, LookupDomain(scope, pair.driver, pair.key), pair.key, activity) ||
+		    !lookups[0].BindRight(scope, *pair.first, activity) ||
+		    !lookups[1].BindRight(scope, *pair.second, activity)) {
+			continue;
+		}
+		auto cache = caller.registered_state->GetOrCreate<SharedLookupRows>("openivm_shared_lookup_rows");
+		lock_guard<mutex> lock(cache->guard);
+		if (!cache->Load(caller, domain, lookups, profiler)) {
+			break;
+		}
+		for (idx_t i = 0; i < 2; i++) {
+			auto &ref = *lookups[i].input;
+			auto &name = ref->Cast<BaseTableRef>().Table();
+			auto bound = make_uniq<ColumnDataRef>(cache->rows[i], scope.ctes.at(name)->aliases);
+			bound->alias = ref->alias.empty() ? name : ref->alias;
+			ref = std::move(bound);
+		}
+		return;
+	}
+	return;
+}
+
+// A scoped driver can be tiny even when DuckDB estimates that each LEFT JOIN
+// multiplies its cardinality. If two lookups consume exactly the same driver
+// column, reduce both with the same set of keys before building their hash tables.
+// A SEMI JOIN keeps every duplicate of a matching lookup row.
+static string RestrictSiblingLookups(const string &query) {
+	auto first_join = query.find(" LEFT JOIN ");
+	if (first_join == string::npos || query.find(" LEFT JOIN ", first_join + 1) == string::npos) {
+		return query;
+	}
+	auto statement = ParseScopeQuery(query);
+	auto &ctes = statement->node->cte_map.map;
+	JoinScopeCTEs scope(*statement->node);
+	// Prefer the latest pair. Estimates have accumulated the fan-out of all earlier joins there.
+	for (auto entry = ctes.rbegin(); entry != ctes.rend(); ++entry) {
+		SharedKeyPair pair;
+		if (!scope.SiblingLookups(entry->first, pair) || !scope.Join(pair.driver, JoinType::LEFT) ||
+		    ctes.at(pair.driver)->materialized == CTEMaterialize::CTE_MATERIALIZE_NEVER) {
+			continue;
+		}
+		auto &driver = pair.driver;
+		auto &key = pair.key;
+		auto right_a = scope.Column(pair.first->condition->Cast<ComparisonExpression>().Right(),
+		                            scope.Relation(*pair.first->right));
+		auto right_b = scope.Column(pair.second->condition->Cast<ComparisonExpression>().Right(),
+		                            scope.Relation(*pair.second->right));
+		if (right_a.GetIdentifierName().empty() || right_b.GetIdentifierName().empty()) {
+			continue;
+		}
+		auto quote = [](const Identifier &id) {
+			return SqlUtils::QuoteIdentifier(id.GetIdentifierName());
+		};
+		auto restrict_lookup = [&](JoinRef &join, const Identifier &lookup_key) {
+			auto lookup = scope.Relation(*join.right);
+			auto sql = "SELECT openivm_lookup.* FROM " + quote(lookup) + " openivm_lookup SEMI JOIN " + quote(driver) +
+			           " openivm_keys ON openivm_keys." + quote(key) + " = openivm_lookup." + quote(lookup_key);
+			join.right = make_uniq<SubqueryRef>(ParseScopeQuery(sql), lookup);
+		};
+		ctes.at(driver)->materialized = CTEMaterialize::CTE_MATERIALIZE_ALWAYS;
+		restrict_lookup(*pair.first, right_a);
+		restrict_lookup(*pair.second, right_b);
+		return statement->node->ToString();
+	}
+	return query;
+}
+
+// Keep the generated LOWER(COALESCE(column, constant)) expression and its
+// binding intact when changing the input from the joined row to the lookup.
+static string LookupOnlyComparison(JoinScopeCTEs &scope, const ParsedExpression &value, const Identifier &joined,
+                                   const Identifier &lookup) {
+	if (value.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return {};
+	}
+	auto copy = value.Copy();
+	auto &fn = copy->Cast<FunctionExpression>();
+	auto &name = fn.GetQualifiedName();
+	if (name.Catalog() != Identifier("system") || name.Schema() != Identifier("main") ||
+	    fn.FunctionName() != Identifier("lower") || fn.Distinct() || fn.Filter() ||
+	    (fn.OrderBy() && !fn.OrderBy()->orders.empty()) || fn.GetArguments().size() != 1) {
+		return {};
+	}
+	auto &arg = *fn.GetArgumentsMutable().front().GetExpressionMutable();
+	if (arg.GetExpressionType() != ExpressionType::OPERATOR_COALESCE) {
+		return {};
+	}
+	auto &children = arg.Cast<OperatorExpression>().GetChildrenMutable();
+	if (children.size() != 2 || children[1]->GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return {};
+	}
+	auto col = scope.Column(*children[0], joined);
+	if (col.empty() || scope.Column(*children[0], lookup) != col || scope.InputColumn(joined, col, lookup) != col) {
+		return {};
+	}
+	children.front() = make_uniq<ColumnRefExpression>(col, lookup);
+	return copy->ToString();
+}
+
+// A key-only UNION of semi joins against different fields of the same
+// lookup can test both fields in one scan. This preserves membership,
+// not multiplicity. Only the set of affected keys can consume this SQL.
+string CombineDuckLakeLookupScans(const string &query) {
+	if (query.find(" SEMI JOIN ") == string::npos || query.find(" UNION ALL ") == string::npos) {
+		return query;
+	}
+	auto statement = ParseScopeQuery(query);
+	JoinScopeCTEs scope(*statement->node);
+	auto &ctes = scope.ctes;
+	struct Probe {
+		Identifier scan;
+		idx_t key;
+		idx_t result;
+		Identifier delta;
+		Identifier match;
+		Identifier lookup;
+		Identifier lookup_key;
+		string expression;
+	};
+	auto direct_scan = [&](const Identifier &name) {
+		auto scan = scope.Select(name, true);
+		if (!scan || scan->from_table->type != TableReferenceType::BASE_TABLE || scan->from_table->sample ||
+		    scan->from_table->Cast<BaseTableRef>().GetQualifiedName().Catalog().empty() ||
+		    scan->select_list.size() != ctes.at(name)->aliases.size() ||
+		    !std::all_of(scan->select_list.begin(), scan->select_list.end(),
+		                 [](const auto &col) { return col->GetExpressionClass() == ExpressionClass::COLUMN_REF; })) {
+			return false;
+		}
+		if (scan->where_clause) {
+			if (scan->where_clause->GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+				return false;
+			}
+			auto &filter = scan->where_clause->Cast<ComparisonExpression>();
+			if (filter.Left().GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+			    filter.Right().GetExpressionClass() != ExpressionClass::CONSTANT) {
+				return false;
+			}
+		}
+		return true;
+	};
+	auto read = [&](QueryNode &node, Probe &out) {
+		auto arm = scope.Select(node);
+		if (!arm || arm->select_list.size() != 1 || arm->select_list.front()->ToString() != "*") {
+			return false;
+		}
+		auto project = scope.Select(scope.Relation(*arm->from_table));
+		if (!project || project->select_list.size() != 1) {
+			return false;
+		}
+		auto name = scope.Relation(*project->from_table);
+		auto join = scope.Join(name, JoinType::SEMI);
+		if (!join) {
+			return false;
+		}
+		auto driver = scope.Relation(*join->left);
+		auto input = scope.Select(driver, true);
+		out.delta = scope.Relation(*join->right);
+		if (!input || out.delta.empty()) {
+			return false;
+		}
+		auto &condition = join->condition->Cast<ComparisonExpression>();
+		auto value = &condition.Left();
+		out.match = scope.Column(condition.Right(), out.delta);
+		if (out.match.empty()) {
+			value = &condition.Right();
+			out.match = scope.Column(condition.Left(), out.delta);
+		}
+		if (out.match.empty()) {
+			return false;
+		}
+		auto result = scope.InputColumn(name, scope.Column(*project->select_list.front(), name), driver);
+		auto key = scope.Column(*value, driver);
+		if (auto outer = scope.Join(driver, JoinType::LEFT)) {
+			// A LEFT JOIN before this probe can contribute a match either
+			// through its lookup row or through the padded NULL row. Only
+			// move the comparison if it reads the lookup alone.
+			out.lookup = scope.Relation(*outer->right);
+			auto left = scope.Relation(*outer->left);
+			auto &on = outer->condition->Cast<ComparisonExpression>();
+			key = scope.Column(on.Left(), left);
+			out.lookup_key = scope.Column(on.Right(), out.lookup);
+			if (key.empty() || out.lookup_key.empty()) {
+				key = scope.Column(on.Right(), left);
+				out.lookup_key = scope.Column(on.Left(), out.lookup);
+			}
+			out.expression = LookupOnlyComparison(scope, *value, driver, out.lookup);
+			if (out.lookup_key.empty() || out.expression.empty() || !direct_scan(out.lookup)) {
+				return false;
+			}
+			result = scope.InputColumn(driver, result, left);
+			driver = left;
+			input = scope.Select(driver, true);
+			if (!input) {
+				return false;
+			}
+		}
+		// Optimizer pruning can leave an intervening projection of
+		// direct columns and typed NULL placeholders.
+		auto projected = scope.Relation(*input->from_table);
+		out.scan = projected.empty() ? driver : projected;
+		if (!direct_scan(out.scan)) {
+			return false;
+		}
+		auto &columns = ctes.at(out.scan)->aliases;
+		auto index = [&](const Identifier &id) {
+			auto col = projected.empty() ? id : scope.InputColumn(driver, id, out.scan);
+			return idx_t(std::find(columns.begin(), columns.end(), col) - columns.begin());
+		};
+		out.key = index(key);
+		out.result = index(result);
+		return out.key < columns.size() && out.result < columns.size();
+	};
+	for (auto &entry : ctes) {
+		auto join = scope.Join(entry.first, JoinType::SEMI);
+		if (!join) {
+			continue;
+		}
+		auto name = scope.Relation(*join->right);
+		if (name.empty()) {
+			continue;
+		}
+		auto &info = *ctes.at(name);
+		auto &node = *info.query_node;
+		if (node.type != QueryNodeType::SET_OPERATION_NODE || info.aliases.size() != 1 || !node.modifiers.empty() ||
+		    !node.cte_map.map.empty()) {
+			continue;
+		}
+		auto &op = node.Cast<SetOperationNode>();
+		if (!op.setop_all || op.setop_type != SetOperationType::UNION || op.children.size() < 2) {
+			continue;
+		}
+		for (idx_t i = 0; i + 1 < op.children.size(); i++) {
+			Probe a;
+			if (!read(*op.children[i], a)) {
+				continue;
+			}
+			auto &cols = ctes.at(a.scan)->aliases;
+			auto quote = [](const Identifier &id) {
+				return SqlUtils::QuoteIdentifier(id.GetIdentifierName());
+			};
+			auto prefix = "SELECT " + quote(cols[a.result]) + " FROM ";
+			string unmatched;
+			auto predicate = [&](Probe &p) {
+				auto col = quote(cols[p.key]);
+				if (p.lookup.empty()) {
+					return col + " IN (SELECT " + quote(p.match) + " FROM " + quote(p.delta) + ")";
+				}
+				auto lookup = quote(p.lookup);
+				auto right = quote(p.lookup_key);
+				auto delta = quote(p.delta);
+				auto test = " SEMI JOIN " + delta + " ON " + p.expression + " = " + delta + "." + quote(p.match);
+				// Evaluate the default once on a typed NULL from an empty
+				// LEFT JOIN. Only search for missing rows if it matched.
+				auto padded = "(VALUES (0)) v(openivm_probe_pad) LEFT JOIN " + lookup + " ON FALSE";
+				unmatched = " UNION ALL " + prefix + "(SELECT * FROM " + quote(a.scan) +
+				            " WHERE EXISTS (SELECT 1 FROM " + padded + test + ")) driver ANTI JOIN " + lookup +
+				            " ON driver." + col + " = " + lookup + "." + right;
+				return col + " IN (SELECT " + right + " FROM " + lookup + test + ")";
+			};
+			vector<string> tests {predicate(a)};
+			for (idx_t j = i + 1; j < op.children.size(); j++) {
+				Probe b;
+				if (!read(*op.children[j], b) || a.result != b.result ||
+				    (a.key == b.key && a.lookup.empty() == b.lookup.empty()) ||
+				    (!b.lookup.empty() && !unmatched.empty()) || cols.size() != ctes.at(b.scan)->aliases.size() ||
+				    !ctes.at(a.scan)->query_node->Equals(ctes.at(b.scan)->query_node.get())) {
+					break;
+				}
+				tests.push_back(predicate(b));
+			}
+			if (tests.size() < 2) {
+				continue;
+			}
+			auto merged =
+			    ParseScopeQuery(prefix + quote(a.scan) + " WHERE " + StringUtil::Join(tests, " OR ") + unmatched);
+			// Change only the semi join's input. A second consumer of the
+			// same UNION might observe duplicates when both probes match.
+			if (op.children.size() > tests.size()) {
+				auto copy = node.Copy();
+				auto &legs = copy->Cast<SetOperationNode>().children;
+				legs[i] = std::move(merged->node);
+				for (idx_t j = 1; j < tests.size(); j++) {
+					legs.erase_at(i + 1);
+				}
+				merged->node = std::move(copy);
+			}
+			join->right = make_uniq<SubqueryRef>(std::move(merged), name);
+			join->right->column_name_alias = info.aliases;
+			return statement->node->ToString();
+		}
+	}
+	return query;
+}
+
 static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const string &view_name,
                                               const vector<string> &delta_table_names, const string &data_table,
                                               const string &view_query_sql, const string &qdv,
@@ -1472,6 +2182,10 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 		return "";
 	}
 
+	if (all_ducklake && !retain_scope && identity.dialect == SqlDialect::DUCKDB &&
+	    !key_source.identity_columns.empty()) {
+		pushed_query = RestrictSiblingLookups(pushed_query);
+	}
 	string affected = "EXISTS (SELECT 1 FROM openivm_affected _d WHERE _d." + lk + " IS NOT DISTINCT FROM ";
 	string delete_match = "_d." + lk + " IS NOT DISTINCT FROM openivm_delete_target." + lk;
 	OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN affected-key pushdown for %s via %s[%llu].%s\n", view_name.c_str(),
@@ -1672,7 +2386,7 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
                                              const string &view_query_sql, const string &delta_ts_filter,
                                              const string &catalog_prefix, bool can_use_runtime_delta_shape,
                                              bool nullable_side_quiet, const RowIdentity &identity,
-                                             RefreshPublicationScope *signed_scope) {
+                                             RefreshPublicationScope *signed_scope, bool *scratch_keys_only) {
 	string qdv = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string lk = SqlUtils::QuoteIdentifier(string(openivm::LEFT_KEY_COL));
 	string mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
@@ -1704,6 +2418,11 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
 		                                             affected + "openivm_lj." + lk + delta_where + ")");
 	}
 	if (negative_delta_guard.empty()) {
+		// Only the key-replacement path can discard row images. The hybrid above and
+		// the guarded append below also consume payloads and signed multiplicities.
+		if (scratch_keys_only) {
+			*scratch_keys_only = true;
+		}
 		return pushed_refresh;
 	}
 
@@ -1751,7 +2470,7 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
                                 const string &catalog_prefix, bool has_full_outer, bool has_left_join,
                                 bool skip_proj_delete, bool insert_only, const vector<string> &active_delta_table_names,
                                 bool can_use_runtime_delta_shape, string *appended_rows, const RowIdentity &identity,
-                                RefreshPublicationScope *left_join_signed_scope) {
+                                RefreshPublicationScope *left_join_signed_scope, bool *scratch_keys_only) {
 	if (has_full_outer) {
 		return BuildFullOuterProjectionRefresh(metadata, view_name, delta_table_names, data_table, view_query_sql,
 		                                       delta_ts_filter, catalog_prefix);
@@ -1759,9 +2478,10 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
 	if (has_left_join) {
 		bool nullable_side_quiet = LeftJoinDeltaNullableQuiet(metadata, view_name, active_delta_table_names);
 		if (!insert_only || !nullable_side_quiet) {
-			return BuildLeftJoinProjectionRefresh(
-			    metadata, view_name, identity.columns, delta_table_names, data_table, view_query_sql, delta_ts_filter,
-			    catalog_prefix, can_use_runtime_delta_shape, nullable_side_quiet, identity, left_join_signed_scope);
+			return BuildLeftJoinProjectionRefresh(metadata, view_name, identity.columns, delta_table_names, data_table,
+			                                      view_query_sql, delta_ts_filter, catalog_prefix,
+			                                      can_use_runtime_delta_shape, nullable_side_quiet, identity,
+			                                      left_join_signed_scope, scratch_keys_only);
 		}
 		OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN insert-only append for %s (nullable side quiet)\n", view_name.c_str());
 		skip_proj_delete = true;
@@ -1794,7 +2514,10 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 	}
 	auto metadata_location = RefreshMetadata::UseCatalog(context, con, resolved.view_catalog_name);
 	RefreshMetadata metadata(con);
-	auto key = metadata.FindViewKey(resolved.view_catalog_name, resolved.view_schema_name, name);
+	// The successful registry lookup also gives the exact spelling of the
+	// catalog and schema. Only fallback resolution needs another lookup.
+	RefreshMetadata::StoredViewLocation location;
+	auto key = metadata.FindViewKey(resolved.view_catalog_name, resolved.view_schema_name, name, false, &location);
 	// Before the first materialized view there is no metadata to search or to point the user at. A missing
 	// view registry next to existing source metadata is damage, and keeps the detailed error below.
 	auto table_exists = [&](const char *table) {
@@ -1850,7 +2573,9 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 		                       "view_catalog and view_schema in %s",
 		                       view_name, RefreshMetadata::MetadataTable(con, openivm::VIEWS_TABLE));
 	}
-	auto location = metadata.GetStoredViewLocation(key, resolved.view_catalog_name, resolved.view_schema_name);
+	if (location.catalog_name.empty() || location.schema_name.empty()) {
+		location = metadata.GetStoredViewLocation(key, resolved.view_catalog_name, resolved.view_schema_name);
+	}
 	resolved.view_catalog_name = location.catalog_name;
 	resolved.view_schema_name = location.schema_name;
 	resolved.view_name = key;
@@ -1871,9 +2596,8 @@ RefreshTarget RefreshTarget::ForView(Connection &con, const RefreshMetadata::Reg
 	return result;
 }
 
-DuckLakeSourceLocation ResolveDuckLakeSourceLocation(Connection &con, const RefreshTarget &target,
+DuckLakeSourceLocation ResolveDuckLakeSourceLocation(RefreshMetadata &metadata, const RefreshTarget &target,
                                                      const string &table_name) {
-	RefreshMetadata metadata(con);
 	auto source_location =
 	    metadata.GetSourceLocation(target.view_name, table_name, target.SourceCatalog(), target.SourceSchema());
 	DuckLakeSourceLocation loc {source_location.catalog_name, source_location.schema_name, source_location.table_name};
@@ -1896,8 +2620,8 @@ DuckLakeSourceLocation ResolveDuckLakeSourceLocation(Connection &con, const Refr
 }
 
 vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &metadata, const RefreshTarget &target,
-                                                              Connection &con,
-                                                              const vector<string> &delta_table_names) {
+                                                              Connection &con, const vector<string> &delta_table_names,
+                                                              optional_ptr<const DeltaActivityResult> activity) {
 	const auto &view_name = target.view_name;
 	vector<GroupRecomputeDeltaSpec> delta_specs;
 	string ducklake_catalog;
@@ -1914,11 +2638,13 @@ vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &m
 				ducklake_catalog =
 				    ResolveDuckLakeCatalogName(con, target.view_catalog_name, target.attached_db_catalog_name);
 			}
-			auto loc = ResolveDuckLakeSourceLocation(con, {view_name, ducklake_catalog, ducklake_schema}, dt);
+			auto loc = ResolveDuckLakeSourceLocation(metadata, {view_name, ducklake_catalog, ducklake_schema}, dt);
 			spec.ducklake_catalog = loc.catalog_name;
 			spec.ducklake_schema = loc.schema_name;
 			spec.last_snapshot_id = metadata.GetLastSnapshotId(view_name, dt);
 			spec.current_snapshot_id = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
+			spec.ducklake_insertions =
+			    DuckLakeInsertions(activity, {dt, loc, spec.last_snapshot_id, spec.current_snapshot_id});
 			// A view created over a parent that was published at a pinned snapshot names the publication, while the
 			// parent's changes are tracked on its maintenance table. Any other view names that table itself.
 			auto parent = PublishedSourceViewName(spec.base_table);
@@ -1994,7 +2720,7 @@ openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const RefreshTa
 			string catalog_name = source.catalog_name;
 			string schema_name = source.schema_name;
 			if (catalog_name.empty() || schema_name.empty()) {
-				auto loc = ResolveDuckLakeSourceLocation(con, target, source.table_name);
+				auto loc = ResolveDuckLakeSourceLocation(metadata, target, source.table_name);
 				catalog_name = loc.catalog_name;
 				schema_name = loc.schema_name;
 			}

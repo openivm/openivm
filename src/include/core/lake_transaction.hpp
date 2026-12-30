@@ -55,7 +55,9 @@ public:
 	// OpenIVM is about to write `table` on `lake`, which For() returned to `caller`.
 	static void RecordWrite(ClientContext &caller, ClientContext &lake, const QualifiedName &table);
 	// The data steps of CREATE or refresh finished. Later steps may now read their output.
-	static void RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name);
+	using OnPublication = std::function<void(ClientContext &, int64_t)>;
+	static void RecordRefresh(ClientContext &caller, const MetadataLocation &location, const string &view_name,
+	                          OnPublication publish = {});
 	// Binding itself can flush inlined deletions. That write survives even if no operator runs.
 	static void RecordBindWrite(ClientContext &caller, AttachedDatabase &database);
 	// A statement of the user is planned in the transaction of `caller`, by itself or in a hook. This finds what it
@@ -80,6 +82,7 @@ public:
 	void StatementBegin(ClientContext &context) override;
 	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override;
 	void TransactionBegin(MetaTransaction &transaction, ClientContext &context) override;
+	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override;
 	bool CanRequestRebind() override;
 	RebindQueryInfo OnFinalizePrepare(ClientContext &context, PreparedStatementData &prepared,
 	                                  PreparedStatementMode mode) override;
@@ -119,6 +122,10 @@ private:
 	// changes that the attempt commits.
 	bool retried = false;
 	bool recorded = false;
+	// Optional optimization facts about one isolated refresh. Only the successful
+	// attempt can identify the snapshot to which they belong.
+	OnPublication on_publication;
+	int64_t commit_snapshot = -1;
 
 	// About the transaction of a connection that uses lakes: the connections whose images its statement outdated.
 	struct StatementLake {
