@@ -1376,10 +1376,13 @@ string SparkBridgeInitialLoadSQL(ClientContext &context, const string &view_quer
 	}
 	Planner planner(context);
 	planner.CreatePlan(std::move(statement));
-	NeutralizeNestedZeroCounts(*planner.plan, IdentifiersToStrings(planner.names));
+	// Rebinding a DISTINCT over a window can replace the original aliases with
+	// generated aggregate names. Publication still refers to the bound names.
+	auto names = IdentifiersToStrings(planner.names);
+	NeutralizeNestedZeroCounts(*planner.plan, names);
 	LowerNegativeSignWitness(context, *planner.plan, SqlDialect::SPARK);
 	if (selected_input_columns.empty()) {
-		return RenderPlanSQL(context, planner.plan, {});
+		return RenderPlanSQL(context, planner.plan, names);
 	}
 	auto ast = LogicalPlanToAst(context, planner.plan, SqlDialect::DUCKDB, {},
 	                            CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);

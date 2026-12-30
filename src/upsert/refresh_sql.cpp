@@ -1896,6 +1896,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	};
 	OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: %s\n", RefreshTypeName(dispatch_refresh_type));
 	auto dispatch_start = profile_now();
+	bool embeds_stored_query = dispatch_refresh_type == RefreshType::WINDOW_PARTITION;
 	switch (dispatch_refresh_type) {
 	case RefreshType::AGGREGATE_HAVING: {
 		// Without HAVING MERGE every delta shape recomputes the affected groups.
@@ -2104,6 +2105,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		} else {
 			bool use_runtime_shape = cross_system && !active_facts.compile_only &&
 			                         !(refresh_delta_activity && refresh_delta_activity->published_preserved_input);
+			// Outer-join key repairs reinsert rows from the stored query, just like window partitions.
+			embeds_stored_query = has_left_join || has_full_outer;
 			auto compile_projection = [&](ProjectionDeleteRetryPlan *retry, string *appended_rows) {
 				return CompileProjectionRefresh(
 				    metadata, view_name, delta_table_names, data_table, view_query_sql, delta_ts_filter,
@@ -3137,9 +3140,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		if (target_dialect == SqlDialect::SPARK) {
 			data_sql = SparkPortableRefreshSQL(data_sql);
 		}
-		// A window-partition program recomputes partitions from the stored query text.
 		return finalize_refresh_sql(split_metadata ? data_sql : meta_pre_sql + data_sql + meta_post_sql, false,
-		                            dispatch_refresh_type == RefreshType::WINDOW_PARTITION);
+		                            embeds_stored_query);
 	};
 	string clean_query = build_program(upsert_query);
 	if (!fallback_upsert_query.empty()) {
