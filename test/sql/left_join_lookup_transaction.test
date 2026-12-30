@@ -18,22 +18,18 @@ BEGIN;
 UPDATE d SET name = 'D1' WHERE k = 1;
 PRAGMA refresh('v');
 
-query II
-SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
-       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v));
+query IIII
+(FROM v EXCEPT ALL FROM q) UNION ALL (FROM q EXCEPT ALL FROM v);
 ----
-0	0
 
 # Now the same transaction gives a key a second row, so its outputs cannot be rewritten in place.
 statement ok
 INSERT INTO d VALUES (1, 'second', 0), (8, 'd8', 0);
 PRAGMA refresh('v');
 
-query II
-SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
-       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v));
+query IIII
+(FROM v EXCEPT ALL FROM q) UNION ALL (FROM q EXCEPT ALL FROM v);
 ----
-0	0
 
 # Uncommitted changes that cancel out, or that touch no column the view reads.
 statement ok
@@ -42,20 +38,16 @@ INSERT INTO e VALUES (3, 'e3');
 UPDATE d SET unread = 1;
 PRAGMA refresh('v');
 
-query II
-SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
-       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v));
+query IIII
+(FROM v EXCEPT ALL FROM q) UNION ALL (FROM q EXCEPT ALL FROM v);
 ----
-0	0
 
 statement ok
 ROLLBACK;
 
-query II
-SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
-       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v));
+query IIII
+(FROM v EXCEPT ALL FROM q) UNION ALL (FROM q EXCEPT ALL FROM v);
 ----
-0	0
 
 # A committed change that an uncommitted one duplicates.
 statement ok
@@ -64,11 +56,9 @@ BEGIN;
 INSERT INTO d VALUES (2, 'second', 0);
 PRAGMA refresh('v');
 
-query II
-SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
-       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v));
+query IIII
+(FROM v EXCEPT ALL FROM q) UNION ALL (FROM q EXCEPT ALL FROM v);
 ----
-0	0
 
 # The view is still current after the commit.
 statement ok
@@ -76,8 +66,6 @@ COMMIT;
 DELETE FROM d WHERE name = 'second';
 PRAGMA refresh('v');
 
-query II
-SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)),
-       (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v));
+query IIII
+(FROM v EXCEPT ALL FROM q) UNION ALL (FROM q EXCEPT ALL FROM v);
 ----
-0	0

@@ -2,15 +2,7 @@
 # description: The hook of a view that a refresh skips does not decide how the other views commit
 # group: [sql]
 
-require openivm
-
-require parquet
-
-statement ok
-INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
-
-statement ok
-LOAD ducklake;
+include test/sql/load_ducklake.test_template
 
 statement ok
 SET openivm_disable_daemon = true;
@@ -112,9 +104,8 @@ PRAGMA refresh('dl.d');
 DELETE FROM tmp;
 
 query I
-SELECT count(*) FROM ((SELECT * FROM dl.d EXCEPT ALL SELECT count(*) FROM dl.unchanged) UNION ALL (SELECT count(*) FROM dl.unchanged EXCEPT ALL SELECT * FROM dl.d));
+(FROM dl.d EXCEPT ALL SELECT count(*) FROM dl.unchanged) UNION ALL (SELECT count(*) FROM dl.unchanged EXCEPT ALL FROM dl.d);
 ----
-0
 
 # A temporary write alone gives a later view nothing to refresh.
 statement ok

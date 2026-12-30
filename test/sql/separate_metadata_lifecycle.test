@@ -2,15 +2,7 @@
 # description: CREATE and DROP of a view whose metadata is in another database either succeed or leave nothing that a retry cannot repair
 # group: [sql]
 
-require openivm
-
-require parquet
-
-statement ok
-INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
-
-statement ok
-LOAD ducklake;
+include test/sql/load_ducklake.test_template
 
 statement ok
 INSTALL sqlite_scanner;

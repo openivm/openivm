@@ -2,15 +2,7 @@
 # description: A transaction can refresh a view that it created, replaced or gave a dependent view itself
 # group: [sql]
 
-require openivm
-
-require parquet
-
-statement ok
-INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
-
-statement ok
-LOAD ducklake;
+include test/sql/load_ducklake.test_template
 
 statement ok
 SET openivm_disable_daemon = true;
@@ -137,11 +129,9 @@ UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = hook(
 statement ok
 PRAGMA refresh('{catalog}.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM {catalog}.a EXCEPT ALL SELECT count(*) FROM {catalog}.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM {catalog}.t EXCEPT ALL SELECT * FROM {catalog}.a));
+query I
+(FROM {catalog}.a EXCEPT ALL SELECT count(*) FROM {catalog}.t) UNION ALL (SELECT count(*) FROM {catalog}.t EXCEPT ALL FROM {catalog}.a);
 ----
-0	0
 
 query I
 SELECT n FROM {catalog}.x;

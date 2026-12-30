@@ -2,15 +2,7 @@
 # description: Views of a lake stay correct while writers and refreshes on other connections make DuckLake retry its commits
 # group: [sql]
 
-require openivm
-
-require parquet
-
-statement ok
-INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
-
-statement ok
-LOAD ducklake;
+include test/sql/load_ducklake.test_template
 
 statement ok
 SET openivm_disable_daemon=true;

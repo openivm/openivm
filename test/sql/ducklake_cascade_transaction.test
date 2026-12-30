@@ -2,15 +2,7 @@
 # description: The views of one lake that a refresh reaches commit or roll back together, and only descendants recompute
 # group: [sql]
 
-require openivm
-
-require parquet
-
-statement ok
-INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
-
-statement ok
-LOAD ducklake;
+include test/sql/load_ducklake.test_template
 
 statement ok
 SET openivm_disable_daemon = true;
@@ -25,18 +17,7 @@ INSERT INTO dl.t VALUES (1, 1), (7, NULL);
 CREATE TABLE before AS SELECT max(snapshot_id) AS id FROM dl.snapshots();
 PRAGMA refresh_pipeline('dl.a', 'dl.b');
 
-query IIIIII
-WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
-     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
-     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
-SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
-       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
-       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
-       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
-       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
-       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
-----
-0	0	0	0	0	0
+include test/sql/check_cascade_views.test_template
 
 # One commit for all three. The second view over the table reads only its changes, although the first one already wrote
 # to the lake. The view over a view is recomputed.
@@ -67,34 +48,14 @@ PRAGMA refresh('dl.a');
 ----
 stop
 
-query III
-SELECT (SELECT count(*) FROM ((FROM dl.a EXCEPT ALL FROM a_before) UNION ALL (FROM a_before EXCEPT ALL FROM dl.a))),
-       (SELECT count(*) FROM ((FROM dl.b EXCEPT ALL FROM b_before) UNION ALL (FROM b_before EXCEPT ALL FROM dl.b))),
-       (SELECT count(*) FROM ((FROM dl.c EXCEPT ALL FROM c_before) UNION ALL (FROM c_before EXCEPT ALL FROM dl.c)));
-----
-0	0	0
-
-query I
-SELECT max(snapshot_id) = (SELECT id FROM before) FROM dl.snapshots();
-----
-true
+include test/sql/check_cascade_unchanged.test_template
 
 statement error
 PRAGMA refresh_pipeline('dl.b', 'dl.a');
 ----
 stop
 
-query III
-SELECT (SELECT count(*) FROM ((FROM dl.a EXCEPT ALL FROM a_before) UNION ALL (FROM a_before EXCEPT ALL FROM dl.a))),
-       (SELECT count(*) FROM ((FROM dl.b EXCEPT ALL FROM b_before) UNION ALL (FROM b_before EXCEPT ALL FROM dl.b))),
-       (SELECT count(*) FROM ((FROM dl.c EXCEPT ALL FROM c_before) UNION ALL (FROM c_before EXCEPT ALL FROM dl.c)));
-----
-0	0	0
-
-query I
-SELECT max(snapshot_id) = (SELECT id FROM before) FROM dl.snapshots();
-----
-true
+include test/sql/check_cascade_unchanged.test_template
 
 # The same in an explicit transaction.
 statement ok
@@ -108,17 +69,7 @@ stop
 statement ok
 ROLLBACK;
 
-query III
-SELECT (SELECT count(*) FROM ((FROM dl.a EXCEPT ALL FROM a_before) UNION ALL (FROM a_before EXCEPT ALL FROM dl.a))),
-       (SELECT count(*) FROM ((FROM dl.b EXCEPT ALL FROM b_before) UNION ALL (FROM b_before EXCEPT ALL FROM dl.b))),
-       (SELECT count(*) FROM ((FROM dl.c EXCEPT ALL FROM c_before) UNION ALL (FROM c_before EXCEPT ALL FROM dl.c)));
-----
-0	0	0
-
-query I
-SELECT max(snapshot_id) = (SELECT id FROM before) FROM dl.snapshots();
-----
-true
+include test/sql/check_cascade_unchanged.test_template
 
 # A retry applies every change exactly once.
 statement ok
@@ -126,18 +77,7 @@ DELETE FROM dl.t WHERE v = 5000;
 INSERT INTO dl.t VALUES (2, 50), (NULL, 3);
 PRAGMA refresh_pipeline('dl.b', 'dl.a');
 
-query IIIIII
-WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
-     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
-     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
-SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
-       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
-       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
-       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
-       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
-       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
-----
-0	0	0	0	0	0
+include test/sql/check_cascade_views.test_template
 
 # Without changes nothing is refreshed or recomputed, although the last refresh recomputed a view over its own changes.
 statement ok
@@ -151,18 +91,7 @@ SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE refresh_
 statement ok
 PRAGMA refresh('dl.a');
 
-query IIIIII
-WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
-     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
-     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
-SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
-       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
-       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
-       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
-       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
-       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
-----
-0	0	0	0	0	0
+include test/sql/check_cascade_views.test_template
 
 query I
 SELECT count(*) = (SELECT n FROM before) FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements;
@@ -176,34 +105,12 @@ INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_nam
 INSERT INTO dl.t VALUES (11, 11);
 PRAGMA refresh_pipeline('dl.a', 'dl.b');
 
-query IIIIII
-WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
-     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
-     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
-SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
-       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
-       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
-       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
-       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
-       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
-----
-0	0	0	0	0	0
+include test/sql/check_cascade_views.test_template
 
 statement ok
 PRAGMA refresh_pipeline('dl.a', 'dl.b');
 
-query IIIIII
-WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
-     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
-     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
-SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
-       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
-       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
-       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
-       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
-       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
-----
-0	0	0	0	0	0
+include test/sql/check_cascade_views.test_template
 
 query I
 SELECT count(*) FROM dl.audit;
@@ -214,18 +121,7 @@ statement ok
 INSERT INTO dl.t VALUES (12, 12);
 PRAGMA refresh_pipeline('dl.a', 'dl.b');
 
-query IIIIII
-WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
-     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
-     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
-SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
-       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
-       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
-       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
-       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
-       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
-----
-0	0	0	0	0	0
+include test/sql/check_cascade_views.test_template
 
 query I
 SELECT count(*) FROM dl.audit;
@@ -246,18 +142,7 @@ statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'INSERT INTO dl.audit SELECT count(*) FROM dl.c';
 PRAGMA refresh_pipeline('dl.a', 'dl.b');
 
-query IIIIII
-WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
-     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
-     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
-SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
-       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
-       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
-       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
-       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
-       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
-----
-0	0	0	0	0	0
+include test/sql/check_cascade_views.test_template
 
 query I
 SELECT count(*) FROM dl.audit;
@@ -274,18 +159,7 @@ INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_nam
 INSERT INTO dl.t VALUES (3, 1);
 PRAGMA refresh_pipeline('dl.a', 'dl.b', 'dl.z');
 
-query IIIIII
-WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
-     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
-     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
-SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
-       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
-       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
-       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
-       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
-       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
-----
-0	0	0	0	0	0
+include test/sql/check_cascade_views.test_template
 
 query I
 (FROM dl.z EXCEPT ALL SELECT count(*) FROM dl.u) UNION ALL (SELECT count(*) FROM dl.u EXCEPT ALL FROM dl.z);
@@ -302,18 +176,7 @@ INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_nam
 INSERT INTO dl.t VALUES (3, 1);
 PRAGMA refresh_pipeline('dl.a', 'dl.b', 'dl.z');
 
-query IIIIII
-WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
-     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
-     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
-SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
-       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
-       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
-       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
-       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
-       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
-----
-0	0	0	0	0	0
+include test/sql/check_cascade_views.test_template
 
 query I
 (FROM dl.z EXCEPT ALL SELECT count(*) FROM dl.u) UNION ALL (SELECT count(*) FROM dl.u EXCEPT ALL FROM dl.z);
@@ -337,18 +200,7 @@ PRAGMA refresh('dl.a');
 COMMIT;
 PRAGMA refresh_pipeline('dl.a', 'dl.b', 'dl.c');
 
-query IIIIII
-WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
-     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
-     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
-SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
-       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
-       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
-       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
-       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
-       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
-----
-0	0	0	0	0	0
+include test/sql/check_cascade_views.test_template
 
 # A hook that only reads tables, or a transaction that wrote nothing before, does not make an unchanged view run its hook.
 statement ok
@@ -376,10 +228,8 @@ statement ok
 COMMIT;
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g)),
-       (SELECT count(*) FROM (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL SELECT * FROM dl.a));
+(FROM dl.a EXCEPT ALL SELECT g, sum(v) AS s FROM dl.t GROUP BY g) UNION ALL (SELECT g, sum(v) AS s FROM dl.t GROUP BY g EXCEPT ALL FROM dl.a);
 ----
-0	0
 
 query I
 SELECT count(*) FROM dl.audit WHERE n = -2;
@@ -438,11 +288,9 @@ CALL ducklake_set_commit_message('changes', 'it''s :1,', 'batch:1', extra_info =
 statement ok
 PRAGMA refresh('changes.a');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM changes.a EXCEPT ALL SELECT count(*) FROM changes.t)),
-       (SELECT count(*) FROM (SELECT count(*) FROM changes.t EXCEPT ALL SELECT * FROM changes.a));
+query I
+(FROM changes.a EXCEPT ALL SELECT count(*) FROM changes.t) UNION ALL (SELECT count(*) FROM changes.t EXCEPT ALL FROM changes.a);
 ----
-0	0
 
 statement ok
 COMMIT;
@@ -476,7 +324,5 @@ SELECT refresh_in_progress FROM __ducklake_metadata_changes.openivm.openivm_view
 false
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM changes.other EXCEPT ALL SELECT count(*), sum(v) FROM dl.t)),
-       (SELECT count(*) FROM (SELECT count(*), sum(v) FROM dl.t EXCEPT ALL SELECT * FROM changes.other));
+(FROM changes.other EXCEPT ALL SELECT count(*), sum(v) FROM dl.t) UNION ALL (SELECT count(*), sum(v) FROM dl.t EXCEPT ALL FROM changes.other);
 ----
-0	0

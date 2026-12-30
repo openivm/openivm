@@ -2,15 +2,7 @@
 # description: Views are created, captured and refreshed the same way when the user turns the optimizer or its extensions off
 # group: [sql]
 
-require openivm
-
-require parquet
-
-statement ok
-INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
-
-statement ok
-LOAD ducklake;
+include test/sql/load_ducklake.test_template
 
 statement ok
 SET openivm_disable_daemon = true;

@@ -2,15 +2,7 @@
 # description: OpenIVM records what a DuckLake commit changed in the transaction of that commit, and again when it is retried
 # group: [sql]
 
-require openivm
-
-require parquet
-
-statement ok
-INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
-
-statement ok
-LOAD ducklake;
+include test/sql/load_ducklake.test_template
 
 # The hook of view a has a visible effect. The columns of state(): whether the next refresh recomputes the view, how
 # many commits later than its source watermark the last one is, and the rows that the view, its source and the hook have.
@@ -44,9 +36,7 @@ BEGIN;
 COMMENT ON TABLE dl.audit IS '{table} {values} (example)';
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 statement ok
 COMMIT;
@@ -61,9 +51,7 @@ true	1
 statement ok
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 query I
 SELECT count(*) FROM dl.audit;
@@ -103,13 +91,7 @@ BEGIN;
 INSERT INTO dl.t VALUES (4);
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
-
-query I
-(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
-----
+include test/sql/check_lake_parent_child_counts.test_template
 
 statement error
 COMMIT;
@@ -125,13 +107,7 @@ statement ok
 SET openivm_test_fail_point = '';
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
-
-query I
-(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
-----
+include test/sql/check_lake_parent_child_counts.test_template
 
 query TIIIII
 FROM state();
@@ -147,13 +123,7 @@ SET openivm_test_concurrent_sql = 'INSERT INTO dl.other SELECT 1 WHERE NOT EXIST
 INSERT INTO dl.t VALUES (5);
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
-
-query I
-(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
-----
+include test/sql/check_lake_parent_child_counts.test_template
 
 query I
 SELECT count(*) FROM dl.other;
@@ -174,13 +144,7 @@ BEGIN;
 INSERT INTO dl.t VALUES (6);
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
-
-query I
-(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
-----
+include test/sql/check_lake_parent_child_counts.test_template
 
 statement ok
 COMMIT;
@@ -200,13 +164,7 @@ c	0	0	80	8	3
 statement ok
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
-
-query I
-(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
-----
+include test/sql/check_lake_parent_child_counts.test_template
 
 query TIIIII
 FROM state();
@@ -269,13 +227,7 @@ SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_delta_tables WHERE v
 statement ok
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
-
-query I
-(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
-----
+include test/sql/check_lake_parent_child_counts.test_template
 
 statement ok
 PRAGMA refresh('dl.created');
@@ -296,13 +248,7 @@ BEGIN;
 INSERT INTO dl.t VALUES (10);
 PRAGMA refresh_pipeline('dl.a', 'dl.c');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
-
-query I
-(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
-----
+include test/sql/check_lake_parent_child_counts.test_template
 
 statement ok
 DROP MATERIALIZED VIEW dl.created;
@@ -350,9 +296,7 @@ TRUNCATE dl.t;
 statement ok
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 statement ok
 COMMIT;
@@ -365,9 +309,7 @@ true
 statement ok
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 query I
 SELECT refresh_in_progress FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
@@ -389,9 +331,7 @@ BEGIN;
 CREATE TABLE dl."x"",inserted_into_table:1,"(i INT);
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 statement ok
 COMMIT;
@@ -453,15 +393,11 @@ DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_hooks;
 INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, hook, mode FROM __ducklake_metadata_dl.openivm.openivm_views, compaction_hooks WHERE view_sql_name = 'z' AND hook NOT LIKE '%error%';
 PRAGMA refresh_pipeline('dl.a', 'dl.z');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.z EXCEPT ALL SELECT i FROM dl.u WHERE i > 100)),
-       (SELECT count(*) FROM (SELECT i FROM dl.u WHERE i > 100 EXCEPT ALL SELECT * FROM dl.z));
+query I
+(FROM dl.z EXCEPT ALL SELECT i FROM dl.u WHERE i > 100) UNION ALL (SELECT i FROM dl.u WHERE i > 100 EXCEPT ALL FROM dl.z);
 ----
-0	0
 
 query II
 SELECT changed_metadata() > 0, compactions();

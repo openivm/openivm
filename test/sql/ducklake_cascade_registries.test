@@ -114,25 +114,19 @@ SELECT (SELECT count(*) FROM la.p), (SELECT count(*) FROM lb.c);
 3	2
 
 # A pipeline finds every target, in either argument order, and refreshes parents first.
-statement ok
-INSERT INTO la.t VALUES (40);
+foreach value,first,second 40,la.p,lb.c 50,lb.c,la.p
 
 statement ok
-PRAGMA refresh_pipeline('la.p', 'lb.c');
+INSERT INTO la.t VALUES ({value});
+
+statement ok
+PRAGMA refresh_pipeline('{first}', '{second}');
 
 query I
 (FROM lb.c EXCEPT ALL SELECT i FROM la.t) UNION ALL (SELECT i FROM la.t EXCEPT ALL FROM lb.c);
 ----
 
-statement ok
-INSERT INTO la.t VALUES (50);
-
-statement ok
-PRAGMA refresh_pipeline('lb.c', 'la.p');
-
-query I
-(FROM lb.c EXCEPT ALL SELECT i FROM la.t) UNION ALL (SELECT i FROM la.t EXCEPT ALL FROM lb.c);
-----
+endloop
 
 query I
 SELECT count(*) FROM nat.n;

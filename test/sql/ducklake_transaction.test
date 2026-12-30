@@ -2,15 +2,7 @@
 # description: The metadata of DuckLake views commits, rolls back and retries with DuckLake's own transaction
 # group: [sql]
 
-require openivm
-
-require parquet
-
-statement ok
-INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
-
-statement ok
-LOAD ducklake;
+include test/sql/load_ducklake.test_template
 
 statement ok
 ATTACH '{TEST_DIR}/ducklake_transaction.db' AS dl (TYPE ducklake, DATA_PATH '{TEST_DIR}/ducklake_transaction_files');
@@ -29,10 +21,7 @@ CREATE TEMP TABLE before_refresh AS SELECT id FROM dl.current_snapshot();
 INSERT INTO dl.t VALUES (1, 1), (3, 30);
 PRAGMA refresh('dl.v');
 
-query II
-(FROM dl.v EXCEPT ALL SELECT a, SUM(b) FROM dl.t GROUP BY a)
-UNION ALL (SELECT a, SUM(b) FROM dl.t GROUP BY a EXCEPT ALL FROM dl.v);
-----
+include test/sql/check_lake_grouped_sums.test_template
 
 query II
 SELECT (SELECT id FROM dl.current_snapshot()) - (SELECT id FROM before_refresh), (FROM v_diff);
@@ -51,20 +40,14 @@ BEGIN;
 INSERT INTO dl.t VALUES (4, 40);
 PRAGMA refresh('dl.v');
 
-query II
-(FROM dl.v EXCEPT ALL SELECT a, SUM(b) FROM dl.t GROUP BY a)
-UNION ALL (SELECT a, SUM(b) FROM dl.t GROUP BY a EXCEPT ALL FROM dl.v);
-----
+include test/sql/check_lake_grouped_sums.test_template
 
 statement ok
 INSERT INTO dl.t VALUES (4, 2);
 DELETE FROM dl.t WHERE a = 2;
 PRAGMA refresh('dl.v');
 
-query II
-(FROM dl.v EXCEPT ALL SELECT a, SUM(b) FROM dl.t GROUP BY a)
-UNION ALL (SELECT a, SUM(b) FROM dl.t GROUP BY a EXCEPT ALL FROM dl.v);
-----
+include test/sql/check_lake_grouped_sums.test_template
 
 statement ok
 PRAGMA refresh('dl.w');
@@ -94,10 +77,7 @@ BEGIN;
 INSERT INTO dl.t VALUES (5, 50);
 PRAGMA refresh('dl.v');
 
-query II
-(FROM dl.v EXCEPT ALL SELECT a, SUM(b) FROM dl.t GROUP BY a)
-UNION ALL (SELECT a, SUM(b) FROM dl.t GROUP BY a EXCEPT ALL FROM dl.v);
-----
+include test/sql/check_lake_grouped_sums.test_template
 
 statement ok
 CREATE MATERIALIZED VIEW dl.x AS SELECT a FROM dl.t;
@@ -123,10 +103,7 @@ INSERT INTO dl.t VALUES (6, 60);
 CREATE MATERIALIZED VIEW dl.x AS SELECT a, b FROM dl.t;
 PRAGMA refresh('dl.v');
 
-query II
-(FROM dl.v EXCEPT ALL SELECT a, SUM(b) FROM dl.t GROUP BY a)
-UNION ALL (SELECT a, SUM(b) FROM dl.t GROUP BY a EXCEPT ALL FROM dl.v);
-----
+include test/sql/check_lake_grouped_sums.test_template
 
 statement ok
 INSERT INTO dl.t VALUES (6, 6);
@@ -141,10 +118,7 @@ v,x
 statement ok
 PRAGMA refresh('dl.v');
 
-query II
-(FROM dl.v EXCEPT ALL SELECT a, SUM(b) FROM dl.t GROUP BY a)
-UNION ALL (SELECT a, SUM(b) FROM dl.t GROUP BY a EXCEPT ALL FROM dl.v);
-----
+include test/sql/check_lake_grouped_sums.test_template
 
 statement ok
 PRAGMA refresh('dl.x');
@@ -214,10 +188,7 @@ SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE refresh_
 statement ok
 PRAGMA refresh('dl.v');
 
-query II
-(FROM dl.v EXCEPT ALL SELECT a, SUM(b) FROM dl.t GROUP BY a)
-UNION ALL (SELECT a, SUM(b) FROM dl.t GROUP BY a EXCEPT ALL FROM dl.v);
-----
+include test/sql/check_lake_grouped_sums.test_template
 
 onlyif writer=both
 query II
@@ -240,10 +211,7 @@ ATTACH '{TEST_DIR}/ducklake_transaction.db' AS dl (TYPE ducklake);
 INSERT INTO dl.t VALUES (11, 110);
 PRAGMA refresh('dl.v');
 
-query II
-(FROM dl.v EXCEPT ALL SELECT a, SUM(b) FROM dl.t GROUP BY a)
-UNION ALL (SELECT a, SUM(b) FROM dl.t GROUP BY a EXCEPT ALL FROM dl.v);
-----
+include test/sql/check_lake_grouped_sums.test_template
 
 query I
 FROM v_diff;
@@ -260,10 +228,7 @@ INSERT INTO dl.t VALUES (4, 40);
 PRAGMA refresh('dl.v');
 COMMIT;
 
-query II
-(FROM dl.v EXCEPT ALL SELECT a, SUM(b) FROM dl.t GROUP BY a)
-UNION ALL (SELECT a, SUM(b) FROM dl.t GROUP BY a EXCEPT ALL FROM dl.v);
-----
+include test/sql/check_lake_grouped_sums.test_template
 
 endloop
 

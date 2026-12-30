@@ -2,15 +2,7 @@
 # description: The views of a lake work under the name it was attached as at their CREATE, and any other name is refused clearly
 # group: [sql]
 
-require openivm
-
-require parquet
-
-statement ok
-INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
-
-statement ok
-LOAD ducklake;
+include test/sql/load_ducklake.test_template
 
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/alias.db' AS dl (DATA_PATH '{TEST_DIR}/alias');

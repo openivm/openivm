@@ -43,20 +43,16 @@ PRAGMA refresh('mv');
 ----
 true
 
-query I
-SELECT count(*) FROM ((SELECT * FROM mv EXCEPT ALL SELECT * FROM expected)
- UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT * FROM mv));
+query IIII
+(FROM mv EXCEPT ALL FROM expected) UNION ALL (FROM expected EXCEPT ALL FROM mv);
 ----
-0
 
 statement ok
 COMMIT;
 
-query I
-SELECT count(*) FROM ((SELECT * FROM mv EXCEPT ALL SELECT * FROM expected)
- UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT * FROM mv));
+query IIII
+(FROM mv EXCEPT ALL FROM expected) UNION ALL (FROM expected EXCEPT ALL FROM mv);
 ----
-0
 
 # A failure before any statement of the program ends the whole transaction and leaves the view, its deltas and its
 # metadata as they were, so the next refresh applies the same change.
@@ -113,11 +109,9 @@ SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM (SELECT 
 statement ok
 COMMIT;
 
-query I
-SELECT count(*) FROM ((SELECT * FROM mv EXCEPT ALL SELECT * FROM expected)
- UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT * FROM mv));
+query IIII
+(FROM mv EXCEPT ALL FROM expected) UNION ALL (FROM expected EXCEPT ALL FROM mv);
 ----
-0
 
 # A hook is a step of the program: its pragmas and materialized-view statements run in the same transaction.
 statement ok
@@ -135,16 +129,12 @@ statement ok
 PRAGMA refresh('hooked');
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM hooked EXCEPT ALL SELECT * FROM (SELECT v, COUNT(*) AS n FROM l GROUP BY v) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT v, COUNT(*) AS n FROM l GROUP BY v) q EXCEPT ALL SELECT * FROM hooked));
+(FROM hooked EXCEPT ALL SELECT v, COUNT(*) AS n FROM l GROUP BY v) UNION ALL (SELECT v, COUNT(*) AS n FROM l GROUP BY v EXCEPT ALL FROM hooked);
 ----
-0	0
 
-query I
-SELECT count(*) FROM ((SELECT * FROM other EXCEPT ALL SELECT lid, v FROM l WHERE v > 1)
- UNION ALL (SELECT lid, v FROM l WHERE v > 1 EXCEPT ALL SELECT * FROM other));
+query II
+(FROM other EXCEPT ALL SELECT lid, v FROM l WHERE v > 1) UNION ALL (SELECT lid, v FROM l WHERE v > 1 EXCEPT ALL FROM other);
 ----
-0
 
 query I
 SELECT n = (SELECT COUNT(*) FROM l) FROM made_by_hook;
@@ -349,10 +339,8 @@ statement ok
 PRAGMA refresh('facts_mv');
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM facts_mv EXCEPT ALL SELECT * FROM (SELECT id, v FROM facts_src WHERE v > 1) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT id, v FROM facts_src WHERE v > 1) q EXCEPT ALL SELECT * FROM facts_mv));
+(FROM facts_mv EXCEPT ALL SELECT id, v FROM facts_src WHERE v > 1) UNION ALL (SELECT id, v FROM facts_src WHERE v > 1 EXCEPT ALL FROM facts_mv);
 ----
-0	0
 
 statement ok
 DELETE FROM facts_src WHERE id IN (3, 10);
@@ -361,10 +349,8 @@ statement ok
 PRAGMA refresh('facts_mv');
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM facts_mv EXCEPT ALL SELECT * FROM (SELECT id, v FROM facts_src WHERE v > 1) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT id, v FROM facts_src WHERE v > 1) q EXCEPT ALL SELECT * FROM facts_mv));
+(FROM facts_mv EXCEPT ALL SELECT id, v FROM facts_src WHERE v > 1) UNION ALL (SELECT id, v FROM facts_src WHERE v > 1 EXCEPT ALL FROM facts_mv);
 ----
-0	0
 
 query II
 SELECT * FROM facts_mv ORDER BY id;
@@ -416,11 +402,9 @@ INSERT INTO txn_peer.peer_src VALUES (2);
 statement ok
 PRAGMA refresh('txn_peer.peer_mv');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM txn_peer.peer_mv EXCEPT ALL SELECT * FROM (SELECT id FROM txn_peer.peer_src) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT id FROM txn_peer.peer_src) q EXCEPT ALL SELECT * FROM txn_peer.peer_mv));
+query I
+(FROM txn_peer.peer_mv EXCEPT ALL SELECT id FROM txn_peer.peer_src) UNION ALL (SELECT id FROM txn_peer.peer_src EXCEPT ALL FROM txn_peer.peer_mv);
 ----
-0	0
 
 query II
 SELECT (SELECT count(*) FROM txn_peer.peer_mv), (SELECT n FROM txn_peer.peer_child);

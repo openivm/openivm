@@ -1,8 +1,11 @@
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
 from check_refresh_bag_tests import existing_line, unchecked_refreshes
 
 
@@ -16,6 +19,43 @@ def zero(sql):
 
 
 class RefreshBagLintTest(unittest.TestCase):
+    def test_change_only_the_included_check(self):
+        checker = SCRIPTS / "check_refresh_bag_tests.py"
+        with tempfile.TemporaryDirectory() as root:
+            sql = Path(root) / "test/sql"
+            sql.mkdir(parents=True)
+            template = sql / "compare.test_template"
+            include = "include test/sql/compare.test_template\n"
+            test = sql / "caller.test"
+            test.write_text(REFRESH + include)
+            template.write_text(zero(FORWARD) + zero(REVERSE))
+            subprocess.check_call(["git", "init", "-q"], cwd=root)
+            subprocess.check_call(["git", "add", "test"], cwd=root)
+            base = subprocess.check_output(["git", "write-tree"], cwd=root, text=True).strip()
+
+            def check(expected):
+                result = subprocess.run([sys.executable, checker, base], cwd=root, text=True, capture_output=True)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                if expected:
+                    self.assertIn("caller.test:", result.stdout)
+
+            template.write_text(zero(f"({FORWARD}) UNION ALL ({REVERSE})"))
+            check(0)
+            for broken in (
+                zero(FORWARD),
+                zero(FORWARD) + "statement ok\nDELETE FROM src;\n\n" + zero(REVERSE),
+                zero(FORWARD) + zero(REVERSE.replace("main.mv", "other")),
+                include,
+            ):
+                with self.subTest(template=broken):
+                    template.write_text(broken)
+                    check(1)
+            template.unlink()
+            check(1)
+            template.write_text(zero(FORWARD) + zero(REVERSE))
+            test.write_text(REFRESH + "onlyif x=1\n" + include)
+            check(1)
+
     def test_accepts_combined_and_separate_bag_checks(self):
         separate = zero(FORWARD) + zero(REVERSE)
         together = zero(f"({FORWARD}) UNION ALL ({REVERSE})")

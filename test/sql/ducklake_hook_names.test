@@ -2,15 +2,7 @@
 # description: Hooks may write only local or temporary tables, under the actual session bindings
 # group: [sql]
 
-require openivm
-
-require parquet
-
-statement ok
-INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
-
-statement ok
-LOAD ducklake;
+include test/sql/load_ducklake.test_template
 
 statement ok
 SET openivm_disable_daemon = true;
@@ -82,10 +74,7 @@ statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = 'unqualified');
 PRAGMA refresh('dl.a');
 
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0
+include test/sql/check_lake_count.test_template
 
 query IIIIII
 SELECT *, (SELECT count(*) FROM temp.main.audit) FROM memory.state();
@@ -97,10 +86,7 @@ UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELE
 DELETE FROM dl.t WHERE i = 2;
 PRAGMA refresh('dl.a');
 
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0
+include test/sql/check_lake_count.test_template
 
 # Nothing of a temporary table is on disk.
 statement ok
@@ -136,9 +122,7 @@ statement ok
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = '{hook}');
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 query IIIII
 SELECT n, dl_rows = CASE '{hook}' WHEN 'create' THEN 0 ELSE 1 END, logs_rows, memory_rows, owed
@@ -153,9 +137,7 @@ DELETE FROM dl.audit;
 DELETE FROM dl.t WHERE i = 2;
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 endloop
 
@@ -235,9 +217,7 @@ UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELE
 DELETE FROM dl.t WHERE i = 2;
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 statement ok
 INSERT INTO dl.t VALUES (2);

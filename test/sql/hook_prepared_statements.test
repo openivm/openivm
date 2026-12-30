@@ -43,9 +43,8 @@ UPDATE memory.main.openivm_refresh_hooks SET hook_sql = 'EXECUTE q';
 PRAGMA refresh('memory.main.a');
 
 query I
-SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+(FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL FROM memory.main.a);
 ----
-0
 
 query IIIII
 SELECT * FROM memory.main.state();
@@ -78,9 +77,8 @@ EXECUTE mine;
 EXECUTE mine;
 
 query I
-SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+(FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL FROM memory.main.a);
 ----
-0
 
 statement error
 EXECUTE other(1);
@@ -100,9 +98,8 @@ INSERT INTO memory.main.t VALUES (4);
 PRAGMA refresh('memory.main.a');
 
 query I
-SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+(FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL FROM memory.main.a);
 ----
-0
 
 query IIIII
 SELECT * FROM memory.main.state();
@@ -117,9 +114,8 @@ INSERT INTO memory.main.t VALUES (5);
 PRAGMA refresh('memory.main.a');
 
 query I
-SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+(FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL FROM memory.main.a);
 ----
-0
 
 query IIIII
 SELECT * FROM memory.main.state();
@@ -143,9 +139,8 @@ DROP MACRO temp.main.allowed;
 EXECUTE later;
 
 query I
-SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+(FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL FROM memory.main.a);
 ----
-0
 
 query IIIII
 SELECT * FROM memory.main.state();
@@ -162,9 +157,8 @@ CREATE TEMP MACRO allowed() AS false;
 EXECUTE returned;
 
 query I
-SELECT count(*) FROM ((SELECT * FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL SELECT * FROM memory.main.a));
+(FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL FROM memory.main.a);
 ----
-0
 
 query IIIII
 SELECT * FROM memory.main.state();

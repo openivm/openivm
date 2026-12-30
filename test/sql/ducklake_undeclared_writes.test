@@ -2,15 +2,7 @@
 # description: A refresh sees what an earlier statement of its transaction wrote to a lake without declaring it to DuckDB
 # group: [sql]
 
-require openivm
-
-require parquet
-
-statement ok
-INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
-
-statement ok
-LOAD ducklake;
+include test/sql/load_ducklake.test_template
 
 statement ok
 SET openivm_disable_daemon = true;
@@ -41,9 +33,7 @@ CREATE TEMP TABLE copied AS SELECT * FROM dl.t;
 PRAGMA refresh('dl.a');
 COMMIT;
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 query II
 SELECT (SELECT count(*) FROM dl.audit), (SELECT max(snapshot_id) FROM dl.snapshots()) = (SELECT id FROM before);
@@ -56,9 +46,7 @@ BEGIN;
 CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/undeclared_1.parquet');
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 statement ok
 COMMIT;
@@ -72,16 +60,12 @@ SELECT (SELECT n FROM dl.a), (SELECT list(n ORDER BY n) FROM dl.audit);
 statement ok
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 statement ok
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 query II
 SELECT (SELECT n FROM dl.a), (SELECT list(n ORDER BY n) FROM dl.audit);
@@ -95,9 +79,7 @@ BEGIN;
 CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/undeclared_2.parquet');
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 statement ok
 COMMIT;
@@ -110,9 +92,7 @@ SELECT (SELECT n FROM dl.a), (SELECT list(n ORDER BY n) FROM dl.audit);
 statement ok
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 # A rollback takes back the file, the view and the hook, and the next transaction starts without a possible write.
 statement ok
@@ -120,9 +100,7 @@ BEGIN;
 CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/undeclared_3.parquet');
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 query I
 SELECT n FROM dl.a;
@@ -134,9 +112,7 @@ ROLLBACK;
 BEGIN;
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 statement ok
 COMMIT;
@@ -153,9 +129,7 @@ BEGIN;
 EXECUTE add_file;
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 statement ok
 COMMIT;
@@ -171,17 +145,13 @@ INSERT INTO dl.t VALUES (4);
 BEGIN;
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 statement ok
 CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/undeclared_5.parquet');
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 statement ok
 COMMIT;
@@ -199,6 +169,4 @@ SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE refresh_
 statement ok
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template

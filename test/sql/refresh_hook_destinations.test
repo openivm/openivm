@@ -78,9 +78,8 @@ BEGIN;
 PRAGMA refresh('{db}.v');
 
 query I
-SELECT count(*) FROM ((SELECT * FROM {db}.v EXCEPT ALL SELECT count(*) FROM {db}.src) UNION ALL (SELECT count(*) FROM {db}.src EXCEPT ALL SELECT * FROM {db}.v));
+(FROM {db}.v EXCEPT ALL SELECT count(*) FROM {db}.src) UNION ALL (SELECT count(*) FROM {db}.src EXCEPT ALL FROM {db}.v);
 ----
-0
 
 query II
 SELECT (SELECT n FROM {db}.v), (SELECT sum(i) FROM {db}.audit);
@@ -160,9 +159,8 @@ PRAGMA refresh('memory.v');
 PRAGMA refresh('memory.v');
 
 query I
-SELECT count(*) FROM ((SELECT * FROM memory.v EXCEPT ALL SELECT count(*) FROM memory.src) UNION ALL (SELECT count(*) FROM memory.src EXCEPT ALL SELECT * FROM memory.v));
+(FROM memory.v EXCEPT ALL SELECT count(*) FROM memory.src) UNION ALL (SELECT count(*) FROM memory.src EXCEPT ALL FROM memory.v);
 ----
-0
 
 query III
 SELECT (SELECT n FROM memory.v), (SELECT count(*) FROM memory.audit), pending_after_hook FROM memory.openivm_views WHERE view_sql_name = 'v';

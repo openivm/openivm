@@ -41,43 +41,26 @@ statement ok
 INSERT INTO la.t VALUES (20);
 CREATE TABLE before AS FROM state;
 
+# A view in another lake does not block the caller's transaction.
+foreach invocation direct pipeline explicit
+
+onlyif invocation=explicit
+statement ok
+BEGIN;
+
+skipif invocation=pipeline
 statement error
 PRAGMA refresh('la.a');
 ----
 fail a
 
-query IIIII
-FROM counts;
-----
-1	1	1	1	0
-
-query III
-(FROM state EXCEPT ALL FROM before) UNION ALL (FROM before EXCEPT ALL FROM state);
-----
-
+onlyif invocation=pipeline
 statement error
 PRAGMA refresh_pipeline('la.a');
 ----
 fail a
 
-query IIIII
-FROM counts;
-----
-1	1	1	1	0
-
-query III
-(FROM state EXCEPT ALL FROM before) UNION ALL (FROM before EXCEPT ALL FROM state);
-----
-
-# In a transaction of the caller. The view in the other lake is no reason to refuse it.
-statement ok
-BEGIN;
-
-statement error
-PRAGMA refresh('la.a');
-----
-fail a
-
+onlyif invocation=explicit
 statement ok
 ROLLBACK;
 
@@ -89,6 +72,8 @@ FROM counts;
 query III
 (FROM state EXCEPT ALL FROM before) UNION ALL (FROM before EXCEPT ALL FROM state);
 ----
+
+endloop
 
 # Without the error, exactly the parent and the target change, in one snapshot.
 statement ok

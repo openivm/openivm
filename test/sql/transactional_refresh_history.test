@@ -39,10 +39,8 @@ statement ok
 PRAGMA refresh('hist_mv');
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM hist_mv EXCEPT ALL SELECT * FROM (SELECT g, x::INT AS x FROM src) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT g, x::INT AS x FROM src) q EXCEPT ALL SELECT * FROM hist_mv));
+(FROM hist_mv EXCEPT ALL SELECT g, x::INT AS x FROM src) UNION ALL (SELECT g, x::INT AS x FROM src EXCEPT ALL FROM hist_mv);
 ----
-0	0
 
 query II
 FROM recorded();
@@ -70,10 +68,8 @@ statement ok
 PRAGMA refresh('hist_mv');
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM hist_mv EXCEPT ALL SELECT * FROM (SELECT g, x::INT AS x FROM src) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT g, x::INT AS x FROM src) q EXCEPT ALL SELECT * FROM hist_mv));
+(FROM hist_mv EXCEPT ALL SELECT g, x::INT AS x FROM src) UNION ALL (SELECT g, x::INT AS x FROM src EXCEPT ALL FROM hist_mv);
 ----
-0	0
 
 endloop
 
@@ -81,10 +77,8 @@ statement ok
 PRAGMA refresh('hist_mv');
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM hist_mv EXCEPT ALL SELECT * FROM (SELECT g, x::INT AS x FROM src) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT g, x::INT AS x FROM src) q EXCEPT ALL SELECT * FROM hist_mv));
+(FROM hist_mv EXCEPT ALL SELECT g, x::INT AS x FROM src) UNION ALL (SELECT g, x::INT AS x FROM src EXCEPT ALL FROM hist_mv);
 ----
-0	0
 
 statement ok
 COMMIT;

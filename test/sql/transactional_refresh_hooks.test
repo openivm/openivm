@@ -70,9 +70,7 @@ DELETE FROM openivm_refresh_hooks;
 CREATE MATERIALIZED VIEW child AS SELECT n FROM m;
 PRAGMA refresh('m');
 
-query I
-(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
-----
+include test/sql/check_native_count.test_template
 
 statement ok
 INSERT INTO t VALUES (3);
@@ -92,9 +90,7 @@ statement ok
 DELETE FROM openivm_refresh_hooks;
 PRAGMA refresh('m');
 
-query I
-(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
-----
+include test/sql/check_native_count.test_template
 
 statement ok
 DROP MATERIALIZED VIEW child;
@@ -106,9 +102,7 @@ INSERT INTO t VALUES (4);
 INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO temp_audit VALUES (1); CREATE TEMP TABLE hook_temp AS SELECT 1 AS i; DROP TABLE hook_temp', 'after' FROM openivm_views WHERE view_sql_name = 'm';
 PRAGMA refresh('m');
 
-query I
-(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
-----
+include test/sql/check_native_count.test_template
 
 query II
 SELECT (SELECT count(*) FROM temp_audit), n = (SELECT count(*) FROM t) FROM m;
@@ -136,9 +130,7 @@ statement ok
 UPDATE openivm_refresh_hooks SET hook_sql = 'SET VARIABLE v = 42; SET ordered_aggregate_threshold = 3';
 PRAGMA refresh('m');
 
-query I
-(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
-----
+include test/sql/check_native_count.test_template
 
 query III
 SELECT getvariable('v'), current_setting('ordered_aggregate_threshold') = 3, n = (SELECT count(*) FROM t) FROM m;
@@ -152,9 +144,7 @@ INSERT INTO t VALUES (6);
 INSERT INTO openivm_refresh_hooks SELECT view_name, 'CREATE MATERIALIZED VIEW x AS SELECT sum(i) AS s FROM t; DROP MATERIALIZED VIEW x', 'before' FROM openivm_views WHERE view_sql_name = 'm';
 PRAGMA refresh('m');
 
-query I
-(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
-----
+include test/sql/check_native_count.test_template
 
 query III
 SELECT (SELECT count(*) FROM openivm_views WHERE view_sql_name = 'x'),
@@ -170,9 +160,7 @@ INSERT INTO openivm_refresh_hooks SELECT view_name, 'CREATE MATERIALIZED VIEW x 
 BEGIN;
 PRAGMA refresh('m');
 
-query I
-(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
-----
+include test/sql/check_native_count.test_template
 
 statement ok
 COMMIT;
@@ -207,9 +195,7 @@ statement ok
 UPDATE openivm_refresh_hooks SET hook_sql = replace(hook_sql, '; SELECT error(''late'')', '');
 PRAGMA refresh('m');
 
-query I
-(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
-----
+include test/sql/check_native_count.test_template
 
 statement ok
 DELETE FROM openivm_refresh_hooks;
@@ -223,11 +209,9 @@ statement ok
 INSERT INTO z VALUES (10);
 PRAGMA refresh('x');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM x EXCEPT ALL SELECT * FROM (SELECT sum(i) AS s FROM z) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT sum(i) AS s FROM z) q EXCEPT ALL SELECT * FROM x));
+query I
+(FROM x EXCEPT ALL SELECT sum(i) AS s FROM z) UNION ALL (SELECT sum(i) AS s FROM z EXCEPT ALL FROM x);
 ----
-0	0
 
 query I
 SELECT s FROM x;
@@ -296,9 +280,7 @@ INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO audit VALUES (1
 BEGIN;
 PRAGMA refresh('m');
 
-query I
-(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
-----
+include test/sql/check_native_count.test_template
 
 statement ok
 ROLLBACK;
@@ -313,9 +295,7 @@ statement ok
 BEGIN;
 PRAGMA refresh('m');
 
-query I
-(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
-----
+include test/sql/check_native_count.test_template
 
 statement ok
 COMMIT;
@@ -329,9 +309,7 @@ FROM openivm_views, m WHERE view_sql_name = 'm';
 statement ok
 PRAGMA refresh('m');
 
-query I
-(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
-----
+include test/sql/check_native_count.test_template
 
 query III
 SELECT (SELECT count(*) FROM audit), pending_after_hook, n = (SELECT count(*) FROM t)
@@ -343,16 +321,12 @@ statement ok
 UPDATE openivm_views SET pending_after_hook = true WHERE view_sql_name = 'm';
 PRAGMA refresh('m');
 
-query I
-(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
-----
+include test/sql/check_native_count.test_template
 
 statement ok
 PRAGMA refresh('m');
 
-query I
-(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
-----
+include test/sql/check_native_count.test_template
 
 query III
 SELECT (SELECT count(*) FROM audit), pending_after_hook, n = (SELECT count(*) FROM t)
@@ -403,9 +377,7 @@ statement ok
 DELETE FROM openivm_refresh_hooks;
 PRAGMA refresh('m');
 
-query I
-(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
-----
+include test/sql/check_native_count.test_template
 
 query II
 SELECT (SELECT count(*) FROM other.log), n = (SELECT count(*) FROM t) FROM m;
@@ -505,9 +477,7 @@ statement ok
 RESET default_transaction_invalidation_policy;
 PRAGMA refresh('m');
 
-query I
-(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
-----
+include test/sql/check_native_count.test_template
 
 query I
 SELECT n = (SELECT count(*) FROM t) FROM m;
@@ -698,11 +668,9 @@ SELECT type, (SELECT count(*) FROM later) FROM openivm_views WHERE view_sql_name
 statement ok
 PRAGMA refresh('later');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM later EXCEPT ALL SELECT * FROM (SELECT i FROM us) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT i FROM us) q EXCEPT ALL SELECT * FROM later));
+query I
+(FROM later EXCEPT ALL SELECT i FROM us) UNION ALL (SELECT i FROM us EXCEPT ALL FROM later);
 ----
-0	0
 
 query I
 SELECT type FROM openivm_views WHERE view_sql_name = 'later';
@@ -757,9 +725,8 @@ PRAGMA refresh('first');
 PRAGMA refresh('first');
 
 query I
-SELECT count(*) FROM ((SELECT * FROM first EXCEPT ALL SELECT count(*) FROM us) UNION ALL (SELECT count(*) FROM us EXCEPT ALL SELECT * FROM first));
+(FROM first EXCEPT ALL SELECT count(*) FROM us) UNION ALL (SELECT count(*) FROM us EXCEPT ALL FROM first);
 ----
-0
 
 query II
 SELECT (SELECT count(*) FROM observed WHERE i = 9), n FROM first;
@@ -780,21 +747,17 @@ INSERT INTO us VALUES (6, 6);
 BEGIN;
 PRAGMA refresh('later');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM later EXCEPT ALL SELECT * FROM (SELECT i FROM us) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT i FROM us) q EXCEPT ALL SELECT * FROM later));
+query I
+(FROM later EXCEPT ALL SELECT i FROM us) UNION ALL (SELECT i FROM us EXCEPT ALL FROM later);
 ----
-0	0
 
 statement ok
 ROLLBACK;
 PRAGMA refresh('later');
 
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM later EXCEPT ALL SELECT * FROM (SELECT i FROM us) q)),
-       (SELECT count(*) FROM (SELECT * FROM (SELECT i FROM us) q EXCEPT ALL SELECT * FROM later));
+query I
+(FROM later EXCEPT ALL SELECT i FROM us) UNION ALL (SELECT i FROM us EXCEPT ALL FROM later);
 ----
-0	0
 
 query I
 SELECT type FROM openivm_views WHERE view_sql_name = 'later';

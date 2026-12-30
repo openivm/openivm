@@ -2,15 +2,7 @@
 # description: A lake that refuses the commit of a hook or a refresh also undoes the temporary tables written with it
 # group: [sql]
 
-require openivm
-
-require parquet
-
-statement ok
-INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
-
-statement ok
-LOAD ducklake;
+include test/sql/load_ducklake.test_template
 
 # DuckLake refuses a commit without a message once a lake requires one. state() has the rows of the view, those that
 # the hook wrote to either lake and to the temporary table, the temporary tables that it created, and whether it is
@@ -104,9 +96,7 @@ CALL {lake}.set_option('require_commit_message', false);
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = replace(hook_sql, 'lb.audit', 'dl.audit');
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 query IIIII
 SELECT * FROM state();
@@ -121,9 +111,7 @@ DROP TABLE temp.main.made;
 DELETE FROM dl.t WHERE i = 2;
 PRAGMA refresh('dl.a');
 
-query I
-(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
-----
+include test/sql/check_lake_count.test_template
 
 endloop
 
@@ -195,10 +183,7 @@ ROLLBACK;
 BEGIN;
 PRAGMA refresh('dl.a');
 
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0
+include test/sql/check_lake_count.test_template
 
 statement error
 EXPLAIN FROM ducklake_flush_inlined_data('lb');
@@ -227,10 +212,7 @@ CREATE TEMP MACRO ducklake_flush_inlined_data(x) AS TABLE SELECT x;
 UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'FROM ducklake_flush_inlined_data(''lb'')';
 PRAGMA refresh('dl.a');
 
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL SELECT * FROM dl.a));
-----
-0
+include test/sql/check_lake_count.test_template
 
 query III
 SELECT (SELECT n FROM dl.a), (SELECT count(*) FROM __ducklake_metadata_lb.ducklake_delete_file) > n,
