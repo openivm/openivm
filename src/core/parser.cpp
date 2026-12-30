@@ -1584,7 +1584,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	string preserved_delta = SqlUtils::QuoteIdentifier("openivm_replace_delta_" + view_name);
 	auto creation_time = parse_data_ref.is_replace ? metadata.NextRefreshTimestamp(context, view_name)
 	                                               : MetadataLocator::WallClock(context);
-	string creation_timestamp = Value::TIMESTAMP(creation_time).ToSQLString() + "::TIMESTAMP";
+	string creation_timestamp = Value::TIMESTAMP(creation_time).ToSQLString();
 	if (has_downstream_views || parse_data_ref.reclassify) {
 		Parser replacement_parser(SqlUtils::BuiltinParserOptions(context));
 		replacement_parser.ParseQuery(view_query);
@@ -1766,7 +1766,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	     {"has_minmax", Value::BOOLEAN(has_minmax_metadata)},
 	     {"has_left_join", Value::BOOLEAN(analysis.found_left_join)},
 	     {"has_join", Value::BOOLEAN(analysis.found_join)},
-	     {"last_update", MetadataValue::Expression(openivm::UTC_NOW_SQL)},
+	     {"last_update", MetadataValue::Expression(creation_timestamp)},
 	     {"refresh_interval",
 	      parse_data_ref.refresh_interval > 0 ? Value::BIGINT(parse_data_ref.refresh_interval) : Value()},
 	     {"refresh_in_progress", Value::BOOLEAN(false)},
@@ -2034,10 +2034,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 
 		source_rows.Add({{"view_name", Value(view_name)},
 		                 {"table_name", Value(meta_table_name)},
-		                 {"last_update", MetadataValue::Expression(openivm::UTC_NOW_SQL)},
+		                 {"last_update", MetadataValue::Expression(creation_timestamp)},
 		                 {"catalog_type", Value(catalog_type)},
 		                 {"last_snapshot_id", snapshot_val},
-		                 {"last_refresh_ts", MetadataValue::Expression(openivm::UTC_NOW_SQL)},
+		                 {"last_refresh_ts", MetadataValue::Expression(creation_timestamp)},
 		                 {"source_catalog", Value(source_catalog_val)},
 		                 {"source_schema", Value(source_schema_val)},
 		                 {"source_table_id", source_table_id_val},
@@ -2261,7 +2261,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			ddl.push_back(BuildCreateDeltaFromDataOperation(published_delta, published));
 		} else {
 			ddl.push_back("CREATE TABLE IF NOT EXISTS " + published_delta +
-			              " AS SELECT *, 1::INTEGER AS openivm_multiplicity, " + string(openivm::UTC_NOW_SQL) +
+			              " AS SELECT *, 1::INTEGER AS openivm_multiplicity, " + creation_timestamp +
 			              " AS openivm_timestamp FROM " + published + " LIMIT 0");
 		}
 		if (parse_data_ref.is_replace) {
@@ -2344,7 +2344,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 		auto create_delta = create_schema + "create table if not exists " + delta_prefix +
 		                    SqlUtils::QuoteIdentifier(placement.table_name) + " as select *, 1::INTEGER as " +
-		                    string(openivm::MULTIPLICITY_COL) + ", " + string(openivm::UTC_NOW_SQL) + " as " +
+		                    string(openivm::MULTIPLICITY_COL) + ", " + creation_timestamp + " as " +
 		                    string(openivm::TIMESTAMP_COL) + " from " + catalog_schema +
 		                    SqlUtils::QuoteIdentifier(table_name) + " limit 0";
 		// The initial load already includes every visible source delta, including

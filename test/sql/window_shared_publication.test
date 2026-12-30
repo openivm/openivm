@@ -65,7 +65,7 @@ SELECT (SELECT count(*) FROM (FROM latest EXCEPT ALL FROM latest_q)),
 # The refresh writes the published table and nets its changes for the consumers, without a published copy to diff.
 query III
 SELECT count(*) FILTER (WHERE sql LIKE '%DELETE FROM %.openivm_visible\_%' ESCAPE '\'),
-       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_publish_net%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_publish_net%'),
        count(*) FILTER (WHERE sql LIKE '%openivm_publish_next%' OR sql LIKE '%INTO %openivm_data\_%' ESCAPE '\')
 FROM refresh_statements;
 ----
@@ -213,7 +213,7 @@ SELECT (SELECT count(*) FROM (FROM share EXCEPT ALL FROM share_q)),
 
 query I
 SELECT count(*) FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
-WHERE v.view_sql_name = 'share' AND s.sql LIKE 'CREATE TEMP TABLE %openivm_window_signed_%'
+WHERE v.view_sql_name = 'share' AND split_part(s.sql, ' AS ', 1) LIKE 'CREATE TEMP TABLE %openivm_window_signed_%'
   AND s.version = (SELECT max(version) FROM openivm_compiled_statements WHERE view_name = v.view_name);
 ----
 1

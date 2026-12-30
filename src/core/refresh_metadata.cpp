@@ -2402,7 +2402,8 @@ string RefreshMetadata::DeltaSourceKeyPredicate(const string &view_name, const s
 }
 
 string RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(const string &view_name, const string &table_name,
-                                                        const string &snapshot_expr, const string &delta_metadata_table,
+                                                        const string &snapshot_expr, const string &timestamp_sql,
+                                                        const string &delta_metadata_table,
                                                         const string &source_table_id_expr, SqlDialect dialect) {
 	auto metadata_table = delta_metadata_table.empty() ? string(openivm::DELTA_TABLES_TABLE) : delta_metadata_table;
 	auto update = MetadataUpdate::Source(view_name, table_name);
@@ -2410,8 +2411,8 @@ string RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(const string &view_name,
 	if (!source_table_id_expr.empty()) {
 		update.Set("source_table_id", MetadataValue::Expression(source_table_id_expr));
 	}
-	update.Set("last_update", MetadataValue::Expression(openivm::UTC_NOW_SQL))
-	    .Set("last_refresh_ts", MetadataValue::Expression(openivm::UTC_NOW_SQL));
+	update.Set("last_update", MetadataValue::Expression(timestamp_sql))
+	    .Set("last_refresh_ts", MetadataValue::Expression(timestamp_sql));
 	return update.ToSQL(metadata_table, dialect) + ";\n";
 }
 

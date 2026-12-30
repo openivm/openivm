@@ -88,7 +88,7 @@ LIMIT 1;
 WINDOW_PARTITION
 
 query III
-SELECT count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%'
+SELECT count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_affected_%'
                           AND sql LIKE '%openivm_delta_uks_east%'
                           AND sql LIKE '%openivm_delta_uks_west%'),
        count(*) FILTER (WHERE regexp_full_match(trim(sql), 'DELETE FROM \S*openivm_data_\S+;?')),
@@ -298,7 +298,7 @@ FROM openivm_views WHERE view_sql_name = 'uks_neg_filter';
 true
 
 query III
-SELECT count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_uks%'),
+SELECT count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_affected_%openivm_delta_uks%'),
        count(*) FILTER (WHERE sql LIKE '%openivm_window_current_%') > 0,
        count(*) FILTER (WHERE regexp_full_match(trim(sql), 'DELETE FROM \S*openivm_data_\S+;?'))
 FROM openivm_compile_with_facts('uks_distinct', '{"target_dialect":"duckdb","compile_only":true,"force_view_delta_cascade":true}');
@@ -309,7 +309,7 @@ FROM openivm_compile_with_facts('uks_distinct', '{"target_dialect":"duckdb","com
 # diff of the recomputed result; without one the whole view is recomputed.
 
 query III
-SELECT count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_uks%'),
+SELECT count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_affected_%openivm_delta_uks%'),
        count(*) FILTER (WHERE sql LIKE '%openivm_window_current_%') > 0,
        count(*) FILTER (WHERE regexp_full_match(trim(sql), 'DELETE FROM \S*openivm_data_\S+;?'))
 FROM openivm_compile_with_facts('uks_neg_transformed', '{"target_dialect":"duckdb","compile_only":true,"force_view_delta_cascade":true}');
@@ -317,7 +317,7 @@ FROM openivm_compile_with_facts('uks_neg_transformed', '{"target_dialect":"duckd
 0	false	1
 
 query III
-SELECT count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_uks%'),
+SELECT count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_affected_%openivm_delta_uks%'),
        count(*) FILTER (WHERE sql LIKE '%openivm_window_current_%') > 0,
        count(*) FILTER (WHERE regexp_full_match(trim(sql), 'DELETE FROM \S*openivm_data_\S+;?'))
 FROM openivm_compile_with_facts('uks_neg_hidden', '{"target_dialect":"duckdb","compile_only":true,"force_view_delta_cascade":true}');
@@ -325,7 +325,7 @@ FROM openivm_compile_with_facts('uks_neg_hidden', '{"target_dialect":"duckdb","c
 0	false	1
 
 query III
-SELECT count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_uks%'),
+SELECT count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_affected_%openivm_delta_uks%'),
        count(*) FILTER (WHERE sql LIKE '%openivm_window_current_%') > 0,
        count(*) FILTER (WHERE regexp_full_match(trim(sql), 'DELETE FROM \S*openivm_data_\S+;?'))
 FROM openivm_compile_with_facts('uks_neg_filter', '{"target_dialect":"duckdb","compile_only":true,"force_view_delta_cascade":true}');
@@ -475,7 +475,7 @@ uks_nested	true	true
 # Changed keys come from the source deltas, and each source is read only for those keys.
 
 query III
-SELECT count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%'
+SELECT count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_affected_%'
                           AND sql LIKE '%openivm_delta_uks_profile%'
                           AND sql LIKE '%openivm_delta_uks_registry%'),
        count(*) FILTER (WHERE sql LIKE '%openivm_window_current_%'),

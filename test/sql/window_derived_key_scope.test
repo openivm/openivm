@@ -406,7 +406,7 @@ FROM openivm_compile_with_facts('wdk_two', '{"target_dialect":"duckdb","compile_
 
 query II
 SELECT count(*) FILTER (WHERE sql LIKE '%%openivm_publish_next%%'),
-       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_publish_net%%')
+       count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_publish_net%%')
 FROM openivm_compile_with_facts('wdk_latest', '{"target_dialect":"duckdb","compile_only":true}');
 ----
 0	1

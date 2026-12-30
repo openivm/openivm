@@ -607,7 +607,7 @@ true
 # The delta is used only for the set of affected event keys. Reading star_dim6
 # cannot change that set. The repair still reads it to produce the result.
 query I
-SELECT contains(content, ' AS SELECT openivm_left_key, ') AND NOT contains(split_part(content, ') openivm_scope;', 1), 'star_dim6')
+SELECT contains(content, ' AS SELECT openivm_left_key FROM (') AND NOT contains(split_part(content, ') openivm_scope;', 1), 'star_dim6')
        AND contains(split_part(content, ') openivm_scope;', 2), 'star_dim6')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d765f737461725f70726f6a656374696f6e_.sql');
 ----

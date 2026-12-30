@@ -234,7 +234,7 @@ statement ok
 PRAGMA refresh('mv_window_join');
 
 query I
-SELECT contains(content, 'CREATE OR REPLACE TEMP TABLE openivm_old_affected___openivm_mv_646c_6d61696e_6d765f77696e646f775f6a6f696e_')
+SELECT contains(content, 'CREATE TEMP TABLE openivm_old_affected___openivm_mv_646c_6d61696e_6d765f77696e646f775f6a6f696e_')
 FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d765f77696e646f775f6a6f696e_.sql');
 ----
 true
@@ -420,7 +420,7 @@ query I
 SELECT count(*)
 FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements JOIN __ducklake_metadata_dl.openivm.openivm_views USING (view_name)
 WHERE view_sql_name = 'mv_window_compact_{source_schema}' AND operation = 'refresh'
-  AND starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_window_recompute_')
+  AND starts_with(sql, 'CREATE TEMP TABLE openivm_window_recompute_')
   AND contains(sql, 'openivm_window_source_keys') AND version = (
       SELECT max(p.version) FROM __ducklake_metadata_dl.openivm.openivm_compiled_programs p
       WHERE p.view_name = __ducklake_metadata_dl.openivm.openivm_views.view_name AND p.operation = 'refresh'
@@ -484,7 +484,7 @@ SELECT len(regexp_extract_all(s.sql, ', ' || (prev.last_snapshot_id + 1) || ', [
 FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements s JOIN __ducklake_metadata_dl.openivm.openivm_views v USING (view_name)
 JOIN compact_previous_snapshots prev ON prev.view_name = v.view_name
 WHERE v.view_sql_name = 'mv_window_compact_{source_schema}' AND s.operation = 'refresh'
-  AND starts_with(s.sql, 'CREATE OR REPLACE TEMP TABLE openivm_old_affected_')
+  AND starts_with(s.sql, 'CREATE TEMP TABLE openivm_old_affected_')
   AND s.version = (SELECT max(p.version) FROM __ducklake_metadata_dl.openivm.openivm_compiled_programs p
                    WHERE p.view_name = v.view_name AND p.operation = 'refresh');
 ----
@@ -494,7 +494,7 @@ query I
 SELECT count(*)
 FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements JOIN __ducklake_metadata_dl.openivm.openivm_views USING (view_name)
 WHERE view_sql_name = 'mv_window_compact_{source_schema}' AND operation = 'refresh'
-  AND starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_window_recompute_')
+  AND starts_with(sql, 'CREATE TEMP TABLE openivm_window_recompute_')
   AND contains(sql, 'openivm_window_source_keys') AND version = (
       SELECT max(p.version) FROM __ducklake_metadata_dl.openivm.openivm_compiled_programs p
       WHERE p.view_name = __ducklake_metadata_dl.openivm.openivm_views.view_name AND p.operation = 'refresh'
@@ -551,7 +551,7 @@ SELECT count(*) FROM (
 query I
 SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements JOIN __ducklake_metadata_dl.openivm.openivm_views USING (view_name)
 WHERE view_sql_name = 'window_alias_mv' AND operation = 'refresh'
-  AND starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_window_recompute_')
+  AND starts_with(sql, 'CREATE TEMP TABLE openivm_window_recompute_')
   AND contains(sql, 'openivm_window_source_keys');
 ----
 1
@@ -587,7 +587,7 @@ SET VARIABLE window_equal_scope = (
     SELECT split_part(s.sql, ' AS' || chr(10), 2)
     FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements s JOIN __ducklake_metadata_dl.openivm.openivm_views v USING (view_name)
     WHERE v.view_sql_name = 'window_alias_mv' AND s.operation = 'refresh'
-      AND starts_with(s.sql, 'CREATE OR REPLACE TEMP TABLE openivm_old_affected_')
+      AND starts_with(s.sql, 'CREATE TEMP TABLE openivm_old_affected_')
     ORDER BY s.version DESC LIMIT 1
 );
 
@@ -895,7 +895,7 @@ statement ok
 PRAGMA refresh('mv_trades_history_like');
 
 query I
-SELECT contains(content, 'CREATE OR REPLACE TEMP TABLE openivm_old_affected___openivm_mv_646c_6d61696e_6d765f7472616465735f686973746f72795f6c696b65_')
+SELECT contains(content, 'CREATE TEMP TABLE openivm_old_affected___openivm_mv_646c_6d61696e_6d765f7472616465735f686973746f72795f6c696b65_')
 FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d765f7472616465735f686973746f72795f6c696b65_.sql');
 ----
 true

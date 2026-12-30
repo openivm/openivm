@@ -671,7 +671,7 @@ struct WindowOutput {
 	void TrackReplacementKeys(const string &stage, const string &column) const {
 		if (lake_hints && KeyCollation(column) == "binary") {
 			lake_hints->paired_key = column;
-			lake_hints->pair_stage = "CREATE OR REPLACE TEMP TABLE " + stage + " AS";
+			lake_hints->pair_stage = "CREATE TEMP TABLE " + stage + " AS";
 		}
 	}
 
@@ -760,7 +760,7 @@ static string BuildAffectedPartitionRefreshSQL(const string &view_name, const st
 		// Snapshot the affected partitions before and after so their signed difference feeds the view delta.
 		OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION emits its affected-partition delta for '%s'\n",
 		                    view_name.c_str());
-		string sql = "CREATE OR REPLACE TEMP TABLE " + affected_temp_table + " AS\n" + affected_keys_sql + ";\n\n";
+		string sql = "CREATE TEMP TABLE " + affected_temp_table + " AS\n" + affected_keys_sql + ";\n\n";
 		sql += BuildSnapshotDeltaRefreshSQL(
 		    data_table, view_query_sql, output.cascade_delta,
 		    SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name),
@@ -898,16 +898,15 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 	string sql;
 	string old_filter;
 	if (!by_rank) {
-		sql += "CREATE OR REPLACE TEMP TABLE " + affected_table + " AS\n" + affected_keys_sql + ";\n\n";
+		sql += "CREATE TEMP TABLE " + affected_table + " AS\n" + affected_keys_sql + ";\n\n";
 		old_filter = " WHERE " + output.AffectedFilter(partition_output_columns, affected_table, "openivm_target.");
 	}
-	sql += "CREATE OR REPLACE TEMP TABLE " + recompute_table + " AS\nSELECT * FROM (" + view_query_sql +
-	       ") openivm_recompute";
+	sql += "CREATE TEMP TABLE " + recompute_table + " AS\nSELECT * FROM (" + view_query_sql + ") openivm_recompute";
 	if (!by_rank && !source_filtered) {
 		sql += "\nWHERE " + output.AffectedFilter(partition_output_columns, affected_table, "openivm_recompute.");
 	}
 	sql += ";\n\n";
-	sql += "CREATE OR REPLACE TEMP TABLE " + changed_table + " AS\nWITH openivm_old AS (\n  SELECT " + old_columns +
+	sql += "CREATE TEMP TABLE " + changed_table + " AS\nWITH openivm_old AS (\n  SELECT " + old_columns +
 	       ", openivm_target.rowid AS openivm_old_rowid,\n    " + match_id("openivm_target.") +
 	       " AS openivm_match_id\n  FROM " + data_table + " openivm_target" + old_filter +
 	       "\n), openivm_new AS (\n  SELECT " + new_columns + ", TRUE AS openivm_new_present,\n    " +

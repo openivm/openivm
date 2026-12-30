@@ -263,13 +263,15 @@ string BuildRefreshStageSQL(const string &table, const string &query, SqlDialect
 // constraint checking within the same transaction, so DELETE-then-INSERT of a surviving group raises a
 // spurious "Duplicate key ... violates unique constraint". Pass them empty to keep the plain
 // DELETE+INSERT form.
-string BuildAffectedKeyRefreshSQL(
-    const string &data_table, const string &view_query_sql, const string &affected_subquery, const string &target_alias,
-    const string &recompute_alias, const string &affected_alias, const string &target_match,
-    const string &recompute_match, const string &affected_temp_table = "", const vector<string> &upsert_keys = {},
-    const string &recompute_temp_table = "", RefreshPublicationScope *publication_scope = nullptr,
-    const vector<string> &upsert_columns = {}, SqlDialect dialect = SqlDialect::DUCKDB,
-    bool replace_affected_table = true, const vector<LogicalType> &upsert_column_types = {});
+string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_query_sql,
+                                  const string &affected_subquery, const string &target_alias,
+                                  const string &recompute_alias, const string &affected_alias,
+                                  const string &target_match, const string &recompute_match,
+                                  const string &affected_temp_table = "", const vector<string> &upsert_keys = {},
+                                  const string &recompute_temp_table = "",
+                                  RefreshPublicationScope *publication_scope = nullptr,
+                                  const vector<string> &upsert_columns = {}, SqlDialect dialect = SqlDialect::DUCKDB,
+                                  const vector<LogicalType> &upsert_column_types = {});
 string BuildSignedMultisetDeltaInsertSQL(const string &delta_table, const string &old_source, const string &new_source,
                                          const string &statement_prefix = "");
 // Insert column list plus the select lists that project a row as a retraction (-1) or an insertion (+1).
@@ -317,12 +319,12 @@ string SnapshotDeltaWatermarkSQL(const string &delta_table_sql);
 // `upsert_columns` and `upsert_types` describe the data table when it carries a unique key index.
 string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, const string &view_query_sql,
                            const string &ducklake_checkpoints, const vector<string> &upsert_columns,
-                           const vector<LogicalType> &upsert_types, bool caller_transaction, SqlDialect dialect,
-                           const string &attached_catalog = "", const string &attached_schema = "",
-                           const string &catalog_prefix = "", const string &metadata_prefix = "",
-                           string *out_post_meta = nullptr, vector<string> *deferred_cleanup = nullptr,
-                           const vector<string> &delta_metadata_tables = {}, const string &data_catalog = "",
-                           const string &shared_data_table = "");
+                           const vector<LogicalType> &upsert_types, bool caller_transaction,
+                           const string &timestamp_sql, SqlDialect dialect, const string &attached_catalog = "",
+                           const string &attached_schema = "", const string &catalog_prefix = "",
+                           const string &metadata_prefix = "", string *out_post_meta = nullptr,
+                           vector<string> *deferred_cleanup = nullptr, const vector<string> &delta_metadata_tables = {},
+                           const string &data_catalog = "", const string &shared_data_table = "");
 
 // True when no active delta touches a LEFT/FULL OUTER JOIN null-extended source.
 bool LeftJoinDeltaNullableQuiet(RefreshMetadata &metadata, const string &view_name,
@@ -390,7 +392,8 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 // With both outputs, the metadata statements of a view whose metadata is in another database go there instead of into
 // the program.
 string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, const openivm::CompileFacts &facts,
-                          MVProfiler *compile_profile, const DeltaActivityResult *precomputed_delta_activity,
+                          const string &timestamp_sql, MVProfiler *compile_profile,
+                          const DeltaActivityResult *precomputed_delta_activity,
                           RefreshCostEstimate *out_adaptive_estimate, Connection *metadata_connection = nullptr,
                           bool write_query_file = true, vector<string> *deferred_cleanup = nullptr,
                           shared_ptr<const RefreshMetadata::ViewRecord> view_record = nullptr,

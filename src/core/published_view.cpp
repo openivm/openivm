@@ -109,10 +109,9 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 		auto rows = "SELECT " + projection + " FROM (" + appended_rows + ") appended_rows";
 		string sql = "INSERT INTO " + visible + " " + rows + ";\n";
 		if (write_delta) {
-			auto timestamp = timestamp_sql.empty() ? openivm::UTC_NOW_SQL : timestamp_sql;
 			sql += "INSERT INTO " + delta + " (" + column_list +
-			       ", openivm_multiplicity, openivm_timestamp) SELECT *, 1::INTEGER, " + timestamp + " FROM (" + rows +
-			       ") published_rows" + consumer_filter + ";\n";
+			       ", openivm_multiplicity, openivm_timestamp) SELECT *, 1::INTEGER, " + timestamp_sql + " FROM (" +
+			       rows + ") published_rows" + consumer_filter + ";\n";
 			sql +=
 			    RefreshMetadata::BuildDeltaCleanupSQL(delta, delta_name, metadata_table, nullptr, delta_metadata_tables,
 			                                          "", "", "", dialect == SqlDialect::DUCKDB, dialect);
@@ -218,11 +217,10 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 		sql += create + changes + " AS " + grouped + ";\n";
 	}
 	if (write_delta) {
-		string timestamp = timestamp_sql.empty() ? openivm::UTC_NOW_SQL : timestamp_sql;
 		auto delta_columns = StringUtil::Join(quoted_columns, ", ", [](const string &column) { return "c." + column; });
 		auto expansion = SqlUtils::BuildRowRepetitionSQL("abs(c." + weight + ")", "repetitions", dialect);
 		sql += "INSERT INTO " + delta + " (" + column_list + ", openivm_multiplicity, openivm_timestamp) SELECT " +
-		       delta_columns + ", CAST(sign(c." + weight + ") AS INTEGER), " + timestamp + " FROM " +
+		       delta_columns + ", CAST(sign(c." + weight + ") AS INTEGER), " + timestamp_sql + " FROM " +
 		       (shared_storage ? "(" + grouped + ")" : changes) + " c" + expansion + consumer_filter + ";\n";
 	}
 	// Shared storage already contains the new rows. A separate publication
@@ -253,7 +251,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 string BuildSharedProjectionDeltaSQL(const string &view_name, const string &prefix, const string &appended_rows,
                                      const vector<string> &publication_columns, const string &metadata_table,
                                      const vector<string> &delta_metadata_tables, const string &net_table,
-                                     bool consumers_absent, bool net_has_ordinal) {
+                                     const string &timestamp_sql, bool consumers_absent, bool net_has_ordinal) {
 	auto name = SqlUtils::DeltaName(PublishedViewName(view_name));
 	auto target = prefix + SqlUtils::QuoteIdentifier(name);
 	if (consumers_absent) {
@@ -271,7 +269,7 @@ string BuildSharedProjectionDeltaSQL(const string &view_name, const string &pref
 		source = "SELECT n.*, CAST(sign(n._net) AS INTEGER) AS openivm_multiplicity FROM " + net_table + " n" + repeats;
 	}
 	auto sql = "INSERT INTO " + target + " (" + columns + ", openivm_multiplicity, openivm_timestamp) SELECT " +
-	           columns + ", openivm_multiplicity, " + openivm::UTC_NOW_SQL + " FROM (SELECT *" +
+	           columns + ", openivm_multiplicity, " + timestamp_sql + " FROM (SELECT *" +
 	           (net_has_ordinal ? string() : ", CAST(0 AS BIGINT) AS " + string(openivm::PUBLISHED_ORDINAL_COL)) +
 	           " FROM (" + source + ") signed_rows) openivm_pending WHERE EXISTS (" + consumers + ");\n";
 	if (!net_table.empty()) {

@@ -34,6 +34,7 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/statement/extension_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/delete_statement.hpp"
@@ -55,49 +56,48 @@ static string DisplayViewName(RefreshMetadata &metadata, const string &view_sche
 	return (view_schema_name.empty() ? string("main") : view_schema_name) + "." + metadata.GetViewSQLName(view_key);
 }
 
-// Gives every change row and watermark a refresh statement writes the refresh's own timestamp instead of now(), which
-// is fixed when the transaction starts and follows the wall clock when that is set back.
-static void StampRefreshStatement(ClientContext &context, const ParserOptions &options, const string &view_name,
-                                  const string &timestamp, unique_ptr<SQLStatement> &statement, string &sql) {
-	if (statement->type == StatementType::INSERT_STATEMENT) {
-		auto &insert = *statement->Cast<InsertStatement>().node;
-		if (StringUtil::CIEquals(insert.qualified_name.Name().GetIdentifierName(), SqlUtils::DeltaName(view_name)) &&
-		    std::find(insert.columns.begin(), insert.columns.end(), openivm::TIMESTAMP_COL) == insert.columns.end()) {
-			string projection = "openivm_rows.*";
-			string aliases;
-			if (insert.columns.empty()) {
-				// Signed snapshot deltas already include a positional timestamp. Replace
-				// that value rather than adding a seventh value to a six-column target.
-				auto &delta = Catalog::GetEntry<TableCatalogEntry>(context, insert.qualified_name);
-				auto columns = delta.GetColumns().GetColumnNames();
-				insert.columns = StringsToIdentifiers(columns);
-				aliases = "(" + SqlUtils::JoinQuotedColumns(columns) + ")";
-				projection += " EXCLUDE (" + string(openivm::TIMESTAMP_COL) + ")";
-			} else {
-				insert.columns.push_back(openivm::TIMESTAMP_COL);
+// The delta compiler also emits reusable SQL templates. At execution supply the logical
+// timestamp for INSERTs that would otherwise use the table default or a positional clock.
+// Only touch the generated target projection, never expressions in the user's query.
+static void StampDeltaInsert(const ParserOptions &options, const string &view_name, timestamp_t timestamp,
+                             SQLStatement &statement, string &sql) {
+	if (statement.type != StatementType::INSERT_STATEMENT) {
+		return;
+	}
+	auto &insert = *statement.Cast<InsertStatement>().node;
+	if (!StringUtil::CIEquals(insert.qualified_name.Name().GetIdentifierName(), SqlUtils::DeltaName(view_name))) {
+		return;
+	}
+	auto value = Value::TIMESTAMP(timestamp);
+	if (insert.columns.empty()) {
+		// Signed snapshots emit SELECT *, multiplicity, timestamp, optionally UNION ALL.
+		auto stamp = [&](QueryNode &node) {
+			auto &columns = node.Cast<SelectNode>().select_list;
+			if (columns.size() != 3 || columns.front()->GetExpressionClass() != ExpressionClass::STAR) {
+				throw InternalException("Unexpected positional OpenIVM delta projection");
 			}
-			Parser select_parser(options);
-			select_parser.ParseQuery("SELECT " + projection + ", " + timestamp + " FROM (SELECT 1) openivm_rows" +
-			                         aliases);
-			auto stamped = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(select_parser.statements[0]));
-			stamped->node->Cast<SelectNode>().from_table->Cast<SubqueryRef>().subquery =
-			    std::move(insert.select_statement);
-			insert.select_statement = std::move(stamped);
-			sql = statement->ToString();
+			columns.back() = ConstantExpression::FromValue(value);
+		};
+		auto &node = *insert.select_statement->node;
+		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+			for (auto &child : node.Cast<SetOperationNode>().children) {
+				stamp(*child);
+			}
+		} else {
+			stamp(node);
 		}
-	}
-	if (statement->type == StatementType::UPDATE_STATEMENT ||
-	    (statement->type == StatementType::INSERT_STATEMENT &&
-	     StringUtil::CIEquals(statement->Cast<InsertStatement>().node->qualified_name.Name().GetIdentifierName(),
-	                          SqlUtils::DeltaName(PublishedViewName(view_name))))) {
-		auto stamped = SqlUtils::ReplaceAllOccurrences(sql, openivm::UTC_NOW_SQL, timestamp);
-		if (stamped != sql) {
-			sql = std::move(stamped);
-			Parser stamped_parser(options);
-			stamped_parser.ParseQuery(sql);
-			statement = std::move(stamped_parser.statements[0]);
+	} else {
+		if (std::find(insert.columns.begin(), insert.columns.end(), openivm::TIMESTAMP_COL) != insert.columns.end()) {
+			return;
 		}
+		insert.columns.push_back(openivm::TIMESTAMP_COL);
+		Parser parser(options);
+		parser.ParseQuery("SELECT openivm_rows.*, " + value.ToSQLString() + " FROM (SELECT 1) openivm_rows");
+		auto stamped = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
+		stamped->node->Cast<SelectNode>().from_table->Cast<SubqueryRef>().subquery = std::move(insert.select_statement);
+		insert.select_statement = std::move(stamped);
 	}
+	sql = statement.ToString();
 }
 
 // Test-only: whether a refresh statement inserts into the view's own delta table (delta_<mv>).
@@ -1048,10 +1048,14 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	ScopedDisabledOptimizers disabled_optimizers(context, openivm::TEMPLATE_DATA_DEPENDENT_OPTIMIZERS);
 	bool disable_row_group_pruner = false;
 	auto generate_start = std::chrono::steady_clock::now();
+	// BEGIN can precede both the snapshot and the previous refresh. Choose one
+	// logical timestamp per view, after its before-hook and before SQL generation.
+	const auto refresh_time = metadata.NextRefreshTimestamp(context, view_name);
+	auto timestamp = Value::TIMESTAMP(refresh_time).ToSQLString();
 	DuckLakeRefreshHints hints;
 	auto program =
-	    GenerateRefreshSQL(context, target, facts, run->profiler.Enabled() ? &run->profiler : nullptr, &delta_activity,
-	                       &run->estimate, &metadata_con,
+	    GenerateRefreshSQL(context, target, facts, timestamp, run->profiler.Enabled() ? &run->profiler : nullptr,
+	                       &delta_activity, &run->estimate, &metadata_con,
 	                       /*write_query_file=*/false, &run->deferred_cleanup, view_record,
 	                       /*guard_nonfinite_repair=*/true, &disable_row_group_pruner, nullptr, nullptr, &hints);
 	run->profiler.AddStep("generate_refresh_sql", generate_start, "sql_bytes=" + to_string(program.size()));
@@ -1061,16 +1065,17 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	const bool test_view_delta = MetadataLocator::TestPoint(context, "after_view_delta");
 	const bool test_data_error = MetadataLocator::TestPoint(context, "concurrent_commit_then_data_error");
 	auto needs_repair = make_shared_ptr<bool>(true);
+	const bool transient_left_keys = hints.transient_left_keys;
 	if (run->profiler.Enabled() || test_view_delta || test_data_error || separate) {
 		step.statement_finished = [&context, run, separate, view_name, test_view_delta, test_data_error, needs_repair,
-		                           transient = hints.transient_left_keys](const string &sql,
-		                                                                  std::chrono::steady_clock::time_point start) {
+		                           transient_left_keys](const string &sql,
+		                                                std::chrono::steady_clock::time_point start) {
 			if (run->profiler.Enabled()) {
 				run->profiler.AddStep("execute_refresh_sql_stmt", start,
 				                      "statement=" + to_string(++run->statement_count) + ", bytes=" +
 				                          to_string(sql.size()) + ", sql=" + SqlUtils::SQLStatementPreview(sql));
 			}
-			if (run->profiler.Enabled() && transient && !*needs_repair &&
+			if (run->profiler.Enabled() && transient_left_keys && !*needs_repair &&
 			    StringUtil::Contains(sql, "openivm_execute_drop_table")) {
 				run->profiler.AddMeasuredStep("empty_left_join_keys", 0);
 			}
@@ -1089,11 +1094,6 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	if (separate) {
 		separate->Announce(context);
 	}
-	// DEFAULT now() is transaction-stable. Stamp this invocation's emitted MV deltas
-	// explicitly, and use the same boundary for its metadata, so subsequent refreshes
-	// can distinguish them from deltas retained for other consumers.
-	const auto refresh_time = metadata.NextRefreshTimestamp(context, view_name);
-	auto timestamp = Value::TIMESTAMP(refresh_time).ToSQLString() + "::TIMESTAMP";
 	if (view_record && !run->has_hook && ReadSkippablePlan(metadata, *view_record) &&
 	    HasNoPendingChanges(sources, CallerTransactionDeltaStats(context, sources))) {
 		// Only establish the proof when a later empty refresh can reuse it: pending changes will need a recompute
@@ -1134,7 +1134,6 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 	step.flag = needs_repair;
 	auto files_path = SqlUtils::GetStringSetting(context, "openivm_files_path");
 	string query_file;
-	const bool transient_left_keys = hints.transient_left_keys;
 	shared_ptr<DuckLakePublication> window;
 	if (!run->has_hook && context.transaction.IsAutoCommit() && view_record && !facts.compile_only &&
 	    LakeTransaction::KeepsMetadataOf(metadata_location.catalog, target.view_catalog_name)) {
@@ -1160,7 +1159,7 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 		D_ASSERT(parser.statements.size() == 1);
 		auto &statement = parser.statements[0];
 		auto sql = statement_sql;
-		StampRefreshStatement(context, options, view_name, timestamp, statement, sql);
+		StampDeltaInsert(options, view_name, refresh_time, *statement, sql);
 		if (StringUtil::StartsWith(statement_sql, NONFINITE_REPAIR_MARKER)) {
 			D_ASSERT(!step.guarded_statement.IsValid());
 			step.guarded_statement = step.statements.size();
@@ -1338,13 +1337,17 @@ static vector<ProgramStep> ExpandTransactionalNode(ClientContext &context, const
 			                    target.view_name.c_str());
 			run->profiler.AddStep("check_empty_delta", check_start, reason);
 			ProgramStep advance;
-			for (auto &source : activity.ducklake_snapshot_advances) {
-				advance.sql += RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(
-				    target.view_name, source.table_name, to_string(source.snapshot_id),
-				    RefreshMetadata::CurrentLocation(metadata_con).Table(openivm::DELTA_TABLES_TABLE),
-				    source.source_table_id < 0 ? "" : to_string(source.source_table_id));
+			if (!activity.ducklake_snapshot_advances.empty()) {
+				auto timestamp =
+				    Value::TIMESTAMP(metadata.NextRefreshTimestamp(context, target.view_name)).ToSQLString();
+				for (auto &source : activity.ducklake_snapshot_advances) {
+					advance.sql += RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(
+					    target.view_name, source.table_name, to_string(source.snapshot_id), timestamp,
+					    RefreshMetadata::CurrentLocation(metadata_con).Table(openivm::DELTA_TABLES_TABLE),
+					    source.source_table_id < 0 ? "" : to_string(source.source_table_id));
+				}
+				steps.push_back(std::move(advance));
 			}
-			steps.push_back(std::move(advance));
 			steps.push_back(RecordTransactionalRefresh(session, target.view_name, run, false));
 			return steps;
 		}

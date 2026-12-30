@@ -421,7 +421,8 @@ public:
 	static string DeltaSourceKeyPredicate(const string &view_name, const string &table_name,
 	                                      SqlDialect dialect = SqlDialect::DUCKDB);
 	static string BuildDuckLakeRefreshMetadataSQL(const string &view_name, const string &table_name,
-	                                              const string &snapshot_expr, const string &delta_metadata_table = "",
+	                                              const string &snapshot_expr, const string &timestamp_sql,
+	                                              const string &delta_metadata_table,
 	                                              const string &source_table_id_expr = "",
 	                                              SqlDialect dialect = SqlDialect::DUCKDB);
 

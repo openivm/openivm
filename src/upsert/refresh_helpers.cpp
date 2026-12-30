@@ -511,7 +511,7 @@ string BuildSnapshotDeltaRefreshSQL(const string &data_table, const string &quer
 		OPENIVM_DEBUG_PRINT("[SNAPSHOT REFRESH] Using data-modifying CTEs for %s\n", data_table.c_str());
 		return BuildSignedMultisetDeltaInsertSQL(delta_table, after_insert(old_table), after_insert(new_table), prefix);
 	}
-	const string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE OR REPLACE TEMP TABLE ";
+	const string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE TEMP TABLE ";
 	return create + old_table + " AS\nSELECT * FROM " + data_table + predicate + ";\n" + create + new_table +
 	       " AS\nSELECT * FROM (" + query + ")" + predicate + ";\n" + "DELETE FROM " + data_table + " AS" + predicate +
 	       ";\n" + "INSERT INTO " + data_table + "\nSELECT * FROM " + new_table + ";\n" +
@@ -532,7 +532,7 @@ string QualifySparkRefreshStage(const string &stage, const string &data_table, S
 
 string BuildRefreshStageSQL(const string &table, const string &query, SqlDialect dialect) {
 	// Create can fail on a collision without deleting the existing relation.
-	string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE OR REPLACE TEMP TABLE ";
+	string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE TEMP TABLE ";
 	return create + table + " AS\n" + query + ";\n\n";
 }
 
@@ -542,7 +542,7 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
                                   const string &target_match, const string &recompute_match,
                                   const string &affected_temp_table, const vector<string> &upsert_keys,
                                   const string &recompute_stage, RefreshPublicationScope *publication_scope,
-                                  const vector<string> &upsert_columns, SqlDialect dialect, bool replace_affected_table,
+                                  const vector<string> &upsert_columns, SqlDialect dialect,
                                   const vector<LogicalType> &upsert_column_types) {
 	auto recompute_temp_table = QualifySparkRefreshStage(recompute_stage, data_table, dialect);
 	string affected_block = "(\n" + affected_subquery + "\n)";
@@ -554,9 +554,7 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
 
 	string result;
 	if (!affected_temp_table.empty()) {
-		result = replace_affected_table || dialect == SqlDialect::SPARK
-		             ? BuildRefreshStageSQL(affected_temp_table, affected_subquery, dialect)
-		             : "CREATE TEMP TABLE " + affected_temp_table + " AS\n" + affected_subquery + ";\n\n";
+		result = BuildRefreshStageSQL(affected_temp_table, affected_subquery, dialect);
 	}
 	if (!upsert_keys.empty() && !recompute_temp_table.empty()) {
 		// Upsert form, for data tables carrying a UNIQUE index. Materialize the recomputed rows for
@@ -771,7 +769,7 @@ bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, const Refre
 
 	string target_alias = "openivm_delete_target";
 	string target_match = "openivm_aff." + qkey + " IS NOT DISTINCT FROM " + target_alias + "." + qkey;
-	upsert_query = "CREATE OR REPLACE TEMP TABLE " + temp_affected + " AS\n" + affected_sql + ";\n\n";
+	upsert_query = "CREATE TEMP TABLE " + temp_affected + " AS\n" + affected_sql + ";\n\n";
 	upsert_query += "DELETE FROM " + data_table + " AS " + target_alias + "\nWHERE EXISTS (SELECT 1 FROM " +
 	                temp_affected + " openivm_aff WHERE " + target_match + ");\n\n";
 	upsert_query += "INSERT INTO " + data_table + "\n" + pushed_query + ";\n\n";
@@ -937,9 +935,10 @@ string SnapshotDeltaWatermarkSQL(const string &delta_table_sql) {
 
 string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, const string &view_query_sql,
                            const string &ducklake_checkpoints, const vector<string> &upsert_columns,
-                           const vector<LogicalType> &upsert_types, bool caller_transaction, SqlDialect dialect,
-                           const string &attached_catalog, const string &attached_schema, const string &catalog_prefix,
-                           const string &metadata_prefix, string *out_post_meta, vector<string> *deferred_cleanup,
+                           const vector<LogicalType> &upsert_types, bool caller_transaction,
+                           const string &timestamp_sql, SqlDialect dialect, const string &attached_catalog,
+                           const string &attached_schema, const string &catalog_prefix, const string &metadata_prefix,
+                           string *out_post_meta, vector<string> *deferred_cleanup,
                            const vector<string> &delta_metadata_tables, const string &data_catalog,
                            const string &shared_data_table) {
 	// Indexed keys cannot be deleted and reinserted in the same on-disk transaction.
@@ -959,14 +958,13 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 	auto advance = [&](MetadataUpdate update, const string &watermark) {
 		update.Set("last_update", MetadataValue::Expression(watermark));
 		if (attests_plan) {
-			update.Set("last_refresh_ts", MetadataValue::Expression(openivm::UTC_NOW_SQL));
+			update.Set("last_refresh_ts", MetadataValue::Expression(timestamp_sql));
 		}
 		return update.ToSQL(delta_metadata_table, dialect) + ";\n";
 	};
 	string update_ts_sql;
 	if (!caller_transaction) {
-		update_ts_sql =
-		    advance({openivm::DELTA_TABLES_TABLE, {{"view_name", view_name}}}, string(openivm::UTC_NOW_SQL));
+		update_ts_sql = advance({openivm::DELTA_TABLES_TABLE, {{"view_name", view_name}}}, timestamp_sql);
 	}
 
 	string delta_cleanup;
@@ -1497,7 +1495,7 @@ static string BuildLookupPatchSQL(const vector<LeftJoinLookupPatch> &lookups, co
 				                                                  identity.collation));
 			}
 		}
-		sql += "CREATE OR REPLACE TEMP TABLE " + keys + " AS\nSELECT openivm_changed.*" + values + " FROM (" +
+		sql += "CREATE TEMP TABLE " + keys + " AS\nSELECT openivm_changed.*" + values + " FROM (" +
 		       ChangedLookupKeys(lookups[i], "DISTINCT " + key_select) + ") openivm_changed LEFT JOIN " +
 		       lookups[i].source + " " + RefreshMetadata::LeftJoinKeySource::LOOKUP_ALIAS + " ON " +
 		       LookupKeyMatch(patch, RefreshMetadata::LeftJoinKeySource::LOOKUP_ALIAS, patch.lookup_keys,
@@ -1526,7 +1524,7 @@ static string BuildLookupPatchSQL(const vector<LeftJoinLookupPatch> &lookups, co
 		new_select += (i ? ", " : "") + (after[i].empty() ? column : "openivm_patched_" + to_string(i));
 	}
 	auto mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
-	sql += "CREATE OR REPLACE TEMP TABLE " + patched + " AS\nSELECT " + select + " FROM " + data_table +
+	sql += "CREATE TEMP TABLE " + patched + " AS\nSELECT " + select + " FROM " + data_table +
 	       " AS openivm_patch_target" + joins + "\nWHERE (" + StringUtil::Join(reached, " OR ") + ") AND (" +
 	       StringUtil::Join(changed, " OR ") + ");\n";
 	sql += BuildLookupPatchUpdateSQL(lookups, view_name, data_table, [](const string &column) { return column; });
@@ -2216,14 +2214,14 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 			patch_sql = BuildLookupPatchSQL(signed_scope->lookup_patches, view_name, data_table, visible_columns,
 			                                identity, signed_scope->patched_signed_rows, signed_scope->cleanup_sql);
 		}
-		return patch_sql + "CREATE OR REPLACE TEMP TABLE " + old_rows + " AS\n" + affected_cte +
+		return patch_sql + "CREATE TEMP TABLE " + old_rows + " AS\n" + affected_cte +
 		       "SELECT openivm_delete_target.* FROM " + data_table +
 		       " AS openivm_delete_target\nWHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE " + delete_match +
-		       ");\n" + "CREATE OR REPLACE TEMP TABLE " + scoped_source + " AS\n" + affected_cte + scoped_source_query +
-		       ";\n" + "CREATE OR REPLACE TEMP TABLE " + new_rows + " AS\n" + affected_cte + "SELECT * FROM (" +
-		       pushed_query + ") openivm_lj\nWHERE " + insert_where + ";\n" + affected_cte + "DELETE FROM " +
-		       data_table + " AS openivm_delete_target\nWHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE " +
-		       delete_match + ");\nINSERT INTO " + data_table + " SELECT * FROM " + new_rows + ";\n";
+		       ");\n" + "CREATE TEMP TABLE " + scoped_source + " AS\n" + affected_cte + scoped_source_query + ";\n" +
+		       "CREATE TEMP TABLE " + new_rows + " AS\n" + affected_cte + "SELECT * FROM (" + pushed_query +
+		       ") openivm_lj\nWHERE " + insert_where + ";\n" + affected_cte + "DELETE FROM " + data_table +
+		       " AS openivm_delete_target\nWHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE " + delete_match +
+		       ");\nINSERT INTO " + data_table + " SELECT * FROM " + new_rows + ";\n";
 	}
 	return affected_cte + "DELETE FROM " + data_table +
 	       " AS openivm_delete_target\nWHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE " + delete_match + ");\n" +
@@ -2290,10 +2288,8 @@ static string BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, co
 
 	string sql;
 	if (!nullable_side_quiet) {
-		sql += "CREATE OR REPLACE TEMP TABLE " + affected_table + " AS\nSELECT DISTINCT " + lk + " FROM " +
-		       delta_source + ";\n\n";
-		sql += "CREATE OR REPLACE TEMP TABLE " + stats_table +
-		       " AS\nWITH openivm_old_counts AS (\n  SELECT openivm_old." + lk +
+		sql += "CREATE TEMP TABLE " + affected_table + " AS\nSELECT DISTINCT " + lk + " FROM " + delta_source + ";\n\n";
+		sql += "CREATE TEMP TABLE " + stats_table + " AS\nWITH openivm_old_counts AS (\n  SELECT openivm_old." + lk +
 		       ", COUNT(*)::BIGINT AS openivm_old_count\n  FROM " + data_table + " openivm_old\n  JOIN " +
 		       affected_table + " openivm_affected ON openivm_old." + lk + " IS NOT DISTINCT FROM openivm_affected." +
 		       lk + "\n  GROUP BY openivm_old." + lk + "\n), openivm_delta_counts AS (\n  SELECT openivm_delta." + lk +
@@ -2320,19 +2316,18 @@ static string BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, co
 	}
 	string net_projection =
 	    nullable_side_quiet ? "openivm_grouped.*, ROW_NUMBER() OVER () AS openivm_net_id" : "openivm_grouped.*";
-	sql += "CREATE OR REPLACE TEMP TABLE " + net_table + " AS\nSELECT " + net_projection + " FROM (\nSELECT " +
+	sql += "CREATE TEMP TABLE " + net_table + " AS\nSELECT " + net_projection + " FROM (\nSELECT " +
 	       identity.GroupedSelect(column_names, types, "openivm_delta.") + ", SUM(openivm_delta." + mul +
 	       ")::BIGINT AS openivm_net\nFROM " + delta_source + " openivm_delta" + safe_join + safe_where +
 	       "\nGROUP BY " + identity.KeyList(column_names, types, "openivm_delta.") + "\nHAVING SUM(openivm_delta." +
 	       mul + ") <> 0\n) openivm_grouped;\n\n";
 	if (nullable_side_quiet) {
-		sql += "CREATE OR REPLACE TEMP TABLE " + delete_matches_table +
+		sql += "CREATE TEMP TABLE " + delete_matches_table +
 		       " AS\nSELECT openivm_target.rowid, openivm_net.openivm_net_id, openivm_net.openivm_net\nFROM " +
 		       data_table + " openivm_target JOIN " + net_table + " openivm_net ON " + match_conditions +
 		       "\nWHERE openivm_net.openivm_net < 0;\n\n";
-		sql += "CREATE OR REPLACE TEMP TABLE " + partial_delete_table +
-		       " AS\nSELECT openivm_net_id, openivm_net\nFROM " + delete_matches_table +
-		       "\nGROUP BY openivm_net_id, openivm_net\nHAVING COUNT(*) <> -openivm_net;\n\n";
+		sql += "CREATE TEMP TABLE " + partial_delete_table + " AS\nSELECT openivm_net_id, openivm_net\nFROM " +
+		       delete_matches_table + "\nGROUP BY openivm_net_id, openivm_net\nHAVING COUNT(*) <> -openivm_net;\n\n";
 		sql += "DELETE FROM " + data_table + " WHERE rowid IN (\n  SELECT openivm_match.rowid\n  FROM " +
 		       delete_matches_table + " openivm_match\n  WHERE NOT EXISTS (SELECT 1 FROM " + partial_delete_table +
 		       " openivm_partial WHERE openivm_partial.openivm_net_id = openivm_match.openivm_net_id)\n);\n\n";

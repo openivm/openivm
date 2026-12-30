@@ -708,8 +708,8 @@ static bool HasPendingDeltaRows(RefreshMetadata &metadata, const string &view_na
 } // namespace
 
 string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
-                          const openivm::CompileFacts &active_facts, MVProfiler *compile_profile,
-                          const DeltaActivityResult *precomputed_delta_activity,
+                          const openivm::CompileFacts &active_facts, const string &timestamp_sql,
+                          MVProfiler *compile_profile, const DeltaActivityResult *precomputed_delta_activity,
                           RefreshCostEstimate *out_adaptive_estimate, Connection *metadata_connection,
                           bool write_query_file, vector<string> *deferred_cleanup,
                           shared_ptr<const RefreshMetadata::ViewRecord> view_record, bool guard_nonfinite_repair,
@@ -1006,8 +1006,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 
 			publication_sql = BuildPublishViewSQL(
 			    view_name, publication_prefix, publication_source_query, publication_columns, publication_types,
-			    target_is_ducklake, delta_metadata_table, {}, "", target_dialect, "", "", delta_metadata_tables,
-			    publication_consumers_absent, direct_native_refresh, row_identity);
+			    target_is_ducklake, delta_metadata_table, {}, timestamp_sql, target_dialect, "", "",
+			    delta_metadata_tables, publication_consumers_absent, direct_native_refresh, row_identity);
 		}
 	}
 	auto publish_shared_full_refresh = [&](string refresh_sql) {
@@ -1023,7 +1023,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 		auto previous = SqlUtils::QuoteIdentifier("openivm_publish_previous_" + view_name);
 		auto snapshot = "CREATE TEMP TABLE " + previous + " AS SELECT * FROM " + data_table + ";\n";
 		auto publish = BuildPublishViewSQL(view_name, publication_prefix, "", publication_columns, publication_types,
-		                                   false, delta_metadata_table, {}, "", SqlDialect::DUCKDB, "", "",
+		                                   false, delta_metadata_table, {}, timestamp_sql, SqlDialect::DUCKDB, "", "",
 		                                   delta_metadata_tables, false, direct_native_refresh, row_identity, previous);
 		return snapshot + refresh_sql + publish + "DROP TABLE " + previous + ";\n";
 	};
@@ -1230,7 +1230,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 			                  ")";
 		}
 		return RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(view_name, source.table_name, snapshot_expr,
-		                                                        delta_metadata_table, source_table_id, target_dialect);
+		                                                        timestamp_sql, delta_metadata_table, source_table_id,
+		                                                        target_dialect);
 	};
 	// Shared storage needs the visible target columns. A keyed upsert also needs the
 	// indexed table's column types to keep floating zero keys in sync.
@@ -1273,11 +1274,11 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 		}
 		read_upsert_columns();
 		auto query = aux_rebuild + BuildRecomputeQuery(metadata, view_name, source_sql, ducklake_checkpoints,
-		                                               upsert_columns, upsert_types, caller_transaction, target_dialect,
-		                                               target.attached_db_catalog_name, target.attached_db_schema_name,
-		                                               internal_catalog_prefix, metadata_prefix,
-		                                               split_metadata ? out_post_meta : nullptr, deferred_cleanup,
-		                                               delta_metadata_tables, cleanup_data_catalog,
+		                                               upsert_columns, upsert_types, caller_transaction, timestamp_sql,
+		                                               target_dialect, target.attached_db_catalog_name,
+		                                               target.attached_db_schema_name, internal_catalog_prefix,
+		                                               metadata_prefix, split_metadata ? out_post_meta : nullptr,
+		                                               deferred_cleanup, delta_metadata_tables, cleanup_data_catalog,
 		                                               shared_storage ? data_table : string());
 		if (split_metadata) {
 			*out_pre_meta = in_progress_sql(true);
@@ -2061,17 +2062,6 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 				retained_publication_scope.lookup_patches = VerifiedLeftJoinLookupPatches(
 				    context, metadata, con, view_name, delta_table_names, *refresh_delta_activity);
 			}
-			upsert_query = CompileProjectionRefresh(
-			    metadata, view_name, delta_table_names, data_table, view_query_sql, delta_ts_filter,
-			    internal_catalog_prefix, has_full_outer, has_left_join, skip_proj_delete, insert_only,
-			    fast_paths.active_delta_table_names,
-			    target_is_ducklake && !active_facts.compile_only &&
-			        !(refresh_delta_activity && refresh_delta_activity->published_preserved_input),
-			    &appended_projection_rows, row_identity,
-			    inner_facts_slot_facts->left_join_scope_keys_only ? &retained_publication_scope : nullptr,
-			    use_transient_mv_delta && !active_facts.compile_only && !active_facts.force_view_delta_cascade
-			        ? &inner_facts_slot_facts->left_join_scope_keys_only
-			        : nullptr);
 			// Snapshot readers consume changes to the maintenance table. A
 			// standalone projection can keep its own signed rows local to apply.
 			if (snapshot_publication && !has_downstream && !active_facts.compile_only &&
@@ -2093,6 +2083,22 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 					}
 				}
 			}
+			// A private delta contains only this invocation's rows. A previous refresh
+			// can only have left rows in a persistent relation.
+			if (use_transient_mv_delta) {
+				delta_ts_filter.clear();
+			}
+			upsert_query = CompileProjectionRefresh(
+			    metadata, view_name, delta_table_names, data_table, view_query_sql, delta_ts_filter,
+			    internal_catalog_prefix, has_full_outer, has_left_join, skip_proj_delete, insert_only,
+			    fast_paths.active_delta_table_names,
+			    target_is_ducklake && !active_facts.compile_only &&
+			        !(refresh_delta_activity && refresh_delta_activity->published_preserved_input),
+			    &appended_projection_rows, row_identity,
+			    inner_facts_slot_facts->left_join_scope_keys_only ? &retained_publication_scope : nullptr,
+			    use_transient_mv_delta && !active_facts.compile_only && !active_facts.force_view_delta_cascade
+			        ? &inner_facts_slot_facts->left_join_scope_keys_only
+			        : nullptr);
 			if (retained_publication_scope.patched_signed_rows.empty()) {
 				retained_publication_scope.lookup_patches.clear();
 			}
@@ -2592,7 +2598,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 		};
 		pre_companion = dialect == SqlDialect::SPARK
 		                    ? BuildRefreshStageSQL(snapshot, "SELECT * FROM " + data_table, dialect)
-		                    : "CREATE OR REPLACE TEMP TABLE " + snapshot + " AS SELECT * FROM " + data_table + ";\n";
+		                    : "CREATE TEMP TABLE " + snapshot + " AS SELECT * FROM " + data_table + ";\n";
 		post_companion = BuildDeltaResetSQL(delta_view_name, delta_ts_filter) + "INSERT INTO " + delta_view_name +
 		                 " (" + rows.columns + ") SELECT " + rows.old_rows + " FROM " +
 		                 difference(snapshot, data_table) + " openivm_diff UNION ALL SELECT " + rows.new_rows +
@@ -2747,9 +2753,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 	string transient_delta_name;
 	bool inline_mv_delta = false;
 	if (use_transient_mv_delta) {
-		string inline_relation = "(SELECT openivm_inline_delta.*, " + string(openivm::UTC_NOW_SQL) + " AS " +
-		                         SqlUtils::QuoteIdentifier(string(openivm::TIMESTAMP_COL)) + " FROM (" +
-		                         inline_delta_select_query + ") openivm_inline_delta)";
+		string inline_relation = "(SELECT * FROM (" + inline_delta_select_query + ") openivm_inline_delta)";
 		auto inline_variants = SqlUtils::ReplaceEachPlainOccurrence(upsert_query, delta_view_name, inline_relation);
 		if (!inline_delta_select_query.empty() && inline_variants.size() == 1 && companion_query.empty() &&
 		    pre_companion.empty() && post_companion.empty()) {
@@ -2760,14 +2764,13 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 			                    view_name.c_str());
 		} else {
 			transient_delta_name = SqlUtils::QuoteIdentifier("openivm_refresh_delta_" + view_name);
-			// A transient key repair reads only the left key and its timestamp twice.
+			// A transient key repair reads only the left key twice.
 			// Avoid writing a row of typed NULLs for every changed key.
 			if (inner_facts_slot_facts->left_join_scope_keys_only && !inline_delta_select_query.empty() &&
 			    companion_query.empty() && pre_companion.empty() && post_companion.empty()) {
 				delta_query =
-				    "CREATE OR REPLACE TEMP TABLE " + transient_delta_name + " AS SELECT " +
-				    SqlUtils::QuoteIdentifier(string(openivm::LEFT_KEY_COL)) + ", " + string(openivm::UTC_NOW_SQL) +
-				    " AS " + SqlUtils::QuoteIdentifier(string(openivm::TIMESTAMP_COL)) + " FROM (" +
+				    "CREATE TEMP TABLE " + transient_delta_name + " AS SELECT " +
+				    SqlUtils::QuoteIdentifier(string(openivm::LEFT_KEY_COL)) + " FROM (" +
 				    (target_is_ducklake && duckdb_target ? CombineDuckLakeLookupScans(inline_delta_select_query)
 				                                         : inline_delta_select_query) +
 				    ") openivm_scope;\n";
@@ -2776,13 +2779,12 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 					lake_hints->transient_left_keys = true;
 				}
 			} else {
-				transient_delta_preamble = "CREATE OR REPLACE TEMP TABLE " + transient_delta_name + " (";
+				vector<string> columns;
 				for (idx_t i = 0; i < column_names.size(); i++) {
-					transient_delta_preamble +=
-					    SqlUtils::QuoteIdentifier(column_names[i]) + " " + column_types[i].ToString() + ", ";
+					columns.push_back(SqlUtils::QuoteIdentifier(column_names[i]) + " " + column_types[i].ToString());
 				}
-				transient_delta_preamble += SqlUtils::QuoteIdentifier(string(openivm::TIMESTAMP_COL)) +
-				                            " TIMESTAMP DEFAULT " + string(openivm::UTC_NOW_SQL) + ");\n";
+				transient_delta_preamble =
+				    "CREATE TEMP TABLE " + transient_delta_name + " (" + StringUtil::Join(columns, ", ") + ");\n";
 			}
 			for (auto sql : {&delta_query, &companion_query, &upsert_query, &post_companion}) {
 				*sql = SqlUtils::ReplaceTableReferences(*sql, delta_view_name, transient_delta_name);
@@ -2855,13 +2857,13 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 			                         string(openivm::TIMESTAMP_COL) + ") + INTERVAL '1 microsecond' AS next FROM " +
 			                         resolved);
 		} else {
-			auto watermark = caller_transaction ? SnapshotDeltaWatermarkSQL(resolved)
-			                                    : "COALESCE((SELECT MAX(" + string(openivm::TIMESTAMP_COL) +
-			                                          ") + INTERVAL '1 microsecond' FROM " + resolved + "), " +
-			                                          openivm::UTC_NOW_SQL + ")";
+			auto watermark = caller_transaction
+			                     ? SnapshotDeltaWatermarkSQL(resolved)
+			                     : "COALESCE((SELECT MAX(" + string(openivm::TIMESTAMP_COL) +
+			                           ") + INTERVAL '1 microsecond' FROM " + resolved + "), " + timestamp_sql + ")";
 			update_timestamp_query += MetadataUpdate::Source(view_name, dt)
 			                              .Set("last_update", MetadataValue::Expression(watermark))
-			                              .Set("last_refresh_ts", MetadataValue::Expression(openivm::UTC_NOW_SQL))
+			                              .Set("last_refresh_ts", MetadataValue::Expression(timestamp_sql))
 			                              .ToSQL(delta_metadata_table, target_dialect) +
 			                          ";\n";
 		}
@@ -2884,10 +2886,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 	}
 	if (!watermark_rows.empty()) {
 		update_timestamp_query =
-		    "UPDATE " + delta_metadata_table + " AS openivm_m SET last_update = COALESCE(w.next, " +
-		    string(openivm::UTC_NOW_SQL) + "), last_refresh_ts = " + string(openivm::UTC_NOW_SQL) + " FROM (" +
-		    StringUtil::Join(watermark_rows, " UNION ALL ") + ") w WHERE " +
-		    RefreshMetadata::ViewKeyPredicate(view_name, "openivm_m.view_name") +
+		    "UPDATE " + delta_metadata_table + " AS openivm_m SET last_update = COALESCE(w.next, " + timestamp_sql +
+		    "), last_refresh_ts = " + timestamp_sql + " FROM (" + StringUtil::Join(watermark_rows, " UNION ALL ") +
+		    ") w WHERE " + RefreshMetadata::ViewKeyPredicate(view_name, "openivm_m.view_name") +
 		    " AND openivm_m.table_name = w.table_name COLLATE \"binary\";\n" + update_timestamp_query;
 	}
 	if (shared_recompute && !use_full_recompute) {
@@ -2911,19 +2912,19 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 			const auto &changed = retained_publication_scope.signed_rows.empty()
 			                          ? delta_view_name
 			                          : retained_publication_scope.signed_rows;
-			publication_sql = "CREATE OR REPLACE TEMP TABLE " + net + " AS SELECT " +
-			                  row_identity.GroupedSelect(columns, types) + ", SUM(" + mul + ") AS _net FROM " +
-			                  changed + " GROUP BY " + keys + " HAVING SUM(" + mul + ") <> 0;\n";
+			publication_sql = "CREATE TEMP TABLE " + net + " AS SELECT " + row_identity.GroupedSelect(columns, types) +
+			                  ", SUM(" + mul + ") AS _net FROM " + changed + " GROUP BY " + keys + " HAVING SUM(" +
+			                  mul + ") <> 0;\n";
 		}
 		publication_sql +=
 		    BuildSharedProjectionDeltaSQL(view_name, publication_prefix, "", publication_columns, delta_metadata_table,
-		                                  delta_metadata_tables, net, publication_consumers_absent);
+		                                  delta_metadata_tables, net, timestamp_sql, publication_consumers_absent);
 		publication_sql += retained_publication_scope.cleanup_sql;
 	} else if (shared_storage) {
 		if (!use_full_recompute) {
 			publication_sql = BuildSharedProjectionDeltaSQL(
 			    view_name, publication_prefix, appended_projection_rows, publication_columns, delta_metadata_table,
-			    delta_metadata_tables, shared_projection_net, publication_consumers_absent);
+			    delta_metadata_tables, shared_projection_net, timestamp_sql, publication_consumers_absent);
 		}
 	} else if (!publication_query.empty()) {
 		vector<string> scope_columns = window_publication_keys;
@@ -3024,16 +3025,16 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 			if (!net.empty()) {
 				publication_sql += BuildSharedProjectionDeltaSQL(view_name, publication_prefix, "", publication_columns,
 				                                                 delta_metadata_table, delta_metadata_tables, net,
-				                                                 publication_consumers_absent, true);
+				                                                 timestamp_sql, publication_consumers_absent, true);
 				retained_publication_scope.cleanup_sql += "DROP TABLE IF EXISTS " + net + ";\n";
 			}
 			OPENIVM_DEBUG_PRINT("[PUBLISH] Applying exact signed row changes for %s\n", view_name.c_str());
 		} else {
 			publication_sql = BuildPublishViewSQL(
 			    view_name, publication_prefix, publication_source_query, publication_columns, publication_types,
-			    target_is_ducklake, delta_metadata_table, scope_columns, "", target_dialect, appended_projection_rows,
-			    retained_publication_scope.rows, delta_metadata_tables, publication_consumers_absent,
-			    direct_native_refresh, row_identity);
+			    target_is_ducklake, delta_metadata_table, scope_columns, timestamp_sql, target_dialect,
+			    appended_projection_rows, retained_publication_scope.rows, delta_metadata_tables,
+			    publication_consumers_absent, direct_native_refresh, row_identity);
 		}
 		publication_sql += retained_publication_scope.cleanup_sql;
 	}

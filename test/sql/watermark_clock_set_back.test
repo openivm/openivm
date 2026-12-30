@@ -207,3 +207,55 @@ query III
 UNION ALL
 (SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) FROM t EXCEPT ALL FROM ranked);
 ----
+
+# One logical timestamp per invocation, even inside one transaction. Retain
+# both parent batches until the child consumes them.
+foreach shared true false
+
+statement ok
+RESET openivm_test_clock_offset;
+SET openivm_shared_native_publication = {shared};
+CREATE TABLE batches(i INTEGER);
+INSERT INTO batches VALUES (1);
+CREATE MATERIALIZED VIEW p AS SELECT * FROM batches;
+CREATE MATERIALIZED VIEW c AS SELECT sum(i) AS n FROM p;
+SET openivm_test_clock_offset = 3600;
+INSERT INTO batches VALUES (2);
+BEGIN;
+PRAGMA refresh('p');
+
+query I
+(FROM p EXCEPT ALL FROM batches) UNION ALL (FROM batches EXCEPT ALL FROM p);
+----
+
+statement ok
+RESET openivm_test_clock_offset;
+INSERT INTO batches VALUES (3);
+PRAGMA refresh('p');
+
+query I
+(FROM p EXCEPT ALL FROM batches) UNION ALL (FROM batches EXCEPT ALL FROM p);
+----
+
+query III
+SELECT count(*), max(openivm_timestamp) FILTER (i = 3) > max(openivm_timestamp) FILTER (i = 2),
+       max(openivm_timestamp) = (SELECT last_refresh_ts FROM openivm_delta_tables
+                               WHERE view_name = '__openivm_mv_6d656d6f7279_6d61696e_70_')
+FROM openivm_delta_openivm_visible___openivm_mv_6d656d6f7279_6d61696e_70_;
+----
+2	true	true
+
+statement ok
+PRAGMA refresh('c');
+COMMIT;
+
+query I
+(FROM c EXCEPT ALL SELECT sum(i) FROM batches) UNION ALL (SELECT sum(i) FROM batches EXCEPT ALL FROM c);
+----
+
+statement ok
+DROP MATERIALIZED VIEW c;
+DROP MATERIALIZED VIEW p;
+DROP TABLE batches;
+
+endloop

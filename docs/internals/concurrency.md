@@ -17,7 +17,7 @@ waits behind an active mutation and refreshes once it acquires the gate.
 
 ## Transactional execution invariants
 
-Check all four rules when introducing a binder, a physical operator, a new way to run SQL or a new metadata write.
+Check all five rules when introducing a binder, a physical operator, a new way to run SQL or a new metadata write.
 The tests below exercise boundaries where the same SQL can have different effects.
 
 1. **Planning cannot publish work.** DuckDB can discard a prepared or extracted plan, even one containing
@@ -54,6 +54,12 @@ The tests below exercise boundaries where the same SQL can have different effect
    [Concurrent metadata tests](../../test/sql/ducklake_concurrent_metadata.test) must cover conflicts,
    an unrelated commit that can safely retry, and durable index preservation.
 
+5. **One logical timestamp per view refresh.** For a live refresh choose `NextRefreshTimestamp` after the
+   before-hook and before generating maintenance SQL. Pass it to publication, persistent delta inserts and
+   checkpoint updates. A skip that advances lake checkpoints also needs one logical time. A transaction
+   can refresh the same view repeatedly, so transaction time cannot identify an invocation. See
+   [clock changes](#clock-changes) and the [two-connection regression](../../test/sql/transactional_refresh_clock.test).
+
 ## Snapshot isolation
 
 For a single destination, `PRAGMA refresh` runs the whole selection in the caller's transaction.
@@ -70,6 +76,10 @@ Only a top-level autocommit program can enter `RefreshStaged`. `OwnsTransaction`
 steps even when DuckDB's autocommit flag is set. Each helper reads committed changes and commits
 independently. A later error, including one in a query calling the internal function directly, cannot undo
 an earlier commit.
+
+Scratch tables created by a refresh share the executing session with the caller or a helper. Use
+`CREATE TEMP TABLE` and clean up only after successful creation. A name collision must stop the
+program before it can replace or drop an existing table. Hooks keep their normal session semantics.
 
 Only generated work runs on the per-view helpers. In a single transaction, hooks run on the caller.
 `RegisterProgramWrite` checks the attached database of each write against the active hook's owner,
@@ -121,11 +131,23 @@ commits pending. If the caller also writes to that source after an invisible com
 the visible deltas can have a gap that a single timestamp cannot represent. In that case
 the refresh reports a transaction conflict and the caller can retry in a fresh transaction.
 
-All watermark and captured delta timestamps are UTC. Generated SQL uses `make_timestamp(epoch_us(now()))`
-(`openivm::UTC_NOW_SQL`) instead of casting `now()`, which would apply the session time zone. A DuckDB refresh
-replaces that expression by its own timestamp.
-
 ### Clock changes
+
+DuckDB fixes `now()` at BEGIN. A second connection can commit a refresh and more source changes
+before the first connection reads the lake. The first connection sees those changes with a transaction
+time older than the previous refresh. Filtering the incoming rows by that time can discard an entire
+batch while advancing the checkpoint.
+
+- Use the invocation's logical UTC timestamp for `last_refresh_ts`, DuckLake checkpoint times and emitted
+  persistent delta rows. Keep the native source cursor calculation above. A snapshot-only advance uses
+  the same rule for all the sources it advances.
+- Inline deltas, temporary change tables and key-only stages contain only the current batch. They need
+  neither a timestamp column nor a comparison with an earlier batch. Keep the source interval predicates.
+- Pass the value as a typed literal. Bind generated delta inserts structurally. Never replace text in
+  the user's view definition or hook. A user expression such as `now()` retains DuckDB semantics.
+- SQL exported for execution elsewhere must not freeze the compiler's clock. Its template uses a
+  runtime timestamp expression. The live executor supplies its own value even when using a conservative
+  compile-only plan. Diagnostic timestamps for profiling and archival do not determine progress.
 
 The wall clock can be set back, by an administrator, a time server or a move to another machine. OpenIVM keeps one
 invariant that makes refreshes independent of that:

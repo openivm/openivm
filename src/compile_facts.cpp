@@ -210,7 +210,7 @@ unique_ptr<FunctionData> OpenIvmCompileWithFactsBind(ClientContext &context, Tab
 	string out_post_meta;
 	{
 		CompileFactsContextSlot slot(context, facts_owned);
-		sql = GenerateRefreshSQL(context, resolved, *facts_owned, /*compile_profile=*/nullptr,
+		sql = GenerateRefreshSQL(context, resolved, *facts_owned, openivm::UTC_NOW_SQL, /*compile_profile=*/nullptr,
 		                         /*precomputed_delta_activity=*/nullptr,
 		                         /*out_adaptive_estimate=*/nullptr,
 		                         /*metadata_connection=*/nullptr, /*write_query_file=*/true,

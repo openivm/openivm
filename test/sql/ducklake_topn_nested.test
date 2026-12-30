@@ -365,7 +365,7 @@ SELECT
 
 query I
 SELECT contains(lineage_json, '"all_partitions"') AND (
-    SELECT count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE %openivm_window_current_%') = 1
+    SELECT count(*) FILTER (WHERE split_part(sql, ' AS ', 1) LIKE 'CREATE TEMP TABLE %openivm_window_current_%') = 1
        AND count(*) FILTER (WHERE sql LIKE 'DELETE FROM dl.main.openivm_data_%' AND contains(sql, 'WHERE')) = 1
     FROM openivm_compile_with_facts('dl.outer_{mode}', '{"target_dialect":"duckdb","compile_only":true}')
     WHERE stmt_kind = 'data'

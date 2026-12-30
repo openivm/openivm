@@ -1327,7 +1327,7 @@ static string BuildAffectedGroupRecomputeSQL(const string &view_name, const stri
 	return BuildAffectedKeyRefreshSQL(data_table, view_query_sql, affected_subquery, "openivm_tgt", "AS openivm_tgt",
 	                                  "openivm_aff", match, match, affected_temp, output.indexed ? keys : no_keys,
 	                                  recompute_temp, output.publication_scope, output.data_columns, dialect,
-	                                  /*replace_affected_table=*/true, output.data_column_types);
+	                                  output.data_column_types);
 }
 
 // Columns whose equal values can differ in representation (-0.0 and 0.0), so the current diff
@@ -2066,8 +2066,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		return BuildAffectedKeyRefreshSQL(data_table, recompute_query, "  " + affected, "openivm_tgt",
 		                                  "openivm_recompute", "openivm_aff", match_delete, match_insert,
 		                                  /*affected_temp_table=*/"", upsert_keys, recompute_temp, nullptr,
-		                                  SqlUtils::WithoutMultiplicity(column_names), options.dialect,
-		                                  /*replace_affected_table=*/true, upsert_types) +
+		                                  SqlUtils::WithoutMultiplicity(column_names), options.dialect, upsert_types) +
 		       (upsert_types.empty() ? sign_fixup : "");
 	}
 
@@ -2691,10 +2690,8 @@ string CompileFullRecompute(const string &view_name, const string &view_query_sq
 	string delta_table = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string old_temp_table = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name);
 	string new_temp_table = SqlUtils::QuoteIdentifier(string("openivm_new_") + view_name);
-	string sql =
-	    "CREATE OR REPLACE TEMP TABLE " + old_temp_table + " AS\nSELECT * FROM " + data_table + " openivm_old;\n\n";
-	sql += "CREATE OR REPLACE TEMP TABLE " + new_temp_table + " AS\nSELECT * FROM (" + view_query_sql +
-	       ") openivm_recompute;\n\n";
+	string sql = "CREATE TEMP TABLE " + old_temp_table + " AS\nSELECT * FROM " + data_table + " openivm_old;\n\n";
+	sql += "CREATE TEMP TABLE " + new_temp_table + " AS\nSELECT * FROM (" + view_query_sql + ") openivm_recompute;\n\n";
 	sql += SqlUtils::BuildFullRecomputeSQL(data_table, "SELECT * FROM " + new_temp_table, unique_keys, recompute_temp,
 	                                       columns, column_types);
 	sql += "\n" + BuildSignedMultisetDeltaInsertSQL(delta_table, old_temp_table, new_temp_table);
