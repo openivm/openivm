@@ -8,10 +8,6 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
-#include "duckdb/planner/operator/logical_delete.hpp"
-#include "duckdb/planner/operator/logical_insert.hpp"
-#include "duckdb/planner/operator/logical_merge_into.hpp"
-#include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
@@ -232,57 +228,10 @@ static bool IsPublication(LogicalOperator &root, const string &catalog, const st
 	return true;
 }
 
-// RefreshInsertRule captures a top-level mutation. A disabled optimizer or a nested
-// mutation (e.g. a trigger body) can change a source without leaving any delta.
-// Record uncertain targets before execution, even when the writer has matching off.
-// Rollback or a later incremental refresh cannot prove that all changes were captured.
-// Losing a match is safe. Returning a stale result is not.
-struct MatchState : public PlannerExtensionInfo {
-	mutex lock;
-	unordered_set<idx_t> unsafe_sources;
-	static constexpr idx_t MAX_UNSAFE_SOURCES = 1024;
-
-	void ObserveWrites(LogicalOperator &op, bool direct) {
-		optional_ptr<TableCatalogEntry> table;
-		switch (op.type) {
-		case Op::LOGICAL_INSERT:
-			table = &op.Cast<LogicalInsert>().table;
-			break;
-		case Op::LOGICAL_UPDATE:
-			table = &op.Cast<LogicalUpdate>().table;
-			break;
-		case Op::LOGICAL_DELETE:
-			table = &op.Cast<LogicalDelete>().table;
-			break;
-		case Op::LOGICAL_MERGE_INTO:
-			table = &op.Cast<LogicalMergeInto>().table;
-			break;
-		default:
-			break;
-		}
-		if (table && !direct && table->ParentCatalog().IsDuckCatalog() && table->ParentCatalog().InMemory() &&
-		    !table->temporary && !IncrementalTableNames::IsMaintenanceTable(table->name.GetIdentifierName())) {
-			lock_guard<mutex> guard(lock);
-			if (unsafe_sources.size() < MAX_UNSAFE_SOURCES) {
-				unsafe_sources.insert(table->oid);
-			}
-		}
-		for (auto &child : op.children) {
-			// Only the first write on an unbranched path is known to be covered.
-			ObserveWrites(*child, direct && !table && op.children.size() == 1);
-		}
-	}
-
-	bool Unsafe(idx_t oid) {
-		lock_guard<mutex> guard(lock);
-		return unsafe_sources.size() >= MAX_UNSAFE_SOURCES || unsafe_sources.count(oid) != 0;
-	}
-};
-
 static bool Substitute(PlannerExtensionInput &input, LogicalOperator &plan, const string &catalog, const string &key) {
 	auto &context = input.context;
 	auto table = plan.children[0]->children[0]->Cast<LogicalGet>().GetTable();
-	if (!table || static_cast<MatchState &>(*input.info).Unsafe(table->oid)) {
+	if (!table) {
 		return false;
 	}
 	auto &source = table->name.GetIdentifierName();
@@ -353,14 +302,13 @@ static bool UserRead(const string &sql) {
 
 static void MatchExactAggregate(PlannerExtensionInput &input, BoundStatement &statement) {
 	auto &context = input.context;
-	if (!statement.plan || !input.info) {
+	if (!statement.plan) {
 		return;
 	}
 	const auto disabled = Optimizer::OptimizerDisabled(context, OptimizerType::EXTENSION) ||
 	                      Settings::Get<DebugDisableOptimizerSetting>(context);
 	if (disabled || !input.binder.GetStatementProperties().IsReadOnly() ||
 	    statement.plan->type == Op::LOGICAL_PREPARE) {
-		static_cast<MatchState &>(*input.info).ObserveWrites(*statement.plan, !disabled);
 		return;
 	}
 	if (context.GetConnectionType() != ConnectionType::USER || !context.transaction.IsAutoCommit() ||
@@ -405,7 +353,6 @@ static void MatchExactAggregate(PlannerExtensionInput &input, BoundStatement &st
 PlannerExtension ExactAggregateMatcher() {
 	PlannerExtension matching;
 	matching.post_bind_function = MatchExactAggregate;
-	matching.planner_info = make_shared_ptr<MatchState>();
 	return matching;
 }
 

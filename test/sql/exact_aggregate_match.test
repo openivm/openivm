@@ -112,8 +112,8 @@ SELECT region, SUM(cents) AS revenue, COUNT(*) AS n FROM sales GROUP BY region O
 statement ok
 RESET openivm_enable_view_matching;
 
-# Writes can bypass the optimizer that normally captures native deltas.
-# Re-enabling matching must not reuse an untracked, stale publication.
+# With the optimizer off, post-bind capture records the write. Its pending
+# delta must block substitution when the reader enables matching again.
 
 statement ok
 PRAGMA disable_optimizer;
@@ -143,7 +143,7 @@ statement ok
 RESET openivm_enable_view_matching;
 
 # A trigger can write to another table while the writer has matching disabled.
-# Test on an independent source so that the earlier disabled optimizer cannot mask a miss.
+# Use a separate source so the previous pending delta cannot mask a capture miss.
 
 statement ok
 SET openivm_enable_view_matching=true;

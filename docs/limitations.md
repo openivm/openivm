@@ -217,14 +217,17 @@ matching. Matching adds planning work and can slow down small queries.
   `SUM(INTEGER)`, `COUNT(INTEGER)` or `COUNT(*)` in the same order. Aliases can
   differ. Joins, distinct aggregates and general expression equivalence are outside
   this rule.
-- A pending source delta or a refresh in progress prevents substitution. After a
-  normal tracked write, refresh the view before expecting it to match again.
-  Shared deltas can delay matching until other consumers refresh.
-- Load OpenIVM on every writer and keep change capture enabled. If the planner
-  sees a potential bypass, such as a trigger write or a write with optimization
-  disabled, matching stops for that source for the database instance's lifetime,
-  even on rollback. At 1,024 such source IDs the instance stops matching entirely.
-  This precaution cannot repair a stale view or detect writes outside the planner.
+- Matching checks freshness in the reader's transaction snapshot. A refresh in
+  progress or any visible row in the source delta table prevents substitution.
+  With shared deltas, other consumers may need to refresh before that table empties.
+  Prepared reads that use a view recheck freshness on each execution.
+- [Change capture](internals/delta-tables.md#change-tracking) runs independently
+  of the writer's matching setting, including for trigger writes and writes with
+  optimization disabled. A rollback removes the corresponding deltas. After a
+  commit, refresh the view and any other consumers to restore eligibility.
+- Load OpenIVM on every writer and keep change capture enabled. An empty delta
+  table cannot detect a write that bypassed capture. If a write was missed,
+  disable matching until a full refresh has rebuilt the affected views.
   Do not modify OpenIVM's internal tables.
 
 ## Other limitations
