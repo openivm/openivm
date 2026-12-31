@@ -10,6 +10,8 @@
 #include "rules/transactional_delta_capture.hpp"
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -74,7 +76,7 @@ static void PreserveGroupRepresentatives(LogicalUpdate &update) {
 	}
 }
 
-static void ResolveInsertDefaults(OptimizerExtensionInput &input, LogicalInsert &insert) {
+static void ResolveInsertDefaults(Binder &binder, LogicalInsert &insert) {
 	if (insert.column_index_map.empty()) {
 		return;
 	}
@@ -91,7 +93,7 @@ static void ResolveInsertDefaults(OptimizerExtensionInput &input, LogicalInsert 
 			expressions.push_back(make_uniq<BoundColumnRefExpression>(column.Type(), child_bindings[mapped_index]));
 		}
 	}
-	auto projection = make_uniq<LogicalProjection>(input.optimizer.binder.GenerateTableIndex(), std::move(expressions));
+	auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(expressions));
 	projection->children.push_back(std::move(insert.children[0]));
 	insert.children[0] = std::move(projection);
 	insert.column_index_map = physical_index_vector_t<idx_t>();
@@ -314,7 +316,7 @@ static void CaptureScannedPreimages(LogicalTransactionalDeltaCapture &capture, c
 	                    capture.base_table.name.GetIdentifierName().c_str(), exposed.size());
 }
 
-static void ResolveUpdateDefaults(OptimizerExtensionInput &input, LogicalUpdate &update) {
+static void ResolveUpdateDefaults(Binder &binder, LogicalUpdate &update) {
 	if (std::none_of(update.expressions.begin(), update.expressions.end(), [](const unique_ptr<Expression> &expr) {
 		    return expr->GetExpressionType() == ExpressionType::VALUE_DEFAULT;
 	    })) {
@@ -327,7 +329,7 @@ static void ResolveUpdateDefaults(OptimizerExtensionInput &input, LogicalUpdate 
 		throw InternalException("OpenIVM cannot normalize UPDATE defaults without a row-id input");
 	}
 
-	auto projection_index = input.optimizer.binder.GenerateTableIndex();
+	auto projection_index = binder.GenerateTableIndex();
 	vector<unique_ptr<Expression>> projection_expressions;
 	projection_expressions.reserve(child_bindings.size() + update.expressions.size());
 	for (idx_t index = 0; index + 1 < child_bindings.size(); index++) {
@@ -365,20 +367,66 @@ static void ResolveUpdateDefaults(OptimizerExtensionInput &input, LogicalUpdate 
 	D_ASSERT(update.children[0]->GetColumnBindings().size() == row_id_output_index + 1);
 }
 
+static void CaptureMutations(Binder &binder, unique_ptr<LogicalOperator> &plan);
+
+// PostBind sees the trigger before DuckDB rewrites its correlated body into a join.
+// Keep custom operators outside that body until decorrelation has finished. Column
+// binding still has logical column references and runs before any sink is built.
+class LogicalTriggerCapture : public LogicalOpenIVMPassThrough {
+public:
+	explicit LogicalTriggerCapture(Binder &binder_p)
+	    : LogicalOpenIVMPassThrough("OPENIVM_TRIGGER_CAPTURE", "openivm_trigger_capture"),
+	      binder(binder_p.shared_from_this()) {
+	}
+
+	void ResolveColumnBindings(ColumnBindingResolver &resolver, vector<ColumnBinding> &bindings) override {
+		if (binder) {
+			CaptureMutations(*binder, children[0]);
+			// Resolve the new capture operators and any projections for DEFAULT values.
+			children[0]->ResolveOperatorTypes();
+			binder.reset();
+		}
+		LogicalExtensionOperator::ResolveColumnBindings(resolver, bindings);
+	}
+
+	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
+		D_ASSERT(!binder);
+		return planner.CreatePlan(*children[0]);
+	}
+
+private:
+	// A prepared statement's nested planner can be gone by column binding.
+	shared_ptr<Binder> binder;
+};
+
 // A modifying CTE can run in any producer or consumer. Visit each original operator once,
 // before adding capture and admission operators of our own.
-static void CaptureMutations(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+static void CaptureMutations(Binder &binder, unique_ptr<LogicalOperator> &plan) {
+	// An optimized EXPLAIN ANALYZE EXECUTE can revisit a rebound statement
+	// already covered by PostBind. Respect both deferred and installed capture.
+	if (plan->type == LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR &&
+	    dynamic_cast<LogicalTriggerCapture *>(plan.get())) {
+		return;
+	}
+	if (plan->type == LogicalOperatorType::LOGICAL_TRIGGER) {
+		WrapOperator(plan, make_uniq<LogicalTriggerCapture>(binder));
+		return;
+	}
 	auto dml = plan.get();
 	for (auto &child : dml->children) {
-		CaptureMutations(input, child);
+		CaptureMutations(binder, child);
 	}
 	auto table = GetDMLTarget(*dml);
 	if (!table) {
 		return;
 	}
+	if (!dml->children.empty() && dml->children[0]->type == LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR &&
+	    dynamic_cast<LogicalSourceWriteExecution *>(dml->children[0].get())) {
+		return;
+	}
 	auto &name = table->name.GetIdentifierName();
 	if (TransactionalMVLockState::IsOwnershipRegistry(name)) {
-		TransactionalMVLockState::Get(input.context).MarkOwnershipMetadataWrite();
+		TransactionalMVLockState::Get(binder.context).MarkOwnershipMetadataWrite();
 	}
 	if (dml->type == LogicalOperatorType::LOGICAL_UPDATE) {
 		PreserveGroupRepresentatives(dml->Cast<LogicalUpdate>());
@@ -390,14 +438,14 @@ static void CaptureMutations(OptimizerExtensionInput &input, unique_ptr<LogicalO
 		return;
 	}
 	auto delta_table =
-	    TransactionalMVLockState::Get(input.context)
+	    TransactionalMVLockState::Get(binder.context)
 	        .FindSourceDeltaForWrite(table->catalog.GetName().GetIdentifierName(),
 	                                 table->schema.name.GetIdentifierName(), table->name.GetIdentifierName());
 	if (delta_table) {
 		switch (dml->type) {
 		case LogicalOperatorType::LOGICAL_INSERT: {
 			auto &insert = dml->Cast<LogicalInsert>();
-			ResolveInsertDefaults(input, insert);
+			ResolveInsertDefaults(binder, insert);
 			WrapOperator(insert.children[0], make_uniq<LogicalTransactionalDeltaCapture>(insert.table, *delta_table,
 			                                                                             DeltaCaptureMode::INSERT));
 			OPENIVM_DEBUG_PRINT("[INSERT RULE] transactional INSERT delta capture for '%s'\n", table->name.c_str());
@@ -421,7 +469,7 @@ static void CaptureMutations(OptimizerExtensionInput &input, unique_ptr<LogicalO
 		}
 		case LogicalOperatorType::LOGICAL_UPDATE: {
 			auto &update = dml->Cast<LogicalUpdate>();
-			ResolveUpdateDefaults(input, update);
+			ResolveUpdateDefaults(binder, update);
 			auto scan = FindTargetScan(*update.children[0], update.table);
 			if (!update.update_is_del_and_insert &&
 			    ((!scan.get && (!scan.join || !UpdateJoinHasUniqueMatches(*scan.join, update.table))) ||
@@ -465,17 +513,21 @@ static void CaptureMutations(OptimizerExtensionInput &input, unique_ptr<LogicalO
 	WrapOperator(dml->children[0], make_uniq<LogicalSourceWriteExecution>(*table, delta_table));
 }
 
-void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input,
-                                                  duckdb::unique_ptr<LogicalOperator> &statement) {
-	CaptureMutations(input, statement);
+static void CaptureStatement(Binder &binder, unique_ptr<LogicalOperator> &statement) {
+	CaptureMutations(binder, statement);
 	auto root = ExecutedPlan(statement).get();
 	// A cached EXECUTE has no logical child. Recheck admission for its physical plan.
 	if (root->type == LogicalOperatorType::LOGICAL_EXECUTE && root->children.empty()) {
 		auto &prepared = root->Cast<LogicalExecute>().prepared;
 		if (prepared && prepared->physical_plan) {
-			AdmitPlanMutations(input.context, prepared->physical_plan->Root());
+			AdmitPlanMutations(binder.context, prepared->physical_plan->Root());
 		}
 	}
+}
+
+void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input,
+                                                  duckdb::unique_ptr<LogicalOperator> &statement) {
+	CaptureStatement(input.optimizer.binder, statement);
 }
 
 // The API binds the inner statement before wrapping it in PREPARE or EXECUTE.
@@ -556,7 +608,11 @@ void RefreshInsertRule::PostBind(PlannerExtensionInput &input, BoundStatement &s
 		// a consumer or been replaced by a previous execution of this handle.
 		input.binder.GetStatementProperties().always_require_rebind = true;
 	}
-	if (!Optimizer::OptimizerDisabled(input.context, OptimizerType::EXTENSION)) {
+	// Planner::Optimize checks the debug switch separately and exempts EXPLAIN,
+	// including EXPLAIN ANALYZE, which must capture through exactly one path.
+	const bool skip_optimizer = statement.plan->type != LogicalOperatorType::LOGICAL_EXPLAIN &&
+	                            Settings::Get<DebugDisableOptimizerSetting>(input.context);
+	if (!skip_optimizer && !Optimizer::OptimizerDisabled(input.context, OptimizerType::EXTENSION)) {
 		return;
 	}
 	// The statement inside a PREPARE or EXECUTE was planned, and got here, before them.
@@ -569,8 +625,6 @@ void RefreshInsertRule::PostBind(PlannerExtensionInput &input, BoundStatement &s
 			break;
 		}
 	}
-	Optimizer optimizer(input.binder, input.context);
-	OptimizerExtensionInput rule_input {input.context, optimizer, nullptr};
-	RefreshInsertRuleFunction(rule_input, statement.plan);
+	CaptureStatement(input.binder, statement.plan);
 }
 } // namespace duckdb

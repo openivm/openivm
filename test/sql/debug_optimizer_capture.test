@@ -1,0 +1,71 @@
+# name: test/sql/debug_optimizer_capture.test
+# description: Capture writes exactly once when debug_disable_optimizer skips the optimizer
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_enable_view_matching = false;
+SET openivm_refresh_mode = 'incremental';
+CREATE TABLE amounts(k INTEGER, v INTEGER);
+INSERT INTO amounts VALUES (1, 10), (2, 20), (3, 30);
+CREATE MATERIALIZED VIEW sums AS SELECT k, sum(v) AS s, count(*) AS n FROM amounts GROUP BY k;
+PREPARE early AS INSERT INTO amounts VALUES (4, 40);
+SET debug_disable_optimizer = true;
+INSERT INTO amounts VALUES (1, 77);
+UPDATE amounts SET v = 21 WHERE k = 2;
+DELETE FROM amounts WHERE k = 3;
+MERGE INTO amounts a USING (VALUES (2, 22), (5, 50)) s(k, v) ON a.k = s.k
+    WHEN MATCHED THEN UPDATE SET v = s.v
+    WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v);
+EXECUTE early;
+PREPARE late AS INSERT INTO amounts VALUES (6, 60);
+EXECUTE late;
+BEGIN;
+INSERT INTO amounts VALUES (7, 70);
+ROLLBACK;
+
+# DuckDB still optimizes EXPLAIN under the debug switch. Only ANALYZE writes.
+statement ok
+EXPLAIN INSERT INTO amounts VALUES (8, 80);
+EXPLAIN ANALYZE INSERT INTO amounts VALUES (9, 90);
+
+# The catalog change forces a rebind. The inner INSERT takes the fallback
+# while the outer EXPLAIN ANALYZE still runs the optimizer extension.
+statement ok
+PREPARE p AS INSERT INTO amounts VALUES ($1::INTEGER, 100);
+CREATE TABLE force_rebind(i INTEGER);
+EXPLAIN ANALYZE EXECUTE p(10);
+RESET debug_disable_optimizer;
+EXECUTE late;
+
+query III
+SELECT k, v, openivm_multiplicity FROM openivm_delta_amounts ORDER BY ALL;
+----
+1	77	1
+2	20	-1
+2	21	-1
+2	21	1
+2	22	1
+3	30	-1
+4	40	1
+5	50	1
+6	60	1
+6	60	1
+9	90	1
+10	100	1
+
+statement ok
+PRAGMA refresh('sums');
+
+query III
+(FROM sums EXCEPT ALL SELECT k, sum(v), count(*) FROM amounts GROUP BY k)
+UNION ALL
+(SELECT k, sum(v), count(*) FROM amounts GROUP BY k EXCEPT ALL FROM sums);
+----
+
+query I
+SELECT count(*) FROM openivm_delta_amounts;
+----
+0
