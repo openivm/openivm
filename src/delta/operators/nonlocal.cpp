@@ -9,7 +9,7 @@ namespace {
 static DeltaPlanFragment CompileNonLocalDeltaGuard(const DeltaOperatorInput &input, DeltaOperatorStrategy strategy,
                                                    const char *operator_name, const char *refresh_strategy) {
 	LogDeltaOperatorStrategy(input, strategy);
-	throw InternalException("%s should be maintained by %s and must not reach ComputeDelta", operator_name,
+	throw InternalException("%s should be maintained by %s and must not reach the delta compiler", operator_name,
 	                        refresh_strategy);
 }
 

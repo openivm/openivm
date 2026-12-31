@@ -1,0 +1,114 @@
+# name: test/sql/hook_own_connection.test
+# description: A hook cannot call a function that writes on a connection of its own
+# group: [sql]
+
+require openivm
+
+require parquet
+
+require json
+
+require ducklake
+
+statement ok
+SET openivm_disable_daemon = true;
+ATTACH '{TEST_DIR}/own_connection.db' AS sink;
+CREATE TABLE sink.log(i INT);
+ATTACH 'ducklake:{TEST_DIR}/own_connection_lake.db' AS lake (DATA_PATH '{TEST_DIR}/own_connection_lake');
+CREATE TABLE lake.t AS SELECT i::INT AS i FROM range(1000) r(i);
+CREATE TABLE src(i INT);
+INSERT INTO src VALUES (1);
+CREATE MATERIALIZED VIEW v AS SELECT count(*) AS n FROM src;
+INSERT INTO src VALUES (2);
+CREATE MACRO write_sink() AS TABLE FROM json_execute_serialized_sql(json_serialize_sql('WITH w AS (INSERT INTO sink.log VALUES (4) RETURNING i) FROM w'));
+PREPARE own_connection AS FROM write_sink();
+CREATE MACRO flush_lake() AS TABLE FROM json_execute_serialized_sql(json_serialize_sql('FROM ducklake_flush_inlined_data(''lake'')'));
+CREATE TABLE commands(label VARCHAR, sql VARCHAR);
+INSERT INTO commands VALUES
+    ('json', 'FROM write_sink()'),
+    ('prepared', 'EXECUTE own_connection'),
+    ('analyzed', 'EXPLAIN ANALYZE FROM write_sink()'),
+    ('flush', 'FROM flush_lake()'),
+    ('explained_flush', 'EXPLAIN FROM flush_lake()'),
+    ('prepared_flush', 'PREPARE flush AS FROM flush_lake()'),
+    ('lake_commit', 'FROM ducklake_commit(''main'', -1)');
+
+# DuckLake writes the file of this deletion while it binds the flush. CREATE MACRO binds it too, so delete after that.
+statement ok
+DELETE FROM lake.t WHERE i = 3;
+
+foreach command json prepared analyzed flush explained_flush prepared_flush lake_commit
+
+statement ok
+INSERT OR REPLACE INTO openivm_refresh_hooks SELECT view_name, sql || '; SELECT error(''late'')', 'after' FROM openivm_views, commands WHERE label = '{command}';
+
+statement error
+PRAGMA refresh('v');
+----
+it runs outside the refresh transaction
+
+query III
+SELECT (SELECT n FROM v), (SELECT count(*) FROM sink.log), (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_delete_file);
+----
+1	0	0
+
+endloop
+
+# The PRAGMA of the same name runs in the refresh transaction, so it can write to the database of the view.
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql = 'PRAGMA json_execute_serialized_sql(json_serialize_sql(''WITH w AS (INSERT INTO sink.log VALUES (4) RETURNING i) FROM w''))';
+
+statement error
+PRAGMA refresh('v');
+----
+cannot write to database "sink"
+
+statement ok
+CREATE TABLE log(i INT);
+UPDATE openivm_refresh_hooks SET hook_sql = replace(hook_sql, 'sink.log', 'log');
+
+statement ok
+PRAGMA refresh('v');
+
+query I
+(FROM v EXCEPT ALL SELECT count(*) FROM src) UNION ALL (SELECT count(*) FROM src EXCEPT ALL FROM v);
+----
+
+query II
+SELECT (SELECT count(*) FROM sink.log), (SELECT count(*) FROM log);
+----
+0	1
+
+# CREATE binds once for source discovery before compiling the view. Neither pass may flush lake data
+# or enter a function that opens another connection, even if it is hidden behind a macro.
+statement error
+CREATE MATERIALIZED VIEW j AS FROM ducklake_flush_inlined_data('lake');
+----
+cannot flush DuckLake data
+
+statement error
+CREATE MATERIALIZED VIEW j AS FROM flush_lake();
+----
+it runs outside the view transaction
+
+query I
+SELECT count(*) FROM __ducklake_metadata_lake.ducklake_delete_file;
+----
+0
+
+# Standalone use of the table function is unchanged.
+query I
+FROM json_execute_serialized_sql(json_serialize_sql('SELECT 42 AS x'));
+----
+42
+
+# The dedicated session consumes its lifecycle program exactly once.
+statement error
+FROM system.main.openivm_execute_lifecycle();
+----
+requires a staged lifecycle program
+
+statement error
+CREATE MATERIALIZED VIEW independent AS FROM json_execute_serialized_sql(json_serialize_sql('SELECT 1 AS i'));
+----
+it runs outside the view transaction

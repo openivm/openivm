@@ -19,7 +19,7 @@ OpenIVM also creates a delta table for each MV. When a refresh computes the incr
 
 ## Change tracking
 
-The `RefreshInsertRule` optimizer extension (`src/rules/refresh_insert_rule.cpp`) finds `INSERT`, `DELETE`, `UPDATE`, and `MERGE INTO` statements on tracked tables and inserts a streaming capture operator (`src/rules/transactional_delta_capture.cpp`) into their plan. The operator appends the affected rows to the delta table in the caller's transaction, so delta rows commit or roll back together with the DML.
+The `RefreshInsertRule` optimizer extension (`src/rules/refresh_insert_rule.cpp`) finds `INSERT`, `DELETE`, `UPDATE`, and `MERGE INTO` statements on tracked tables and inserts a streaming capture operator (`src/rules/transactional_delta_capture.cpp`) into their plan. The operator appends the affected rows to the delta table in the caller's transaction, so delta rows commit or roll back together with the DML. DuckDB runs no optimizer extension when the user disables the optimizer or `extension`; the same rule then runs right after binding, as a planner extension, so no change is missed. OpenIVM also compiles views and runs the statements of a refresh with the optimizer on, whatever the session's setting is.
 
 - **INSERT**: Each inserted row is copied to the delta table with `openivm_multiplicity = 1`.
 - **DELETE**: Each deleted row is copied to the delta table with `openivm_multiplicity = -1`.

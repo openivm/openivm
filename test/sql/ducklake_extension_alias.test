@@ -1,0 +1,56 @@
+# name: test/sql/ducklake_extension_alias.test
+# description: A hook is also kept from writing to another lake if DuckLake was loaded under another name
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake AS lakes;
+
+statement ok
+SET openivm_disable_daemon = true;
+ATTACH 'ducklake:{TEST_DIR}/extension_alias.db' AS dl (DATA_PATH '{TEST_DIR}/extension_alias');
+ATTACH 'ducklake:{TEST_DIR}/extension_alias_other.db' AS lb (DATA_PATH '{TEST_DIR}/extension_alias_other');
+COPY (SELECT 5::INT AS i) TO '{TEST_DIR}/extension_alias.parquet' (FORMAT parquet);
+CREATE TABLE lb.imported(i INT);
+CREATE TABLE lb.files AS SELECT i::INT AS i FROM range(1000) r(i);
+DELETE FROM lb.files WHERE i = 3;
+CREATE TABLE dl.t(i INT);
+CREATE MATERIALIZED VIEW dl.v AS SELECT count(*) AS n FROM dl.t;
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, '', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views;
+INSERT INTO dl.t VALUES (1);
+CREATE TABLE hooks(label VARCHAR, sql VARCHAR);
+INSERT INTO hooks VALUES ('import', 'CALL ducklake_add_data_files(''lb'', ''imported'', ''{TEST_DIR}/extension_alias.parquet'')'),
+    ('flush', 'EXPLAIN FROM ducklake_flush_inlined_data(''lb'')');
+
+foreach hook import flush
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM hooks WHERE label = '{hook}');
+
+statement error
+PRAGMA refresh('dl.v');
+----
+cannot write to database "lb"
+
+query III
+SELECT (SELECT n FROM dl.v), (SELECT count(*) FROM lb.imported), (SELECT count(*) FROM __ducklake_metadata_lb.ducklake_delete_file);
+----
+0	0	0
+
+endloop
+
+statement ok
+DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_hooks;
+
+statement ok
+PRAGMA refresh('dl.v');
+
+query I
+(FROM dl.v EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.v);
+----

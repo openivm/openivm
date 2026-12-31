@@ -1,0 +1,194 @@
+# name: test/sql/ducklake_hook_session.test
+# description: A hook runs in the session of the caller
+# group: [sql]
+
+include test/sql/load_ducklake.test_template
+
+# state() has the rows of the view, those that a hook wrote to each lake, and whether the hook is still owed.
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_skip_empty_deltas = true;
+SET openivm_cascade_refresh = 'off';
+ATTACH 'ducklake:{TEST_DIR}/hook_session.db' AS dl (DATA_PATH '{TEST_DIR}/hook_session');
+ATTACH 'ducklake:{TEST_DIR}/hook_session_other.db' AS lb (DATA_PATH '{TEST_DIR}/hook_session_other');
+CREATE TABLE dl.t(i INT);
+INSERT INTO dl.t VALUES (1);
+CREATE TABLE dl.audit(i INT);
+CREATE TABLE lb.audit(i INT);
+COPY (SELECT 5 AS i) TO '{TEST_DIR}/hook_session.parquet' (FORMAT parquet);
+CREATE MATERIALIZED VIEW dl.a AS SELECT count(*) AS n FROM dl.t;
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'SELECT 1', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+CREATE MACRO memory.state() AS TABLE
+SELECT (SELECT n FROM dl.main.a), (SELECT list(i) FROM dl.main.audit), (SELECT list(i) FROM lb.main.audit), coalesce(pending_after_hook, false)
+FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+CREATE TABLE memory.hooks AS
+SELECT name, replace(sql, 'import(', 'FROM ducklake_add_data_files(') AS sql FROM (VALUES
+    ('variable', 'import(coalesce(getvariable(''target''), ''lb''), ''audit'', ''{TEST_DIR}/hook_session.parquet'')'),
+    ('value', 'INSERT INTO dl.audit SELECT getvariable(''value'')'),
+    ('parameter', 'INSERT INTO dl.audit VALUES ($value)'),
+    ('execute', 'EXECUTE caller_insert(5)'),
+    ('setting', 'INSERT INTO dl.audit SELECT 5 WHERE current_setting(''default_null_order'') = ''NULLS_FIRST'''),
+    ('set', 'SET VARIABLE target = ''dl''; import(coalesce(getvariable(''target''), ''lb''), ''audit'', ''{TEST_DIR}/hook_session.parquet'')'),
+    ('use', 'USE dl; import(CASE current_database() WHEN ''dl'' THEN ''dl'' ELSE ''lb'' END, ''audit'', ''{TEST_DIR}/hook_session.parquet'')'),
+    ('search_path', 'SET search_path = ''dl.main''; import(CASE current_database() WHEN ''dl'' THEN ''dl'' ELSE ''lb'' END, ''audit'', ''{TEST_DIR}/hook_session.parquet'')'),
+    ('prepare', 'PREPARE caller_insert AS INSERT INTO dl.audit VALUES ($1); EXECUTE caller_insert(5)'),
+    ('literal', 'SET VARIABLE target = ''dl''; import(''lb'', ''audit'', ''{TEST_DIR}/hook_session.parquet'')')) hooks(name, sql);
+
+# The hook reads the variables, settings and prepared statements of the caller.
+statement ok
+SET VARIABLE value = 5;
+SET default_null_order = 'NULLS_FIRST';
+PREPARE caller_insert AS INSERT INTO dl.audit VALUES ($1);
+
+foreach hook value parameter execute setting
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = '{hook}');
+INSERT INTO dl.t VALUES (2);
+PRAGMA refresh('dl.a');
+
+include test/sql/check_lake_count.test_template
+
+query IIII
+SELECT * FROM state();
+----
+2	[5]	NULL	false
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELECT 1';
+DELETE FROM dl.audit;
+DELETE FROM dl.t WHERE i = 2;
+PRAGMA refresh('dl.a');
+
+include test/sql/check_lake_count.test_template
+
+endloop
+
+# A variable of the caller names the lake to write, in a transaction of the caller or not.
+foreach target dl lb
+
+foreach transaction auto explicit
+
+statement ok
+SET VARIABLE target = '{target}';
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = 'variable');
+INSERT INTO dl.t VALUES (2);
+
+onlyif transaction=explicit
+statement ok
+BEGIN;
+
+onlyif target=lb
+statement error
+PRAGMA refresh('dl.a');
+----
+refresh hook cannot write to database
+
+onlyif target=dl
+statement ok
+PRAGMA refresh('dl.a');
+
+onlyif transaction=explicit
+statement ok
+COMMIT;
+
+query IIII
+SELECT n = CASE '{target}' WHEN 'dl' THEN 2 ELSE 1 END,
+       dl_rows IS NOT DISTINCT FROM CASE '{target}' WHEN 'dl' THEN [5] END, lb_rows, owed
+FROM state() result(n, dl_rows, lb_rows, owed);
+----
+true	true	NULL	false
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELECT 1';
+DELETE FROM dl.audit;
+DELETE FROM lb.audit;
+DELETE FROM dl.t WHERE i = 2;
+PRAGMA refresh('dl.a');
+
+include test/sql/check_lake_count.test_template
+
+statement ok
+COPY (SELECT 5 AS i) TO '{TEST_DIR}/hook_session.parquet' (FORMAT parquet);
+
+endloop
+
+endloop
+
+# The hook itself decides where it writes, and that is the lake of the view. So it is part of the refresh, and undone
+# with it. Its changes of the session end with it.
+statement ok
+RESET VARIABLE target;
+
+foreach hook set use search_path prepare
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql || '; SELECT error(''stop'')' FROM memory.hooks WHERE name = '{hook}');
+INSERT INTO dl.t VALUES (2);
+
+statement error
+PRAGMA refresh('dl.a');
+----
+stop
+
+query IIII
+SELECT * FROM state();
+----
+1	NULL	NULL	false
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = '{hook}');
+PRAGMA refresh('dl.a');
+
+include test/sql/check_lake_count.test_template
+
+query IIIIII
+SELECT *, getvariable('target'), current_database() FROM state();
+----
+2	[5]	NULL	false	NULL	memory
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELECT 1';
+DELETE FROM dl.audit;
+DELETE FROM dl.t WHERE i = 2;
+PRAGMA refresh('dl.a');
+COPY (SELECT 5 AS i) TO '{TEST_DIR}/hook_session.parquet' (FORMAT parquet);
+
+include test/sql/check_lake_count.test_template
+
+endloop
+
+# A prepared statement stays, as it does for any statement of the caller.
+statement ok
+EXECUTE caller_insert(6);
+
+query IIII
+SELECT * FROM state();
+----
+1	[6]	NULL	false
+
+# A literal external target is refused even after a session change.
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql || '; SELECT error(''stop'')' FROM memory.hooks WHERE name = 'literal');
+INSERT INTO dl.t VALUES (2);
+
+statement error
+PRAGMA refresh('dl.a');
+----
+refresh hook cannot write to database
+
+query IIII
+SELECT * FROM state();
+----
+1	[6]	NULL	false
+
+statement ok
+DETACH lb;
+DETACH dl;
+ATTACH 'ducklake:{TEST_DIR}/hook_session.db' AS dl;
+ATTACH 'ducklake:{TEST_DIR}/hook_session_other.db' AS lb;
+
+query IIII
+SELECT * FROM state();
+----
+1	[6]	NULL	false

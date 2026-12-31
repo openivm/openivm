@@ -205,11 +205,9 @@ SELECT (SELECT count(*) FROM (FROM dl.{side}_lines EXCEPT ALL SELECT product, am
 ----
 0	0
 
+# Internal program statements run on the caller's executor, outside QueryLog.
 statement ok
-CALL truncate_duckdb_logs();
-
-statement ok
-CALL enable_logging('QueryLog', storage='memory');
+SET openivm_files_path='{TEST_DIR}';
 
 statement ok
 PRAGMA refresh('by_item');
@@ -220,15 +218,13 @@ SELECT (SELECT count(*) FROM (FROM dl.by_item EXCEPT ALL FROM sales_ref)),
 ----
 0	0
 
-statement ok
-CALL disable_logging();
-
 query II
 SELECT count(*) FILTER (WHERE contains(message, 'openivm_group_keys')),
        count(*) FILTER (WHERE starts_with(message, 'INSERT INTO dl.main.openivm_data_')
                          AND contains(message, 'FROM dl.main.openivm_data_')
                          AND NOT contains(message, 'FROM dl.main.openivm_visible_'))
-FROM duckdb_logs WHERE type='QueryLog';
+FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_62795f6974656d_.sql'),
+     unnest(string_split(content, ';')) t(stmt), LATERAL (SELECT trim(stmt, chr(10) || ' ') AS message);
 ----
 1	1
 

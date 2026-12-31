@@ -59,9 +59,9 @@ statement ok
 SET openivm_metadata_schema = 'Failed Archive Move';
 
 statement error
-CREATE MATERIALIZED VIEW failed_archive_move AS SELECT * FROM legacy_src;
+PRAGMA openivm_migrate_metadata('openivm_metadata_schema');
 ----
-OpenIVM could not move its metadata
+<REGEX>:.*could not move its metadata.*already exists.*
 
 query I
 SELECT count(*) FROM ((SELECT * FROM main.openivm_compiled_programs EXCEPT ALL SELECT * FROM archive_before_move) UNION ALL (SELECT * FROM archive_before_move EXCEPT ALL SELECT * FROM main.openivm_compiled_programs));
@@ -86,6 +86,7 @@ statement ok
 SET openivm_archive_compiled_sql = false;
 
 statement ok
+PRAGMA openivm_migrate_metadata('openivm_metadata_schema');
 PRAGMA refresh('legacy_mv');
 
 query I
@@ -107,3 +108,105 @@ query I
 SELECT count(*) FROM ((SELECT * FROM "Archived Control".openivm_compiled_statements EXCEPT ALL SELECT * FROM statements_before_move) UNION ALL (SELECT * FROM statements_before_move EXCEPT ALL SELECT * FROM "Archived Control".openivm_compiled_statements));
 ----
 0
+
+# The setting alone never moves an existing registry. CREATE, ALTER and refresh keep using it where it is,
+# even when the configured schema could not take it.
+statement ok
+CREATE INDEX "keep Hook" ON "Archived Control".openivm_refresh_hooks(lower(view_name), mode);
+CREATE SCHEMA alt;
+CREATE TABLE alt.openivm_refresh_hooks(occupied INT);
+SET openivm_metadata_schema='alt';
+INSERT INTO legacy_src VALUES (8,11);
+CREATE MATERIALIZED VIEW another AS SELECT k FROM legacy_src;
+ALTER MATERIALIZED VIEW another SET REFRESH EVERY '1 hour';
+PRAGMA refresh('legacy_mv');
+
+query III
+(FROM legacy_mv EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM legacy_src GROUP BY k) UNION ALL (SELECT k, SUM(v), COUNT(*) FROM legacy_src GROUP BY k EXCEPT ALL FROM legacy_mv);
+----
+
+query TI
+SELECT schema_name, (SELECT count(*) FROM "Archived Control".openivm_views WHERE view_sql_name='another' AND refresh_interval=3600)
+FROM duckdb_indexes WHERE index_name='keep Hook';
+----
+Archived Control	1
+
+statement error
+PRAGMA openivm_migrate_metadata('openivm_metadata_schema');
+----
+<REGEX>:.*could not move its metadata.*already exists.*
+
+statement ok
+DROP TABLE alt.openivm_refresh_hooks;
+BEGIN;
+
+statement error
+PRAGMA openivm_migrate_metadata('openivm_metadata_schema');
+----
+top-level autocommit
+
+# The move takes the rows and indexes along, also while another database is the current one and has the same names.
+statement ok
+ROLLBACK;
+ATTACH ':memory:' AS decoy;
+CREATE SCHEMA decoy.alt;
+CREATE TABLE decoy.alt.openivm_refresh_hooks AS FROM "Archived Control".openivm_refresh_hooks;
+USE decoy;
+PRAGMA openivm_migrate_metadata('openivm_metadata_schema');
+USE openivm_metadata_schema;
+INSERT INTO legacy_src VALUES (8,12);
+PRAGMA refresh('legacy_mv');
+
+query III
+(FROM legacy_mv EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM legacy_src GROUP BY k) UNION ALL (SELECT k, SUM(v), COUNT(*) FROM legacy_src GROUP BY k EXCEPT ALL FROM legacy_mv);
+----
+
+query TTI
+SELECT database_name, schema_name, (SELECT count(*) FROM alt.openivm_views)
+FROM duckdb_indexes WHERE index_name='keep Hook';
+----
+openivm_metadata_schema	alt	3
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE schema_name='Archived Control';
+----
+0
+
+# The same command moves a registry that is in another database than its views.
+load {TEST_DIR}/migration_frontend.db
+
+statement ok
+RESET openivm_metadata_schema;
+ATTACH '{TEST_DIR}/migration_data.db' AS data_db;
+ATTACH '{TEST_DIR}/migration_control.db' AS control_db;
+SET openivm_metadata_catalog='control_db';
+CREATE TABLE data_db.t(i INT);
+CREATE MATERIALIZED VIEW data_db.v AS SELECT i FROM data_db.t;
+CREATE INDEX separate_index ON control_db.main.openivm_refresh_hooks(mode);
+SET openivm_metadata_schema='separate_schema';
+INSERT INTO data_db.t VALUES (2);
+PRAGMA refresh('data_db.v');
+
+query I
+(FROM data_db.v EXCEPT ALL FROM data_db.t) UNION ALL (FROM data_db.t EXCEPT ALL FROM data_db.v);
+----
+
+query TI
+SELECT schema_name, (SELECT i FROM data_db.v) FROM duckdb_indexes WHERE index_name='separate_index';
+----
+main	2
+
+statement ok
+PRAGMA openivm_migrate_metadata('data_db');
+INSERT INTO data_db.t VALUES (3);
+PRAGMA refresh('data_db.v');
+
+query I
+(FROM data_db.v EXCEPT ALL FROM data_db.t) UNION ALL (FROM data_db.t EXCEPT ALL FROM data_db.v);
+----
+
+query TII
+SELECT schema_name, (SELECT count(*) FROM control_db.separate_schema.openivm_views),
+       (SELECT sum(i) FROM data_db.v) FROM duckdb_indexes WHERE index_name='separate_index';
+----
+separate_schema	1	5

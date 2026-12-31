@@ -180,7 +180,7 @@ PRAGMA refresh('mv_top2');    -- reads updated mv_ranked data table
 ```
 
 The downstream MV reads from the window MV's updated data table. Window refresh bypasses
-the generic `ComputeDelta` plan, but refresh still records old-to-new delta rows for
+the generic delta plan, but refresh still records old-to-new delta rows for
 downstream views. This lets chained MVs consume window recompute changes incrementally.
 
 ## Limitations
@@ -193,8 +193,8 @@ downstream views. This lets chained MVs consume window recompute changes increme
   always require full partition recompute regardless of delta type — a single insertion
   can change the numbering of all rows in the partition. See
   [Running aggregates](#running-aggregates-opt-in) for the one exception.
-- **ComputeDelta bypass.** Window views use a dedicated partition-recompute refresh path
-  instead of the generic ComputeDelta/LPTS pipeline. Downstream delta rows are generated
+- **Delta plan bypass.** Window views use a dedicated partition-recompute refresh path
+  instead of the generic delta plan/LPTS pipeline. Downstream delta rows are generated
   from the recomputed old-to-new transition.
 - **LPTS fallback (DuckLake).** For window views over DuckLake sources or targets, the
   view query is stored as the original user SQL, not the LPTS-rewritten form, so

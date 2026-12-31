@@ -147,7 +147,7 @@ statement ok
 ALTER TABLE openivm_delta_tables ADD COLUMN last_snapshot_id BIGINT;
 
 statement ok
-ALTER TABLE openivm_delta_tables DROP COLUMN last_snapshot_id;
+ALTER TABLE __ducklake_metadata_dl.openivm.openivm_delta_tables DROP COLUMN last_snapshot_id;
 
 statement error
 PRAGMA refresh('dl_mv');
@@ -155,7 +155,7 @@ PRAGMA refresh('dl_mv');
 last_snapshot_id
 
 statement ok
-ALTER TABLE openivm_delta_tables ADD COLUMN last_snapshot_id BIGINT;
+ALTER TABLE __ducklake_metadata_dl.openivm.openivm_delta_tables ADD COLUMN last_snapshot_id BIGINT;
 
 # Error reading the delta watermark must surface instead of looking like "no watermark"
 statement ok

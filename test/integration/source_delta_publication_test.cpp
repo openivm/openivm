@@ -1,4 +1,5 @@
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/parser/statement/extension_statement.hpp"
 #include "duckdb.hpp"
 #include "core/parser.hpp"
@@ -59,6 +60,71 @@ static void ExecuteBatch(Connection &con, const vector<string> &statements, bool
 static void RefreshAndCheckBag(Connection &owner, const string &view, const string &query) {
 	Execute(owner, "PRAGMA refresh(" + Value(view).ToSQLString() + ");");
 	CheckBag(owner, "SELECT * FROM " + view, query, "Publication owner survivor bag mismatch");
+}
+
+static unique_ptr<PreparedStatement> PrepareChecked(Connection &con, const string &sql) {
+	auto prepared = con.Prepare(sql);
+	if (prepared->HasError()) {
+		prepared->GetErrorObject().Throw();
+	}
+	return prepared;
+}
+
+// SQL PREPARE rejects this syntax. Exercise the API handle itself, including
+// a replacement planned before the source had a consumer.
+static void TestPreparedLifecycle(const string &path, const string &setting) {
+	{
+		DuckDB db(path);
+		Connection con(db);
+		Execute(con, "LOAD openivm; SET openivm_disable_daemon=true; " + setting +
+		                 "CREATE TABLE src(i INT); INSERT INTO src VALUES (1);");
+		auto replace = PrepareChecked(con, "CREATE OR REPLACE TABLE src AS SELECT 9 AS i");
+		Execute(con, "CREATE MATERIALIZED VIEW v AS SELECT i FROM src;");
+		for (auto &prefix : vector<string> {"", "EXPLAIN ANALYZE "}) {
+			auto sql = prefix + "ALTER TABLE src RENAME COLUMN i TO j";
+			con.ExtractPlan(sql);
+			PrepareChecked(con, sql);
+			Execute(con, "BEGIN;");
+			PrepareChecked(con, sql)->Execute()->ThrowIfError();
+			Execute(con, "ROLLBACK; INSERT INTO src VALUES (2);");
+			RefreshAndCheckBag(con, "v", "SELECT i FROM src");
+		}
+		for (idx_t n = 0; n < 2; n++) {
+			Execute(con, "INSERT INTO src VALUES (3);");
+			replace->Execute()->ThrowIfError();
+			RefreshAndCheckBag(con, "v", "SELECT 9");
+		}
+		PrepareChecked(con, "ALTER TABLE src RENAME COLUMN i TO j")->Execute()->ThrowIfError();
+	}
+	DuckDB db(path);
+	Connection con(db);
+	Execute(con, "LOAD openivm; SET openivm_disable_daemon=true; " + setting + "INSERT INTO src VALUES (2);");
+	RefreshAndCheckBag(con, "v", "SELECT j FROM src");
+	PrepareChecked(con, "EXPLAIN ANALYZE ALTER TABLE src RENAME COLUMN j TO i")->Execute()->ThrowIfError();
+	Execute(con, "INSERT INTO src VALUES (3);");
+	RefreshAndCheckBag(con, "v", "SELECT i FROM src");
+	PrepareChecked(con, "CREATE OR REPLACE TABLE src(i INT)")->Execute()->ThrowIfError();
+	RefreshAndCheckBag(con, "v", "SELECT i FROM src");
+}
+
+static void TestDiscardedMigration(const string &path) {
+	{
+		DuckDB db(path);
+		Connection con(db);
+		Execute(con,
+		        "LOAD openivm; SET openivm_disable_daemon=true; CREATE TABLE src(i INT); "
+		        "CREATE MATERIALIZED VIEW v AS SELECT i FROM src; CREATE INDEX custom ON openivm_refresh_hooks(mode); "
+		        "SET openivm_metadata_schema='alt';");
+		PrepareChecked(con, "CREATE MATERIALIZED VIEW w AS SELECT i FROM src");
+	}
+	DuckDB db(path);
+	Connection con(db);
+	Execute(con, "LOAD openivm; SET openivm_disable_daemon=true;");
+	CheckBag(con, "SELECT schema_name FROM duckdb_indexes WHERE index_name='custom'", "SELECT 'main'",
+	         "Discarded plan changed the hook registry");
+	CheckBag(con, "SELECT view_sql_name FROM main.openivm_views", "SELECT 'v'", "Discarded plan changed ownership");
+	Execute(con, "INSERT INTO src VALUES (2);");
+	RefreshAndCheckBag(con, "v", "SELECT i FROM src");
 }
 
 static void TestInternalSchemaReopen(const string &path) {
@@ -127,6 +193,15 @@ static void TestInternalSchemaReopen(const string &path) {
 	}
 }
 
+// Runs a planned CREATE in a transaction of its own, under the planner's ownership of the mutation gate.
+static void RunPlannedCreate(ClientContext &planner, ParserExtensionPlanResult &planned) {
+	auto &info = planned.function.function_info->Cast<TransactionalDDLInfo>().program;
+	HelperConnection con(planner);
+	Execute(con, "BEGIN;" +
+	                 RenderTransactionalDDL(planner, planned.parameters, info.location.catalog, info.location.schema) +
+	                 ";COMMIT;");
+}
+
 static void TestPublication(bool explicit_transaction) {
 	std::cerr << "CASE publication explicit_transaction=" << explicit_transaction << std::endl;
 	DuckDB db(nullptr);
@@ -169,7 +244,7 @@ static void TestPublication(bool explicit_transaction) {
 	});
 	ready.get();
 	try {
-		ExecuteStagedDDL(*first.context, planned.parameters);
+		RunPlannedCreate(*first.context, planned);
 		first.context->transaction.Commit();
 	} catch (const std::exception &) {
 		if (first.context->transaction.HasActiveTransaction()) {
@@ -241,7 +316,7 @@ static void TestDMLDuringPublication(bool dedicated_schema, const string &first_
 	try {
 		MutationGateTestAccess::WaitForBlockedOwner(*gate, SqlUtils::FullName("memory", "Source.Space", "Items;Table"));
 		if (publish) {
-			ExecuteStagedDDL(*creator.context, planned.parameters);
+			RunPlannedCreate(*creator.context, planned);
 			creator.context->transaction.Commit();
 		} else {
 			creator.context->transaction.Rollback(nullptr);
@@ -324,7 +399,7 @@ static void TestDropDuringPublication(bool explicit_transaction, bool staged_dro
 		// Old DROP reaches this wait only AFTER deciding to delete the delta;
 		// corrected DROP waits BEFORE reading any ownership metadata.
 		MutationGateTestAccess::WaitForBlockedOwner(*gate);
-		ExecuteStagedDDL(*creator.context, planned.parameters);
+		RunPlannedCreate(*creator.context, planned);
 		creator.context->transaction.Commit();
 	} catch (const std::exception &) {
 		if (creator.context->transaction.HasActiveTransaction()) {
@@ -840,8 +915,8 @@ static void TestCreateAlterTransaction(bool existing_metadata, bool batched, boo
 	               "FROM duckdb_tables() WHERE schema_name='Internal Space';");
 }
 
-static void TestMetadataSchemaMigration(bool create_trigger) {
-	std::cerr << "CASE metadata migration create_trigger=" << create_trigger << std::endl;
+static void TestMetadataSchemaMigration() {
+	std::cerr << "CASE metadata migration" << std::endl;
 	DuckDB db(nullptr);
 	Connection owner(db);
 	Execute(owner, "LOAD openivm; SET openivm_disable_daemon=true; SET openivm_cascade_refresh='off'; "
@@ -855,8 +930,8 @@ static void TestMetadataSchemaMigration(bool create_trigger) {
 	                   ", 'after' FROM main.openivm_views WHERE view_sql_name='mv'; "
 	                   "CREATE TEMP TABLE maintenance_before AS SELECT schema_name, table_name FROM duckdb_tables() "
 	                   "WHERE schema_name='Internal Space';");
-	// A deliberately incompatible target forces a late copy failure, after the
-	// dependency and view registries were copied and dropped in the helper.
+	// A pre-existing target must prevent a merge, after the
+	// dependency and view registries were copied and dropped in the same transaction.
 	Execute(owner, "CREATE SCHEMA \"Control.Space\"; "
 	               "CREATE TABLE \"Control.Space\".openivm_refresh_hooks "
 	               "(view_name VARCHAR PRIMARY KEY, hook_sql INTEGER, mode VARCHAR); "
@@ -864,12 +939,10 @@ static void TestMetadataSchemaMigration(bool create_trigger) {
 	               "INSERT INTO \"Source.Space\".source VALUES (1),(2),(3),(3); "
 	               "DELETE FROM \"Source.Space\".source WHERE i=1; "
 	               "UPDATE \"Source.Space\".source SET i=4 WHERE i=2;");
-	const string trigger = create_trigger
-	                           ? "CREATE MATERIALIZED VIEW main.sibling AS SELECT * FROM \"Source.Space\".source;"
-	                           : "PRAGMA refresh('main.mv');";
-	auto failure = owner.Query(trigger);
+	const string move = "PRAGMA openivm_migrate_metadata('memory');";
+	auto failure = owner.Query(move);
 	if (!failure->HasError() || failure->GetError().find("could not move its metadata") == string::npos ||
-	    failure->GetError().find("Conversion Error") == string::npos) {
+	    failure->GetError().find("already exists") == string::npos) {
 		throw InvalidInputException("Metadata migration did not reach the intended late copy failure: %s",
 		                            failure->HasError() ? failure->GetError() : string("query succeeded"));
 	}
@@ -885,11 +958,12 @@ static void TestMetadataSchemaMigration(bool create_trigger) {
 	// The successful retry must not treat the two transient view registries as
 	// competing metadata locations, nor retract or drop a tracked source delta.
 	Execute(owner, "DROP TABLE \"Control.Space\".openivm_refresh_hooks;");
-	Execute(owner, trigger);
+	Execute(owner, move);
 	auto check_bag = [&](const string &view) {
 		CheckBag(owner, "SELECT * FROM " + view, "SELECT * FROM \"Source.Space\".source", "Migrated MV bag mismatch");
 	};
-	check_bag(create_trigger ? "main.sibling" : "main.mv");
+	Execute(owner, "CREATE MATERIALIZED VIEW main.sibling AS SELECT * FROM \"Source.Space\".source;");
+	check_bag("main.sibling");
 	Execute(owner, "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM duckdb_tables() "
 	               "WHERE schema_name='main' AND table_name IN "
 	               "('openivm_views','openivm_delta_tables','openivm_refresh_hooks','openivm_refresh_history',"
@@ -898,17 +972,15 @@ static void TestMetadataSchemaMigration(bool create_trigger) {
 	                   hook +
 	                   ")=1 "
 	                   "THEN true ELSE error('Migration split metadata or lost the hook') END;");
-	vector<string> survivors = {"main.mv"};
-	if (create_trigger) {
-		survivors.push_back("main.sibling");
-	}
+	vector<string> survivors = {"main.mv", "main.sibling"};
 	// Exercise moving the same registry back, with pending conflicting writes.
 	for (const auto &schema : vector<string> {"Control.Space", "main"}) {
 		Execute(owner, "SET openivm_metadata_schema=" + Value(schema).ToSQLString() +
 		                   "; "
 		                   "INSERT INTO \"Source.Space\".source VALUES (1),(2),(3),(3); "
 		                   "DELETE FROM \"Source.Space\".source WHERE i=1; "
-		                   "UPDATE \"Source.Space\".source SET i=4 WHERE i=2;");
+		                   "UPDATE \"Source.Space\".source SET i=4 WHERE i=2;" +
+		                   move);
 		for (auto &view : survivors) {
 			Execute(owner, "PRAGMA refresh(" + Value(view).ToSQLString() + ");");
 			check_bag(view);
@@ -985,7 +1057,6 @@ static void TestMetadataSchemaSettingTransaction(bool existing_metadata, bool ba
 	                     "END FROM duckdb_schemas() WHERE schema_name='Different;Control'");
 	ExecuteBatch(owner, statements, batched);
 	Execute(owner, commit ? "COMMIT;" : "ROLLBACK;");
-	// Avoid a requested autocommit migration obscuring the transaction outcome.
 	Execute(owner, "SET openivm_metadata_schema='';");
 	Execute(owner, no_other_registry + ";");
 	Execute(owner, "SELECT CASE WHEN count(*)=" + string(commit ? "2" : "0") +
@@ -1129,13 +1200,15 @@ int main(int argc, char **argv) {
 		return 2;
 	}
 	try {
+		TestPreparedLifecycle(string(argv[1]) + ".prepared", "");
+		TestPreparedLifecycle(string(argv[1]) + ".prepared-disabled", "SET disabled_optimizers='extension'; ");
+		TestDiscardedMigration(string(argv[1]) + ".discarded-migration");
 		TestForcedFullRefresh(string(argv[1]) + ".forced-refresh");
 		TestInternalSchemaReopen(argv[1]);
 		TestSharedMetadataUpgrade(false, true);
 		TestSharedMetadataUpgrade(true, true);
 		TestSharedMetadataUpgrade(true, false);
-		TestMetadataSchemaMigration(false);
-		TestMetadataSchemaMigration(true);
+		TestMetadataSchemaMigration();
 		for (bool commit : {false, true}) {
 			for (bool existing : {false, true}) {
 				for (bool batched : {false, true}) {

@@ -1,7 +1,7 @@
 #ifndef REFRESH_COST_MODEL_HPP
 #define REFRESH_COST_MODEL_HPP
 
-#include "duckdb.hpp"
+#include "core/refresh_metadata.hpp"
 
 namespace duckdb {
 
@@ -45,7 +45,8 @@ struct RefreshCostEstimate {
 /// Runs inside the caller's transaction on `context`.
 RefreshCostEstimate EstimateViewRefreshCost(ClientContext &context, const string &view_query_sql,
                                             const string &view_name, const DeltaActivityResult &delta_activity,
-                                            const Value &creation_search_path);
+                                            const Value &creation_search_path,
+                                            shared_ptr<const RefreshMetadata::ViewRecord> record = nullptr);
 
 /// Pragma function: returns the refresh cost estimate for a view as a string.
 string RefreshCostQuery(ClientContext &context, const FunctionParameters &parameters);

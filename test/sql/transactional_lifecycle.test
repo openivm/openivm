@@ -1256,8 +1256,7 @@ SELECT count(*) FROM openivm_views WHERE view_name = '__openivm_mv_6f70656e69766
 ----
 0
 
-# Staged DuckLake lifecycle DDL must share the caller's logical mutation
-# ownership after tracked native DML in the same explicit transaction.
+# One transaction can write to one database: after a write to a native table, creating a lake view is refused.
 statement ok
 CREATE TABLE lifecycle_staged_lock_src (id INTEGER);
 
@@ -1280,12 +1279,66 @@ BEGIN TRANSACTION;
 statement ok
 INSERT INTO lifecycle_staged_lock_src VALUES (2);
 
+statement error
+CREATE MATERIALIZED VIEW lifecycle_dl.lifecycle_staged_lock_dl_mv AS
+SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_src;
+----
+Attempting to write to database
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT (SELECT count(*) FROM lifecycle_staged_lock_native_mv), (SELECT count(*) FROM lifecycle_staged_lock_src);
+----
+1	1
+
 statement ok
 CREATE MATERIALIZED VIEW lifecycle_dl.lifecycle_staged_lock_dl_mv AS
 SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_src;
 
+# Its refresh rolls back with the caller's transaction.
 statement ok
-COMMIT;
+INSERT INTO lifecycle_dl.lifecycle_staged_lock_dl_src VALUES (11);
+
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+PRAGMA refresh('lifecycle_dl.lifecycle_staged_lock_dl_mv');
+
+query I
+(SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_mv EXCEPT ALL SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_src)
+UNION ALL
+(SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_src EXCEPT ALL SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_mv);
+----
+
+query I
+SELECT count(*) FROM lifecycle_dl.lifecycle_staged_lock_dl_mv;
+----
+2
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM lifecycle_dl.lifecycle_staged_lock_dl_mv;
+----
+1
+
+statement ok
+PRAGMA refresh('lifecycle_dl.lifecycle_staged_lock_dl_mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_mv EXCEPT ALL SELECT * FROM (SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_src) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_src) q EXCEPT ALL SELECT * FROM lifecycle_dl.lifecycle_staged_lock_dl_mv));
+----
+0	0
+
+query I
+SELECT count(*) FROM lifecycle_dl.lifecycle_staged_lock_dl_mv;
+----
+2
 
 statement ok
 CREATE TABLE lifecycle_dl.replace_src (id INTEGER, old_v INTEGER, txt VARCHAR);
@@ -1301,7 +1354,7 @@ statement error
 CREATE OR REPLACE MATERIALIZED VIEW lifecycle_dl.replace_mv AS
 SELECT id, CAST(txt AS INTEGER) AS v FROM lifecycle_dl.replace_src;
 ----
-would not be atomic
+Could not convert
 
 query II
 SELECT id, v FROM lifecycle_dl.replace_mv;
@@ -1316,10 +1369,7 @@ WHERE database_name = 'lifecycle_dl'
 0
 
 statement ok
-DROP MATERIALIZED VIEW lifecycle_dl.replace_mv;
-
-statement ok
-CREATE MATERIALIZED VIEW lifecycle_dl.replace_mv AS
+CREATE OR REPLACE MATERIALIZED VIEW lifecycle_dl.replace_mv AS
 SELECT id, length(txt) AS v FROM lifecycle_dl.replace_src;
 
 statement ok
@@ -1346,8 +1396,7 @@ SELECT count(*) FROM (
 ----
 0
 
-# Explicit cross-system refresh delegates before retaining the caller's
-# non-recursive view lock.
+# A lake refresh joins an explicit transaction and rolls back with it.
 statement ok
 INSERT INTO lifecycle_dl.replace_src VALUES (3, 30, 'three');
 
@@ -1357,8 +1406,21 @@ BEGIN TRANSACTION;
 statement ok
 PRAGMA refresh('replace_mv');
 
+query I
+SELECT count(*) FROM lifecycle_dl.replace_mv;
+----
+3
+
 statement ok
-COMMIT;
+ROLLBACK;
+
+query I
+SELECT count(*) FROM lifecycle_dl.replace_mv;
+----
+2
+
+statement ok
+PRAGMA refresh('replace_mv');
 
 query I
 SELECT count(*) FROM (

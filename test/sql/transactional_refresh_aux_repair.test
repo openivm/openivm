@@ -1,0 +1,127 @@
+# name: test/sql/transactional_refresh_aux_repair.test
+# description: A refresh in an explicit transaction rebuilds missing auxiliary state in that transaction
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_files_path = '__TEST_DIR__';
+
+statement ok
+SET openivm_distinct_aux_state = true;
+
+statement ok
+CREATE TABLE src(g INT, x INT);
+
+statement ok
+INSERT INTO src VALUES (1, 10), (1, 10), (1, 5), (2, 20);
+
+statement ok
+CREATE MATERIALIZED VIEW dist_mv AS SELECT g, SUM(x) AS total FROM (SELECT DISTINCT g, x FROM src) d GROUP BY g;
+
+statement ok
+CREATE MACRO aux_name() AS TABLE SELECT 'openivm_distinct_count_' || view_name AS name FROM openivm_views WHERE view_sql_name = 'dist_mv';
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name IN (FROM aux_name());
+----
+1
+
+statement ok
+DROP TABLE openivm_distinct_count___openivm_mv_6d656d6f7279_6d61696e_646973745f6d76_;
+
+# Changes of the transaction itself are pending too: the counts cannot be rebuilt under them.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO src VALUES (3, 30);
+
+statement error
+PRAGMA refresh('dist_mv');
+----
+while source deltas are pending
+
+statement ok
+ROLLBACK;
+
+# The rebuild belongs to the transaction: a rollback takes it back.
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('dist_mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dist_mv EXCEPT ALL SELECT * FROM (SELECT g, SUM(x) AS total FROM (SELECT DISTINCT g, x FROM src) d GROUP BY g) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT g, SUM(x) AS total FROM (SELECT DISTINCT g, x FROM src) d GROUP BY g) q EXCEPT ALL SELECT * FROM dist_mv));
+----
+0	0
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name IN (FROM aux_name());
+----
+1
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name IN (FROM aux_name());
+----
+0
+
+# The rebuilt counts maintain the view, in the same transaction and after it.
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('dist_mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dist_mv EXCEPT ALL SELECT * FROM (SELECT g, SUM(x) AS total FROM (SELECT DISTINCT g, x FROM src) d GROUP BY g) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT g, SUM(x) AS total FROM (SELECT DISTINCT g, x FROM src) d GROUP BY g) q EXCEPT ALL SELECT * FROM dist_mv));
+----
+0	0
+
+statement ok
+DELETE FROM src WHERE g = 2;
+
+statement ok
+INSERT INTO src VALUES (3, 30);
+
+statement ok
+PRAGMA refresh('dist_mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dist_mv EXCEPT ALL SELECT * FROM (SELECT g, SUM(x) AS total FROM (SELECT DISTINCT g, x FROM src) d GROUP BY g) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT g, SUM(x) AS total FROM (SELECT DISTINCT g, x FROM src) d GROUP BY g) q EXCEPT ALL SELECT * FROM dist_mv));
+----
+0	0
+
+query II
+SELECT * FROM dist_mv ORDER BY g;
+----
+1	15
+3	30
+
+statement ok
+COMMIT;
+
+statement ok
+DELETE FROM src WHERE g = 1 AND x = 5;
+
+statement ok
+PRAGMA refresh('dist_mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dist_mv EXCEPT ALL SELECT * FROM (SELECT g, SUM(x) AS total FROM (SELECT DISTINCT g, x FROM src) d GROUP BY g) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT g, SUM(x) AS total FROM (SELECT DISTINCT g, x FROM src) d GROUP BY g) q EXCEPT ALL SELECT * FROM dist_mv));
+----
+0	0
+
+query II
+SELECT * FROM dist_mv ORDER BY g;
+----
+1	10
+3	30

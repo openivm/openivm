@@ -315,6 +315,14 @@ bool SqlUtils::EqualityCanHideValueIdentity(const LogicalType &type) {
 	});
 }
 
+void SqlUtils::RunInTransaction(ClientContext &context, const std::function<void(ClientContext &context)> &function) {
+	if (context.transaction.HasActiveTransaction()) {
+		function(context);
+	} else {
+		context.RunFunctionInTransaction([&]() { function(context); });
+	}
+}
+
 void SqlUtils::CopyExpressionDepth(ClientContext &from, ClientContext &to) {
 	auto depth = Settings::Get<MaxExpressionDepthSetting>(from);
 	if (depth != Settings::Get<MaxExpressionDepthSetting>(to)) {
@@ -1378,15 +1386,6 @@ string SqlUtils::CurrentDatabase(Connection &con) {
 	return DatabaseManager::TryGetDefaultDatabase(*con.context).GetIdentifierName();
 }
 
-string SqlUtils::RequireCurrentDatabase(Connection &con, const string &format) {
-	try {
-		return DatabaseManager::GetDefaultDatabase(*con.context).GetIdentifierName();
-	} catch (std::exception &ex) {
-		ErrorData error(ex);
-		throw CatalogException(format, error.RawMessage());
-	}
-}
-
 SessionLocation SqlUtils::SessionDefaultLocation(ClientContext &context) {
 	auto &entry = ClientData::Get(context).catalog_search_path->GetDefault();
 	return {entry.GetCatalog().empty() ? DatabaseManager::GetDefaultDatabase(context).GetIdentifierName()
@@ -1399,10 +1398,6 @@ optional_idx SqlUtils::StorageRowCount(TableCatalogEntry &table) {
 		return optional_idx();
 	}
 	return table.Cast<DuckTableEntry>().GetStorage().GetTotalRows();
-}
-
-string SqlUtils::DeleteViewRowsSQL(const string &table, const string &view_name, const string &column) {
-	return "DELETE FROM " + table + " WHERE " + column + " = '" + EscapeValue(view_name) + "'";
 }
 
 bool SqlUtils::IsDelta(const string &name) {
@@ -1576,7 +1571,7 @@ string SqlUtils::BuildFullRecomputeSQL(const string &data_table, const string &v
 	// conflict in a UNIQUE index, so remove them explicitly before the upsert to avoid duplicates.
 	string keep_match = BuildNullSafeKeyPredicate(unique_keys, "openivm_new.", "openivm_old.");
 	string nullable_key = BuildAnyNullPredicate(unique_keys, "openivm_old.");
-	string sql = "CREATE OR REPLACE TEMP TABLE " + temp_table + " AS " + view_query_sql + ";\n";
+	string sql = "CREATE TEMP TABLE " + temp_table + " AS " + view_query_sql + ";\n";
 	sql += "DELETE FROM " + data_table + " AS openivm_old\nWHERE (" + nullable_key +
 	       ")\n   OR NOT EXISTS (\n  SELECT 1 FROM " + temp_table + " AS openivm_new WHERE " + keep_match + "\n);\n";
 	sql += BuildKeyedUpsertSQL(data_table, temp_table, unique_keys, columns);

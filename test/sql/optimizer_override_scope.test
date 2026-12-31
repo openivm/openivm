@@ -43,7 +43,7 @@ SELECT count(*) FROM (
 ----
 0
 
-# A refresh inside a transaction holds the overrides until the transaction ends.
+# A refresh inside a transaction releases the database-wide overrides when it finishes, not when the transaction ends.
 statement ok con1
 BEGIN;
 
@@ -60,11 +60,11 @@ statement ok con1
 PRAGMA refresh('scope_mv');
 
 query I con2
-SELECT current_setting('disabled_optimizers') LIKE '%join_filter_pushdown%';
+SELECT current_setting('disabled_optimizers') = '';
 ----
 true
 
-# The user's explicit setting, made while the override is held, survives the override's release.
+# The user's explicit setting, made while that transaction is still open, survives its end.
 statement ok con2
 SET disabled_optimizers = 'deliminator,filter_pushdown';
 
@@ -158,8 +158,7 @@ SELECT count(*) FROM (
 0
 
 
-# A user SET while a transaction holds the overrides drops OpenIVM's ownership of them; a later
-# refresh in that transaction must still add back what it needs, and the user's value is kept after.
+# A user SET between two refreshes of one transaction is kept: each refresh leaves the value it found.
 statement ok
 SET disabled_optimizers = '';
 
@@ -186,9 +185,9 @@ statement ok con1
 PRAGMA refresh('scope_mv');
 
 query I con1
-SELECT list_sort(string_split(current_setting('disabled_optimizers'), ','));
+SELECT current_setting('disabled_optimizers') = '';
 ----
-[deliminator, join_filter_pushdown, top_n_window_elimination]
+true
 
 statement ok con2
 SET disabled_optimizers = 'filter_pushdown';
@@ -211,7 +210,7 @@ PRAGMA refresh('scope_join_mv');
 query I con1
 SELECT list_sort(string_split(current_setting('disabled_optimizers'), ','));
 ----
-[deliminator, filter_pushdown, join_filter_pushdown, top_n_window_elimination]
+[filter_pushdown]
 
 query I con1
 SELECT count(*) FROM (
@@ -291,7 +290,7 @@ PRAGMA refresh('scope_join_mv');
 query I con2
 SELECT list_sort(string_split(current_setting('disabled_optimizers'), ','));
 ----
-[deliminator, filter_pushdown, join_filter_pushdown, top_n_window_elimination]
+[filter_pushdown, join_filter_pushdown]
 
 statement ok con1
 COMMIT;
@@ -312,7 +311,7 @@ SELECT count(*) FROM (
 ----
 0
 
-# A RESET while the overrides are held is the user's value after the transaction ends.
+# A RESET while that transaction is open is the user's value after the transaction ends.
 statement ok con1
 BEGIN;
 

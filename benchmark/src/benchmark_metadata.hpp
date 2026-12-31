@@ -22,10 +22,8 @@ struct ViewTypeLookup {
 
 // Resolves the MV named `sql_name` in the connection's current catalog/schema to its metadata key
 // via RefreshMetadata::FindViewKey, then reads its refresh type from the metadata location that
-// RefreshMetadata::UseCatalog selects (`native_catalog`.main unless openivm_metadata_catalog/_schema
-// or a durable marker place it elsewhere). `con` may point at a DuckLake catalog (USE dl.main).
-inline ViewTypeLookup LookupViewType(duckdb::DuckDB &db, duckdb::Connection &con, const std::string &native_catalog,
-                                     const std::string &sql_name) {
+// RefreshMetadata::UseCatalog selects for that catalog. `con` may point at a DuckLake catalog (USE dl.main).
+inline ViewTypeLookup LookupViewType(duckdb::DuckDB &db, duckdb::Connection &con, const std::string &sql_name) {
 	ViewTypeLookup out;
 	duckdb::Connection meta_con(db);
 	try {
@@ -34,9 +32,10 @@ inline ViewTypeLookup LookupViewType(duckdb::DuckDB &db, duckdb::Connection &con
 			out.error = loc ? loc->GetError() : "no result";
 			return out;
 		}
-		duckdb::RefreshMetadata::UseCatalog(*meta_con.context, meta_con, native_catalog);
+		auto catalog = loc->Collection().GetValue(0, 0).ToString();
+		duckdb::RefreshMetadata::UseCatalog(*meta_con.context, meta_con, catalog);
 		duckdb::RefreshMetadata metadata(meta_con);
-		out.key = metadata.FindViewKey(loc->Collection().GetValue(0, 0).ToString(), loc->Collection().GetValue(1, 0).ToString(), sql_name);
+		out.key = metadata.FindViewKey(catalog, loc->Collection().GetValue(1, 0).ToString(), sql_name);
 	} catch (std::exception &e) {
 		out.error = e.what();
 		return out;
@@ -63,21 +62,18 @@ struct LeftoverView {
 	std::string schema;
 };
 
-// Lists metadata rows whose SQL-facing name matches `sql_like` (a LIKE pattern), with the catalog/schema
-// that hold their data table. Must run before DROP VIEW removes the rows.
-inline std::vector<LeftoverView> ListLeftoverViews(duckdb::Connection &con, const std::string &native_catalog,
-                                                   const std::string &sql_like) {
+// Lists metadata rows of every attached database whose SQL-facing name matches `sql_like` (a LIKE pattern), with the
+// catalog/schema that hold their data table. Must run before DROP VIEW removes the rows.
+inline std::vector<LeftoverView> ListLeftoverViews(duckdb::Connection &con, const std::string &sql_like) {
 	std::vector<LeftoverView> out;
-	auto meta = con.Query("SELECT view_name, view_catalog, view_schema FROM " +
-	                      duckdb::KeywordHelper::WriteOptionallyQuoted(native_catalog) +
-	                      ".main.openivm_views WHERE COALESCE(view_sql_name, view_name) LIKE " +
-	                      duckdb::Value(sql_like).ToSQLString());
-	if (meta && !meta->HasError()) {
-		for (duckdb::idx_t r = 0; r < meta->RowCount(); r++) {
-			auto cat = meta->Collection().GetValue(1, r);
-			auto sch = meta->Collection().GetValue(2, r);
-			out.push_back({meta->Collection().GetValue(0, r).ToString(), cat.IsNull() ? native_catalog : cat.ToString(),
-			               sch.IsNull() ? "main" : sch.ToString()});
+	for (auto &views_table : duckdb::RefreshMetadata::MetadataTables(con, "openivm_views")) {
+		auto meta = con.Query("SELECT view_name, view_catalog, COALESCE(view_schema, 'main') FROM " + views_table +
+		                      " WHERE COALESCE(view_sql_name, view_name) LIKE " +
+		                      duckdb::Value(sql_like).ToSQLString());
+		if (meta && !meta->HasError()) {
+			for (auto &row : meta->Collection().Rows()) {
+				out.push_back({row.GetValue(0).ToString(), row.GetValue(1).ToString(), row.GetValue(2).ToString()});
+			}
 		}
 	}
 	return out;

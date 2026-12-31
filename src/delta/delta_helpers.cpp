@@ -56,16 +56,14 @@ DeltaSourceState &LoadDeltaWatermark(Connection &con, const string &view_name, T
 	}
 	state.watermark_loaded = true;
 	state.delta_key = SqlUtils::DeltaName(source.name.GetIdentifierName());
-	auto result = con.Query("SELECT last_update, table_name FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
-	                        RefreshMetadata::ViewKeyPredicate(view_name) + " AND " +
-	                        RefreshMetadata::SourcePredicate(state.delta_key,
-	                                                         source.ParentCatalog().GetName().GetIdentifierName(),
-	                                                         source.schema.name.GetIdentifierName()));
-	if (result->HasError()) {
-		state.watermark_error = result->GetError();
-	} else if (result->RowCount() > 0) {
-		state.last_update = result->Collection().GetValue(0, 0);
-		state.delta_key = result->Collection().GetValue(1, 0).ToString();
+	auto stored = RefreshMetadata(con).ReadSource(
+	    view_name, state.delta_key, source.ParentCatalog().GetName().GetIdentifierName(),
+	    source.schema.name.GetIdentifierName(), {"last_update", "table_name"});
+	if (stored.error.HasError()) {
+		state.watermark_error = stored.error.Message();
+	} else if (!stored.rows.empty()) {
+		state.last_update = stored.rows[0][0];
+		state.delta_key = stored.rows[0][1].ToString();
 	}
 	return state;
 }
@@ -272,19 +270,18 @@ int64_t LoadDuckLakeLastSnapshot(Connection &con, const string &view_name, Table
 	auto schema_name = table.schema.name.GetIdentifierName();
 	auto table_name = table.name.GetIdentifierName();
 	// Reuse the compiler metadata connection, including its transaction-local snapshot.
-	auto snap_result = con.Query("SELECT last_snapshot_id FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
-	                             RefreshMetadata::ViewKeyPredicate(view_name) + " AND " +
-	                             RefreshMetadata::SourcePredicate(table_name, catalog_name, schema_name));
-	if (snap_result->HasError()) {
+	auto stored =
+	    RefreshMetadata(con).ReadSource(view_name, table_name, catalog_name, schema_name, {"last_snapshot_id"});
+	if (stored.error.HasError()) {
 		throw Exception(ExceptionType::CATALOG, "IVM: could not read DuckLake snapshot metadata for view '" +
-		                                            view_name + "': " + snap_result->GetError());
+		                                            view_name + "': " + stored.error.Message());
 	}
-	if (snap_result->RowCount() == 0 || snap_result->Collection().GetValue(0, 0).IsNull()) {
+	if (stored.rows.empty() || stored.rows[0][0].IsNull()) {
 		throw Exception(ExceptionType::CATALOG,
 		                "IVM: no snapshot ID recorded for DuckLake table '" + table_name + "' in view '" + view_name +
 		                    "' (metadata may be missing — try DROP MATERIALIZED VIEW and recreate)");
 	}
-	state.last_snapshot = snap_result->Collection().GetValue(0, 0).GetValue<int64_t>();
+	state.last_snapshot = stored.rows[0][0].GetValue<int64_t>();
 	state.has_last_snapshot = true;
 	return state.last_snapshot;
 }

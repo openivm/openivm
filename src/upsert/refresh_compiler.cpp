@@ -155,7 +155,7 @@ static bool AreConsistentScalarFunctions(ClientContext &context,
 		return true;
 	}
 	bool scalar = false;
-	context.RunFunctionInTransaction([&] {
+	SqlUtils::RunInTransaction(context, [&](ClientContext &context) {
 		scalar = std::all_of(functions.begin(), functions.end(), [&](const FunctionExpression &function) {
 			EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, function.GetQualifiedName());
 			auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
@@ -984,7 +984,8 @@ static bool GuardExpression(ClientContext &context, unique_ptr<ParsedExpression>
 	}
 	if (may_fail) {
 		unordered_set<const MacroFunction *> expanding;
-		context.RunFunctionInTransaction([&] { may_fail = CanGuardExpression(context, *expression, expanding); });
+		SqlUtils::RunInTransaction(
+		    context, [&](ClientContext &context) { may_fail = CanGuardExpression(context, *expression, expanding); });
 	}
 	if (!may_fail) {
 		ParsedExpressionIterator::EnumerateChildren(*expression, guard_child);
@@ -1027,7 +1028,7 @@ static bool DeduplicationMayChangeIdentity(const LogicalOperator &node, const st
 
 static bool DeduplicationMayChangeIdentity(ClientContext &context, SelectStatement &query) {
 	bool result = false;
-	context.RunFunctionInTransaction([&] {
+	SqlUtils::RunInTransaction(context, [&](ClientContext &context) {
 		Planner planner(context);
 		planner.CreatePlan(query.Copy());
 		planner.plan->ResolveOperatorTypes();
@@ -1326,7 +1327,7 @@ static string BuildAffectedGroupRecomputeSQL(const string &view_name, const stri
 	return BuildAffectedKeyRefreshSQL(data_table, view_query_sql, affected_subquery, "openivm_tgt", "AS openivm_tgt",
 	                                  "openivm_aff", match, match, affected_temp, output.indexed ? keys : no_keys,
 	                                  recompute_temp, output.publication_scope, output.data_columns, dialect,
-	                                  /*replace_affected_table=*/true, output.data_column_types);
+	                                  output.data_column_types);
 }
 
 // Columns whose equal values can differ in representation (-0.0 and 0.0), so the current diff
@@ -1337,7 +1338,7 @@ static string RepresentationWitnesses(ClientContext &context, const string &data
 	if (!table || table->type != TableReferenceType::BASE_TABLE) {
 		return witnesses;
 	}
-	context.RunFunctionInTransaction([&] {
+	SqlUtils::RunInTransaction(context, [&](ClientContext &context) {
 		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, table->Cast<BaseTableRef>().GetQualifiedName());
 		auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
 		if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
@@ -2065,8 +2066,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		return BuildAffectedKeyRefreshSQL(data_table, recompute_query, "  " + affected, "openivm_tgt",
 		                                  "openivm_recompute", "openivm_aff", match_delete, match_insert,
 		                                  /*affected_temp_table=*/"", upsert_keys, recompute_temp, nullptr,
-		                                  SqlUtils::WithoutMultiplicity(column_names), options.dialect,
-		                                  /*replace_affected_table=*/true, upsert_types) +
+		                                  SqlUtils::WithoutMultiplicity(column_names), options.dialect, upsert_types) +
 		       (upsert_types.empty() ? sign_fixup : "");
 	}
 
@@ -2690,10 +2690,8 @@ string CompileFullRecompute(const string &view_name, const string &view_query_sq
 	string delta_table = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string old_temp_table = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name);
 	string new_temp_table = SqlUtils::QuoteIdentifier(string("openivm_new_") + view_name);
-	string sql =
-	    "CREATE OR REPLACE TEMP TABLE " + old_temp_table + " AS\nSELECT * FROM " + data_table + " openivm_old;\n\n";
-	sql += "CREATE OR REPLACE TEMP TABLE " + new_temp_table + " AS\nSELECT * FROM (" + view_query_sql +
-	       ") openivm_recompute;\n\n";
+	string sql = "CREATE TEMP TABLE " + old_temp_table + " AS\nSELECT * FROM " + data_table + " openivm_old;\n\n";
+	sql += "CREATE TEMP TABLE " + new_temp_table + " AS\nSELECT * FROM (" + view_query_sql + ") openivm_recompute;\n\n";
 	sql += SqlUtils::BuildFullRecomputeSQL(data_table, "SELECT * FROM " + new_temp_table, unique_keys, recompute_temp,
 	                                       columns, column_types);
 	sql += "\n" + BuildSignedMultisetDeltaInsertSQL(delta_table, old_temp_table, new_temp_table);
@@ -2792,8 +2790,9 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		vector<string> projection;
 		auto &current = output.union_source_query.empty() ? view_query_sql : output.union_source_query;
 		try {
-			context.RunFunctionInTransaction(
-			    [&] { projection = DirectUnionGroupKeys(context, current, group_columns); });
+			SqlUtils::RunInTransaction(context, [&](ClientContext &context) {
+				projection = DirectUnionGroupKeys(context, current, group_columns);
+			});
 		} catch (const Exception &ex) {
 			OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] skipped direct UNION keys: %s\n", ex.what());
 		}

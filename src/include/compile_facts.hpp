@@ -6,6 +6,7 @@
 #include "duckdb/common/unordered_map.hpp"
 
 namespace duckdb {
+class MVProfiler;
 namespace openivm {
 
 struct CompileFactsFkRelation {
@@ -64,6 +65,7 @@ public:
 	unordered_map<string, SourceDeltaActivity> delta_activity;
 	// Native only. Map the exact signed DuckLake scan (including bounds) to its one published change.
 	unordered_map<string, string> ducklake_single_changes;
+	optional_ptr<MVProfiler> profiler;
 	// A single projection source whose change feed was verified insert-only at runtime.
 	struct {
 		string source;

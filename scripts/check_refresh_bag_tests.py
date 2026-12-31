@@ -159,13 +159,36 @@ def empty_differences(record, target):
                 yield operand_key(scope, left), operand_key(scope, right)
 
 
-def refresh_checks(test):
+def test_records(test):
     test = re.sub(r"(?m)^[ \t]*#.*$", "", test)
-    records = [
-        (test.count("\n", 0, match.start()) + 1, match[0])
-        for match in re.finditer(r"(?m)^[^\n]+(?:\n(?![ \t]*$)[^\n]+)*", test)
-        if match[0].strip()
-    ]
+    for match in re.finditer(r"(?m)^[^\n]+(?:\n(?![ \t]*$)[^\n]+)*", test):
+        if match[0].strip():
+            yield test.count("\n", 0, match.start()) + 1, match[0]
+
+
+def expanded_records(test, base):
+    # Keep line numbers in the caller for diff mapping. Only expand standalone
+    # includes, never treat a conditional check as unconditional evidence.
+    for line, record in test_records(test):
+        if not re.search(r"(?m)^include\s", record):
+            yield line, record
+            continue
+        include = re.fullmatch(r"include (test/sql/\w+\.test_template)", record)
+        if not include:
+            raise ValueError(f"line {line}: expected a standalone SQL test include")
+        path = include[1]
+        if base:
+            text = subprocess.check_output(["git", "show", f"{base}:{path}"], text=True)
+        else:
+            text = Path(path).read_text()
+        for _, item in test_records(text):
+            if not item.startswith(("query ", "require ", "statement ok\n")) or REFRESH.search(item):
+                raise ValueError(f"line {line}: {path} must contain only setup or unconditional checks")
+            yield line, item
+
+
+def refresh_checks(test, base=None):
+    records = list(expanded_records(test, base))
     for index, (first_line, record) in enumerate(records):
         # Expected errors do not successfully refresh a materialized view.
         if not record.startswith("statement ok"):
@@ -211,16 +234,21 @@ def diff(*args):
     return subprocess.check_output(["git", "diff", "--no-ext-diff", *args], text=True)
 
 
+def changed_tests(base):
+    paths = diff("--name-only", "-z", "--no-renames", base, "--", "test/sql").split("\0")
+    tests = {name for name in paths if name.endswith(".test") and Path(name).is_file()}
+    # Editing or deleting a shared check can remove coverage in unchanged tests.
+    if any(name.endswith(".test_template") for name in paths):
+        tests.update(str(p) for p in Path("test/sql").rglob("*.test") if "include " in p.read_text())
+    return sorted(tests)
+
+
 def main(base):
     failed = False
-    for name in diff("--name-only", "-z", "--diff-filter=ACMR", base, "--", "test/sql").split("\0"):
-        if not name.endswith(".test"):
-            continue
+    for name in changed_tests(base):
         patch = diff("--unified=0", base, "--", name)
         hunks = [(int(old), int(remove or "1"), int(new), int(add or "1"))
                  for old, remove, new, add in HUNK.findall(patch)]
-        if not hunks:
-            continue
         added_lines = set()
         for _, _, start, count in hunks:
             added_lines.update(range(start, start + count))
@@ -229,11 +257,15 @@ def main(base):
         )
         previous_checks = {
             (existing_line(line, hunks), view)
-            for line, _, view, checked in refresh_checks(old_file.stdout)
+            for line, _, view, checked in refresh_checks(old_file.stdout, base)
             if old_file.returncode == 0 and checked
         }
-        for line, view in unchecked_refreshes(Path(name).read_text(), added_lines, previous_checks):
-            print(f"{name}:{line}: refresh of {view!r} needs an empty EXCEPT ALL check in both directions")
+        try:
+            for line, view in unchecked_refreshes(Path(name).read_text(), added_lines, previous_checks):
+                print(f"{name}:{line}: refresh of {view!r} needs an empty EXCEPT ALL check in both directions")
+                failed = True
+        except (ValueError, OSError) as error:
+            print(f"{name}: {error}")
             failed = True
     return int(failed)
 

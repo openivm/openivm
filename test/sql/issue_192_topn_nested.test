@@ -1267,11 +1267,6 @@ true
 
 endloop
 
-statement error
-SELECT * FROM ComputeDelta('memory', 'main', '__openivm_mv_6d656d6f7279_6d61696e_746f706b5f70726f6f665f66616c7365_', 'window_partition_key');
-----
-Unknown ComputeDelta mode: 'window_partition_key'
-
 # The nested order must distinguish zero representations before choosing its winner.
 statement ok
 SET threads = 4;

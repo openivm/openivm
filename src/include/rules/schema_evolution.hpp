@@ -4,11 +4,10 @@
 
 namespace duckdb {
 
-string FirstMVReferencingColumn(ClientContext &context, Connection &con, const string &delta_name,
-                                const string &source_catalog, const string &source_schema, const string &table_name,
-                                const string &col_name);
-void RewriteDependentViewMetadataForRename(ClientContext &context, Connection &con, const string &delta_name,
-                                           const string &source_catalog, const string &source_schema,
-                                           const string &table_name, const string &old_name, const string &new_name);
+struct AlterTableInfo;
+
+// Run immediately before DuckDB alters a tracked source, in the executing transaction.
+void AlterSourceDelta(ClientContext &context, AlterTableInfo &alter, const string &catalog, const string &schema,
+                      const string &table, const TableCatalogEntry &delta);
 
 } // namespace duckdb

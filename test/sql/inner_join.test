@@ -1377,7 +1377,7 @@ statement ok
 PRAGMA refresh('mv_skip_join_key');
 
 query I
-SELECT contains(content, 'SELECT NULL::INTEGER, NULL::INTEGER, NULL::INTEGER, NULL::INTEGER WHERE false')
+SELECT contains(content, 'SELECT CAST(NULL AS INTEGER), CAST(NULL AS INTEGER), CAST(NULL AS INTEGER), CAST(NULL AS INTEGER) WHERE false')
 FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_6d765f736b69705f6a6f696e5f6b6579_.sql');
 ----
 true
@@ -1413,7 +1413,7 @@ statement ok
 PRAGMA refresh('mv_skip_join_key');
 
 query I
-SELECT contains(content, 'SELECT NULL::INTEGER, NULL::INTEGER, NULL::INTEGER, NULL::INTEGER WHERE false')
+SELECT contains(content, 'SELECT CAST(NULL AS INTEGER), CAST(NULL AS INTEGER), CAST(NULL AS INTEGER), CAST(NULL AS INTEGER) WHERE false')
 FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_6d765f736b69705f6a6f696e5f6b6579_.sql');
 ----
 true

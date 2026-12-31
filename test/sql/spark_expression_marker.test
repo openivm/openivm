@@ -449,7 +449,7 @@ FROM (SELECT id, x FROM marker_double_left UNION SELECT id, x FROM marker_double
 query I
 SELECT COUNT(*) FROM openivm_compile_with_facts('marker_union_text_repair',
     '{"target_dialect":"spark","compile_only":true}')
-WHERE starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_')
+WHERE starts_with(sql, 'CREATE TEMP TABLE openivm_affected_')
   AND contains(sql, 'openivm_delta_marker_double_left') AND contains(sql, 'openivm_delta_marker_double_right')
   AND NOT regexp_matches(sql, '`marker_double_(left|right)`');
 ----
@@ -463,7 +463,7 @@ FROM (SELECT id, x FROM marker_double_left UNION SELECT id, x FROM marker_double
 query I
 SELECT COUNT(*) FROM openivm_compile_with_facts('marker_union_float_repair',
     '{"target_dialect":"spark","compile_only":true}')
-WHERE starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_')
+WHERE starts_with(sql, 'CREATE TEMP TABLE openivm_affected_')
   AND contains(sql, 'openivm_delta_marker_double_left') AND contains(sql, 'openivm_delta_marker_double_right')
   AND NOT regexp_matches(sql, '`marker_double_(left|right)`');
 ----
@@ -477,7 +477,7 @@ FROM (SELECT txt FROM marker_source UNION SELECT txt FROM marker_other);
 
 query I
 SELECT COUNT(*) FROM openivm_compile_with_facts('marker_union_row_local', '{"target_dialect":"spark","compile_only":true}')
-WHERE starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_')
+WHERE starts_with(sql, 'CREATE TEMP TABLE openivm_affected_')
   AND contains(sql, 'openivm_delta_marker_source') AND contains(sql, 'openivm_delta_marker_other')
   AND NOT regexp_matches(sql, '`marker_(source|other)`');
 ----
@@ -491,7 +491,7 @@ FROM (SELECT txt FROM marker_source UNION SELECT txt FROM marker_other);
 
 query I
 SELECT COUNT(*) FROM openivm_compile_with_facts('marker_union_unproven', '{"target_dialect":"spark","compile_only":true}')
-WHERE starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_')
+WHERE starts_with(sql, 'CREATE TEMP TABLE openivm_affected_')
   AND contains(sql, 'openivm_delta_marker_source') AND contains(sql, 'openivm_delta_marker_other')
   AND NOT regexp_matches(sql, '`marker_(source|other)`');
 ----

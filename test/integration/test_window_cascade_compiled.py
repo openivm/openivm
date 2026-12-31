@@ -107,7 +107,9 @@ UPDATE dl.cwd_dim SET w = 7 WHERE grp = 'a';
             names_and_type = run_duckdb(
                 binary,
                 database,
-                f"SELECT view_name, type FROM openivm_views WHERE view_sql_name = {sql_literal(view)};",
+                preamble
+                + "SELECT view_name, type FROM __ducklake_metadata_dl.openivm.openivm_views "
+                + f"WHERE view_sql_name = {sql_literal(view)};",
             )
             names, refresh_type = names_and_type.split(",")
             if refresh_type != "5":
@@ -127,7 +129,7 @@ UPDATE dl.cwd_dim SET w = 7 WHERE grp = 'a';
             if not any(PATH_MARKERS[view] in statement for statement in statements):
                 raise AssertionError(f"{view}: expected the path marked by {PATH_MARKERS[view]!r}")
             if view in ("cwd_outer_bound", "cwd_limit_left") and not any(
-                statement.startswith(f"DELETE FROM {data_table} ") and "WHERE EXISTS" in statement
+                statement.startswith(f"DELETE FROM {data_table} ") and "openivm_old_affected_" in statement
                 for statement in statements
             ):
                 raise AssertionError(f"{view}: expected key-scoped writes after current-result discovery")

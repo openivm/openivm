@@ -34,13 +34,13 @@ CREATE MATERIALIZED VIEW dl.mv_snap AS SELECT grp, SUM(val) as total, COUNT(*) a
 
 # Snapshot should be set after CREATE MV
 query I
-SELECT last_snapshot_id IS NOT NULL FROM openivm_delta_tables WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736e6170_';
+SELECT last_snapshot_id IS NOT NULL FROM __ducklake_metadata_dl.openivm.openivm_delta_tables WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736e6170_';
 ----
 true
 
 # Record the initial snapshot (value varies, just check it's positive)
 query I
-SELECT last_snapshot_id > 0 FROM openivm_delta_tables WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736e6170_';
+SELECT last_snapshot_id > 0 FROM __ducklake_metadata_dl.openivm.openivm_delta_tables WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736e6170_';
 ----
 true
 
@@ -49,14 +49,14 @@ INSERT INTO dl.snap_test VALUES (3, 'A', 30);
 
 # Save pre-refresh snapshot for comparison
 statement ok
-CREATE TEMP TABLE snap_before AS SELECT last_snapshot_id AS snap FROM openivm_delta_tables WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736e6170_';
+CREATE TEMP TABLE snap_before AS SELECT last_snapshot_id AS snap FROM __ducklake_metadata_dl.openivm.openivm_delta_tables WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736e6170_';
 
 statement ok
 PRAGMA refresh('mv_snap');
 
 # Snapshot should have advanced after refresh
 query I
-SELECT last_snapshot_id > (SELECT snap FROM snap_before) FROM openivm_delta_tables WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736e6170_';
+SELECT last_snapshot_id > (SELECT snap FROM snap_before) FROM __ducklake_metadata_dl.openivm.openivm_delta_tables WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736e6170_';
 ----
 true
 
@@ -86,13 +86,13 @@ SELECT count(*) FROM (SELECT grp, SUM(val), COUNT(*) FROM dl.snap_test GROUP BY 
 # ==========================================
 
 query I
-SELECT sql_string NOT LIKE '%AT (VERSION%' FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736e6170_';
+SELECT sql_string NOT LIKE '%AT (VERSION%' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736e6170_';
 ----
 true
 
 # Catalog type should be ducklake
 query I
-SELECT catalog_type FROM openivm_delta_tables WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736e6170_';
+SELECT catalog_type FROM __ducklake_metadata_dl.openivm.openivm_delta_tables WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736e6170_';
 ----
 ducklake
 
@@ -221,7 +221,7 @@ west	200	1
 statement ok
 CREATE TEMP TABLE replay_after_insert AS
 SELECT last_snapshot_id AS snap
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f7265706c61795f73616c6573_';
 
 statement ok
@@ -239,15 +239,25 @@ west	200	1
 
 query I
 SELECT last_snapshot_id > (SELECT snap FROM replay_after_insert)
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f7265706c61795f73616c6573_';
 ----
 true
 
+# A refresh stores the snapshot it read. Its own commit comes later, and the next refresh only steps over it.
+statement ok
+PRAGMA refresh('mv_replay_sales');
+
+query III
+(SELECT * FROM dl.mv_replay_sales EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.replay_sales GROUP BY region)
+UNION ALL
+(SELECT region, SUM(amount), COUNT(*) FROM dl.replay_sales GROUP BY region EXCEPT ALL SELECT * FROM dl.mv_replay_sales);
+----
+
 statement ok
 CREATE TEMP TABLE replay_after_delete AS
 SELECT last_snapshot_id AS snap
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f7265706c61795f73616c6573_';
 
 statement ok
@@ -255,7 +265,7 @@ PRAGMA refresh('mv_replay_sales');
 
 query I
 SELECT last_snapshot_id = (SELECT snap FROM replay_after_delete)
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f7265706c61795f73616c6573_';
 ----
 true
@@ -323,12 +333,12 @@ WHERE database_name = current_database() AND table_name IN ('openivm_data___open
 0
 
 query I
-SELECT count(*) FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_626c6f636b65645f7075626c6973685f6d76_';
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_626c6f636b65645f7075626c6973685f6d76_';
 ----
 0
 
 query I
-SELECT count(*) FROM openivm_delta_tables WHERE view_name = '__openivm_mv_646c_6d61696e_626c6f636b65645f7075626c6973685f6d76_';
+SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_delta_tables WHERE view_name = '__openivm_mv_646c_6d61696e_626c6f636b65645f7075626c6973685f6d76_';
 ----
 0
 
@@ -374,7 +384,7 @@ SELECT id, v FROM dl.skip_base;
 
 query I
 SELECT source_table_id IS NOT NULL
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736b69705f62617365_';
 ----
 true
@@ -382,7 +392,7 @@ true
 statement ok
 CREATE TEMP TABLE skip_base_snapshot AS
 SELECT last_snapshot_id AS snap
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736b69705f62617365_';
 
 statement ok
@@ -393,7 +403,7 @@ PRAGMA refresh('mv_skip_base');
 
 query I
 SELECT last_snapshot_id > (SELECT snap FROM skip_base_snapshot)
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736b69705f62617365_';
 ----
 true
@@ -402,14 +412,14 @@ statement ok
 DROP TABLE skip_base_snapshot;
 
 statement ok
-UPDATE openivm_delta_tables
+UPDATE __ducklake_metadata_dl.openivm.openivm_delta_tables
 SET source_table_id = NULL
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736b69705f62617365_';
 
 statement ok
 CREATE TEMP TABLE skip_base_snapshot_backfill AS
 SELECT last_snapshot_id AS snap
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736b69705f62617365_';
 
 statement ok
@@ -420,14 +430,14 @@ PRAGMA refresh('mv_skip_base');
 
 query I
 SELECT source_table_id IS NOT NULL
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736b69705f62617365_';
 ----
 true
 
 query I
 SELECT last_snapshot_id > (SELECT snap FROM skip_base_snapshot_backfill)
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f736b69705f62617365_';
 ----
 true
@@ -491,20 +501,20 @@ SELECT source_table_id = (
     AND t.table_name = 'same_name'
     AND s.schema_name = 'same_b'
 )
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f73616d655f736368656d61_';
 ----
 true
 
 statement ok
-UPDATE openivm_delta_tables
+UPDATE __ducklake_metadata_dl.openivm.openivm_delta_tables
 SET source_table_id = source_table_id + 100000
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f73616d655f736368656d61_';
 
 statement ok
 CREATE TEMP TABLE same_schema_snapshot AS
 SELECT last_snapshot_id AS snap
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f73616d655f736368656d61_';
 
 statement ok
@@ -518,7 +528,7 @@ PRAGMA refresh('mv_same_schema');
 
 query I
 SELECT count(*)
-FROM openivm_refresh_profile
+FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f73616d655f736368656d61_'
   AND step_name = 'generate_refresh_sql.dispatch'
   AND detail LIKE '%metadata_requires_full_refresh=true%';
@@ -530,7 +540,7 @@ SET openivm_profile_refresh = false;
 
 query I
 SELECT last_snapshot_id > (SELECT snap FROM same_schema_snapshot)
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f73616d655f736368656d61_';
 ----
 true
@@ -545,7 +555,7 @@ SELECT source_table_id = (
     AND t.table_name = 'same_name'
     AND s.schema_name = 'same_b'
 )
-FROM openivm_delta_tables
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f73616d655f736368656d61_';
 ----
 true
@@ -705,8 +715,7 @@ SELECT count(*) FROM (SELECT category, SUM(price), COUNT(*) FROM dl.del_test GRO
 0
 
 # ==========================================
-# Compiled SQL archive for a DuckLake MV: stored in native metadata. DuckLake data
-# cannot commit with native metadata, so refreshes are archived after they commit.
+# Compiled SQL archive for a DuckLake MV: stored in the lake's metadata database and committed with the refresh.
 # ==========================================
 
 statement ok
@@ -735,60 +744,40 @@ SELECT (SELECT count(*) FROM (SELECT * FROM dl.mv_arch_lake EXCEPT ALL SELECT gr
 
 query IIIIII
 SELECT view_catalog, view_schema, operation, version, last_outcome, committed_count
-FROM openivm_compiled_programs WHERE view_sql_name = 'mv_arch_lake' ORDER BY operation, version;
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_programs WHERE view_sql_name = 'mv_arch_lake' ORDER BY operation, version;
 ----
 dl	main	create	1	committed	1
 dl	main	refresh	1	committed	1
 
-# The archived DuckLake CREATE holds the SQL that ran. The MV and published delta
-# tables are stored as the definitions derived from their data tables' schemas, not
-# as comments or executor operations.
+# The archived DuckLake CREATE holds the SQL that ran, like the archive of a native view.
 query II
 SELECT count(*) FILTER (WHERE starts_with(s.sql, '--') OR starts_with(s.sql, 'openivm_')),
-       count(*) FILTER (WHERE starts_with(s.sql, 'create table if not exists ')
-           AND contains(s.sql, 'openivm_delta_')
-           AND ends_with(s.sql, 'openivm_multiplicity INTEGER DEFAULT 1, openivm_timestamp TIMESTAMP DEFAULT make_timestamp(epoch_us(now())))'))
-FROM openivm_compiled_statements s JOIN openivm_compiled_programs p USING (view_name, operation, version)
+       count(*) FILTER (WHERE contains(s.sql, 'openivm_create_delta_from_data(''dl.main.openivm_delta_'))
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements s JOIN __ducklake_metadata_dl.openivm.openivm_compiled_programs p USING (view_name, operation, version)
 WHERE p.view_sql_name = 'mv_arch_lake' AND p.operation = 'create';
 ----
 0	2
 
-# Every stored delta-table definition names a DuckLake table that exists.
-query I
-SELECT count(*)
-FROM openivm_compiled_statements s JOIN openivm_compiled_programs p USING (view_name, operation, version)
-WHERE p.view_sql_name = 'mv_arch_lake' AND p.operation = 'create'
-  AND starts_with(s.sql, 'create table if not exists ')
-  AND EXISTS (SELECT 1 FROM duckdb_tables() t
-              WHERE t.database_name = 'dl' AND starts_with(t.table_name, 'openivm_delta_')
-                AND (contains(s.sql, '.' || t.table_name || ' (') OR contains(s.sql, '."' || t.table_name || '" (')));
-----
-2
-
-# The archived refresh program spans both catalogs in execution order: the native
-# in-progress marker, the DuckLake data statements, then the native watermark update
-# with the snapshot ID resolved after the data commit (not a placeholder).
-query IIII
+# The archived refresh is one program: the in-progress marker, the data, then the watermark.
+query III
 SELECT min(stmt_order) FILTER (WHERE sql ILIKE '%refresh_in_progress = true%') = 0,
        max(stmt_order) FILTER (WHERE sql ILIKE '%refresh_in_progress = false%') = max(stmt_order),
-       min(stmt_order) FILTER (WHERE sql ILIKE '%dl.main.openivm_data_%') <
-           min(stmt_order) FILTER (WHERE regexp_matches(sql, 'SET last_snapshot_id = \d+,')),
-       count(*) FILTER (WHERE sql LIKE '%__OPENIVM_DUCKLAKE_SNAPSHOT_ID%')
-FROM openivm_compiled_statements s JOIN openivm_compiled_programs p USING (view_name, operation, version)
+       min(stmt_order) FILTER (WHERE contains(sql, 'dl.main.openivm_data_')) <
+           min(stmt_order) FILTER (WHERE contains(sql, 'SET last_snapshot_id = (SELECT id FROM dl.current_snapshot())'))
+FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements s JOIN __ducklake_metadata_dl.openivm.openivm_compiled_programs p USING (view_name, operation, version)
 WHERE p.view_sql_name = 'mv_arch_lake' AND p.operation = 'refresh';
 ----
-true	true	true	0
+true	true	true
 
-# If the archive write fails after the DuckLake refresh committed, the refresh
-# reports that it committed instead of succeeding silently.
+# If the archive write fails, the refresh rolls back with it.
 statement ok
-CREATE TABLE arch_lake_backup AS SELECT * FROM openivm_compiled_statements;
-
-statement ok
-DROP TABLE openivm_compiled_statements;
+CREATE TABLE arch_lake_backup AS SELECT * FROM __ducklake_metadata_dl.openivm.openivm_compiled_statements;
 
 statement ok
-CREATE TABLE openivm_compiled_statements (view_name varchar, operation varchar, version integer, stmt_order integer,
+DROP TABLE __ducklake_metadata_dl.openivm.openivm_compiled_statements;
+
+statement ok
+CREATE TABLE __ducklake_metadata_dl.openivm.openivm_compiled_statements (view_name varchar, operation varchar, version integer, stmt_order integer,
     sql varchar CHECK (operation <> 'refresh'), primary key (view_name, operation, version, stmt_order));
 
 statement ok
@@ -797,37 +786,34 @@ INSERT INTO dl.arch_lake VALUES (4, 'C', 7);
 statement error
 PRAGMA refresh('mv_arch_lake');
 ----
-committed, but OpenIVM could not archive its compiled SQL
+CHECK constraint failed
 
 query II
 SELECT (SELECT count(*) FROM (SELECT * FROM dl.mv_arch_lake EXCEPT ALL SELECT grp, SUM(val), COUNT(*) FROM dl.arch_lake GROUP BY grp)),
        (SELECT count(*) FROM (SELECT grp, SUM(val), COUNT(*) FROM dl.arch_lake GROUP BY grp EXCEPT ALL SELECT * FROM dl.mv_arch_lake));
 ----
-0	0
+0	1
 
 query II
-SELECT version, committed_count FROM openivm_compiled_programs WHERE view_sql_name = 'mv_arch_lake' AND operation = 'refresh' ORDER BY version;
+SELECT version, committed_count FROM __ducklake_metadata_dl.openivm.openivm_compiled_programs WHERE view_sql_name = 'mv_arch_lake' AND operation = 'refresh' ORDER BY version;
 ----
 1	1
 
 statement ok
-DROP TABLE openivm_compiled_statements;
+DROP TABLE __ducklake_metadata_dl.openivm.openivm_compiled_statements;
 
 statement ok
-CREATE TABLE openivm_compiled_statements (view_name varchar, operation varchar, version integer, stmt_order integer,
+CREATE TABLE __ducklake_metadata_dl.openivm.openivm_compiled_statements (view_name varchar, operation varchar, version integer, stmt_order integer,
     sql varchar, primary key (view_name, operation, version, stmt_order));
 
 statement ok
-INSERT INTO openivm_compiled_statements SELECT * FROM arch_lake_backup;
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_compiled_statements SELECT * FROM arch_lake_backup;
 
-# Replacing a DuckLake view is refused, so it cannot commit without its archive.
-statement error
+# A replacement commits with its archive.
+statement ok
 CREATE OR REPLACE MATERIALIZED VIEW dl.mv_arch_lake AS SELECT grp, SUM(val) AS total, COUNT(*) AS cnt FROM dl.arch_lake GROUP BY grp;
-----
-would not be atomic
 
-# A refresh that fails after its DuckLake data statements started has an unknown
-# outcome: statements outside one transaction may already have committed.
+# A refresh that fails changes nothing.
 statement ok
 CREATE TABLE dl.arch_lake_cast (id INTEGER, txt VARCHAR);
 
@@ -846,9 +832,9 @@ PRAGMA refresh('mv_arch_lake_cast');
 Could not convert
 
 query II
-SELECT last_outcome, committed_count FROM openivm_compiled_programs WHERE view_sql_name = 'mv_arch_lake_cast' AND operation = 'refresh';
+SELECT last_outcome, committed_count FROM __ducklake_metadata_dl.openivm.openivm_compiled_programs WHERE view_sql_name = 'mv_arch_lake_cast' AND operation = 'refresh';
 ----
-unknown	0
+attempted	0
 
 # #28: a compile-only refresh must leave a source replacement pending.
 statement ok
@@ -1003,8 +989,8 @@ CREATE MATERIALIZED VIEW dl.same_b.legacy_totals AS
 CREATE VIEW legacy_expected AS SELECT k, SUM(v) AS total FROM dl.same_b.legacy_orders GROUP BY k;
 
 statement ok
-UPDATE openivm_delta_tables SET source_schema = NULL
-WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'legacy_totals');
+UPDATE __ducklake_metadata_dl.openivm.openivm_delta_tables SET source_schema = NULL
+WHERE view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'legacy_totals');
 
 statement ok
 DROP TABLE dl.same_b.legacy_orders;
@@ -1029,7 +1015,7 @@ SELECT COUNT(*) FROM (
 statement ok
 CREATE VIEW legacy_checkpoint AS
 SELECT d.source_table_id = t.table_id AS correct_id
-FROM openivm_delta_tables d JOIN openivm_views v USING (view_name),
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables d JOIN __ducklake_metadata_dl.openivm.openivm_views v USING (view_name),
     __ducklake_metadata_dl.ducklake_table t JOIN __ducklake_metadata_dl.ducklake_schema s USING (schema_id)
 WHERE v.view_sql_name = 'legacy_totals' AND t.end_snapshot IS NULL AND s.end_snapshot IS NULL
   AND t.table_name = 'legacy_orders' AND s.schema_name = 'same_b';
@@ -1042,7 +1028,7 @@ true
 # Incremental refresh backfills a missing ID using the same resolved schema.
 statement ok
 UPDATE openivm_delta_tables SET source_table_id = NULL
-WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'legacy_totals');
+WHERE view_name = (SELECT view_name FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'legacy_totals');
 INSERT INTO dl.same_b.legacy_orders VALUES (4,40),(3,10);
 UPDATE dl.same_b.legacy_orders SET v = 31 WHERE v = 30;
 DELETE FROM dl.same_b.legacy_orders WHERE v = 10;
@@ -1067,7 +1053,7 @@ true
 query II
 SELECT COUNT(*) FILTER (WHERE detail LIKE '%metadata_requires_full_refresh=true%'),
        COUNT(*) FILTER (WHERE detail LIKE 'refresh_type=AGGREGATE_GROUP;%')
-FROM openivm_refresh_profile p JOIN openivm_views v USING (view_name)
+FROM __ducklake_metadata_dl.openivm.openivm_refresh_profile p JOIN __ducklake_metadata_dl.openivm.openivm_views v USING (view_name)
 WHERE v.view_sql_name = 'legacy_totals' AND p.step_name = 'generate_refresh_sql.dispatch';
 ----
 1	1
@@ -1222,7 +1208,7 @@ CREATE MATERIALIZED VIEW expiry.gap_mv AS SELECT f.id, d.name FROM expiry.fact f
 SET openivm_profile_refresh = true;
 
 query I
-SELECT type FROM openivm_views WHERE view_sql_name = 'gap_mv';
+SELECT type FROM __ducklake_metadata_expiry.openivm.openivm_views WHERE view_sql_name = 'gap_mv';
 ----
 2
 
@@ -1264,8 +1250,8 @@ SELECT count(*) FROM (
 # The old side of the telescoping join also needs the watermark itself.
 statement ok
 SET VARIABLE expired_watermark = (
-    SELECT min(last_snapshot_id) FROM openivm_delta_tables
-    WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'gap_mv')
+    SELECT min(last_snapshot_id) FROM __ducklake_metadata_expiry.openivm.openivm_delta_tables
+    WHERE view_name = (SELECT view_name FROM __ducklake_metadata_expiry.openivm.openivm_views WHERE view_sql_name = 'gap_mv')
 );
 UPDATE expiry.dim SET name = 'AA' WHERE k = 0;
 CALL ducklake_expire_snapshots('expiry', versions => [getvariable('expired_watermark')]);
@@ -1283,9 +1269,9 @@ SELECT count(*) FROM (
 query II
 SELECT COUNT(*) FILTER (WHERE detail LIKE '%metadata_requires_full_refresh=true%'),
        COUNT(*) FILTER (WHERE detail LIKE 'refresh_type=SIMPLE_PROJECTION;%')
-FROM openivm_refresh_profile
+FROM __ducklake_metadata_expiry.openivm.openivm_refresh_profile
 WHERE step_name = 'generate_refresh_sql.dispatch'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'gap_mv');
+  AND view_name = (SELECT view_name FROM __ducklake_metadata_expiry.openivm.openivm_views WHERE view_sql_name = 'gap_mv');
 ----
 2	1
 
@@ -1309,7 +1295,7 @@ CREATE VIEW gap_filtered_count_expected AS
 SELECT COUNT(*) AS n FROM (SELECT g, SUM(v) AS total FROM expiry.stateful_vals GROUP BY g) q WHERE total > 0;
 
 query TII
-SELECT view_sql_name, type, aggregate_decomposition_json IS NOT NULL FROM openivm_views
+SELECT view_sql_name, type, aggregate_decomposition_json IS NOT NULL FROM __ducklake_metadata_expiry.openivm.openivm_views
 WHERE view_sql_name IN ('gap_distinct', 'gap_filtered_count') ORDER BY view_sql_name;
 ----
 gap_distinct	11	false
@@ -1359,9 +1345,9 @@ SELECT count(*) FROM (
 query II
 SELECT COUNT(*) FILTER (WHERE detail LIKE '%metadata_requires_full_refresh=true%'),
        COUNT(*) FILTER (WHERE detail LIKE 'refresh_type=%')
-FROM openivm_refresh_profile
+FROM __ducklake_metadata_expiry.openivm.openivm_refresh_profile
 WHERE step_name = 'generate_refresh_sql.dispatch'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = '{mv}');
+  AND view_name = (SELECT view_name FROM __ducklake_metadata_expiry.openivm.openivm_views WHERE view_sql_name = '{mv}');
 ----
 1	1
 

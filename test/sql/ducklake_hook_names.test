@@ -1,0 +1,245 @@
+# name: test/sql/ducklake_hook_names.test
+# description: Hooks may write only local or temporary tables, under the actual session bindings
+# group: [sql]
+
+include test/sql/load_ducklake.test_template
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_skip_empty_deltas = true;
+SET openivm_cascade_refresh = 'off';
+ATTACH 'ducklake:{TEST_DIR}/hook_names.db' AS dl (DATA_PATH '{TEST_DIR}/hook_names');
+ATTACH '{TEST_DIR}/hook_names_logs.db' AS logs;
+CREATE TABLE dl.t(i INT);
+INSERT INTO dl.t VALUES (1);
+CREATE TABLE dl.audit(i INT);
+CREATE TABLE logs.audit(i INT);
+CREATE TABLE memory.audit(i INT);
+CREATE MATERIALIZED VIEW dl.a AS SELECT count(*) AS n FROM dl.t;
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, '', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+
+# state() has the rows of the view, those of each table that a hook can write, and whether the hook is still owed.
+statement ok
+CREATE MACRO memory.state() AS TABLE
+SELECT (SELECT n FROM dl.main.a), (SELECT count(*) FROM dl.main.audit), (SELECT count(*) FROM logs.main.audit),
+       (SELECT count(*) FROM memory.main.audit), coalesce(pending_after_hook, false)
+FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+CREATE TABLE memory.hooks AS FROM (VALUES
+    ('unqualified', 'INSERT INTO audit VALUES (9)'),
+    ('qualified', 'INSERT INTO logs.main.audit VALUES (9)'),
+    ('both', 'INSERT INTO audit VALUES (9); INSERT INTO logs.main.audit VALUES (9)'),
+    ('use', 'USE dl; INSERT INTO audit VALUES (9)'),
+    ('search_path', 'SET search_path = ''dl.main''; INSERT INTO audit VALUES (9)'),
+    ('create', 'CREATE TEMP TABLE audit(i INT); INSERT INTO audit VALUES (9)'),
+    ('setting', 'SET VARIABLE v = 2; INSERT INTO audit VALUES (9)'),
+    ('use_qualified', 'USE dl; INSERT INTO logs.main.audit VALUES (9)')) hooks(name, sql);
+
+# Temporary shadowing is resolved on the caller. A subsequent external write undoes the temporary insert too.
+statement ok
+USE logs;
+CREATE TEMP TABLE audit(i INT);
+INSERT INTO dl.t VALUES (2);
+
+foreach hook qualified both
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = '{hook}');
+
+statement error
+PRAGMA refresh('dl.a');
+----
+refresh hook cannot write to database
+
+query IIIIII
+SELECT *, (SELECT count(*) FROM temp.main.audit) FROM memory.state();
+----
+1	0	0	0	false	0
+
+endloop
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'INSERT INTO audit VALUES (9); SELECT error(''stop'')';
+
+statement error
+PRAGMA refresh('dl.a');
+----
+stop
+
+query IIIIII
+SELECT *, (SELECT count(*) FROM temp.main.audit) FROM memory.state();
+----
+1	0	0	0	false	0
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = 'unqualified');
+PRAGMA refresh('dl.a');
+
+include test/sql/check_lake_count.test_template
+
+query IIIIII
+SELECT *, (SELECT count(*) FROM temp.main.audit) FROM memory.state();
+----
+2	0	0	0	false	1
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELECT 1';
+DELETE FROM dl.t WHERE i = 2;
+PRAGMA refresh('dl.a');
+
+include test/sql/check_lake_count.test_template
+
+# Nothing of a temporary table is on disk.
+statement ok
+DROP TABLE temp.main.audit;
+USE memory;
+DETACH logs;
+ATTACH '{TEST_DIR}/hook_names_logs.db' AS logs;
+
+query IIIII
+SELECT * FROM state();
+----
+1	0	0	0	false
+
+# An earlier statement of the hook changes what the name refers to. The hook then writes only in the lake or in a
+# temporary table, so it is part of the refresh.
+foreach hook use search_path create
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql || '; SELECT error(''stop'')' FROM memory.hooks WHERE name = '{hook}');
+INSERT INTO dl.t VALUES (2);
+
+statement error
+PRAGMA refresh('dl.a');
+----
+stop
+
+query IIIII
+SELECT * FROM state();
+----
+1	0	0	0	false
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = '{hook}');
+PRAGMA refresh('dl.a');
+
+include test/sql/check_lake_count.test_template
+
+query IIIII
+SELECT n, dl_rows = CASE '{hook}' WHEN 'create' THEN 0 ELSE 1 END, logs_rows, memory_rows, owed
+FROM state() result(n, dl_rows, logs_rows, memory_rows, owed);
+----
+2	true	0	0	false
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELECT 1';
+DROP TABLE IF EXISTS temp.main.audit;
+DELETE FROM dl.audit;
+DELETE FROM dl.t WHERE i = 2;
+PRAGMA refresh('dl.a');
+
+include test/sql/check_lake_count.test_template
+
+endloop
+
+# Neither SET nor USE permits a persistent write to another database.
+statement ok
+INSERT INTO dl.t VALUES (2);
+
+foreach hook setting use_qualified
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.hooks WHERE name = '{hook}');
+
+statement error
+PRAGMA refresh('dl.a');
+----
+refresh hook cannot write to database
+
+query IIIII
+SELECT * FROM state();
+----
+1	0	0	0	false
+
+endloop
+
+# A write to another database whose name an earlier statement may have changed is refused, with nothing written.
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'USE logs; INSERT INTO audit VALUES (9)';
+
+statement error
+PRAGMA refresh('dl.a');
+----
+refresh hook cannot write to database
+
+query IIIII
+SELECT * FROM state();
+----
+1	0	0	0	false
+
+# The real system function is a write. The two macros run through to the deliberate error.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/hook_names_other.db' AS lb (DATA_PATH '{TEST_DIR}/hook_names_other');
+CREATE TABLE lb.audit(i INT);
+COPY (SELECT 9 AS i) TO '{TEST_DIR}/hook_names.parquet' (FORMAT parquet);
+CREATE SCHEMA memory.shadow;
+CREATE MACRO memory.shadow.ducklake_add_data_files(a, b, c) AS TABLE SELECT 1;
+CREATE OR REPLACE TABLE memory.hooks AS FROM (VALUES
+    ('macro', 'CREATE TEMP MACRO ducklake_add_data_files(a, b, c) AS TABLE SELECT 1; CALL ducklake_add_data_files(''lb'', ''audit'', ''{TEST_DIR}/hook_names.parquet'')'),
+    ('path', 'SET search_path = ''memory.shadow''; CALL ducklake_add_data_files(''lb'', ''audit'', ''{TEST_DIR}/hook_names.parquet'')'),
+    ('system', 'USE memory; CALL system.main.ducklake_add_data_files(''lb'', ''audit'', ''{TEST_DIR}/hook_names.parquet'')')) hooks(name, sql);
+
+foreach hook macro path system
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql || '; SELECT error(''stop'')' FROM memory.hooks WHERE name = '{hook}');
+
+onlyif hook=system
+statement error
+PRAGMA refresh('dl.a');
+----
+refresh hook cannot write to database
+
+skipif hook=system
+statement error
+PRAGMA refresh('dl.a');
+----
+stop
+
+query III
+SELECT n, owed, (SELECT count(*) FROM lb.audit) FROM state() result(n, dl_rows, logs_rows, memory_rows, owed);
+----
+1	false	0
+
+endloop
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'SELECT 1';
+DELETE FROM dl.t WHERE i = 2;
+PRAGMA refresh('dl.a');
+
+include test/sql/check_lake_count.test_template
+
+statement ok
+INSERT INTO dl.t VALUES (2);
+
+# A table that the hook of one view creates also counts for the hook of the next view: both are one refresh.
+statement ok
+CREATE MATERIALIZED VIEW dl.b AS SELECT n + 1 AS m FROM dl.a;
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'CREATE TEMP TABLE audit(i INT)';
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'INSERT INTO audit VALUES (9); SELECT error(''stop'')', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'b';
+SET openivm_cascade_refresh = 'downstream';
+
+statement error
+PRAGMA refresh('dl.a');
+----
+stop
+
+query IIIIII
+SELECT *, (SELECT m FROM dl.b) FROM state();
+----
+1	0	0	0	false	2
+
+statement error
+FROM temp.main.audit;
+----
+does not exist

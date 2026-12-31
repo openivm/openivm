@@ -283,7 +283,7 @@ SELECT current_setting('default_collation');
 (empty)
 
 query T
-SELECT default_collation FROM openivm_views WHERE view_sql_name = 'n_cw';
+SELECT default_collation FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'n_cw';
 ----
 nocase
 
@@ -303,10 +303,10 @@ FROM chk('dl.n_cw', 'e_cw');
 
 # A DuckLake window created by #189 can have its collation in the partition metadata alone.
 statement ok
-UPDATE openivm_views SET default_collation = NULL WHERE view_sql_name = 'n_cw';
+UPDATE __ducklake_metadata_dl.openivm.openivm_views SET default_collation = NULL WHERE view_sql_name = 'n_cw';
 
 query II
-SELECT type, contains(group_columns, '"creation_collation":"nocase"') FROM openivm_views WHERE view_sql_name = 'n_cw';
+SELECT type, contains(group_columns, '"creation_collation":"nocase"') FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'n_cw';
 ----
 5	true
 

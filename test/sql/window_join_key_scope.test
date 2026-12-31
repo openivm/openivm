@@ -312,7 +312,7 @@ INSERT INTO wjk_c VALUES (1, 9, 49);
 
 query III
 SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
-       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%openivm_delta_wjk_b%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%openivm_delta_wjk_b%'),
        count(*) FILTER (WHERE sql LIKE '%main.wjk_a WHERE ((wjk_a.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%main.wjk_b WHERE ((wjk_b.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%')
 FROM openivm_compile_with_facts('wjk_inner', '{"target_dialect":"duckdb","compile_only":true}');
 ----
@@ -320,7 +320,7 @@ FROM openivm_compile_with_facts('wjk_inner', '{"target_dialect":"duckdb","compil
 
 query III
 SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
-       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%openivm_delta_wjk_b%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%openivm_delta_wjk_b%'),
        count(*) FILTER (WHERE sql LIKE '%main.wjk_a WHERE ((wjk_a.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%main.wjk_b WHERE ((wjk_b.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%')
 FROM openivm_compile_with_facts('wjk_nd', '{"target_dialect":"duckdb","compile_only":true}');
 ----
@@ -328,7 +328,7 @@ FROM openivm_compile_with_facts('wjk_nd', '{"target_dialect":"duckdb","compile_o
 
 query III
 SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
-       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%openivm_delta_wjk_b%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%openivm_delta_wjk_b%'),
        count(*) FILTER (WHERE sql LIKE '%main.wjk_a WHERE ((wjk_a.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%main.wjk_b WHERE ((wjk_b.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%')
 FROM openivm_compile_with_facts('wjk_left', '{"target_dialect":"duckdb","compile_only":true}');
 ----
@@ -336,7 +336,7 @@ FROM openivm_compile_with_facts('wjk_left', '{"target_dialect":"duckdb","compile
 
 query III
 SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
-       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%openivm_delta_wjk_b%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%openivm_delta_wjk_b%'),
        count(*) FILTER (WHERE sql LIKE '%main.wjk_a WHERE ((wjk_a.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%main.wjk_b WHERE ((wjk_b.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%')
 FROM openivm_compile_with_facts('wjk_semi', '{"target_dialect":"duckdb","compile_only":true}');
 ----
@@ -344,7 +344,7 @@ FROM openivm_compile_with_facts('wjk_semi', '{"target_dialect":"duckdb","compile
 
 query III
 SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
-       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%openivm_delta_wjk_b%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%openivm_delta_wjk_b%'),
        count(*) FILTER (WHERE sql LIKE '%main.wjk_a WHERE ((wjk_a.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%main.wjk_b WHERE ((wjk_b.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%')
 FROM openivm_compile_with_facts('wjk_anti', '{"target_dialect":"duckdb","compile_only":true}');
 ----
@@ -352,7 +352,7 @@ FROM openivm_compile_with_facts('wjk_anti', '{"target_dialect":"duckdb","compile
 
 query III
 SELECT count(*) FILTER (WHERE sql LIKE '%openivm_window_current%'),
-       count(*) FILTER (WHERE sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_affected_%openivm_delta_wjk_a%'),
        count(*) FILTER (WHERE sql LIKE '%main.wjk_a WHERE ((wjk_a.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%main.wjk_a WHERE ((wjk_a.k COLLATE "binary" = ANY(SELECT openivm_window_source_key%')
 FROM openivm_compile_with_facts('wjk_self', '{"target_dialect":"duckdb","compile_only":true}');
 ----

@@ -1,0 +1,115 @@
+# name: test/sql/transactional_refresh_uncommitted_keys.test
+# description: A refresh that looks up the changed keys of a DISTINCT input finds those of its own transaction
+# group: [sql]
+
+require openivm
+
+load {TEST_DIR}/transactional_refresh_uncommitted_keys.db
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+CREATE TABLE u(id INTEGER, k INTEGER, v INTEGER);
+
+statement ok
+CREATE TABLE w(id INTEGER, k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO u SELECT i, i % 7, i % 6 FROM range(40) r(i);
+
+statement ok
+INSERT INTO w SELECT i, i % 9, i FROM range(20) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW direct AS SELECT k, v FROM (SELECT DISTINCT k, v FROM u) q WHERE k NOT IN (SELECT k FROM w WHERE v > 12);
+
+statement ok
+CREATE MATERIALIZED VIEW parent AS SELECT id, k, v FROM u WHERE id >= 0;
+
+statement ok
+CREATE MATERIALIZED VIEW child AS SELECT k, v FROM (SELECT DISTINCT k, v FROM parent) q WHERE k NOT IN (SELECT k FROM w WHERE v > 12);
+
+# Uncommitted changes next to a committed one.
+statement ok
+INSERT INTO u VALUES (150, 9, 70);
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO u VALUES (102, 8, 60);
+
+statement ok
+UPDATE u SET v = 0 WHERE k = 3;
+
+statement ok
+DELETE FROM u WHERE k IN (1, 2);
+
+statement ok
+PRAGMA refresh('direct');
+
+query II
+(FROM direct EXCEPT ALL SELECT k, v FROM (SELECT DISTINCT k, v FROM u) q WHERE k NOT IN (SELECT k FROM w WHERE v > 12))
+UNION ALL
+(SELECT k, v FROM (SELECT DISTINCT k, v FROM u) q WHERE k NOT IN (SELECT k FROM w WHERE v > 12) EXCEPT ALL FROM direct);
+----
+
+statement ok
+COMMIT;
+
+query II
+(FROM direct EXCEPT ALL SELECT k, v FROM (SELECT DISTINCT k, v FROM u) q WHERE k NOT IN (SELECT k FROM w WHERE v > 12))
+UNION ALL
+(SELECT k, v FROM (SELECT DISTINCT k, v FROM u) q WHERE k NOT IN (SELECT k FROM w WHERE v > 12) EXCEPT ALL FROM direct);
+----
+
+# In autocommit too, the changes of a parent refreshed by the same statement are uncommitted.
+statement ok
+PRAGMA refresh('parent');
+
+query III
+(FROM parent EXCEPT ALL SELECT id, k, v FROM u WHERE id >= 0)
+UNION ALL
+(SELECT id, k, v FROM u WHERE id >= 0 EXCEPT ALL FROM parent);
+----
+
+query II
+(FROM child EXCEPT ALL SELECT k, v FROM (SELECT DISTINCT k, v FROM u) q WHERE k NOT IN (SELECT k FROM w WHERE v > 12))
+UNION ALL
+(SELECT k, v FROM (SELECT DISTINCT k, v FROM u) q WHERE k NOT IN (SELECT k FROM w WHERE v > 12) EXCEPT ALL FROM child);
+----
+
+# The source, its rows and the view are all new in the transaction.
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE fresh(id INTEGER, k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO fresh SELECT i, i % 7, i % 6 FROM range(40) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW created AS SELECT k, v FROM (SELECT DISTINCT k, v FROM fresh) q WHERE k NOT IN (SELECT k FROM w WHERE v > 12);
+
+statement ok
+UPDATE fresh SET v = 0 WHERE k = 3;
+
+statement ok
+PRAGMA refresh('created');
+
+query II
+(FROM created EXCEPT ALL SELECT k, v FROM (SELECT DISTINCT k, v FROM fresh) q WHERE k NOT IN (SELECT k FROM w WHERE v > 12))
+UNION ALL
+(SELECT k, v FROM (SELECT DISTINCT k, v FROM fresh) q WHERE k NOT IN (SELECT k FROM w WHERE v > 12) EXCEPT ALL FROM created);
+----
+
+statement ok
+COMMIT;
+
+query II
+(FROM created EXCEPT ALL SELECT k, v FROM (SELECT DISTINCT k, v FROM fresh) q WHERE k NOT IN (SELECT k FROM w WHERE v > 12))
+UNION ALL
+(SELECT k, v FROM (SELECT DISTINCT k, v FROM fresh) q WHERE k NOT IN (SELECT k FROM w WHERE v > 12) EXCEPT ALL FROM created);
+----

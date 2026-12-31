@@ -1,0 +1,9 @@
+query II
+(FROM dl.j EXCEPT ALL SELECT t.i, r.x FROM dl.t t LEFT JOIN dl.r r USING (i))
+UNION ALL
+(SELECT t.i, r.x FROM dl.t t LEFT JOIN dl.r r USING (i) EXCEPT ALL FROM dl.j);
+----
+
+query I
+(FROM dl.m EXCEPT ALL FROM dl.t) UNION ALL (FROM dl.t EXCEPT ALL FROM dl.m);
+----

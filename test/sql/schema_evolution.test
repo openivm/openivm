@@ -1677,18 +1677,26 @@ SELECT count(*) FROM source_other.openivm_delta_cross_catalog_source;
 ----
 0
 
-# Rollback and committed rename must update every metadata owner, not just the source catalog.
+# One transaction cannot also write the metadata that another database registers.
 statement ok
 BEGIN;
 
-statement ok
+statement error
 ALTER TABLE SOURCE_OTHER.CROSS_CATALOG_SOURCE RENAME COLUMN V TO amount;
+----
+is registered in database 'memory'; a single transaction can only write to a single attached database
 
 statement ok
 ROLLBACK;
 
 statement ok
 UPDATE source_other.cross_catalog_source SET v=v+9;
+
+# A rename that fails restores the metadata it committed in the other database.
+statement error
+ALTER TABLE source_other.cross_catalog_source RENAME COLUMN v TO id;
+----
+already exists
 
 statement ok
 DELETE FROM source_other.cross_catalog_source WHERE id=1;
@@ -2196,3 +2204,100 @@ query I
 SELECT count(*) FROM((SELECT * FROM se_rep_double EXCEPT ALL SELECT * FROM se_rep_double_expected) UNION ALL(SELECT * FROM se_rep_double_expected EXCEPT ALL SELECT * FROM se_rep_double));
 ----
 0
+
+# OpenIVM changes the delta table and the stored queries while it plans an ALTER TABLE. If the ALTER then fails, COMMIT
+# must not keep that, also with a policy that lets the transaction continue after such an error.
+statement ok
+ATTACH '{TEST_DIR}/failed_alter.db' AS failed;
+USE failed;
+CREATE TABLE failed_src(a INT, b INT);
+INSERT INTO failed_src VALUES (1, 2);
+CREATE MATERIALIZED VIEW failed_v AS SELECT a, count(*) AS n FROM failed_src GROUP BY a;
+SET default_transaction_invalidation_policy = 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE';
+
+statement ok
+BEGIN;
+
+statement error
+ALTER TABLE failed_src RENAME COLUMN a TO b;
+----
+already exists
+
+# DuckDB rolls an aborted transaction back on COMMIT.
+statement ok
+COMMIT;
+
+statement ok
+RESET default_transaction_invalidation_policy;
+USE memory;
+DETACH failed;
+ATTACH '{TEST_DIR}/failed_alter.db' AS failed;
+USE failed;
+INSERT INTO failed_src VALUES (5, 6);
+
+statement ok
+PRAGMA refresh('failed_v');
+
+query II
+(FROM failed_v EXCEPT ALL SELECT a, count(*) FROM failed_src GROUP BY a)
+UNION ALL
+(SELECT a, count(*) FROM failed_src GROUP BY a EXCEPT ALL FROM failed_v);
+----
+
+statement ok
+USE memory;
+DETACH failed;
+
+# EXPLAIN ANALYZE runs its statement, so OpenIVM has to see DDL below it. A plain EXPLAIN changes nothing.
+statement ok
+CREATE TABLE analyzed(i INT, j INT);
+INSERT INTO analyzed VALUES (1, 1), (2, 2);
+CREATE MATERIALIZED VIEW analyzed_v AS SELECT i, j FROM analyzed;
+
+statement ok
+EXPLAIN CREATE OR REPLACE TABLE analyzed AS SELECT 8::INT AS i, 8::INT AS j;
+EXPLAIN ALTER TABLE analyzed RENAME COLUMN j TO other;
+EXPLAIN DROP TABLE analyzed CASCADE;
+
+statement ok
+EXPLAIN ANALYZE CREATE OR REPLACE TABLE analyzed AS SELECT 7::INT AS i, 7::INT AS j;
+EXPLAIN ANALYZE ALTER TABLE analyzed ADD COLUMN extra INT;
+EXPLAIN ANALYZE ALTER TABLE analyzed RENAME COLUMN j TO k;
+INSERT INTO analyzed VALUES (3, 4, 5);
+
+statement ok
+PRAGMA refresh('analyzed_v');
+
+query II
+(FROM analyzed_v EXCEPT ALL SELECT i, k FROM analyzed) UNION ALL (SELECT i, k FROM analyzed EXCEPT ALL FROM analyzed_v);
+----
+
+query II
+SELECT i, j FROM analyzed_v ORDER BY i;
+----
+3	4
+7	7
+
+statement error
+EXPLAIN ANALYZE ALTER TABLE analyzed ALTER i TYPE BIGINT;
+----
+Cannot change column type on IVM-tracked source
+
+statement error
+EXPLAIN ANALYZE ALTER VIEW analyzed_v RENAME TO other_v;
+----
+it is a materialized view
+
+statement error
+EXPLAIN ANALYZE CREATE OR REPLACE VIEW analyzed_v AS SELECT 1 AS i, 2 AS j;
+----
+it is a materialized view
+
+statement ok
+EXPLAIN ANALYZE DROP TABLE analyzed CASCADE;
+
+query II
+SELECT (SELECT count(*) FROM openivm_views WHERE view_sql_name = 'analyzed_v'),
+       (SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE '%analyzed%');
+----
+0	0

@@ -1,0 +1,48 @@
+# name: test/sql/pending_hook_separate_metadata.test
+# description: An owed after-hook of a view whose metadata is in another database can be repaired as the error says
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+ATTACH '{TEST_DIR}/pending_control.db' AS control;
+SET openivm_metadata_catalog = 'control';
+CREATE TABLE t(i INT);
+INSERT INTO t VALUES (1);
+CREATE MATERIALIZED VIEW v AS SELECT count(*) AS n FROM t;
+INSERT INTO t VALUES (2);
+INSERT INTO control.openivm_refresh_hooks SELECT view_name, 'SELECT 1', 'after' FROM control.openivm_views;
+UPDATE control.openivm_views SET pending_after_hook = true;
+
+# Such a view commits apart from its metadata, so it cannot run the hook that is owed.
+foreach hook SELECT_1 none
+
+onlyif hook=none
+statement ok
+DELETE FROM control.openivm_refresh_hooks;
+
+statement error
+PRAGMA refresh('v');
+----
+<REGEX>:.*Cannot refresh 'main.v' in stages with a pending after-hook.*remove the hook instead and run: UPDATE control.main.openivm_views SET pending_after_hook = false WHERE view_name = '__openivm_mv_[a-z0-9_]*'.*
+
+endloop
+
+query I
+SELECT n FROM v;
+----
+1
+
+statement ok
+UPDATE control.openivm_views SET pending_after_hook = false WHERE view_sql_name = 'v';
+
+statement ok
+PRAGMA refresh('v');
+
+query I
+(FROM v EXCEPT ALL SELECT count(*) FROM t) UNION ALL (SELECT count(*) FROM t EXCEPT ALL FROM v);
+----
+
+statement ok
+RESET openivm_metadata_catalog;

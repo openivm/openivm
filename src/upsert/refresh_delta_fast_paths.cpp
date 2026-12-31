@@ -195,14 +195,15 @@ static string BuildDuckLakeSnapshotActivitySQL(const string &catalog_name, const
 	       SqlUtils::EscapeValue(catalog_name) + "') WHERE snapshot_id BETWEEN " + lower + " AND " + last;
 }
 
-// A published parent is pinned to the snapshot in which its maintenance
-// committed. Loading the schema of each historical snapshot can cost more
-// than reading the changed rows. A child may bind the current table instead
-// only after checking BOTH the publication and the intervening history.
+// A transactional publication reads its maintenance table in the caller's
+// snapshot. Older views may have a separate pin. Resolve those only when the
+// stored definition and the intervening history both prove it current.
 struct PublicationScan {
 	idx_t catalog_id = 0;
 	int64_t snapshot = -1;
 	bool current = false;
+	bool direct = false;
+	int64_t unchanged_since = -1;
 	string projection;
 	vector<pair<BaseTableRef *, bool>> refs;
 };
@@ -242,6 +243,15 @@ static void FindPublicationScans(ClientContext &context, SelectStatement &query,
 			    name.Schema().GetIdentifierName() != loc.schema_name) {
 				continue;
 			}
+			// A transactional publication can already be inlined in the stored query.
+			// Its data is visible through the caller's snapshot, with no separate pin.
+			if (table == loc.table_name && publications[i].refs.empty()) {
+				auto &pub = publications[i];
+				pub.direct = true;
+				pub.snapshot = sources[i].current_snap;
+				pub.catalog_id = Catalog::GetCatalog(context, Identifier(loc.catalog_name)).GetOid();
+				return;
+			}
 			auto hidden = PublishedViewName(PublishedSourceViewName(loc.table_name));
 			auto schema = SqlUtils::QuoteIdentifier(loc.schema_name) + ".";
 			bool public_view = table != hidden;
@@ -253,6 +263,9 @@ static void FindPublicationScans(ClientContext &context, SelectStatement &query,
 				}
 			}
 			auto &pub = publications[i];
+			if (pub.direct) {
+				return;
+			}
 			if (pub.snapshot < 0) {
 				auto view = PublicationSelect(context, loc, hidden);
 				if (!view || view->select_list.size() != 2 ||
@@ -261,21 +274,26 @@ static void FindPublicationScans(ClientContext &context, SelectStatement &query,
 				}
 				auto &star = view->select_list[0]->Cast<StarExpression>();
 				auto &base = view->from_table->Cast<BaseTableRef>();
-				if (!base.at_clause || !StringUtil::CIEquals(base.at_clause->Unit().GetIdentifierName(), "version") ||
-				    base.at_clause->Expression()->GetExpressionClass() != ExpressionClass::CONSTANT ||
-				    !star.ReplaceList().empty() || !star.RenameList().empty() || star.Expression() ||
+				if (!star.ReplaceList().empty() || !star.RenameList().empty() || star.Expression() ||
 				    star.IsColumns()) {
 					return;
 				}
-				auto value = base.at_clause->Expression()->Cast<ConstantExpression>().GetLiteral().ToValue();
-				if (value.IsNull() ||
-				    (value.type().id() != LogicalTypeId::INTEGER && value.type().id() != LogicalTypeId::BIGINT)) {
-					return;
-				}
-				auto snapshot = value.GetValue<int64_t>();
+				auto snapshot = sources[i].current_snap;
 				auto expected = "SELECT " + star.ToString() + ", CAST(0 AS BIGINT) AS " + ordinal + " FROM " + schema +
-				                SqlUtils::QuoteIdentifier(loc.table_name) + " AT (VERSION => " + to_string(snapshot) +
-				                ")";
+				                SqlUtils::QuoteIdentifier(loc.table_name);
+				if (base.at_clause) {
+					if (!StringUtil::CIEquals(base.at_clause->Unit().GetIdentifierName(), "version") ||
+					    base.at_clause->Expression()->GetExpressionClass() != ExpressionClass::CONSTANT) {
+						return;
+					}
+					auto value = base.at_clause->Expression()->Cast<ConstantExpression>().GetLiteral().ToValue();
+					if (value.IsNull() ||
+					    (value.type().id() != LogicalTypeId::INTEGER && value.type().id() != LogicalTypeId::BIGINT)) {
+						return;
+					}
+					snapshot = value.GetValue<int64_t>();
+					expected += " AT (VERSION => " + to_string(snapshot) + ")";
+				}
 				if (snapshot < 0 || snapshot > sources[i].current_snap || view->ToString() != expected) {
 					return;
 				}
@@ -291,7 +309,8 @@ static void FindPublicationScans(ClientContext &context, SelectStatement &query,
 
 static string BindCurrentPublications(SelectStatement &query, const vector<DuckLakeSourceSpec> &sources,
                                       const vector<PublicationScan> &publications) {
-	bool changed = false;
+	bool changed = std::any_of(publications.begin(), publications.end(),
+	                           [](const PublicationScan &pub) { return pub.current && pub.direct; });
 	auto lower = StringUtil::Lower(query.ToString());
 	SqlUtils::RewriteSourceReferences(query, [&](unique_ptr<TableRef> &ref) {
 		for (idx_t i = 0; i < publications.size(); i++) {
@@ -350,6 +369,18 @@ static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metad
 		idx_t index;
 		int64_t table;
 	};
+	std::map<pair<string, string>, vector<string>> tables;
+	for (auto &source : sources) {
+		tables[{source.loc.catalog_name, source.loc.schema_name}].push_back(source.loc.table_name);
+	}
+	for (auto &source : sources) {
+		auto &loc = source.loc;
+		auto &names = tables.at({loc.catalog_name, loc.schema_name});
+		if (names.size() > 1) {
+			metadata.PrefetchDuckLakeTableIds(loc.catalog_name, loc.schema_name, names, source.current_snap);
+			names.clear();
+		}
+	}
 	unordered_map<string, vector<Pending>> probes;
 	for (idx_t i = 0; i < sources.size(); i++) {
 		auto &source = sources[i];
@@ -369,6 +400,7 @@ static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metad
 		}
 		// An old transactional refresh may have left an obsolete id even when the watermark matches.
 		if (source.old_snap == source.current_snap) {
+			publications[i].current = publications[i].snapshot == source.current_snap;
 			activity.ok = true;
 			continue;
 		}
@@ -393,7 +425,7 @@ static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metad
 				auto &loc = sources[probe.index].loc;
 				activity.single_change = DuckLakePublicationKey(
 				    pub.catalog_id, SqlUtils::FullName(loc.catalog_name, loc.schema_name, loc.table_name),
-				    pub.snapshot);
+				    pub.unchanged_since >= 0 ? pub.unchanged_since : pub.snapshot);
 			}
 		};
 		auto hi = sources[pending.front().index].current_snap;
@@ -416,6 +448,7 @@ static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metad
 				activity.ok = true;
 				activity.has_deletes = table.deletion > watermark;
 				activity.has_changes = table.latest > watermark;
+				publications[probe.index].unchanged_since = MaxValue(table.latest, watermark);
 				set_publication(probe, table.latest <= publications[probe.index].snapshot,
 				                activity.has_changes && table.previous <= watermark);
 			}
@@ -477,50 +510,6 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, C
 	    table_name, {catalog_name, schema_name, table_name}, last_snapshot_id, current_snapshot_id};
 	vector<PublicationScan> publications(1);
 	return ProbeDuckLakeSources(metadata, con, view_name, {source}, publications).front();
-}
-
-DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeSourceLocation &loc,
-                                                const vector<int64_t> &table_ids, int64_t after_snapshot_id,
-                                                int64_t through_snapshot_id) {
-	DuckLakeTableActivity activity;
-	if (after_snapshot_id < 0 || through_snapshot_id < after_snapshot_id) {
-		return activity;
-	}
-	if (after_snapshot_id == through_snapshot_id) {
-		activity.ok = true;
-		return activity;
-	}
-	if (!table_ids.empty() && std::all_of(table_ids.begin(), table_ids.end(), [](int64_t id) { return id >= 0; })) {
-		DuckLakeWriteRange writes;
-		if (writes.Read(con, loc.catalog_name, after_snapshot_id, through_snapshot_id)) {
-			activity.ok = true;
-			activity.has_changes = std::any_of(table_ids.begin(), table_ids.end(),
-			                                   [&](int64_t id) { return writes.tables.count(to_string(id)); });
-			return activity;
-		}
-		// The manifest also reports ALTER and DROP, and a recreated table drops the old id.
-		auto sql =
-		    BuildDuckLakeSnapshotActivitySQL(loc.catalog_name, table_ids, after_snapshot_id, through_snapshot_id);
-		auto result = con.Query(sql);
-		if (!result->HasError() && result->RowCount() == 1) {
-			activity.ok = result->Collection().GetValue(3, 0).GetValue<bool>();
-			for (idx_t col = 0; col < 3; col++) {
-				auto changed = result->Collection().GetValue(col, 0);
-				activity.has_changes = activity.has_changes || (!changed.IsNull() && changed.GetValue<bool>());
-			}
-			return activity;
-		}
-	}
-	// A batch probe can only certify an unchanged catalog. Fall back to the
-	// individual checks for diagnostics or a missing manifest.
-	if (table_ids.size() != 1) {
-		return activity;
-	}
-	RefreshMetadata metadata(con);
-	auto stats = GetDuckLakeDeltaChangeStats(metadata, loc, after_snapshot_id, through_snapshot_id);
-	activity.ok = stats.ok;
-	activity.has_changes = stats.total > 0;
-	return activity;
 }
 
 // Records a source. One whose changes could not be verified (`!ok`) counts as changed with deletes.
@@ -612,39 +601,51 @@ static bool IsInsertOnlyDeltaSummary(const DeltaActivityResult &summary, const v
 }
 
 DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
-                                             const vector<string> &delta_table_names, bool resolve_publications) {
+                                             const vector<string> &delta_table_names,
+                                             optional_ptr<const DeltaStatsBySource> known_stats) {
 	const auto &view_name = target.view_name;
 	DeltaActivityResult summary;
 	summary.has_join = metadata.HasJoin(view_name);
 	// Native deltas are counted together. DuckLake manifests are shared within each catalog.
 	vector<DuckLakeSourceSpec> lake_sources;
 	vector<DeltaActivityResult::Source> standard_sources;
-	vector<pair<string, string>> standard_deltas;
+	vector<pair<string, string>> deltas;
 	for (auto &dt : delta_table_names) {
 		if (metadata.IsDuckLakeTable(view_name, dt)) {
 			auto loc = ResolveDuckLakeSourceLocation(metadata, target, dt);
 			lake_sources.push_back({dt, loc, metadata.GetLastSnapshotId(view_name, dt),
-			                        metadata.GetDuckLakeSourceSnapshot(loc.catalog_name)});
+			                        metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name)});
+			continue;
+		}
+		auto source =
+		    DescribeStandardDeltaSource(metadata, view_name, dt, target.view_catalog_name, target.view_schema_name);
+		if (known_stats) {
+			auto entry = known_stats->find(dt);
+			if (entry != known_stats->end()) {
+				ApplyChangeStats(source, entry->second);
+			}
 		} else {
-			standard_sources.push_back(DescribeStandardDeltaSource(metadata, view_name, dt, target.view_catalog_name,
-			                                                       target.view_schema_name));
-			auto &last_update = standard_sources.back().last_update;
-			// An empty watermark yields unverified stats.
-			standard_deltas.emplace_back(standard_sources.back().delta_table_sql,
-			                             last_update.IsNull() ? "" : last_update.ToString());
+			deltas.emplace_back(source.delta_table_sql,
+			                    source.last_update.IsNull() ? "" : source.last_update.ToString());
+		}
+		standard_sources.push_back(std::move(source));
+	}
+	if (!known_stats) {
+		auto stats = metadata.GetStandardDeltaChangeStats(deltas);
+		for (idx_t i = 0; i < stats.size(); i++) {
+			ApplyChangeStats(standard_sources[i], stats[i]);
 		}
 	}
-	auto standard_stats = metadata.GetStandardDeltaChangeStats(standard_deltas);
 	vector<PublicationScan> publications(lake_sources.size());
 	unique_ptr<SelectStatement> query;
-	if (resolve_publications && summary.all_ducklake &&
+	if (known_stats && standard_sources.empty() &&
 	    std::any_of(lake_sources.begin(), lake_sources.end(), [](const DuckLakeSourceSpec &s) {
 		    return StringUtil::StartsWith(s.loc.table_name, openivm::DATA_TABLE_PREFIX);
 	    })) {
 		query = SqlUtils::TryParseSelect(metadata.GetViewQuery(view_name));
 		if (query) {
-			con.context->RunFunctionInTransaction(
-			    [&]() { FindPublicationScans(*con.context, *query, lake_sources, publications); });
+			RefreshMetadata::ReadCatalog(
+			    con, [&](ClientContext &client) { FindPublicationScans(client, *query, lake_sources, publications); });
 		}
 	}
 	auto lake_stats = ProbeDuckLakeSources(metadata, con, view_name, lake_sources, publications);
@@ -656,9 +657,7 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 			continue;
 		}
 		summary.all_ducklake = false;
-		auto &source = standard_sources[standard_index];
-		ApplyChangeStats(source, standard_stats[standard_index++]);
-		AddDeltaSource(summary, std::move(source));
+		AddDeltaSource(summary, std::move(standard_sources[standard_index++]));
 	}
 	if (query && summary.all_ducklake && summary.tables_with_changes && !summary.requires_full_refresh) {
 		// Resolving a published preserved input can make a single LEFT JOIN
@@ -675,7 +674,7 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 				for (idx_t i = 0; i < lake_sources.size(); i++) {
 					if (lake_sources[i].metadata_key == source) {
 						auto &pub = publications[i];
-						summary.published_preserved_input = pub.current && !pub.refs.empty();
+						summary.published_preserved_input = pub.current && (pub.direct || !pub.refs.empty());
 					}
 				}
 			}
@@ -685,11 +684,11 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 			for (idx_t i = 0; i < publications.size(); i++) {
 				auto &pub = publications[i];
 				auto &source = summary.sources[i];
-				if (pub.current && !pub.refs.empty() && !source.backfill_source_table_id) {
+				if (pub.current && (pub.direct || !pub.refs.empty()) && !source.backfill_source_table_id) {
 					auto &loc = lake_sources[i].loc;
-					source.current_publication = DuckLakePublicationKey(
-					    pub.catalog_id, SqlUtils::FullName(loc.catalog_name, loc.schema_name, loc.table_name),
-					    pub.snapshot);
+					source.unchanged_since = pub.unchanged_since < 0 ? source.current_snapshot_id : pub.unchanged_since;
+					source.current_publication = to_string(pub.catalog_id) + ":" +
+					                             SqlUtils::FullName(loc.catalog_name, loc.schema_name, loc.table_name);
 				}
 			}
 		}
