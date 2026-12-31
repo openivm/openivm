@@ -225,6 +225,21 @@ MetadataLocation RefreshMetadata::ResolveLocation(ClientContext &context, Connec
 	return InTransactionSchema(context, MetadataLocator::Resolve(context, con, view_catalog));
 }
 
+optional<MetadataLocation> RefreshMetadata::ResolveLocalLocation(ClientContext &context, Catalog &catalog) {
+	auto &name = catalog.GetName().GetIdentifierName();
+	auto configured = SqlUtils::GetStringSetting(context, openivm::METADATA_CATALOG_SETTING);
+	// MarkerDDL only writes a pointer for metadata owned by a different database.
+	if (!catalog.IsDuckCatalog() || (!configured.empty() && !StringUtil::CIEquals(configured, name)) ||
+	    SqlUtils::TryGetTable(context, name, DEFAULT_SCHEMA, openivm::METADATA_MARKER_TABLE)) {
+		return {};
+	}
+	auto schemas = duckdb::FindMetadataSchemas(context, catalog, openivm::VIEWS_TABLE);
+	if (schemas.empty()) {
+		return {};
+	}
+	return MetadataLocation(name, SelectMetadataSchema(schemas, name, ConfiguredMetadataSchema(context)));
+}
+
 MetadataLocation RefreshMetadata::OwnerLocation(ClientContext &context, Connection &con, const string &view_catalog) {
 	return InTransactionSchema(context, MetadataLocator::Owner(context, con, view_catalog));
 }

@@ -210,9 +210,17 @@ Look for a scan of `openivm_visible_…` in the physical plan. The outer filter
 still runs. A filter on `sales` before aggregation changes the input and prevents
 matching. Matching adds planning work and can slow down small queries.
 
-- The source, view and metadata must be local to the default database and
-  `main` schema. Use autocommit and include `tier1` or `all` in
-  `openivm_match_strategies`. Existing views created with matching off have no key.
+- Use autocommit and include `tier1` or `all` in `openivm_match_strategies`.
+  Matching runs before DuckDB's built-in optimizations on read-only queries.
+  Disabling the optimizer or extension rules disables matching. Writes, view
+  compilation, refresh programs and prepared statements keep their source plans.
+- The source, its delta and the publication must be in `main` in the default
+  native in-memory database. OpenIVM resolves the metadata schema in that same
+  database. A separate metadata catalog or an ambiguous registry prevents reuse.
+- CREATE records a hash and the exact versioned plan key. A hash hit must also
+  match the full key. Replacing the view with an unsupported definition or with
+  matching off clears both fields. Views without both fields require recreation
+  with matching enabled to become eligible.
 - The inner projection must list the integer grouping columns followed by
   `SUM(INTEGER)`, `COUNT(INTEGER)` or `COUNT(*)` in the same order. Aliases can
   differ. Joins, distinct aggregates and general expression equivalence are outside
@@ -220,7 +228,8 @@ matching. Matching adds planning work and can slow down small queries.
 - Matching checks freshness in the reader's transaction snapshot. A refresh in
   progress or any visible row in the source delta table prevents substitution.
   With shared deltas, other consumers may need to refresh before that table empties.
-  Prepared reads that use a view recheck freshness on each execution.
+  A read never triggers refresh. Missing or inconsistent source registration
+  also forces the original query to run.
 - [Change capture](internals/delta-tables.md#change-tracking) runs independently
   of the writer's matching setting, including for trigger writes and writes with
   optimization disabled. A rollback removes the corresponding deltas. After a

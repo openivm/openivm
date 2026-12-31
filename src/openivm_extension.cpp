@@ -315,7 +315,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	PlannerExtension capture;
 	capture.post_bind_function = RefreshInsertRule::PostBind;
 	PlannerExtension::Register(db_config, std::move(capture));
-	PlannerExtension::Register(db_config, openivm::ExactAggregateMatcher());
+	OptimizerExtension::Register(db_config, openivm::ExactAggregateMatcher());
 	OptimizerExtension::Register(db_config, RefreshInsertRule());
 	OptimizerExtension::Register(db_config, WriteEvidenceRule());
 

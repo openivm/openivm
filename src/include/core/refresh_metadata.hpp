@@ -78,6 +78,9 @@ public:
 	// openivm_metadata_schema, or main when it is unset. Explicit transactions retain their
 	// recorded or caller-visible registry even if the setting changes before commit/rollback.
 	static MetadataLocation ResolveLocation(ClientContext &context, Connection &con, const string &view_catalog = "");
+	// Resolve an existing registry in the caller's native catalog and snapshot. A separate metadata
+	// catalog cannot participate in this lookup. No helper connection or remote discovery.
+	static optional<MetadataLocation> ResolveLocalLocation(ClientContext &context, Catalog &catalog);
 	// The same for MetadataLocator::Owner.
 	static MetadataLocation OwnerLocation(ClientContext &context, Connection &con, const string &view_catalog);
 	static MetadataLocation UseCatalog(ClientContext &context, Connection &con, const string &view_catalog = "");

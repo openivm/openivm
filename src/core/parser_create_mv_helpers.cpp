@@ -1,6 +1,4 @@
-#include "duckdb/transaction/duck_transaction.hpp"
-#include "duckdb/storage/table/scan_state.hpp"
-#include "duckdb/storage/data_table.hpp"
+#include "core/metadata_rows.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "core/lake_transaction.hpp"
@@ -50,26 +48,14 @@ Value ViewListValue(const vector<string> &values, bool window_columns, optional<
 // Read the caller's snapshot, including metadata inserted earlier in this
 // transaction. A helper SQL connection would miss uncommitted stale rows.
 static bool HasViewMetadata(ClientContext &context, TableCatalogEntry &table, const string &view_name) {
-	auto &transaction = DuckTransaction::Get(context, table.catalog);
-	auto &storage = table.GetStorage();
-	vector<StorageIndex> columns;
-	columns.emplace_back(table.GetColumn("view_name").StorageOid());
-	TableScanState scan;
-	storage.InitializeScan(context, transaction, scan, columns);
-	DataChunk rows;
-	rows.Initialize(Allocator::Get(context), {LogicalType::VARCHAR});
-	while (true) {
-		rows.Reset();
-		storage.Scan(transaction, rows, scan);
-		if (rows.size() == 0) {
-			return false;
-		}
+	return ScanNativeTableUntil(context, table, {"view_name"}, nullptr, [&](DataChunk &rows) {
 		for (idx_t row = 0; row < rows.size(); row++) {
 			if (rows.GetValue(0, row).ToString() == view_name) {
 				return true;
 			}
 		}
-	}
+		return false;
+	});
 }
 
 namespace {

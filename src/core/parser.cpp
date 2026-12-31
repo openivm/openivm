@@ -7,7 +7,7 @@
 #include "core/transaction_program.hpp"
 #include "core/vector_utils.hpp"
 #include "core/parser.hpp"
-#include "match/exact_aggregate.hpp"
+#include "match/plan_canonical.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/planner/operator/logical_create.hpp"
@@ -618,7 +618,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	vector<RefreshMetadata::FullOuterScope> full_outer_scopes;
 	bool has_computed_sum_aggregate_projection = false;
 	bool has_query_dependent_binding = false;
-	string exact_aggregate_key;
+	openivm::CanonicalPlanResult matching_key;
 	const bool spark_expression_markers = SqlUtils::GetBoolSetting(context, "openivm_spark_expression_markers", false);
 	const bool spark_schema_only = SqlUtils::GetBoolSetting(context, OPENIVM_SPARK_SCHEMA_ONLY_SETTING, false);
 	const bool preserve_spark_names =
@@ -639,7 +639,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (!has_query_dependent_binding && !rewritten_exists && time_travel_pins.Empty() && !target_is_ducklake &&
 		    !metadata_spans_databases && view_target_schema == DEFAULT_SCHEMA &&
 		    SqlUtils::GetBoolSetting(context, "openivm_enable_view_matching", false)) {
-			exact_aggregate_key = openivm::ExactAggregateKey(*select_plan, view_target_catalog);
+			matching_key = openivm::PlanCanonicalizer::Canonicalize(*select_plan, view_target_catalog);
 		}
 		auto select_output_names = IdentifiersToStrings(select_planner.names);
 		visible_output_count = select_output_names.size();
@@ -1798,6 +1798,14 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	     {"full_refresh_reason", full_refresh ? Value(view_model.full_refresh_reason) : Value()},
 	     {"creation_search_path", creation_search_path},
 	     {"creation_timezone", MetadataValue::OptionalText(creation_timezone)}});
+	// INSERT OR REPLACE retains omitted columns on conflict. Replacing a view with
+	// an ineligible definition must invalidate both parts of its old key.
+	if (metadata_location.IsNative()) {
+		const bool eligible = !matching_key.canonical_blob.empty();
+		auto &row = view_row.rows.front();
+		row.emplace_back("signature_hash", eligible ? Value::UBIGINT(matching_key.signature_hash) : Value());
+		row.emplace_back("canonical_plan_blob", eligible ? Value::BLOB_RAW(matching_key.canonical_blob) : Value());
+	}
 	metadata_ddl = view_row.ReplaceSQL(metadata_location, {{"view_name", view_name}});
 
 	auto set_view_column = [&](const string &column, const Value &value) {
@@ -1814,9 +1822,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	add_profile_record("create_compile_lineage", lineage_duration_ms, "entries=" + to_string(lineage_entry_count));
 
 	if (SqlUtils::GetBoolSetting(context, "openivm_enable_view_matching", false)) {
-		if (!exact_aggregate_key.empty()) {
-			metadata_ddl.push_back(set_view_column("canonical_plan_blob", exact_aggregate_key));
-		}
 		// table_names may include openivm_data_<x> when this MV reads from
 		// another MV (DuckDB binds the user-facing view to its data table).
 		// Strip the prefix so source_tables_json reflects user-facing names
