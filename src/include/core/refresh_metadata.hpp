@@ -262,6 +262,11 @@ public:
 		int64_t deletes = 0;
 	};
 
+	// The caller's native snapshot, including its uncommitted changes. Refresh needs full counts.
+	// A read can stop at the first pending change and must decline on an unusable cursor or table.
+	static DeltaChangeStats GetNativeDeltaChangeStats(ClientContext &context, const DeltaSource &source);
+	static bool NativeDeltaHasNoPendingRows(ClientContext &context, TableCatalogEntry &delta, const Value &watermark);
+
 	DeltaChangeStats GetStandardDeltaChangeStats(const string &delta_table_sql, const string &last_update);
 	// The stats of several native deltas in one statement, in input order. An empty watermark, or a
 	// failure of the combined statement, falls back to GetStandardDeltaChangeStats per delta.

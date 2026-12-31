@@ -12,15 +12,15 @@ namespace duckdb {
 namespace openivm {
 
 // Require one registered dependency and the same physical delta used by write capture.
-// Even a row retained for another consumer blocks this first, conservative rule.
+// Compare against this dependency's cursor in the same snapshot as the publication.
 static bool HasCleanSource(ClientContext &context, const MetadataLocation &location, const string &view_name,
                            const string &source) {
-	auto deltas = ReadMetadata(
-	    context, {DELTA_TABLES_TABLE,
-	              {"table_name", "catalog_type", "source_catalog", "source_schema", "delta_schema", "delta_table_name"},
-	              {{"view_name", view_name}},
-	              "",
-	              location});
+	auto deltas = ReadMetadata(context, {DELTA_TABLES_TABLE,
+	                                     {"table_name", "catalog_type", "source_catalog", "source_schema",
+	                                      "delta_schema", "delta_table_name", "last_update"},
+	                                     {{"view_name", view_name}},
+	                                     "",
+	                                     location});
 	if (deltas.error.HasError() || deltas.rows.size() != 1) {
 		return false;
 	}
@@ -32,11 +32,10 @@ static bool HasCleanSource(ClientContext &context, const MetadataLocation &locat
 	}
 	auto delta = RefreshMetadata::FindSourceDelta(context, location.catalog, DEFAULT_SCHEMA, source);
 	auto name = row[5].IsNull() ? row[0].ToString() : row[5].ToString();
-	if (!delta || !delta->IsDuckTable() || delta->ParentSchema().name != DEFAULT_SCHEMA ||
-	    delta->name.GetIdentifierName() != name || !delta->ColumnExists(Identifier(MULTIPLICITY_COL))) {
+	if (!delta || delta->ParentSchema().name != DEFAULT_SCHEMA || delta->name.GetIdentifierName() != name) {
 		return false;
 	}
-	return !ScanNativeTableUntil(context, *delta, {MULTIPLICITY_COL}, nullptr, [](DataChunk &) { return true; });
+	return RefreshMetadata::NativeDeltaHasNoPendingRows(context, *delta, row[6]);
 }
 
 optional<ViewCandidate> ViewCatalogIndex::FindExact(ClientContext &context, const CanonicalPlanResult &key) {
@@ -75,14 +74,16 @@ optional<ViewCandidate> ViewCatalogIndex::FindExact(ClientContext &context, cons
 			    rows.GetValue(3, i).IsNull()) {
 				continue;
 			}
-			candidate = ViewCandidate {rows.GetValue(2, i).ToString(), rows.GetValue(3, i).ToString()};
+			// Another exact publication may have advanced further on this shared delta.
+			auto view_name = rows.GetValue(2, i).ToString();
+			if (!HasCleanSource(context, *location, view_name, key.source->name.GetIdentifierName())) {
+				continue;
+			}
+			candidate = ViewCandidate {std::move(view_name), rows.GetValue(3, i).ToString()};
 			return true;
 		}
 		return false;
 	});
-	if (!candidate || !HasCleanSource(context, *location, candidate->view_name, key.source->name.GetIdentifierName())) {
-		return {};
-	}
 	return candidate;
 }
 

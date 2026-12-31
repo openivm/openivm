@@ -43,9 +43,7 @@
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parser.hpp"
-#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/planner.hpp"
-#include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include <chrono>
 
@@ -550,60 +548,13 @@ static void BindPipelineViews(Connection &con, Connection &session, const Metada
 	}
 }
 
-// Counts a native source's rows at or after `watermark`, as the caller's transaction sees them including its
-// uncommitted rows; not ok when unreadable.
-static RefreshMetadata::DeltaChangeStats CallerTransactionDeltaStats(ClientContext &context,
-                                                                     const RefreshMetadata::DeltaSource &source) {
-	auto &watermark = source.last_update;
-	RefreshMetadata::DeltaChangeStats stats;
-	if (watermark.IsNull()) {
-		return stats;
-	}
-	auto since = watermark.DefaultCastAs(LogicalType::TIMESTAMP).GetValue<timestamp_t>();
-	auto delta = SqlUtils::TryGetTable(context, source.catalog_name, source.delta_schema_name, source.delta_table_name);
-	if (!delta || !delta->IsDuckTable() || !delta->ColumnExists(Identifier(openivm::TIMESTAMP_COL)) ||
-	    !delta->ColumnExists(Identifier(openivm::MULTIPLICITY_COL))) {
-		return stats;
-	}
-	auto &timestamp_column = delta->GetColumn(Identifier(openivm::TIMESTAMP_COL));
-	auto &multiplicity_column = delta->GetColumn(Identifier(openivm::MULTIPLICITY_COL));
-	if (timestamp_column.Type().id() != LogicalTypeId::TIMESTAMP ||
-	    multiplicity_column.Type().id() != LogicalTypeId::INTEGER) {
-		return stats;
-	}
-	TableFilterSet filters; // zone maps skip rows kept only for lagging views
-	filters.PushFilter(ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(
-	                                           ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::TIMESTAMP(since)));
-	ScanNativeTable(context, *delta, {openivm::TIMESTAMP_COL, openivm::MULTIPLICITY_COL}, &filters,
-	                [&](DataChunk &rows) {
-		                UnifiedVectorFormat timestamps, multiplicities;
-		                rows.data[0].ToUnifiedFormat(timestamps);
-		                rows.data[1].ToUnifiedFormat(multiplicities);
-		                auto timestamp_data = UnifiedVectorFormat::GetData<timestamp_t>(timestamps);
-		                auto multiplicity_data = UnifiedVectorFormat::GetData<int32_t>(multiplicities);
-		                for (idx_t row = 0; row < rows.size(); row++) {
-			                auto ts = timestamps.sel->get_index(row);
-			                auto mul = multiplicities.sel->get_index(row);
-			                if (!timestamps.validity.RowIsValid(ts) || timestamp_data[ts] < since) {
-				                continue;
-			                }
-			                stats.total++;
-			                if (!multiplicities.validity.RowIsValid(mul) || multiplicity_data[mul] < 0) {
-				                stats.deletes++;
-			                }
-		                }
-	                });
-	stats.ok = true;
-	return stats;
-}
-
-// CallerTransactionDeltaStats of each native source. DuckLake sources have no delta table and are left out.
+// Count pending changes in the caller's snapshot for each native source. DuckLake has no delta table.
 static DeltaStatsBySource CallerTransactionDeltaStats(ClientContext &context,
                                                       const vector<RefreshMetadata::DeltaSource> &sources) {
 	DeltaStatsBySource stats;
 	for (auto &source : sources) {
 		if (!StringUtil::CIEquals(source.catalog_type, "ducklake")) {
-			stats[source.table_name] = CallerTransactionDeltaStats(context, source);
+			stats[source.table_name] = RefreshMetadata::GetNativeDeltaChangeStats(context, source);
 		}
 	}
 	return stats;

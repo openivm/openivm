@@ -21,10 +21,14 @@ selects a view with a registered hook, the request fails before these checks.
 
 ## Detection
 
-**Standard DuckDB tables:** Count the delta rows newer than the view's watermark
+**Standard DuckDB tables:** Count the delta rows at or after the view's watermark
 (`openivm_timestamp >= last_update`) together with the rows that have
 `openivm_multiplicity < 0`. If the count is zero for all delta tables, all deltas are empty.
 Delta tables are shared by all consumers, so rows retained for other views are not counted.
+
+[Exact view matching](../limitations.md#experimental-view-matching) uses the same
+inclusive watermark check in the reader's native snapshot. It only needs to find
+one pending change to rule out a candidate, so it can stop scanning early.
 
 **DuckLake tables:** Compare `last_snapshot_id` (stored in metadata) with the catalog's
 current snapshot. If they are equal, no changes have occurred since the last refresh.

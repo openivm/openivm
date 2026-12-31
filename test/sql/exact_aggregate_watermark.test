@@ -1,0 +1,235 @@
+# name: test/sql/exact_aggregate_watermark.test
+# description: Shared native deltas are pending only at or above the candidate view's own cursor
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_enable_view_matching = true;
+CREATE TABLE amounts(k INTEGER, v INTEGER);
+INSERT INTO amounts VALUES (1,10);
+CREATE MATERIALIZED VIEW sums AS SELECT k, sum(v) AS s, count(*) AS n FROM amounts GROUP BY k;
+CREATE MATERIALIZED VIEW counts AS SELECT k, count(*) AS n FROM amounts GROUP BY k;
+
+# Run maintenance and all independent bag comparisons with matching disabled.
+
+statement ok writer
+SET openivm_enable_view_matching = false;
+SET openivm_refresh_mode = 'incremental';
+INSERT INTO amounts VALUES (1,77);
+BEGIN;
+PRAGMA refresh('sums');
+
+query III writer
+(FROM sums EXCEPT ALL SELECT k, sum(v), count(*) FROM amounts GROUP BY k)
+UNION ALL
+(SELECT k, sum(v), count(*) FROM amounts GROUP BY k EXCEPT ALL FROM sums);
+----
+
+# The reader cannot use an uncommitted refresh or its watermark.
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+query III
+SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+1	87	2
+
+statement ok writer
+ROLLBACK;
+
+query III
+FROM sums;
+----
+1	10	1
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+statement ok writer
+PRAGMA refresh('sums');
+
+query III writer
+(FROM sums EXCEPT ALL SELECT k, sum(v), count(*) FROM amounts GROUP BY k)
+UNION ALL
+(SELECT k, sum(v), count(*) FROM amounts GROUP BY k EXCEPT ALL FROM sums);
+----
+
+# One physical row remains. Only counts still needs it.
+
+query TI
+SELECT view_sql_name, count(*) FILTER (WHERE openivm_timestamp >= d.last_update)
+FROM openivm_delta_tables d JOIN openivm_views USING (view_name)
+CROSS JOIN openivm_delta_amounts GROUP BY view_sql_name ORDER BY 1;
+----
+counts	1
+sums	0
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*openivm_visible_[\s\S]*
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, count(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+query II
+SELECT k, count(*) FROM amounts GROUP BY k;
+----
+1	2
+
+query II
+FROM counts;
+----
+1	1
+
+# Force capture exactly at the leading watermark. Before commit only the
+# writer can see the new row. A rollback must preserve the earlier match.
+
+statement ok writer
+SET openivm_test_clock_offset = -86400;
+BEGIN;
+INSERT INTO amounts VALUES (1,3);
+
+query I writer
+SELECT count(*) FROM openivm_delta_amounts t, openivm_delta_tables d JOIN openivm_views USING (view_name)
+WHERE view_sql_name = 'sums' AND t.v = 3 AND t.openivm_timestamp = d.last_update;
+----
+1
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*openivm_visible_[\s\S]*
+
+query III
+SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+1	87	2
+
+statement ok writer
+ROLLBACK;
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*openivm_visible_[\s\S]*
+
+# Pin a snapshot before a second write commits. A refresh in that snapshot
+# cannot advance past the invisible row, even with an older shared row present.
+
+statement ok earlier
+SET openivm_enable_view_matching = false;
+BEGIN;
+SELECT count(*) FROM amounts;
+
+statement ok writer
+INSERT INTO amounts VALUES (1,3);
+RESET openivm_test_clock_offset;
+
+statement ok earlier
+PRAGMA refresh('sums');
+
+query III earlier
+(FROM sums EXCEPT ALL SELECT k, sum(v), count(*) FROM amounts GROUP BY k)
+UNION ALL
+(SELECT k, sum(v), count(*) FROM amounts GROUP BY k EXCEPT ALL FROM sums);
+----
+
+query III earlier
+FROM sums;
+----
+1	87	2
+
+statement ok earlier
+COMMIT;
+
+query I
+SELECT count(*) FROM openivm_delta_amounts t, openivm_delta_tables d JOIN openivm_views USING (view_name)
+WHERE view_sql_name = 'sums' AND t.v = 3 AND t.openivm_timestamp = d.last_update;
+----
+1
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+query III
+SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+1	90	3
+
+# Reverse the two consumers. Refreshing counts must leave sums stale.
+
+statement ok writer
+PRAGMA refresh('counts');
+
+query II writer
+(FROM counts EXCEPT ALL SELECT k, count(*) FROM amounts GROUP BY k)
+UNION ALL
+(SELECT k, count(*) FROM amounts GROUP BY k EXCEPT ALL FROM counts);
+----
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, count(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*openivm_visible_[\s\S]*
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+query III
+FROM sums;
+----
+1	87	2
+
+statement ok writer
+PRAGMA refresh('sums');
+
+query III writer
+(FROM sums EXCEPT ALL SELECT k, sum(v), count(*) FROM amounts GROUP BY k)
+UNION ALL
+(SELECT k, sum(v), count(*) FROM amounts GROUP BY k EXCEPT ALL FROM sums);
+----
+
+query I
+SELECT count(*) FROM openivm_delta_amounts;
+----
+0
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*openivm_visible_[\s\S]*
+
+# A missing or invalid watermark cannot certify freshness even on an empty table.
+
+statement ok writer
+UPDATE openivm_delta_tables SET last_update = NULL;
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+statement ok writer
+UPDATE openivm_delta_tables SET last_update = 'infinity'::TIMESTAMP;
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+statement ok
+RESET openivm_enable_view_matching;

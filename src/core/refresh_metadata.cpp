@@ -35,6 +35,7 @@
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/main/appender.hpp"
 #include "duckdb/storage/data_table.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
@@ -1493,6 +1494,76 @@ string RefreshMetadata::ResolveDeltaQualifiedName(const string &view_name, const
 	}
 	auto schema = loc.delta_schema_name.empty() ? string("main") : loc.delta_schema_name;
 	return SqlUtils::FullName(loc.catalog_name, schema, loc.delta_table_name);
+}
+
+// last_update is the first timestamp not yet consumed by this view. Push the inclusive
+// predicate into storage so zone maps can skip batches retained for other consumers.
+static unique_ptr<ExpressionFilter> NativeDeltaFilter(TableCatalogEntry &delta, timestamp_t since) {
+	if (!delta.IsDuckTable() || !delta.ColumnExists(Identifier(openivm::TIMESTAMP_COL)) ||
+	    !delta.ColumnExists(Identifier(openivm::MULTIPLICITY_COL)) ||
+	    delta.GetColumn(Identifier(openivm::TIMESTAMP_COL)).Type().id() != LogicalTypeId::TIMESTAMP ||
+	    delta.GetColumn(Identifier(openivm::MULTIPLICITY_COL)).Type().id() != LogicalTypeId::INTEGER) {
+		return nullptr;
+	}
+	return ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_GREATERTHANOREQUALTO,
+	                                                Value::TIMESTAMP(since));
+}
+
+bool RefreshMetadata::NativeDeltaHasNoPendingRows(ClientContext &context, TableCatalogEntry &delta,
+                                                  const Value &watermark) {
+	if (watermark.IsNull() || watermark.type() != LogicalType::TIMESTAMP ||
+	    !watermark.GetValue<timestamp_t>().IsFinite()) {
+		return false;
+	}
+	auto pending = NativeDeltaFilter(delta, watermark.GetValue<timestamp_t>());
+	if (!pending) {
+		return false;
+	}
+	// A NULL timestamp leaves freshness unknown. The comparison alone would skip that row.
+	auto missing = ExpressionFilter::CreateNullCheckExpression(
+	    make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0ULL), ExpressionType::OPERATOR_IS_NULL);
+	TableFilterSet filters;
+	filters.PushFilter(ProjectionIndex(0),
+	                   make_uniq<ExpressionFilter>(make_uniq<BoundConjunctionExpression>(
+	                       ExpressionType::CONJUNCTION_OR, std::move(pending->expr), std::move(missing))));
+	return !ScanNativeTableUntil(context, delta, {openivm::TIMESTAMP_COL}, &filters, [](DataChunk &) { return true; });
+}
+
+RefreshMetadata::DeltaChangeStats RefreshMetadata::GetNativeDeltaChangeStats(ClientContext &context,
+                                                                             const DeltaSource &source) {
+	DeltaChangeStats stats;
+	if (source.last_update.IsNull()) {
+		return stats;
+	}
+	auto since = source.last_update.DefaultCastAs(LogicalType::TIMESTAMP).GetValue<timestamp_t>();
+	auto delta = SqlUtils::TryGetTable(context, source.catalog_name, source.delta_schema_name, source.delta_table_name);
+	auto pending = delta ? NativeDeltaFilter(*delta, since) : nullptr;
+	if (!pending) {
+		return stats;
+	}
+	TableFilterSet filters;
+	filters.PushFilter(ProjectionIndex(0), std::move(pending));
+	ScanNativeTable(context, *delta, {openivm::TIMESTAMP_COL, openivm::MULTIPLICITY_COL}, &filters,
+	                [&](DataChunk &rows) {
+		                UnifiedVectorFormat timestamps, multiplicities;
+		                rows.data[0].ToUnifiedFormat(timestamps);
+		                rows.data[1].ToUnifiedFormat(multiplicities);
+		                auto timestamp_data = UnifiedVectorFormat::GetData<timestamp_t>(timestamps);
+		                auto multiplicity_data = UnifiedVectorFormat::GetData<int32_t>(multiplicities);
+		                for (idx_t row = 0; row < rows.size(); row++) {
+			                auto ts = timestamps.sel->get_index(row);
+			                auto mul = multiplicities.sel->get_index(row);
+			                if (!timestamps.validity.RowIsValid(ts) || timestamp_data[ts] < since) {
+				                continue;
+			                }
+			                stats.total++;
+			                if (!multiplicities.validity.RowIsValid(mul) || multiplicity_data[mul] < 0) {
+				                stats.deletes++;
+			                }
+		                }
+	                });
+	stats.ok = true;
+	return stats;
 }
 
 RefreshMetadata::DeltaChangeStats RefreshMetadata::GetStandardDeltaChangeStats(const string &delta_table_sql,

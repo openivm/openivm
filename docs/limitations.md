@@ -225,15 +225,18 @@ matching. Matching adds planning work and can slow down small queries.
   `SUM(INTEGER)`, `COUNT(INTEGER)` or `COUNT(*)` in the same order. Aliases can
   differ. Joins, distinct aggregates and general expression equivalence are outside
   this rule.
-- Matching checks freshness in the reader's transaction snapshot. A refresh in
-  progress or any visible row in the source delta table prevents substitution.
-  With shared deltas, other consumers may need to refresh before that table empties.
-  A read never triggers refresh. Missing or inconsistent source registration
-  also forces the original query to run.
+- Matching checks each candidate in the reader's transaction snapshot. A visible
+  change with `openivm_timestamp >= last_update` for that view and source blocks
+  reuse. Older rows retained for another view can stay in the shared delta table.
+  For example, after refreshing only a sum, matching can use that sum while a
+  count over the same source still reads the source.
+- A refresh in progress, missing or inconsistent registration, an invalid
+  watermark or a NULL change timestamp rules out that candidate. If no exact
+  candidate is fresh, the original query runs. A read never triggers refresh.
 - [Change capture](internals/delta-tables.md#change-tracking) runs independently
   of the writer's matching setting, including for trigger writes and writes with
   optimization disabled. A rollback removes the corresponding deltas. After a
-  commit, refresh the view and any other consumers to restore eligibility.
+  commit, refresh each affected view when you want it to become eligible again.
 - Load OpenIVM on every writer and keep change capture enabled. An empty delta
   table cannot detect a write that bypassed capture. If a write was missed,
   disable matching until a full refresh has rebuilt the affected views.
