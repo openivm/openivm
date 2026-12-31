@@ -3,6 +3,7 @@
 #define DUCKDB_EXTENSION_MAIN
 
 #include "core/openivm_extension.hpp"
+#include "match/exact_aggregate.hpp"
 #include "compile_facts.hpp"
 #include "spark_scalar_functions.hpp"
 #include "core/lake_transaction.hpp"
@@ -314,6 +315,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	PlannerExtension capture;
 	capture.post_bind_function = RefreshInsertRule::PostBind;
 	PlannerExtension::Register(db_config, std::move(capture));
+	PlannerExtension::Register(db_config, openivm::ExactAggregateMatcher());
 	OptimizerExtension::Register(db_config, RefreshInsertRule());
 	OptimizerExtension::Register(db_config, WriteEvidenceRule());
 

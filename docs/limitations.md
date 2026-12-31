@@ -188,6 +188,45 @@ VARIANT, or nested floating inputs), and the ordinary representative-state path,
 currently require native DuckDB execution and report an unsupported error for
 other dialects.
 
+## Experimental view matching
+
+To try exact matching, enable it before creating the materialized view and when
+querying its source. The default is off. Use a native in-memory database.
+
+```sql
+SET openivm_enable_view_matching = true;
+CREATE TABLE sales(region INTEGER, cents INTEGER);
+INSERT INTO sales VALUES (1, 20), (1, NULL), (2, 34);
+CREATE MATERIALIZED VIEW totals AS
+    SELECT region, SUM(cents) AS revenue, COUNT(*) AS n FROM sales GROUP BY region;
+
+EXPLAIN SELECT region, revenue FROM (
+    SELECT region, SUM(cents) AS revenue, COUNT(*) AS n FROM sales GROUP BY region
+) q WHERE n > 1;
+RESET openivm_enable_view_matching;
+```
+
+Look for a scan of `openivm_visible_…` in the physical plan. The outer filter
+still runs. A filter on `sales` before aggregation changes the input and prevents
+matching. Matching adds planning work and can slow down small queries.
+
+- The source, view and metadata must be local to the default database and
+  `main` schema. Use autocommit and include `tier1` or `all` in
+  `openivm_match_strategies`. Existing views created with matching off have no key.
+- The inner projection must list the integer grouping columns followed by
+  `SUM(INTEGER)`, `COUNT(INTEGER)` or `COUNT(*)` in the same order. Aliases can
+  differ. Joins, distinct aggregates and general expression equivalence are outside
+  this rule.
+- A pending source delta or a refresh in progress prevents substitution. After a
+  normal tracked write, refresh the view before expecting it to match again.
+  Shared deltas can delay matching until other consumers refresh.
+- Load OpenIVM on every writer and keep change capture enabled. If the planner
+  sees a potential bypass, such as a trigger write or a write with optimization
+  disabled, matching stops for that source for the database instance's lifetime,
+  even on rollback. At 1,024 such source IDs the instance stops matching entirely.
+  This precaution cannot repair a stale view or detect writes outside the planner.
+  Do not modify OpenIVM's internal tables.
+
 ## Other limitations
 
 - **CREATE MATERIALIZED VIEW IF NOT EXISTS** is not supported. `DROP MATERIALIZED VIEW
