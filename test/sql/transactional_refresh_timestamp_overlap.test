@@ -1,0 +1,183 @@
+# name: test/sql/transactional_refresh_timestamp_overlap.test
+# description: A scalar watermark cannot advance across an unseen change with the same or an earlier timestamp
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+CREATE TABLE amounts(k INTEGER, v INTEGER);
+INSERT INTO amounts VALUES (1,10);
+CREATE MATERIALIZED VIEW sums AS SELECT k, sum(v) AS s, count(*) AS n FROM amounts GROUP BY k;
+CREATE MATERIALIZED VIEW counts AS SELECT k, count(*) AS n FROM amounts GROUP BY k;
+
+# Keep counts behind so that both changes stay in the shared delta table.
+# With the clock behind the watermark, both inserts get the same timestamp.
+# The older transaction sees only the first insert. It never writes to amounts.
+
+statement ok writer
+SET openivm_refresh_mode = 'incremental';
+SET openivm_test_clock_offset = -86400;
+INSERT INTO amounts VALUES (1,77);
+
+statement ok earlier
+SET openivm_refresh_mode = 'incremental';
+BEGIN;
+
+query III earlier
+SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+1	87	2
+
+statement ok writer
+INSERT INTO amounts VALUES (1,3);
+
+query II
+SELECT count(*), count(DISTINCT openivm_timestamp) FROM openivm_delta_amounts;
+----
+2	1
+
+statement error earlier
+PRAGMA refresh('sums');
+----
+retry the transaction
+
+statement ok earlier
+ROLLBACK;
+
+# The failed refresh must leave both rows pending and the original data published.
+
+query III
+FROM sums;
+----
+1	10	1
+
+query I
+SELECT count(*) FROM openivm_delta_tables d
+JOIN openivm_views USING (view_name)
+JOIN openivm_delta_amounts t ON t.openivm_timestamp >= d.last_update
+WHERE view_sql_name = 'sums';
+----
+2
+
+query III
+SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+1	90	3
+
+statement ok writer
+PRAGMA refresh('sums');
+
+query III writer
+(FROM sums EXCEPT ALL SELECT k, sum(v), count(*) FROM amounts GROUP BY k)
+UNION ALL
+(SELECT k, sum(v), count(*) FROM amounts GROUP BY k EXCEPT ALL FROM sums);
+----
+
+query III
+FROM sums;
+----
+1	90	3
+
+# Now the clock steps back between commits. A full refresh would also skip
+# the unseen write if it advanced to one microsecond past its visible maximum.
+
+statement ok writer
+SET openivm_test_clock_offset = 86400;
+INSERT INTO amounts VALUES (1,4);
+
+statement ok earlier
+SET openivm_refresh_mode = 'full';
+BEGIN;
+
+query III earlier
+SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+1	94	4
+
+statement ok writer
+RESET openivm_test_clock_offset;
+INSERT INTO amounts VALUES (1,5);
+
+query I
+SELECT (SELECT openivm_timestamp FROM openivm_delta_amounts WHERE v = 5)
+     < (SELECT openivm_timestamp FROM openivm_delta_amounts WHERE v = 4);
+----
+true
+
+statement error earlier
+PRAGMA refresh('sums');
+----
+retry the transaction
+
+statement ok earlier
+ROLLBACK;
+
+query III
+FROM sums;
+----
+1	90	3
+
+query III
+SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+1	99	5
+
+statement ok writer
+PRAGMA refresh('sums');
+
+query III writer
+(FROM sums EXCEPT ALL SELECT k, sum(v), count(*) FROM amounts GROUP BY k)
+UNION ALL
+(SELECT k, sum(v), count(*) FROM amounts GROUP BY k EXCEPT ALL FROM sums);
+----
+
+# A strictly later change can safely wait for the next refresh.
+
+statement ok writer
+INSERT INTO amounts VALUES (1,6);
+
+statement ok earlier
+SET openivm_refresh_mode = 'incremental';
+BEGIN;
+
+query III earlier
+SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+1	105	6
+
+statement ok writer
+SET openivm_test_clock_offset = 172800;
+INSERT INTO amounts VALUES (1,7);
+RESET openivm_test_clock_offset;
+
+statement ok earlier
+PRAGMA refresh('sums');
+
+query III earlier
+(FROM sums EXCEPT ALL SELECT k, sum(v), count(*) FROM amounts GROUP BY k)
+UNION ALL
+(SELECT k, sum(v), count(*) FROM amounts GROUP BY k EXCEPT ALL FROM sums);
+----
+
+statement ok earlier
+COMMIT;
+
+query III
+FROM sums;
+----
+1	105	6
+
+query III
+SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+1	112	7
+
+statement ok writer
+PRAGMA refresh('sums');
+
+query III writer
+(FROM sums EXCEPT ALL SELECT k, sum(v), count(*) FROM amounts GROUP BY k)
+UNION ALL
+(SELECT k, sum(v), count(*) FROM amounts GROUP BY k EXCEPT ALL FROM sums);
+----

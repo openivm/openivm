@@ -16,6 +16,10 @@
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/common/printer.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/table_filter_set.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 
@@ -626,24 +630,92 @@ void TransactionalMVLockState::VerifySourceSnapshot(const string &catalog, const
 	}
 }
 
-void TransactionalMVLockState::VerifyRefreshSourceSnapshot(const string &catalog, const string &schema,
-                                                           const string &table) {
-	auto sql_name = SqlUtils::FullName(catalog, schema, table);
-	auto source = StringUtil::Lower(sql_name);
-	{
-		lock_guard<mutex> guard(state_lock);
-		if (!source_write_admissions.count(source)) {
+// Only needed when another writer has committed outside the refresh snapshot. A clock step
+// can put that write at or below the largest timestamp the caller will consume. Compare row
+// visibility under the mutation gate, before executing the refresh or advancing its cursor.
+static bool CanAdvanceDeltaCursor(ClientContext &caller, const string &catalog,
+                                  const RefreshMetadata::DeltaSource &source) {
+	auto delta = SqlUtils::TryGetTable(caller, catalog, source.delta_schema_name, source.delta_table_name);
+	if (!delta || !delta->IsDuckTable() || source.last_update.IsNull() ||
+	    source.last_update.type() != LogicalType::TIMESTAMP ||
+	    !delta->ColumnExists(Identifier(openivm::TIMESTAMP_COL)) ||
+	    delta->GetColumn(Identifier(openivm::TIMESTAMP_COL)).Type() != LogicalType::TIMESTAMP) {
+		return false;
+	}
+	const auto since = source.last_update.GetValue<timestamp_t>();
+	TableFilterSet window;
+	window.PushFilter(ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(
+	                                          ExpressionType::COMPARE_GREATERTHANOREQUALTO, source.last_update));
+	auto last = timestamp_t::ninfinity();
+	ScanNativeTable(caller, *delta, {openivm::TIMESTAMP_COL}, &window, [&](DataChunk &rows) {
+		UnifiedVectorFormat timestamps;
+		rows.data[0].ToUnifiedFormat(timestamps);
+		auto data = UnifiedVectorFormat::GetData<timestamp_t>(timestamps);
+		for (idx_t i = 0; i < rows.size(); ++i) {
+			auto index = timestamps.sel->get_index(i);
+			if (timestamps.validity.RowIsValid(index)) {
+				last = MaxValue(last, data[index]);
+			}
+		}
+	});
+	if (last < since) {
+		return true; // SnapshotDeltaWatermarkSQL keeps the old cursor.
+	}
+
+	auto &transaction = DuckTransaction::Get(caller, delta->catalog);
+	auto &storage = delta->GetStorage();
+	bool safe = false;
+	HelperConnection committed(caller);
+	committed.context->RunFunctionInTransaction([&]() {
+		auto current =
+		    SqlUtils::TryGetTable(*committed.context, catalog, source.delta_schema_name, source.delta_table_name);
+		if (!current || current->oid != delta->oid || !current->IsDuckTable()) {
 			return;
 		}
-	}
+		// Check only the interval the caller would consume. Every committed row id in
+		// that interval must also be visible to the caller. Fetch in batches and stop
+		// at the first gap. Never feed the helper's rows into the refresh.
+		window.PushFilter(ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(
+		                                          ExpressionType::COMPARE_LESSTHANOREQUALTO, Value::TIMESTAMP(last)));
+		ColumnFetchState fetch;
+		DataChunk visible;
+		visible.Initialize(Allocator::Get(caller), {LogicalType::TIMESTAMP});
+		vector<StorageIndex> columns;
+		columns.emplace_back(delta->GetColumn(Identifier(openivm::TIMESTAMP_COL)).StorageOid());
+		safe = !ScanNativeTableUntil(
+		    *committed.context, *current, {openivm::TIMESTAMP_COL}, &window,
+		    [&](DataChunk &rows) {
+			    auto &ids = rows.data[1];
+			    ids.Flatten();
+			    visible.Reset();
+			    storage.Fetch(transaction, visible, columns, ids, rows.size(), fetch);
+			    return visible.size() != rows.size();
+		    },
+		    true);
+	});
+	return safe;
+}
+
+void TransactionalMVLockState::VerifyRefreshSourceSnapshot(const string &catalog, const string &schema,
+                                                           const string &table,
+                                                           const RefreshMetadata::DeltaSource &delta) {
 	auto &source_catalog = Catalog::GetCatalog(owner, Identifier(catalog));
 	if (!source_catalog.IsDuckCatalog()) {
 		return;
 	}
+	auto sql_name = SqlUtils::FullName(catalog, schema, table);
+	auto source = StringUtil::Lower(sql_name);
 	auto snapshot = DuckTransaction::Get(owner, source_catalog).GetSnapshotView().visibility_bound;
-	// The mutation gate prevents any new tracked commit. A source already written
-	// by this transaction can have local deltas after an invisible committed delta.
-	if (gate->HasSourceCommitAfter(source, source_catalog.GetOid(), snapshot)) {
+	if (!gate->HasSourceCommitAfter(source, source_catalog.GetOid(), snapshot)) {
+		return;
+	}
+	bool local_write;
+	{
+		lock_guard<mutex> guard(state_lock);
+		local_write = source_write_admissions.count(source) != 0;
+	}
+	// Local changes can follow the invisible commit even with a strictly increasing clock.
+	if (local_write || !CanAdvanceDeltaCursor(owner, catalog, delta)) {
 		OPENIVM_DEBUG_PRINT("[REFRESH] Source %s has a commit outside the caller snapshot\n", sql_name.c_str());
 		throw TransactionException("OpenIVM transactional refresh cannot advance the delta cursor for '%s' "
 		                           "across a commit outside the caller snapshot; retry the transaction",

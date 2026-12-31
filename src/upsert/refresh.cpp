@@ -998,7 +998,8 @@ static vector<ProgramStep> BuildTransactionalRefreshSteps(ClientContext &context
 			const auto &schema = source.schema_name.empty() ? target.SourceSchema() : source.schema_name;
 			lock_state.VerifyRefreshSourceSnapshot(
 			    catalog, schema,
-			    BaseTableNameFromDeltaKey(RefreshMetadata::SourceTableName(source.table_name, catalog, schema)));
+			    BaseTableNameFromDeltaKey(RefreshMetadata::SourceTableName(source.table_name, catalog, schema)),
+			    source);
 		}
 	}
 	const auto metadata_location = RefreshMetadata::CurrentLocation(metadata_con);

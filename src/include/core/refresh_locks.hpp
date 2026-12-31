@@ -194,7 +194,8 @@ public:
 	timestamp_t NextDeltaTimestamp(const string &catalog, const string &schema, const string &delta_table);
 	void AcquireSourcePublicationLock(const string &catalog, const string &schema, const string &table);
 	void VerifySourceSnapshot(const string &catalog, const string &schema, const string &table);
-	void VerifyRefreshSourceSnapshot(const string &catalog, const string &schema, const string &table);
+	void VerifyRefreshSourceSnapshot(const string &catalog, const string &schema, const string &table,
+	                                 const RefreshMetadata::DeltaSource &delta);
 	vector<unique_ptr<SourceAdmissionGuard>> TakeSourcePublicationLocks();
 	void RestoreSourcePublicationLocks(vector<unique_ptr<SourceAdmissionGuard>> locks);
 	void DeferDeltaCleanup(vector<string> statements);

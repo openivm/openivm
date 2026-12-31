@@ -126,10 +126,13 @@ Each `(view, base_table)` pair tracks two timestamps in `openivm_delta_tables`:
 4. We set `last_update = now()` (which is *less than* this row's ts).
 5. The next refresh's filter `ts >= last_update` includes this row again → double-application → MV drift.
 
-Keeping the cursor when an explicit snapshot sees no newer rows leaves any invisible
-commits pending. If the caller also writes to that source after an invisible commit,
-the visible deltas can have a gap that a single timestamp cannot represent. In that case
-the refresh reports a transaction conflict and the caller can retry in a fresh transaction.
+An explicit snapshot that sees no pending rows keeps the cursor in place. If another
+writer committed outside that snapshot, a refresh can still consume its visible rows
+when the unseen changes have strictly later timestamps. Under the mutation gate,
+OpenIVM checks that the caller can see every committed delta row from `last_update`
+through the largest timestamp it would consume. A missing row in that interval or
+a local write to the same source after an unseen commit makes the refresh report
+a transaction conflict. Retry in a fresh transaction.
 
 ### Clock changes
 
@@ -163,8 +166,9 @@ delta table:
   follows the previous refresh of the view, so `last_refresh_ts` never moves back.
 
 The watermarks are stored in the database, so the invariant survives a restart, a rollback and a copied file. Rows
-written while the clock is behind can share a timestamp. That is safe: a watermark is always set above the highest
-timestamp it has read, never between two rows with the same one.
+written while the clock is behind can share a timestamp. A snapshot that sees only some
+of those rows [must retry](../../test/sql/transactional_refresh_timestamp_overlap.test)
+before advancing past that timestamp. The same rule covers a later commit with an earlier timestamp.
 
 A refresh selects the unread rows of a source by the view's watermark on that source (`last_update`), never by the time of
 the previous refresh (`last_refresh_ts`). A write that commits after the refresh took its snapshot is older than that
