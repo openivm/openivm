@@ -467,6 +467,10 @@ statement ok
 INSERT INTO dl.main.probe_g VALUES (3);
 
 statement ok
+CREATE TEMP TABLE join_before AS
+SELECT r.g, COUNT(*) AS n, SUM(l.v) AS s FROM dl.main.probe_l l JOIN dl.main.probe_r r ON r.id = l.id GROUP BY r.g;
+
+statement ok
 SET openivm_cascade_refresh = 'upstream';
 
 statement ok
@@ -477,6 +481,20 @@ SET openivm_test_fail_point = 'concurrent_commit_before_data';
 
 statement ok
 PRAGMA refresh('dl.main.join_child');
+
+# The refresh still sees the row that was deleted after its snapshot.
+query II
+WITH expected AS (SELECT g, n FROM join_before WHERE g IN (SELECT g FROM dl.main.probe_g))
+SELECT (SELECT count(*) FROM (FROM dl.main.join_child EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.main.join_child));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.main.join_totals EXCEPT ALL FROM join_before)),
+       (SELECT count(*) FROM (FROM join_before EXCEPT ALL FROM dl.main.join_totals));
+----
+0	0
 
 statement ok
 SET openivm_test_fail_point = '';
@@ -489,7 +507,6 @@ SELECT count(*) FROM dl.main.probe_l WHERE id = 1;
 ----
 0
 
-# The refresh still sees the row that was deleted after its snapshot.
 query III
 SELECT g, n, s FROM dl.main.join_totals ORDER BY g;
 ----
@@ -498,6 +515,13 @@ SELECT g, n, s FROM dl.main.join_totals ORDER BY g;
 
 statement ok
 PRAGMA refresh('dl.main.join_totals');
+
+query II
+WITH expected AS (SELECT r.g, COUNT(*) AS n, SUM(l.v) AS s FROM dl.main.probe_l l JOIN dl.main.probe_r r ON r.id = l.id GROUP BY r.g)
+SELECT (SELECT count(*) FROM (FROM dl.main.join_totals EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.main.join_totals));
+----
+0	0
 
 query III
 SELECT g, n, s FROM dl.main.join_totals ORDER BY g;
