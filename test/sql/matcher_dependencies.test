@@ -26,6 +26,8 @@ totals	child	direct
 
 statement error
 CREATE OR REPLACE MATERIALIZED VIEW child AS SELECT missing FROM amounts;
+----
+missing
 
 query I
 SELECT count(*) FROM openivm_mv_dependencies;
