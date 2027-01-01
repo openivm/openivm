@@ -31,7 +31,7 @@ constexpr const char *REFRESH_HOOKS_TABLE = "openivm_refresh_hooks";
 
 // View-matching system tables.
 constexpr const char *MV_DEPS_TABLE = "openivm_mv_dependencies";
-constexpr const char *MATCH_LOG_TABLE = "openivm_match_log";
+
 
 // IVM metadata column names
 constexpr const char *MULTIPLICITY_COL = "openivm_multiplicity";

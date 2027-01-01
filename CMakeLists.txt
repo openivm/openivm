@@ -75,8 +75,6 @@ set(EXTENSION_SOURCES
     src/core/refresh_daemon.cpp
     src/match/exact_aggregate.cpp
     src/match/plan_canonical.cpp
-    src/match/predicate_oracle.cpp
-    src/match/equivalence_classes.cpp
     src/match/view_catalog_index.cpp
     ${LPTS_DIR}/src/cte_nodes.cpp
     ${LPTS_DIR}/src/lpts_helpers.cpp

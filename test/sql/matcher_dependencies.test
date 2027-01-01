@@ -1,0 +1,41 @@
+# name: test/sql/matcher_dependencies.test
+# description: dependency edges follow executed lifecycle changes independently of query matching
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon=true;
+
+statement ok
+CREATE TABLE amounts(k INTEGER, v INTEGER);
+
+statement ok
+CREATE MATERIALIZED VIEW totals AS SELECT k, sum(v) AS total FROM amounts GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW child AS SELECT * FROM totals;
+
+query TTT
+SELECT p.view_sql_name, c.view_sql_name, d.edge_kind
+FROM openivm_mv_dependencies d
+JOIN openivm_views p ON p.view_name=d.parent_view
+JOIN openivm_views c ON c.view_name=d.child_view;
+----
+totals	child	direct
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW child AS SELECT missing FROM amounts;
+
+query I
+SELECT count(*) FROM openivm_mv_dependencies;
+----
+1
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW child AS SELECT k, sum(v) AS total FROM amounts GROUP BY k;
+
+query I
+SELECT count(*) FROM openivm_mv_dependencies;
+----
+0

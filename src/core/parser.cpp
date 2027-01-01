@@ -1821,18 +1821,18 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    "derived_aggregate_outputs_json", RefreshMetadata::DerivedAggregateOutputsToJson(derived_aggregate_outputs)));
 	add_profile_record("create_compile_lineage", lineage_duration_ms, "entries=" + to_string(lineage_entry_count));
 
-	if (SqlUtils::GetBoolSetting(context, "openivm_enable_view_matching", false)) {
-		// table_names may include openivm_data_<x> when this MV reads from
-		// another MV (DuckDB binds the user-facing view to its data table).
-		// Strip the prefix so source_tables_json reflects user-facing names
-		// and the dependency-edge lookup hits a registered MV row.
+	// Dependency edges describe the view graph even when query matching is disabled.
+	// Emit them with the lifecycle program so discarded plans cannot publish edges.
+	{
 		vector<string> sorted_tables;
-		sorted_tables.reserve(table_names.size());
 		for (const auto &t : table_names) {
-			sorted_tables.push_back(PublishedSourceViewName(t));
+			auto parent = PublishedSourceViewName(t);
+			if (parent != t) {
+				sorted_tables.push_back(std::move(parent));
+			}
 		}
 		std::sort(sorted_tables.begin(), sorted_tables.end());
-		metadata_ddl.push_back(set_view_column("source_tables_json", SqlUtils::JsonArray(sorted_tables)));
+		sorted_tables.erase(std::unique(sorted_tables.begin(), sorted_tables.end()), sorted_tables.end());
 		// Replace any prior edges for this child, then re-emit. INSERTs are
 		// conditional on the source being a registered MV (the SELECT
 		// returns zero rows for non-MV sources).

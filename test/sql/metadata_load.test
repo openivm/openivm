@@ -37,10 +37,21 @@ ALTER TABLE openivm_views DROP COLUMN has_join;
 statement ok
 ALTER TABLE openivm_refresh_history DROP COLUMN strategy;
 
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_match_log';
+----
+0
+
+# A legacy log is no longer managed. Preserve its contents across upgrades.
 statement ok
-DROP TABLE openivm_match_log;
+CREATE TABLE openivm_match_log AS SELECT 42::UBIGINT AS query_hash;
 
 restart
+
+query I
+SELECT query_hash FROM openivm_match_log;
+----
+42
 
 query II
 SELECT table_name, column_name FROM duckdb_columns()

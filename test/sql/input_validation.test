@@ -59,13 +59,11 @@ openivm_cost_decay must be between 0.0 and 1.0
 statement ok
 SET openivm_cost_decay = 0.5;
 
-statement error
-SET openivm_predicate_oracle = 'bogus';
+query I
+SELECT count(*) FROM duckdb_settings() WHERE name IN
+('openivm_predicate_oracle', 'openivm_match_estimate_ttl_ms', 'openivm_match_log_decisions', 'openivm_match_log_retention');
 ----
-expected one of syntactic, interval, sat
-
-statement ok
-SET openivm_predicate_oracle = 'syntactic';
+0
 
 statement error
 SET openivm_match_strategies = 'bogus';

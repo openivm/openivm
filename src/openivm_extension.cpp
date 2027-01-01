@@ -50,10 +50,6 @@ static void ValidateCascadeRefresh(ClientContext &, SetScope, Value &parameter) 
 	ValidateOneOf("openivm_cascade_refresh", {"off", "upstream", "downstream", "both"}, parameter);
 }
 
-static void ValidatePredicateOracle(ClientContext &, SetScope, Value &parameter) {
-	ValidateOneOf("openivm_predicate_oracle", {"syntactic", "interval", "sat"}, parameter);
-}
-
 static void LoadInternal(ExtensionLoader &loader) {
 	auto &instance = loader.GetDatabaseInstance();
 	auto &db_config = duckdb::DBConfig::GetConfig(instance);
@@ -267,11 +263,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	db_config.AddExtensionOption("openivm_enable_view_matching",
 	                             "enable smart view matching at query time (master flag)", LogicalType::BOOLEAN,
 	                             Value::BOOLEAN(false));
-	db_config.AddExtensionOption("openivm_predicate_oracle",
-	                             "predicate implication oracle: 'syntactic', 'interval' (default), or 'sat' (stub)",
-	                             LogicalType::VARCHAR, Value("interval"), ValidatePredicateOracle);
 	db_config.AddExtensionOption(
-	    "openivm_match_strategies", "allowed strategies (csv): 'tier1','tier2','tier3','partial','full' or 'all'",
+	    "openivm_match_strategies", "exact matching requires tier1 or all in this comma-separated list",
 	    LogicalType::VARCHAR, Value("all"), [](ClientContext &, SetScope, Value &parameter) {
 		    const vector<string> allowed = {"tier1", "tier2", "tier3", "partial", "full", "all"};
 		    auto csv = parameter.IsNull() ? string() : StringUtil::Lower(parameter.ToString());
@@ -291,13 +284,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 		    }
 		    parameter = Value(StringUtil::Join(strategies, ","));
 	    });
-	db_config.AddExtensionOption("openivm_match_estimate_ttl_ms",
-	                             "max staleness (ms) for cached pending-delta-row estimate before refresh",
-	                             LogicalType::BIGINT, Value::BIGINT(5000));
-	db_config.AddExtensionOption("openivm_match_log_decisions", "log per-query matcher decisions to openivm_match_log",
-	                             LogicalType::BOOLEAN, Value::BOOLEAN(false));
-	db_config.AddExtensionOption("openivm_match_log_retention", "max rows per query_hash retained in openivm_match_log",
-	                             LogicalType::BIGINT, Value::BIGINT(50));
 	LakeTransaction::Register(instance);
 	UpgradeExistingMetadata(instance);
 

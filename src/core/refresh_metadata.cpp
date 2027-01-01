@@ -317,7 +317,7 @@ static void MoveMetadataIntoLake(ClientContext &context, Connection &con, const 
 	vector<string> copy, remove;
 	AppendMetadataSchemaDDL(*con.context, to.catalog, to.schema, copy, false);
 	for (auto &table : MetadataTableNames()) {
-		if (table == openivm::MATCH_LOG_TABLE || table == openivm::REFRESH_LEASE_TABLE) {
+		if (table == openivm::REFRESH_LEASE_TABLE) {
 			continue;
 		}
 		auto rows = " FROM " + from.Table(table) + " WHERE " + key_column(table) + old_views;
