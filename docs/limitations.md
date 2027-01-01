@@ -242,6 +242,20 @@ matching. Matching adds planning work and can slow down small queries.
   disable matching until a full refresh has rebuilt the affected views.
   Do not modify OpenIVM's internal tables.
 
+### Upgrading experimental matcher settings
+
+Remove `openivm_predicate_oracle`, `openivm_match_estimate_ttl_ms`,
+`openivm_match_log_decisions` and `openivm_match_log_retention` from startup
+SQL before upgrading. These unused settings are no longer registered.
+The strategy list still accepts legacy tokens. Only `tier1` and `all` enable
+exact matching when the master switch is on.
+
+New catalogs omit `openivm_match_log`. An existing log stays in place and
+receives no writes. Legacy nullable JSON columns remain compatible with
+metadata migration by name. Creating or replacing a chained view now records
+its direct dependencies even with matching disabled. Existing views need no
+backfill for refresh ordering, which still uses registered delta sources.
+
 ## Other limitations
 
 - **CREATE MATERIALIZED VIEW IF NOT EXISTS** is not supported. `DROP MATERIALIZED VIEW
@@ -371,17 +385,3 @@ matching. Matching adds planning work and can slow down small queries.
   the column, so OpenIVM can't identify affected rows in the data table. A proper
   incremental fix requires rewriting the view query to push the partition filter into the
   base scan; not yet implemented.
-
-### Upgrading experimental matcher settings
-
-Remove `openivm_predicate_oracle`, `openivm_match_estimate_ttl_ms`,
-`openivm_match_log_decisions` and `openivm_match_log_retention` from startup
-SQL before upgrading. These unused settings are no longer registered.
-The strategy list still accepts legacy tokens. Only `tier1` and `all` enable
-exact matching when the master switch is on.
-
-New catalogs omit `openivm_match_log`. An existing log stays in place and
-receives no writes. Legacy nullable JSON columns remain compatible with
-metadata migration by name. Creating or replacing a chained view now records
-its direct dependencies even with matching disabled. Existing views need no
-backfill for refresh ordering, which still uses registered delta sources.
