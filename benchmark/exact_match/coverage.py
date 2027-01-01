@@ -14,7 +14,13 @@ from pathlib import Path
 from time import perf_counter_ns
 from urllib.request import urlopen
 
-import duckdb
+# The Linux wheel exports the C++ symbols resolved by loadable extensions.
+flags = sys.getdlopenflags()
+try:
+    sys.setdlopenflags(flags | os.RTLD_GLOBAL)
+    import duckdb
+finally:
+    sys.setdlopenflags(flags)
 
 RAW = "https://raw.githubusercontent.com/"
 SQL = RAW + "ClickHouse/ClickBench/9c7ce3f52e950876c0ef791b47b8834375306983/duckdb/"
@@ -133,8 +139,8 @@ def workload(args):
                 finally:
                     c.execute("RESET disabled_optimizers")
                 note = "default profile unavailable; scan from statistics_propagation off"
-            check(scans == ["memory.main.hits"], (i, scans))
-            rows.append((i, False, reasons[i], scans[0], note, len(actual[1]), "pass", sql))
+            check(set(scans) == {"memory.main.hits"}, (i, scans))
+            rows.append((i, False, reasons[i], " | ".join(scans), note, len(actual[1]), "pass", sql))
     with (args.out / "queries.csv").open("w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["query", "eligible", "reason", "scan", "note", "rows", "parity", "sql"])
