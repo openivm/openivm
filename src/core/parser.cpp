@@ -2904,7 +2904,7 @@ static TrackedDropProgram BuildSourceDropProgram(ClientContext &context, DropInf
 				       StringUtil::CIEquals(schema_name, target_name);
 			};
 			auto &metadata_location = registry;
-			auto registered = ReadMetadata(reader, registry, {openivm::VIEWS_TABLE, {"view_name"}, {}});
+			auto registered = ReadMetadata(reader, registry, MetadataRead {openivm::VIEWS_TABLE, {"view_name"}, {}});
 			if (registered.error.HasError()) {
 				throw CatalogException("OpenIVM could not resolve schema ownership for '%s': %s", target_name,
 				                       registered.error.Message());
@@ -3038,8 +3038,9 @@ static TrackedDropProgram BuildMaterializedViewDropProgram(ClientContext &contex
 		return UntrackedDrop(drop_info);
 	}
 
-	auto tracked = ReadMetadata(reader, metadata_location,
-	                            {openivm::VIEWS_TABLE, {"view_catalog", "view_schema"}, {{"view_name", view_key}}});
+	auto tracked =
+	    ReadMetadata(reader, metadata_location,
+	                 MetadataRead {openivm::VIEWS_TABLE, {"view_catalog", "view_schema"}, {{"view_name", view_key}}});
 	if (tracked.rows.empty()) {
 		return UntrackedDrop(drop_info);
 	}

@@ -412,9 +412,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 		    // The earliest last_update across all delta tables for this view
 		    Value watermark;
-		    for (auto &row : ReadMetadata(context, resolved.location,
-		                                  {openivm::DELTA_TABLES_TABLE, {"last_update"}, {{"view_name", view_name}}})
-		                         .rows) {
+		    for (auto &row :
+		         ReadMetadata(context, resolved.location,
+		                      MetadataRead {openivm::DELTA_TABLES_TABLE, {"last_update"}, {{"view_name", view_name}}})
+		             .rows) {
 			    if (!row[0].IsNull() && (watermark.IsNull() || row[0] < watermark)) {
 				    watermark = row[0];
 			    }

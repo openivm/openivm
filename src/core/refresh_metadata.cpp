@@ -377,9 +377,10 @@ unordered_map<string, QualifiedName> RefreshMetadata::GetPublicViewNames(const v
 	if (view_keys.empty()) {
 		return names;
 	}
-	auto views = ReadMetadata(
-	    context, location,
-	    {openivm::VIEWS_TABLE, {"view_name", "view_catalog", "view_schema", "view_sql_name", "sql_string"}, {}});
+	auto views = ReadMetadata(context, location,
+	                          MetadataRead {openivm::VIEWS_TABLE,
+	                                        {"view_name", "view_catalog", "view_schema", "view_sql_name", "sql_string"},
+	                                        {}});
 	if (views.error.HasError()) {
 		throw CatalogException("Cannot resolve materialized view source names: %s", views.error.Message());
 	}
@@ -663,9 +664,9 @@ Value RefreshMetadata::ReadDeltaValue(const string &view_name, const string &tab
 	if (auto cached = CachedValue(view_name, column, &table_name)) {
 		return *cached;
 	}
-	auto source =
-	    ReadMetadata(context, location,
-	                 {openivm::DELTA_TABLES_TABLE, {column}, {{"view_name", view_name}, {"table_name", table_name}}});
+	auto source = ReadMetadata(
+	    context, location,
+	    MetadataRead {openivm::DELTA_TABLES_TABLE, {column}, {{"view_name", view_name}, {"table_name", table_name}}});
 	if (source.error.HasError()) {
 		throw InvalidInputException(
 		    "Could not read IVM metadata column '%s' for materialized view '%s' and table '%s': %s", column,
@@ -992,11 +993,11 @@ timestamp_t RefreshMetadata::MaxWatermark(ClientContext &context, const string &
 	auto read = [&](ClientContext &reader) {
 		// Writes to a source must not depend on a detached or unreachable metadata database.
 		for (auto &location : MetadataLocator::All(reader, openivm::DELTA_TABLES_TABLE, true)) {
-			auto sources = ReadMetadata(
-			    reader, location,
-			    {openivm::DELTA_TABLES_TABLE,
-			     {"last_update", "table_name", "source_catalog", "source_schema", "delta_schema", "delta_table_name"},
-			     {}});
+			auto sources = ReadMetadata(reader, location,
+			                            MetadataRead {openivm::DELTA_TABLES_TABLE,
+			                                          {"last_update", "table_name", "source_catalog", "source_schema",
+			                                           "delta_schema", "delta_table_name"},
+			                                          {}});
 			if (sources.error.HasError()) {
 				OPENIVM_DEBUG_PRINT("[WATERMARK] Could not read %s: %s\n", location.catalog.c_str(),
 				                    sources.error.Message().c_str());
@@ -1035,8 +1036,8 @@ timestamp_t RefreshMetadata::NextRefreshTimestamp(ClientContext &caller, const s
 	                  MaxWatermark(caller, internal.catalog_name, internal.schema_name,
 	                               {SqlUtils::DeltaName(view_name), SqlUtils::DeltaName(PublishedViewName(view_name))},
 	                               true));
-	auto refreshes =
-	    ReadMetadata(context, location, {openivm::DELTA_TABLES_TABLE, {"last_refresh_ts"}, {{"view_name", view_name}}});
+	auto refreshes = ReadMetadata(
+	    context, location, MetadataRead {openivm::DELTA_TABLES_TABLE, {"last_refresh_ts"}, {{"view_name", view_name}}});
 	for (auto &row : refreshes.rows) {
 		if (!row[0].IsNull()) {
 			auto previous = row[0].DefaultCastAs(LogicalType::TIMESTAMP).GetValue<timestamp_t>();
@@ -1272,9 +1273,10 @@ bool RefreshMetadata::IsMaterializedViewDelta(ClientContext &context, const Delt
 	}
 	auto owner = PublishedSourceViewName(table_name);
 	for (auto &registry : MetadataLocator::All(context, openivm::VIEWS_TABLE)) {
-		auto views = ReadMetadata(
-		    context, registry,
-		    {openivm::VIEWS_TABLE, {"view_catalog", "view_schema", "internal_schema"}, {{"view_name", owner}}});
+		auto views = ReadMetadata(context, registry,
+		                          MetadataRead {openivm::VIEWS_TABLE,
+		                                        {"view_catalog", "view_schema", "internal_schema"},
+		                                        {{"view_name", owner}}});
 		if (views.error.HasError()) {
 			throw CatalogException("Cannot resolve delta owner for '%s': %s", source.table_name, views.error.Message());
 		}
@@ -1697,10 +1699,11 @@ RefreshMetadata::FindConsumers(ClientContext &context, const vector<string> &tab
 	vector<RegisteredView> consumers;
 	auto find = [&](ClientContext &reader, const std::function<bool(const string &)> &counts) {
 		for (auto &registry : MetadataLocator::All(reader, openivm::DELTA_TABLES_TABLE)) {
-			auto sources = ReadMetadata(reader, registry,
-			                            {openivm::DELTA_TABLES_TABLE,
-			                             {"view_name", "table_name", "source_catalog", "source_schema", "catalog_type"},
-			                             {}});
+			auto sources = ReadMetadata(
+			    reader, registry,
+			    MetadataRead {openivm::DELTA_TABLES_TABLE,
+			                  {"view_name", "table_name", "source_catalog", "source_schema", "catalog_type"},
+			                  {}});
 			if (sources.error.HasError()) {
 				throw CatalogException("Cannot resolve downstream consumers for '%s': %s", tables[0],
 				                       sources.error.Message());
@@ -2313,9 +2316,9 @@ vector<RefreshMetadata::RefreshHistoryEntry> RefreshMetadata::GetRefreshHistory(
 	string col2 = is_full ? "recompute_replace_est" : "incremental_upsert_est";
 
 	auto history = ReadMetadata(context, location,
-	                            {openivm::HISTORY_TABLE,
-	                             {col1, col2, "actual_duration_ms", "refresh_timestamp"},
-	                             {{"view_name", view_name}, {"method", method}}});
+	                            MetadataRead {openivm::HISTORY_TABLE,
+	                                          {col1, col2, "actual_duration_ms", "refresh_timestamp"},
+	                                          {{"view_name", view_name}, {"method", method}}});
 	vector<RefreshHistoryEntry> entries;
 	if (history.error.HasError()) {
 		return entries;

@@ -497,10 +497,10 @@ static void BindPipelineViews(ClientContext &context, Connection &session, const
 		keys.insert(node.view_name);
 	}
 	auto views = ReadMetadata(context, metadata_location,
-	                          {openivm::VIEWS_TABLE,
-	                           {"view_name", "view_catalog", "view_schema", "view_sql_name", "sql_string",
-	                            "creation_search_path", "creation_timezone"},
-	                           {}});
+	                          MetadataRead {openivm::VIEWS_TABLE,
+	                                        {"view_name", "view_catalog", "view_schema", "view_sql_name", "sql_string",
+	                                         "creation_search_path", "creation_timezone"},
+	                                        {}});
 	unordered_map<string, PipelineBinding> bindings;
 	if (!views.error.HasError()) {
 		for (auto &row : views.rows) {
@@ -1383,9 +1383,9 @@ static vector<ViewUpgrade> PlanViewUpgrades(ClientContext &context, const Metada
 		return upgrades;
 	}
 	// A registry from before classification versions has no such column: there is nothing to upgrade from.
-	auto stored =
-	    ReadMetadata(context, location,
-	                 {openivm::VIEWS_TABLE, {"view_name", "type", "classification_version", "pending_after_hook"}, {}});
+	auto stored = ReadMetadata(
+	    context, location,
+	    MetadataRead {openivm::VIEWS_TABLE, {"view_name", "type", "classification_version", "pending_after_hook"}, {}});
 	if (stored.error.HasError() && stored.error.Type() != ExceptionType::BINDER &&
 	    stored.error.Type() != ExceptionType::CATALOG) {
 		stored.error.Throw("Could not read the materialized views to upgrade: ");
@@ -1464,7 +1464,8 @@ static TransactionProgram RefreshStaged(ClientContext &context, const vector<Ref
 			selected.insert(view.view_name);
 		}
 		auto hooks = ReadRefreshHooks(context, location, selected);
-		auto pending = ReadMetadata(context, location, {openivm::VIEWS_TABLE, {"view_name", "pending_after_hook"}, {}});
+		auto pending = ReadMetadata(context, location,
+		                            MetadataRead {openivm::VIEWS_TABLE, {"view_name", "pending_after_hook"}, {}});
 		if (pending.error.HasError()) {
 			pending.error.Throw("Could not check for pending after-hooks: ");
 		}

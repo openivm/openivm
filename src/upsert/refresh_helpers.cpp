@@ -410,9 +410,9 @@ string BuildDeltaTimestampFilter(RefreshMetadata &metadata, const string &view_n
 	if (!has_ts_col) {
 		return "";
 	}
-	auto sources =
-	    ReadMetadata(metadata.Context(), metadata.Location(),
-	                 {openivm::DELTA_TABLES_TABLE, {"last_refresh_ts", "last_update"}, {{"view_name", view_name}}});
+	auto sources = ReadMetadata(
+	    metadata.Context(), metadata.Location(),
+	    MetadataRead {openivm::DELTA_TABLES_TABLE, {"last_refresh_ts", "last_update"}, {{"view_name", view_name}}});
 	if (sources.rows.empty()) {
 		return "";
 	}
@@ -2517,7 +2517,8 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, const string
 	// Before the first materialized view there is no metadata to search or to point the user at. A missing
 	// view registry next to existing source metadata is damage, and keeps the detailed error below.
 	auto table_exists = [&](const char *table) {
-		return !ReadMetadata(context, session_location, {table, {"view_name"}, {{"view_name", ""}}}).error.HasError();
+		return !ReadMetadata(context, session_location, MetadataRead {table, {"view_name"}, {{"view_name", ""}}})
+		            .error.HasError();
 	};
 	const bool has_metadata =
 	    !key.empty() || table_exists(openivm::VIEWS_TABLE) || table_exists(openivm::DELTA_TABLES_TABLE);

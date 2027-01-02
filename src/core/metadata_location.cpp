@@ -86,7 +86,7 @@ AttachedCatalog DescribeCatalog(DatabaseInstance &db, const string &catalog) {
 
 // Whether metadata outside the lake, where older versions kept it, has views of `lake`.
 bool RegistersViewsOf(ClientContext &reader, const MetadataLocation &location, const string &lake) {
-	auto views = ReadMetadata(reader, location, {openivm::VIEWS_TABLE, {"view_catalog"}, {}});
+	auto views = ReadMetadata(reader, location, MetadataRead {openivm::VIEWS_TABLE, {"view_catalog"}, {}});
 	return std::any_of(views.rows.begin(), views.rows.end(),
 	                   [&](const vector<Value> &row) { return StringUtil::CIEquals(row[0].ToString(), lake); });
 }
@@ -126,8 +126,8 @@ bool ReadMarker(ClientContext &reader, const string &catalog, MetadataLocation &
 		return false;
 	}
 	auto marker = home.Table(openivm::METADATA_MARKER_TABLE);
-	auto rows =
-	    ReadMetadata(reader, home, {openivm::METADATA_MARKER_TABLE, {"metadata_catalog", "metadata_schema"}, {}});
+	auto rows = ReadMetadata(
+	    reader, home, MetadataRead {openivm::METADATA_MARKER_TABLE, {"metadata_catalog", "metadata_schema"}, {}});
 	if (rows.error.HasError()) {
 		throw CatalogException("OpenIVM could not read metadata location marker %s: %s", marker, rows.error.Message());
 	}
@@ -152,7 +152,8 @@ bool ReadMarker(ClientContext &reader, const string &catalog, MetadataLocation &
 			if (!visited.insert(StringUtil::Lower(out.schema)).second) {
 				throw CatalogException("OpenIVM metadata schema redirect cycle in catalog '%s'", target.name);
 			}
-			auto redirect = ReadMetadata(reader, out, {openivm::METADATA_REDIRECT_TABLE, {"metadata_schema"}, {}});
+			auto redirect =
+			    ReadMetadata(reader, out, MetadataRead {openivm::METADATA_REDIRECT_TABLE, {"metadata_schema"}, {}});
 			if (redirect.error.HasError()) {
 				throw CatalogException("%s", redirect.error.Message());
 			}
@@ -291,7 +292,7 @@ void MetadataLocator::ValidateExclusive(ClientContext &context, const MetadataLo
 		if (other.Matches(location) || !MetadataTableExists(context, other, openivm::VIEWS_TABLE)) {
 			continue;
 		}
-		auto views = ReadMetadata(context, other, {openivm::VIEWS_TABLE, {"view_name"}, {}});
+		auto views = ReadMetadata(context, other, MetadataRead {openivm::VIEWS_TABLE, {"view_name"}, {}});
 		if (views.error.HasError()) {
 			throw CatalogException("OpenIVM could not inspect metadata in %s: %s", other.DisplayName(),
 			                       views.error.Message());
