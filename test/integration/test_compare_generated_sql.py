@@ -106,6 +106,21 @@ class CompareGeneratedSqlTest(unittest.TestCase):
         )
         self.assertEqual(status, 1)
 
+    def test_version_of_the_build(self):
+        insert = "INSERT INTO openivm_views (view_name, classification_version) VALUES ('v', '{}')"
+        with tempfile.TemporaryDirectory() as old, tempfile.TemporaryDirectory() as new:
+            capture(old, [(VIEW, 0, insert.format("24b89942ea"))])
+            capture(new, [(VIEW, 0, insert.format("dcb4691f5b"))])
+            with contextlib.redirect_stdout(io.StringIO()):
+                # Without the version of each build, the literal is a difference like any other.
+                self.assertEqual(compare(old, new), 1)
+                (Path(old) / "version").write_text("24b89942ea\n")
+                (Path(new) / "version").write_text("dcb4691f5b\n")
+                self.assertEqual(compare(old, new), 0)
+                # Another literal that changed is still reported.
+                capture(new, [(VIEW, 0, insert.format("dcb4691f5c"))])
+                self.assertEqual(compare(old, new), 1)
+
     def test_program_on_one_side(self):
         spark = '"memory"."main"."mv" spark refresh'
         with tempfile.TemporaryDirectory() as old, tempfile.TemporaryDirectory() as new:

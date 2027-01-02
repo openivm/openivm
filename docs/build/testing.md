@@ -58,7 +58,9 @@ exits with 1 if there is one.
 
 Two runs of the same build must compare as equal, so the script removes what differs
 between them. `compare` numbers timestamps and clock-based names within a program, and
-ignores where a line breaks, which depends on the length of a timestamp.
+ignores where a line breaks, which depends on the length of a timestamp. It also ignores
+the version of each build, which `capture` saves: CREATE stores it with a view that is
+refreshed in full, and two commits have different versions.
 `capture` skips the tests with a concurrent loop, because their SQL depends on the
 interleaving, and runs with one thread, because a refresh that lists its changed keys
 gets them in the order in which the threads finish.

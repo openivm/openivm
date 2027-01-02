@@ -13,6 +13,9 @@ by its length, which the digits of a timestamp change.
 Two more things differ between two runs of one build, and capture avoids both. A test with a concurrent loop
 generates SQL that depends on the interleaving, so capture skips it. A refresh that reads its changed keys gets
 them in the order in which the threads finish, so capture runs with one thread.
+
+Two builds of different commits differ in their version, which CREATE stores with a view that is refreshed in
+full. capture saves the version of its build, and compare ignores it.
 """
 
 import argparse
@@ -81,6 +84,11 @@ statement maybe
 COPY (SELECT len(getvariable('openivm_capture_archives')), len(getvariable('openivm_capture_views'))) TO '@OUT@/{TEST_NAME__NO_SLASH}.count' (FORMAT csv, HEADER false)
 ----
 <REGEX>:(?s).*
+
+statement maybe
+COPY (SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'openivm') TO '@OUT@/version' (FORMAT csv, HEADER false, QUOTE '')
+----
+<REGEX>:(?s).*
 """
 # The most metadata locations and views that the loops above save for a test. capture fails if a test has more.
 LIMITS = {"@ARCHIVES@": 8, "@VIEWS@": 1024}
@@ -127,6 +135,8 @@ def capture(out, unittest, patterns):
 def load(directory):
     """Returns {(test, program): [statement]} with volatile values numbered in order of appearance."""
     csv.field_size_limit(sys.maxsize)
+    version = Path(directory) / "version"
+    build = version.read_text().strip() if version.exists() else ""
     rows = defaultdict(list)
     for path in Path(directory).glob("*.csv"):
         test = path.name.rsplit(".", 2)[0]
@@ -137,7 +147,10 @@ def load(directory):
     for key, statements in rows.items():
         numbers = {}
         programs[key] = [
-            VOLATILE.sub(lambda match: numbers.setdefault(match[0], f"<{len(numbers) + 1}>"), sql)
+            VOLATILE.sub(
+                lambda match: numbers.setdefault(match[0], f"<{len(numbers) + 1}>"),
+                sql.replace(f"'{build}'", "'<version>'") if build else sql,
+            )
             for _, sql in sorted(statements)
         ]
     return programs
