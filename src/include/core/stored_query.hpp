@@ -42,7 +42,8 @@ public:
 	// number. The replacement keeps the alias of the read, or gets the table's name as its alias, so a column that
 	// is qualified with either still binds. A time travel clause goes: `relation` says which rows to read.
 	idx_t ReplaceSource(const QualifiedName &source, const string &relation);
-	// Replaces the read numbered `occurrence` alone, as ReplaceSource does. False when the query has no such read.
+	// Replaces the read numbered `occurrence` alone, as ReplaceSource does. False when the query has no such read,
+	// or is not Valid().
 	bool ReplaceSourceOccurrence(const QualifiedName &source, idx_t occurrence, const string &relation);
 	// One copy of the query for each read of `source`, in the order the reads are found, with `relation` in the
 	// place of that read alone. A self-join gets two copies, each with the other arm as it was.

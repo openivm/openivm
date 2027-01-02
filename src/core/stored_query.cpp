@@ -83,7 +83,7 @@ idx_t StoredQuery::ReplaceSource(const QualifiedName &source, const string &rela
 }
 
 bool StoredQuery::ReplaceSourceOccurrence(const QualifiedName &source, idx_t occurrence, const string &relation) {
-	return ReplaceReads(source, *ParseRelation(relation), occurrence) == 1;
+	return statement && ReplaceReads(source, *ParseRelation(relation), occurrence) == 1;
 }
 
 vector<StoredQuery> StoredQuery::ReplaceEachSource(const QualifiedName &source, const string &relation) const {

@@ -714,7 +714,7 @@ static string BuildProjectionLineageArmSQL(const RefreshMetadata::ProjectionKeyL
 
 bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, const RefreshTarget &target,
                                           const vector<string> &delta_table_names, const string &data_table,
-                                          const string &view_query_sql, string &upsert_query,
+                                          const StoredQuery &view_query, string &upsert_query,
                                           optional_ptr<const DeltaActivityResult> activity,
                                           RefreshPublicationScope *publication_scope) {
 	const auto &view_name = target.view_name;
@@ -754,16 +754,16 @@ bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, const Refre
 	string qkey = SqlUtils::QuoteIdentifier(lineage.output_col);
 	string affected_sql = "SELECT DISTINCT " + qkey + " FROM (" + union_sql + ") openivm_projection_keys";
 	string temp_affected = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + "affected_" + view_name);
-	string key_table =
-	    SqlUtils::FullName(key_spec->loc.catalog_name, key_spec->loc.schema_name, key_spec->loc.table_name);
+	auto &key_loc = key_spec->loc;
+	string key_table = SqlUtils::FullName(key_loc.catalog_name, key_loc.schema_name, key_loc.table_name);
 	string replacement = "(SELECT * FROM " + key_table + " openivm_key_source WHERE EXISTS (SELECT 1 FROM " +
 	                     temp_affected + " openivm_aff WHERE openivm_aff." + qkey +
 	                     " IS NOT DISTINCT FROM openivm_key_source." + SqlUtils::QuoteIdentifier(lineage.key_col) +
 	                     "))";
-	bool replaced = false;
-	string pushed_query = SqlUtils::ReplaceTableReferenceOccurrence(view_query_sql, key_table, lineage.key_occurrence,
-	                                                                replacement, replaced);
-	if (!replaced || pushed_query == view_query_sql) {
+	auto pushed = view_query.Copy();
+	if (!pushed.ReplaceSourceOccurrence(QualifiedName(Identifier(key_loc.catalog_name), Identifier(key_loc.schema_name),
+	                                                  Identifier(key_loc.table_name)),
+	                                    lineage.key_occurrence, replacement)) {
 		return false;
 	}
 
@@ -772,7 +772,7 @@ bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, const Refre
 	upsert_query = "CREATE TEMP TABLE " + temp_affected + " AS\n" + affected_sql + ";\n\n";
 	upsert_query += "DELETE FROM " + data_table + " AS " + target_alias + "\nWHERE EXISTS (SELECT 1 FROM " +
 	                temp_affected + " openivm_aff WHERE " + target_match + ");\n\n";
-	upsert_query += "INSERT INTO " + data_table + "\n" + pushed_query + ";\n\n";
+	upsert_query += "INSERT INTO " + data_table + "\n" + pushed.ToSQL() + ";\n\n";
 	if (publication_scope) {
 		publication_scope->columns = {lineage.output_col};
 		publication_scope->rows = temp_affected;

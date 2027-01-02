@@ -215,6 +215,8 @@ int main() {
 		Check(!StoredQuery(context, "SELECT 1; SELECT 2").Valid(), "two statements are no query");
 		Check(!StoredQuery(context, "DELETE FROM t").Valid(), "a DELETE is no query");
 		Check(!StoredQuery(context, "SELECT (").Copy().Valid(), "a copy of no query is no query");
+		Check(!StoredQuery(context, "SELECT (").ReplaceSourceOccurrence(QualifiedName::Parse("t"), 0, "d"),
+		      "no query has no read to replace");
 
 		// Read as the session does, `/` and `~` mean what its settings say. The builtin grammar ignores them.
 		for (auto setting : {"SET integer_division = true", "SET regex_match_operator_semantics = 'full'"}) {
