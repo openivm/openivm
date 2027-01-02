@@ -44,8 +44,10 @@ QualifiedName StoredQuery::FindSource(const QualifiedName &source, idx_t occurre
 
 idx_t StoredQuery::CountSource(const QualifiedName &source) const {
 	idx_t reads = 0;
-	SqlUtils::VisitSourceReferences(
-	    *statement, [&](BaseTableRef &table) { reads += NamesSource(table.GetQualifiedName(), source); });
+	if (statement) {
+		SqlUtils::VisitSourceReferences(
+		    *statement, [&](BaseTableRef &table) { reads += NamesSource(table.GetQualifiedName(), source); });
+	}
 	return reads;
 }
 
