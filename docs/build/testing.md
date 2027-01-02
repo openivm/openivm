@@ -77,6 +77,7 @@ make test_stored_query
 `test/integration/stored_query_test.cpp` checks what `StoredQuery` takes for a source of a
 view's query and what it puts in its place: a CTE hides a table of its name, a name in a
 string, a comment or an expression is no source, and a replaced read keeps its alias.
+It also checks the copies that replace one read each, which a self-join needs.
 
 ## Deterministic concurrency checks
 
