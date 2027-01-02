@@ -1,0 +1,204 @@
+# name: test/sql/query_text_shapes.test
+# description: Refresh views whose query text is hard to scan for table names
+# group: [sql]
+
+# Refresh finds and replaces table names in the stored text of a view. Most views store generated text with
+# qualified names. A view stores its query as written when it has a median, a projected EXISTS.
+# Each view below has a counterpart that is a plain view over the same query.
+
+require openivm
+
+statement ok
+CREATE TABLE a (k INT, v INT, d DATE);
+CREATE TABLE b (k INT, w INT, b DATE);
+CREATE TABLE "Order Items" ("Id" INT, "Qty" INT, "b" DATE);
+INSERT INTO a VALUES (1, 10, DATE '2024-01-01'), (2, 20, DATE '2025-01-01'), (2, 4, DATE '2025-06-01'), (4, 8, DATE '2020-01-01');
+INSERT INTO b VALUES (1, 100, DATE '2024-05-05'), (2, 200, DATE '2023-03-03'), (2, 300, DATE '2023-04-03'), (5, 1, DATE '2019-01-01');
+INSERT INTO "Order Items" VALUES (1, 5, DATE '2024-05-05'), (2, 6, DATE '2023-03-03'), (2, 7, DATE '2022-03-03');
+
+# `FROM a, b`: the second table follows a comma instead of a keyword.
+statement ok
+CREATE MATERIALIZED VIEW comma_join AS SELECT a.k, a.v, b.w FROM a, b WHERE a.k = b.k;
+CREATE VIEW comma_join_query AS SELECT a.k, a.v, b.w FROM a, b WHERE a.k = b.k;
+CREATE MATERIALIZED VIEW comma_sum AS SELECT a.k, SUM(a.v) AS s, COUNT(*) AS c FROM a, b WHERE a.k = b.k GROUP BY a.k;
+CREATE VIEW comma_sum_query AS SELECT a.k, SUM(a.v) AS s, COUNT(*) AS c FROM a, b WHERE a.k = b.k GROUP BY a.k;
+CREATE MATERIALIZED VIEW comma_minmax AS SELECT a.k, MIN(b.w) AS lo, MAX(a.v) AS hi FROM a, b WHERE a.k = b.k GROUP BY a.k;
+CREATE VIEW comma_minmax_query AS SELECT a.k, MIN(b.w) AS lo, MAX(a.v) AS hi FROM a, b WHERE a.k = b.k GROUP BY a.k;
+CREATE MATERIALIZED VIEW comma_window AS SELECT a.k, a.v, b.w, ROW_NUMBER() OVER (PARTITION BY a.k ORDER BY a.v, b.w) AS rn FROM a, b WHERE a.k = b.k;
+CREATE VIEW comma_window_query AS SELECT a.k, a.v, b.w, ROW_NUMBER() OVER (PARTITION BY a.k ORDER BY a.v, b.w) AS rn FROM a, b WHERE a.k = b.k;
+CREATE MATERIALIZED VIEW comma_count_distinct AS SELECT a.k, COUNT(DISTINCT b.w) AS c FROM a, b WHERE a.k = b.k GROUP BY a.k;
+CREATE VIEW comma_count_distinct_query AS SELECT a.k, COUNT(DISTINCT b.w) AS c FROM a, b WHERE a.k = b.k GROUP BY a.k;
+CREATE MATERIALIZED VIEW comma_having AS SELECT a.k, SUM(b.w) AS s FROM a, b WHERE a.k = b.k GROUP BY a.k HAVING SUM(b.w) > 100;
+CREATE VIEW comma_having_query AS SELECT a.k, SUM(b.w) AS s FROM a, b WHERE a.k = b.k GROUP BY a.k HAVING SUM(b.w) > 100;
+CREATE MATERIALIZED VIEW comma_top AS SELECT a.k, a.v, b.w FROM a, b WHERE a.k = b.k ORDER BY a.v DESC, b.w, a.k LIMIT 3;
+CREATE VIEW comma_top_query AS SELECT a.k, a.v, b.w FROM a, b WHERE a.k = b.k ORDER BY a.v DESC, b.w, a.k LIMIT 3;
+CREATE MATERIALIZED VIEW comma_distinct_on AS SELECT DISTINCT ON (a.k) a.k, a.v, b.w FROM a, b WHERE a.k = b.k ORDER BY a.k, a.v DESC, b.w;
+CREATE VIEW comma_distinct_on_query AS SELECT DISTINCT ON (a.k) a.k, a.v, b.w FROM a, b WHERE a.k = b.k ORDER BY a.k, a.v DESC, b.w;
+CREATE MATERIALIZED VIEW comma_exists AS SELECT a.k, a.v FROM a, b WHERE a.k = b.k AND EXISTS (SELECT 1 FROM b b2 WHERE b2.k = a.k AND b2.w > 150);
+CREATE VIEW comma_exists_query AS SELECT a.k, a.v FROM a, b WHERE a.k = b.k AND EXISTS (SELECT 1 FROM b b2 WHERE b2.k = a.k AND b2.w > 150);
+CREATE MATERIALIZED VIEW comma_self AS SELECT a.k, a.v, b.w, c.v AS cv FROM a, b, a AS c WHERE a.k = b.k AND c.k = b.k;
+CREATE VIEW comma_self_query AS SELECT a.k, a.v, b.w, c.v AS cv FROM a, b, a AS c WHERE a.k = b.k AND c.k = b.k;
+CREATE MATERIALIZED VIEW comma_median AS SELECT a.k, median(a.v + b.w) AS m FROM a, b WHERE a.k = b.k GROUP BY a.k;
+CREATE VIEW comma_median_query AS SELECT a.k, median(a.v + b.w) AS m FROM a, b WHERE a.k = b.k GROUP BY a.k;
+CREATE MATERIALIZED VIEW comma_projected_exists AS SELECT a.k, a.v, b.w, EXISTS (SELECT 1 FROM b b2 WHERE b2.k = a.k AND b2.w > 150) AS e FROM a, b WHERE a.k = b.k;
+CREATE VIEW comma_projected_exists_query AS SELECT a.k, a.v, b.w, EXISTS (SELECT 1 FROM b b2 WHERE b2.k = a.k AND b2.w > 150) AS e FROM a, b WHERE a.k = b.k;
+
+# A CTE with the name of the table it reads. The outer reference is the CTE, not the table.
+statement ok
+CREATE MATERIALIZED VIEW cte_filter AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT k, v FROM a;
+CREATE VIEW cte_filter_query AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT k, v FROM a;
+CREATE MATERIALIZED VIEW cte_sum AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT k, SUM(v) AS s FROM a GROUP BY k;
+CREATE VIEW cte_sum_query AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT k, SUM(v) AS s FROM a GROUP BY k;
+CREATE MATERIALIZED VIEW cte_minmax AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT k, MIN(v) AS lo, MAX(v) AS hi FROM a GROUP BY k;
+CREATE VIEW cte_minmax_query AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT k, MIN(v) AS lo, MAX(v) AS hi FROM a GROUP BY k;
+CREATE MATERIALIZED VIEW cte_window AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS rn FROM a;
+CREATE VIEW cte_window_query AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS rn FROM a;
+CREATE MATERIALIZED VIEW cte_join AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT a.k, a.v, b.w FROM a JOIN b ON a.k = b.k;
+CREATE VIEW cte_join_query AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT a.k, a.v, b.w FROM a JOIN b ON a.k = b.k;
+CREATE MATERIALIZED VIEW cte_left_join AS WITH b AS (SELECT k, w + 1 AS w FROM b WHERE w > 50) SELECT a.k, a.v, b.w FROM a LEFT JOIN b ON a.k = b.k;
+CREATE VIEW cte_left_join_query AS WITH b AS (SELECT k, w + 1 AS w FROM b WHERE w > 50) SELECT a.k, a.v, b.w FROM a LEFT JOIN b ON a.k = b.k;
+CREATE MATERIALIZED VIEW cte_distinct AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT DISTINCT k FROM a;
+CREATE VIEW cte_distinct_query AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT DISTINCT k FROM a;
+CREATE MATERIALIZED VIEW cte_count_distinct AS WITH a AS (SELECT k, v % 3 AS v FROM a WHERE v > 5) SELECT k, COUNT(DISTINCT v) AS c FROM a GROUP BY k;
+CREATE VIEW cte_count_distinct_query AS WITH a AS (SELECT k, v % 3 AS v FROM a WHERE v > 5) SELECT k, COUNT(DISTINCT v) AS c FROM a GROUP BY k;
+CREATE MATERIALIZED VIEW cte_top AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT k, v FROM a ORDER BY v DESC, k LIMIT 2;
+CREATE VIEW cte_top_query AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT k, v FROM a ORDER BY v DESC, k LIMIT 2;
+CREATE MATERIALIZED VIEW cte_exists AS WITH b AS (SELECT k, w FROM b WHERE w > 150) SELECT a.k, a.v FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k);
+CREATE VIEW cte_exists_query AS WITH b AS (SELECT k, w FROM b WHERE w > 150) SELECT a.k, a.v FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k);
+CREATE MATERIALIZED VIEW cte_distinct_on AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT DISTINCT ON (k) k, v FROM a ORDER BY k, v DESC;
+CREATE VIEW cte_distinct_on_query AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT DISTINCT ON (k) k, v FROM a ORDER BY k, v DESC;
+CREATE MATERIALIZED VIEW cte_median AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT k, median(v) AS m FROM a GROUP BY k;
+CREATE VIEW cte_median_query AS WITH a AS (SELECT k, v * 2 AS v FROM a WHERE v > 5) SELECT k, median(v) AS m FROM a GROUP BY k;
+CREATE MATERIALIZED VIEW cte_projected_exists AS WITH b AS (SELECT k, w FROM b WHERE w > 150) SELECT a.k, a.v, EXISTS (SELECT 1 FROM b WHERE b.k = a.k) AS e FROM a;
+CREATE VIEW cte_projected_exists_query AS WITH b AS (SELECT k, w FROM b WHERE w > 150) SELECT a.k, a.v, EXISTS (SELECT 1 FROM b WHERE b.k = a.k) AS e FROM a;
+
+# An apostrophe in a comment, and comment markers in a string.
+statement ok
+CREATE MATERIALIZED VIEW comment_join AS SELECT a.k, a.v, b.w -- it's a comment
+FROM a JOIN b ON a.k = b.k;
+CREATE VIEW comment_join_query AS SELECT a.k, a.v, b.w -- it's a comment
+FROM a JOIN b ON a.k = b.k;
+CREATE MATERIALIZED VIEW comment_minmax AS SELECT a.k, MIN(b.w) AS lo /* don't */ FROM a JOIN b ON a.k = b.k GROUP BY a.k;
+CREATE VIEW comment_minmax_query AS SELECT a.k, MIN(b.w) AS lo /* don't */ FROM a JOIN b ON a.k = b.k GROUP BY a.k;
+CREATE MATERIALIZED VIEW comment_window AS SELECT k, v, -- it's
+ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS rn FROM a;
+CREATE VIEW comment_window_query AS SELECT k, v, -- it's
+ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS rn FROM a;
+CREATE MATERIALIZED VIEW comment_median AS SELECT k, median(v) AS m -- it's
+FROM a GROUP BY k;
+CREATE VIEW comment_median_query AS SELECT k, median(v) AS m -- it's
+FROM a GROUP BY k;
+CREATE MATERIALIZED VIEW comment_projected_exists AS SELECT a.k, a.v, /* isn't */ EXISTS (SELECT 1 FROM b WHERE b.k = a.k) AS e FROM a;
+CREATE VIEW comment_projected_exists_query AS SELECT a.k, a.v, /* isn't */ EXISTS (SELECT 1 FROM b WHERE b.k = a.k) AS e FROM a;
+CREATE MATERIALIZED VIEW literal_minmax AS SELECT a.k, MIN(b.w) AS lo, 'it''s -- /* text' AS note FROM a JOIN b ON a.k = b.k GROUP BY a.k;
+CREATE VIEW literal_minmax_query AS SELECT a.k, MIN(b.w) AS lo, 'it''s -- /* text' AS note FROM a JOIN b ON a.k = b.k GROUP BY a.k;
+
+# FROM inside an expression, followed by a column that has the name of its table.
+statement ok
+CREATE MATERIALIZED VIEW extract_filter AS SELECT k, EXTRACT(year FROM b) AS y, w FROM b WHERE w > 1;
+CREATE VIEW extract_filter_query AS SELECT k, EXTRACT(year FROM b) AS y, w FROM b WHERE w > 1;
+CREATE MATERIALIZED VIEW extract_sum AS SELECT EXTRACT(year FROM b) AS y, SUM(w) AS s FROM b GROUP BY EXTRACT(year FROM b);
+CREATE VIEW extract_sum_query AS SELECT EXTRACT(year FROM b) AS y, SUM(w) AS s FROM b GROUP BY EXTRACT(year FROM b);
+CREATE MATERIALIZED VIEW extract_minmax AS SELECT EXTRACT(year FROM b) AS y, MIN(w) AS lo, MAX(b) AS hi FROM b GROUP BY EXTRACT(year FROM b);
+CREATE VIEW extract_minmax_query AS SELECT EXTRACT(year FROM b) AS y, MIN(w) AS lo, MAX(b) AS hi FROM b GROUP BY EXTRACT(year FROM b);
+CREATE MATERIALIZED VIEW extract_window AS SELECT k, w, ROW_NUMBER() OVER (PARTITION BY EXTRACT(year FROM b) ORDER BY w, k) AS rn FROM b;
+CREATE VIEW extract_window_query AS SELECT k, w, ROW_NUMBER() OVER (PARTITION BY EXTRACT(year FROM b) ORDER BY w, k) AS rn FROM b;
+CREATE MATERIALIZED VIEW extract_join AS SELECT a.k, a.v, EXTRACT(year FROM b) AS y FROM a JOIN b ON a.k = b.k;
+CREATE VIEW extract_join_query AS SELECT a.k, a.v, EXTRACT(year FROM b) AS y FROM a JOIN b ON a.k = b.k;
+CREATE MATERIALIZED VIEW extract_median AS SELECT EXTRACT(year FROM b) AS y, median(w) AS m FROM b GROUP BY EXTRACT(year FROM b);
+CREATE VIEW extract_median_query AS SELECT EXTRACT(year FROM b) AS y, median(w) AS m FROM b GROUP BY EXTRACT(year FROM b);
+CREATE MATERIALIZED VIEW extract_projected_exists AS SELECT b.k, EXTRACT(year FROM b) AS y, EXISTS (SELECT 1 FROM a WHERE a.k = b.k) AS e FROM b;
+CREATE VIEW extract_projected_exists_query AS SELECT b.k, EXTRACT(year FROM b) AS y, EXISTS (SELECT 1 FROM a WHERE a.k = b.k) AS e FROM b;
+CREATE MATERIALIZED VIEW distinct_from_join AS SELECT a.k, a.v, b.w FROM a JOIN b ON a.k = b.k WHERE a.d IS DISTINCT FROM b;
+CREATE VIEW distinct_from_join_query AS SELECT a.k, a.v, b.w FROM a JOIN b ON a.k = b.k WHERE a.d IS DISTINCT FROM b;
+CREATE MATERIALIZED VIEW distinct_from_minmax AS SELECT a.k, MIN(b.w) AS lo FROM a JOIN b ON a.k = b.k WHERE a.d IS DISTINCT FROM b GROUP BY a.k;
+CREATE VIEW distinct_from_minmax_query AS SELECT a.k, MIN(b.w) AS lo FROM a JOIN b ON a.k = b.k WHERE a.d IS DISTINCT FROM b GROUP BY a.k;
+CREATE MATERIALIZED VIEW distinct_from_window AS SELECT a.k, b.w, ROW_NUMBER() OVER (PARTITION BY a.k ORDER BY b.w, a.v) AS rn FROM a JOIN b ON a.k = b.k WHERE a.d IS DISTINCT FROM b;
+CREATE VIEW distinct_from_window_query AS SELECT a.k, b.w, ROW_NUMBER() OVER (PARTITION BY a.k ORDER BY b.w, a.v) AS rn FROM a JOIN b ON a.k = b.k WHERE a.d IS DISTINCT FROM b;
+
+# Quoted names with upper case and a space.
+statement ok
+CREATE MATERIALIZED VIEW quoted_filter AS SELECT "Id", "Qty" * 2 AS "Double Qty" FROM "Order Items" WHERE "Qty" > 2;
+CREATE VIEW quoted_filter_query AS SELECT "Id", "Qty" * 2 AS "Double Qty" FROM "Order Items" WHERE "Qty" > 2;
+CREATE MATERIALIZED VIEW quoted_sum AS SELECT "Id", SUM("Qty") AS "Total Qty" FROM "Order Items" GROUP BY "Id";
+CREATE VIEW quoted_sum_query AS SELECT "Id", SUM("Qty") AS "Total Qty" FROM "Order Items" GROUP BY "Id";
+CREATE MATERIALIZED VIEW quoted_minmax AS SELECT "Id", MIN("Qty") AS "Lo", MAX("b") AS "Hi" FROM "Order Items" GROUP BY "Id";
+CREATE VIEW quoted_minmax_query AS SELECT "Id", MIN("Qty") AS "Lo", MAX("b") AS "Hi" FROM "Order Items" GROUP BY "Id";
+CREATE MATERIALIZED VIEW quoted_window AS SELECT "Id", "Qty", ROW_NUMBER() OVER (PARTITION BY "Id" ORDER BY "Qty") AS "Rn" FROM "Order Items";
+CREATE VIEW quoted_window_query AS SELECT "Id", "Qty", ROW_NUMBER() OVER (PARTITION BY "Id" ORDER BY "Qty") AS "Rn" FROM "Order Items";
+CREATE MATERIALIZED VIEW quoted_join AS SELECT o."Id", o."Qty", a.v FROM "Order Items" AS o JOIN a ON a.k = o."Id";
+CREATE VIEW quoted_join_query AS SELECT o."Id", o."Qty", a.v FROM "Order Items" AS o JOIN a ON a.k = o."Id";
+CREATE MATERIALIZED VIEW quoted_join_unaliased AS SELECT "Order Items"."Id", "Order Items"."Qty", a.v FROM "Order Items" JOIN a ON a.k = "Order Items"."Id";
+CREATE VIEW quoted_join_unaliased_query AS SELECT "Order Items"."Id", "Order Items"."Qty", a.v FROM "Order Items" JOIN a ON a.k = "Order Items"."Id";
+CREATE MATERIALIZED VIEW quoted_left_join AS SELECT a.k, a.v, "Order Items"."Qty" FROM a LEFT JOIN "Order Items" ON a.k = "Order Items"."Id";
+CREATE VIEW quoted_left_join_query AS SELECT a.k, a.v, "Order Items"."Qty" FROM a LEFT JOIN "Order Items" ON a.k = "Order Items"."Id";
+CREATE MATERIALIZED VIEW quoted_comma AS SELECT a.k, a.v, "Order Items"."Qty" FROM a, "Order Items" WHERE a.k = "Order Items"."Id";
+CREATE VIEW quoted_comma_query AS SELECT a.k, a.v, "Order Items"."Qty" FROM a, "Order Items" WHERE a.k = "Order Items"."Id";
+CREATE MATERIALIZED VIEW quoted_cte AS WITH "Order Items" AS (SELECT "Id", "Qty" + 1 AS "Qty" FROM "Order Items" WHERE "Qty" > 2) SELECT "Id", MAX("Qty") AS "Hi" FROM "Order Items" GROUP BY "Id";
+CREATE VIEW quoted_cte_query AS WITH "Order Items" AS (SELECT "Id", "Qty" + 1 AS "Qty" FROM "Order Items" WHERE "Qty" > 2) SELECT "Id", MAX("Qty") AS "Hi" FROM "Order Items" GROUP BY "Id";
+CREATE MATERIALIZED VIEW quoted_distinct AS SELECT DISTINCT "Id" FROM "Order Items";
+CREATE VIEW quoted_distinct_query AS SELECT DISTINCT "Id" FROM "Order Items";
+CREATE MATERIALIZED VIEW quoted_count_distinct AS SELECT "Id", COUNT(DISTINCT "Qty") AS "C" FROM "Order Items" GROUP BY "Id";
+CREATE VIEW quoted_count_distinct_query AS SELECT "Id", COUNT(DISTINCT "Qty") AS "C" FROM "Order Items" GROUP BY "Id";
+CREATE MATERIALIZED VIEW quoted_top AS SELECT "Id", "Qty" FROM "Order Items" ORDER BY "Qty" DESC, "Id" LIMIT 2;
+CREATE VIEW quoted_top_query AS SELECT "Id", "Qty" FROM "Order Items" ORDER BY "Qty" DESC, "Id" LIMIT 2;
+CREATE MATERIALIZED VIEW quoted_distinct_on AS SELECT DISTINCT ON ("Id") "Id", "Qty" FROM "Order Items" ORDER BY "Id", "Qty" DESC;
+CREATE VIEW quoted_distinct_on_query AS SELECT DISTINCT ON ("Id") "Id", "Qty" FROM "Order Items" ORDER BY "Id", "Qty" DESC;
+CREATE MATERIALIZED VIEW quoted_extract AS SELECT "Id", EXTRACT(year FROM "b") AS "Y" FROM "Order Items";
+CREATE VIEW quoted_extract_query AS SELECT "Id", EXTRACT(year FROM "b") AS "Y" FROM "Order Items";
+CREATE MATERIALIZED VIEW quoted_median AS SELECT "Id", median("Qty") AS "M" FROM "Order Items" GROUP BY "Id";
+CREATE VIEW quoted_median_query AS SELECT "Id", median("Qty") AS "M" FROM "Order Items" GROUP BY "Id";
+CREATE MATERIALIZED VIEW quoted_projected_exists AS SELECT "Id", "Qty", EXISTS (SELECT 1 FROM a WHERE a.k = "Order Items"."Id") AS "E" FROM "Order Items";
+CREATE VIEW quoted_projected_exists_query AS SELECT "Id", "Qty", EXISTS (SELECT 1 FROM a WHERE a.k = "Order Items"."Id") AS "E" FROM "Order Items";
+
+foreach view comma_join comma_sum comma_minmax comma_window comma_count_distinct comma_having comma_top comma_distinct_on comma_exists comma_self comma_median comma_projected_exists cte_filter cte_sum cte_minmax cte_window cte_join cte_left_join cte_distinct cte_count_distinct cte_top cte_exists cte_distinct_on cte_median cte_projected_exists comment_join comment_minmax comment_window comment_median comment_projected_exists literal_minmax extract_filter extract_sum extract_minmax extract_window extract_join extract_median extract_projected_exists distinct_from_join distinct_from_minmax distinct_from_window quoted_filter quoted_sum quoted_minmax quoted_window quoted_join quoted_join_unaliased quoted_left_join quoted_comma quoted_cte quoted_distinct quoted_count_distinct quoted_top quoted_distinct_on quoted_extract quoted_median quoted_projected_exists
+
+query I
+SELECT count(*) FROM ((FROM {view} EXCEPT ALL FROM {view}_query) UNION ALL (FROM {view}_query EXCEPT ALL FROM {view}));
+----
+0
+
+endloop
+
+statement ok
+INSERT INTO a VALUES (1, 7, DATE '2024-02-01'), (3, 30, DATE '2022-02-02'), (2, 3, DATE '2025-01-01'), (5, 9, DATE '2018-01-01');
+INSERT INTO b VALUES (3, 500, DATE '2021-01-01'), (1, 50, DATE '2020-05-05'), (4, 44, DATE '2020-06-06');
+INSERT INTO "Order Items" VALUES (3, 9, DATE '2021-01-01'), (1, 2, DATE '2024-07-07');
+DELETE FROM a WHERE k = 2 AND v = 20;
+UPDATE b SET w = w + 1 WHERE k = 2;
+DELETE FROM b WHERE k = 5;
+UPDATE "Order Items" SET "Qty" = "Qty" + 10 WHERE "Id" = 2;
+DELETE FROM "Order Items" WHERE "Id" = 1 AND "Qty" = 5;
+
+foreach view comma_join comma_sum comma_minmax comma_window comma_count_distinct comma_having comma_top comma_distinct_on comma_exists comma_self comma_median comma_projected_exists cte_filter cte_sum cte_minmax cte_window cte_join cte_left_join cte_distinct cte_count_distinct cte_top cte_exists cte_distinct_on cte_median cte_projected_exists comment_join comment_minmax comment_window comment_median comment_projected_exists literal_minmax extract_filter extract_sum extract_minmax extract_window extract_join extract_median extract_projected_exists distinct_from_join distinct_from_minmax distinct_from_window quoted_filter quoted_sum quoted_minmax quoted_window quoted_join quoted_join_unaliased quoted_left_join quoted_comma quoted_cte quoted_distinct quoted_count_distinct quoted_top quoted_distinct_on quoted_extract quoted_median quoted_projected_exists
+
+statement ok
+PRAGMA refresh('{view}');
+
+query I
+SELECT count(*) FROM ((FROM {view} EXCEPT ALL FROM {view}_query) UNION ALL (FROM {view}_query EXCEPT ALL FROM {view}));
+----
+0
+
+endloop
+
+statement ok
+INSERT INTO a VALUES (4, 40, DATE '2024-03-01'), (6, 60, DATE '2019-09-09');
+INSERT INTO b VALUES (6, 600, DATE '2019-09-09'), (2, 250, DATE '2025-01-01');
+INSERT INTO "Order Items" VALUES (4, 1, DATE '2020-01-01');
+UPDATE a SET v = v + 100 WHERE k = 1;
+DELETE FROM a WHERE k = 3;
+DELETE FROM b WHERE k = 1 AND w = 50;
+UPDATE "Order Items" SET "b" = DATE '2019-12-31' WHERE "Id" = 3;
+
+foreach view comma_join comma_sum comma_minmax comma_window comma_count_distinct comma_having comma_top comma_distinct_on comma_exists comma_self comma_median comma_projected_exists cte_filter cte_sum cte_minmax cte_window cte_join cte_left_join cte_distinct cte_count_distinct cte_top cte_exists cte_distinct_on cte_median cte_projected_exists comment_join comment_minmax comment_window comment_median comment_projected_exists literal_minmax extract_filter extract_sum extract_minmax extract_window extract_join extract_median extract_projected_exists distinct_from_join distinct_from_minmax distinct_from_window quoted_filter quoted_sum quoted_minmax quoted_window quoted_join quoted_join_unaliased quoted_left_join quoted_comma quoted_cte quoted_distinct quoted_count_distinct quoted_top quoted_distinct_on quoted_extract quoted_median quoted_projected_exists
+
+statement ok
+PRAGMA refresh('{view}');
+
+query I
+SELECT count(*) FROM ((FROM {view} EXCEPT ALL FROM {view}_query) UNION ALL (FROM {view}_query EXCEPT ALL FROM {view}));
+----
+0
+
+endloop

@@ -38,6 +38,36 @@ Write the two differences as separate queries, as parenthesized operands of
 `FROM ... EXCEPT ALL FROM ...` syntax also works. Running the SQL tests verifies
 the actual results.
 
+## Compare generated SQL
+
+A change that only moves code must generate the same SQL as before. Capture the SQL of
+the SQL tests once with each build, then compare the two directories:
+
+```bash
+python3 scripts/compare_generated_sql.py capture /tmp/before   # with the build of the base commit
+python3 scripts/compare_generated_sql.py capture /tmp/after    # with the build of the change
+python3 scripts/compare_generated_sql.py compare /tmp/before /tmp/after
+```
+
+`capture` runs `build/release/test/unittest` with the
+[compiled SQL archive](building.md#archived-compiled-sql) on. After each test it saves
+the CREATE and refresh programs that ran and the Spark refresh program of each view
+that still exists. Name test files after the directory to capture only those; the whole
+suite takes about 25 minutes. `compare` prints a diff of each program that changed and
+exits with 1 if there is one.
+
+Two runs of the same build must compare as equal, so the script removes what differs
+between them. `compare` numbers timestamps and clock-based names within a program, and
+ignores where a line breaks, which depends on the length of a timestamp.
+`capture` skips the tests with a concurrent loop, because their SQL depends on the
+interleaving, and runs with one thread, because a refresh that lists its changed keys
+gets them in the order in which the threads finish.
+
+The test binary loads the library it was last built with, so capture the base commit
+before building the change, or build the two commits in separate worktrees and name
+the other binary with `--unittest`. Expected SQL is not checked in: every change to
+refresh would have to update it.
+
 ## Deterministic concurrency checks
 
 ```sh
