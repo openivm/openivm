@@ -380,10 +380,11 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, c
                                                     const string &table_name, const string &catalog_name,
                                                     const string &schema_name, int64_t last_snapshot_id,
                                                     int64_t current_snapshot_id);
+// `view_query` is the parse of `view_query_sql`. The refresh copies it where it adds a filter or replaces a source.
 string BuildWindowPartitionRefresh(RefreshMetadata &metadata, const RefreshTarget &target, const string &view_query_sql,
-                                   const vector<string> &delta_table_names, const vector<string> &column_names,
-                                   const vector<LogicalType> &column_types, const string &data_table,
-                                   const string &internal_catalog_prefix, bool has_join,
+                                   const StoredQuery &view_query, const vector<string> &delta_table_names,
+                                   const vector<string> &column_names, const vector<LogicalType> &column_types,
+                                   const string &data_table, const string &internal_catalog_prefix, bool has_join,
                                    optional_ptr<const DeltaActivityResult> activity, bool caller_transaction,
                                    bool emit_cascade_delta = false, bool running_window_incremental = false,
                                    bool *uses_running_suffix = nullptr,

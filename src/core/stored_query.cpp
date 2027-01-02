@@ -93,6 +93,15 @@ vector<StoredQuery> StoredQuery::ReplaceEachSource(const QualifiedName &source, 
 	return variants;
 }
 
+bool StoredQuery::TryAddSingleSourceFilter(const QualifiedName &source, const optional<QualifiedName> &public_source,
+                                           const std::function<string(const string &)> &predicate) {
+	return statement && SqlUtils::TryAddSingleSourceFilter(*statement, source, public_source, predicate);
+}
+
+bool StoredQuery::AddSourceFilters(const vector<SqlUtils::SourceFilter> &filters) {
+	return statement && SqlUtils::AddSourceFilters(*statement, filters);
+}
+
 string StoredQuery::ToSQL() const {
 	return statement->ToString();
 }

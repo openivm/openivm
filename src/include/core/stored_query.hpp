@@ -1,6 +1,7 @@
 #ifndef STORED_QUERY_HPP
 #define STORED_QUERY_HPP
 
+#include "core/sql_utils.hpp"
 #include "duckdb.hpp"
 #include "duckdb/parser/parser_options.hpp"
 #include "duckdb/parser/qualified_name.hpp"
@@ -43,6 +44,11 @@ public:
 	// One copy of the query for each read of `source`, in the order the reads are found, with `relation` in the
 	// place of that read alone. A self-join gets two copies, each with the other arm as it was.
 	vector<StoredQuery> ReplaceEachSource(const QualifiedName &source, const string &relation) const;
+	// Adds a filter to the reads of a source: SqlUtils::TryAddSingleSourceFilter and SqlUtils::AddSourceFilters say
+	// to which. False when they add none, or the query is not Valid().
+	bool TryAddSingleSourceFilter(const QualifiedName &source, const optional<QualifiedName> &public_source,
+	                              const std::function<string(const string &)> &predicate);
+	bool AddSourceFilters(const vector<SqlUtils::SourceFilter> &filters);
 
 	string ToSQL() const;
 

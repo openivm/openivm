@@ -833,13 +833,9 @@ static void AddBaseTableFilter(SelectNode &select, const std::function<string(co
 	select.where_clause = std::move(condition);
 }
 
-optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const QualifiedName &source,
-                                                    const optional<QualifiedName> &public_source,
-                                                    const std::function<string(const string &)> &predicate) {
-	auto statement = TryParseSelect(sql);
-	if (!statement) {
-		return {};
-	}
+bool SqlUtils::TryAddSingleSourceFilter(SelectStatement &statement, const QualifiedName &source,
+                                        const optional<QualifiedName> &public_source,
+                                        const std::function<string(const string &)> &predicate) {
 	SelectNode *source_select = nullptr;
 	idx_t sources = 0, selects = 0, ctes = 0;
 	bool linear = true;
@@ -866,20 +862,16 @@ optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const Qua
 			source_select = &select;
 		}
 	};
-	SourceVisitStatement(*statement, SourceRefVisitor {count_sources, {}, &inspect});
+	SourceVisitStatement(statement, SourceRefVisitor {count_sources, {}, &inspect});
 	// A subquery in a projection, filter or window adds a SELECT outside the CTE chain.
 	if (!linear || sources != 1 || !source_select || selects != ctes + 1) {
-		return {};
+		return false;
 	}
 	AddBaseTableFilter(*source_select, predicate);
-	return statement->ToString();
+	return true;
 }
 
-string SqlUtils::AddSourceFilters(const string &sql, const vector<SourceFilter> &filters) {
-	auto statement = TryParseSelect(sql);
-	if (!statement) {
-		return sql;
-	}
+bool SqlUtils::AddSourceFilters(SelectStatement &statement, const vector<SourceFilter> &filters) {
 	// The visitor reports references to tables, never to a CTE of the same name.
 	unordered_set<TableRef *> tables;
 	vector<SelectNode *> selects;
@@ -891,7 +883,7 @@ string SqlUtils::AddSourceFilters(const string &sql, const vector<SourceFilter> 
 			selects.push_back(&node.Cast<SelectNode>());
 		}
 	};
-	SourceVisitStatement(*statement, SourceRefVisitor {collect_table, {}, &collect_select});
+	SourceVisitStatement(statement, SourceRefVisitor {collect_table, {}, &collect_select});
 	bool filtered = false;
 	for (auto *select : selects) {
 		if (!select->from_table || !tables.count(select->from_table.get()) || select->sample ||
@@ -909,7 +901,7 @@ string SqlUtils::AddSourceFilters(const string &sql, const vector<SourceFilter> 
 			}
 		}
 	}
-	return filtered ? statement->ToString() : sql;
+	return filtered;
 }
 
 // Whether any SELECT of the query, including CTE bodies, set operations and subqueries, has HAVING.

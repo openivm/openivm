@@ -2117,12 +2117,12 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 		bool has_join = refresh_delta_activity ? refresh_delta_activity->has_join : metadata.HasJoin(view_name);
 		auto compile_window = [&](RefreshPublicationScope *scope) {
 			return BuildWindowPartitionRefresh(
-			    metadata, target, view_query_sql, delta_table_names, column_names, column_types, recompute_table,
-			    internal_catalog_prefix, has_join, !active_facts.compile_only ? refresh_delta_activity : nullptr,
-			    caller_transaction, emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix,
-			    scope, !cross_system && !portable_program && duckdb_target ? views_metadata_table : string(),
-			    row_identity, render_window_partition_keys,
-			    standalone && !active_facts.compile_only ? lake_hints : nullptr);
+			    metadata, target, view_query_sql, view_query, delta_table_names, column_names, column_types,
+			    recompute_table, internal_catalog_prefix, has_join,
+			    !active_facts.compile_only ? refresh_delta_activity : nullptr, caller_transaction,
+			    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix, scope,
+			    !cross_system && !portable_program && duckdb_target ? views_metadata_table : string(), row_identity,
+			    render_window_partition_keys, standalone && !active_facts.compile_only ? lake_hints : nullptr);
 		};
 		if (!shared_recompute) {
 			retained_publication_scope.keys_replace_delta =
