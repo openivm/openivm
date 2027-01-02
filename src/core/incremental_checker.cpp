@@ -60,9 +60,14 @@ static const unordered_set<string> &GetSqlValueFunctionNames() {
 }
 
 static bool IsQueryDependentFunction(const FunctionExpression &function) {
-	static const unordered_set<string> kNames = {
-	    "current_localtime",    "current_localtimestamp", "get_current_time", "get_current_timestamp", "now",
-	    "transaction_timestamp"};
+	static const unordered_set<string> kNames = {"current_date",
+	                                             "current_localtime",
+	                                             "current_localtimestamp",
+	                                             "get_current_time",
+	                                             "get_current_timestamp",
+	                                             "now",
+	                                             "today",
+	                                             "transaction_timestamp"};
 	return kNames.find(StringUtil::Lower(function.FunctionName().GetIdentifierName())) != kNames.end();
 }
 
@@ -306,6 +311,21 @@ static bool IsTimeZoneCast(const BoundFunctionExpression &cast) {
 	       (IsTimestampTZType(source) && IsLocalTimestampType(target));
 }
 
+// ICU's timezone(zone, value), also spelled AT TIME ZONE, is CONSISTENT_WITHIN_QUERY because it reads the session
+// Calendar, which a recorded TimeZone pins. TIME WITH TIME ZONE stays volatile: its offset depends on the date.
+static bool IsConstantZoneTimezone(const BoundFunctionExpression &bound) {
+	auto &children = bound.GetChildren();
+	if (bound.Function().GetStability() != FunctionStability::CONSISTENT_WITHIN_QUERY ||
+	    !StringUtil::CIEquals(bound.Function().GetName().GetIdentifierName(), "timezone") || children.size() != 2 ||
+	    children[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	auto &zone = children[0]->Cast<BoundConstantExpression>().GetValue();
+	auto &value_type = children[1]->GetReturnType();
+	return zone.type().id() == LogicalTypeId::VARCHAR && !zone.IsNull() &&
+	       (IsLocalTimestampType(value_type) || IsTimestampTZType(value_type));
+}
+
 bool IsVolatileExpression(const Expression &expr, bool pinned_timezone) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
@@ -320,7 +340,11 @@ bool IsVolatileExpression(const Expression &expr, bool pinned_timezone) {
 	if (auto timestamp_volatility = TimestampLiteralVolatility(bound)) {
 		return *timestamp_volatility && !pinned_timezone;
 	}
-	if (pinned_timezone && IsTimeZoneCast(bound)) {
+	// age() with one argument subtracts it from the current date, but DuckDB registers no stability for it.
+	if (name == "age" && bound.GetChildren().size() == 1) {
+		return true;
+	}
+	if (pinned_timezone && (IsTimeZoneCast(bound) || IsConstantZoneTimezone(bound))) {
 		return false;
 	}
 	return function.GetStability() != FunctionStability::CONSISTENT && !IsSparkExpressionMarker(bound);
