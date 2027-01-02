@@ -361,9 +361,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    [](ClientContext &context, const FunctionParameters &parameters) -> string {
 		    SqlUtils::RequireNonNullArguments(parameters.values, "openivm_files");
 		    auto view_name = StringValue::Get(parameters.values[0]);
-		    HelperConnection con(context);
-		    view_name = ResolveViewCatalogFromContext(context, con, view_name).view_name;
-		    RefreshMetadata(con).GetViewType(view_name);
+		    auto resolved = ResolveViewCatalogFromContext(context, view_name);
+		    view_name = resolved.view_name;
+		    RefreshMetadata(context, resolved.location).GetViewType(view_name);
 		    auto directory = SqlUtils::GetStringSetting(context, "openivm_files_path");
 		    bool enabled = !directory.empty();
 		    auto &fs = FileSystem::GetFileSystem(context);
@@ -402,20 +402,22 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    [](ClientContext &context, const FunctionParameters &parameters) -> string {
 		    SqlUtils::RequireNonNullArguments(parameters.values, "refresh_status");
 		    string view_name = StringValue::Get(parameters.values[0]);
-		    HelperConnection con(context);
-		    view_name = ResolveViewCatalogFromContext(context, con, view_name).view_name;
-		    RefreshMetadata metadata(con);
+		    auto resolved = ResolveViewCatalogFromContext(context, view_name);
+		    view_name = resolved.view_name;
+		    RefreshMetadata metadata(context, resolved.location);
 
 		    auto interval = metadata.GetRefreshInterval(view_name);
 		    // Typed NULLs keep the column types documented in automatic-refresh.md for manual views too.
 		    string interval_str = interval > 0 ? to_string(interval) + "::BIGINT" : "NULL::BIGINT";
 
-		    // Get the earliest last_update across all delta tables for this view
-		    auto last_update_result = con.Query("SELECT MIN(last_update) FROM " + string(openivm::DELTA_TABLES_TABLE) +
-		                                        " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "'");
+		    // The earliest last_update across all delta tables for this view
 		    Value watermark;
-		    if (!last_update_result->HasError() && last_update_result->RowCount() > 0) {
-			    watermark = last_update_result->Collection().GetValue(0, 0);
+		    for (auto &row : ReadMetadata(context, resolved.location,
+		                                  {openivm::DELTA_TABLES_TABLE, {"last_update"}, {{"view_name", view_name}}})
+		                         .rows) {
+			    if (!row[0].IsNull() && (watermark.IsNull() || row[0] < watermark)) {
+				    watermark = row[0];
+			    }
 		    }
 		    string last_refresh = "NULL::TIMESTAMP";
 		    string next_refresh = "NULL::TIMESTAMP";
@@ -481,6 +483,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	// Start this database's refresh daemon unless disabled (e.g. shadow/compile-only DBs).
 	// The database owns it, so other databases in the process keep their own daemons.
+	// LOAD has no session to read the setting from.
 	Connection con(instance);
 	if (!SqlUtils::GetBoolSetting(*con.context, "openivm_disable_daemon", false)) {
 		RefreshDaemon::Start(instance);

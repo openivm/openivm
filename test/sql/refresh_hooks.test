@@ -200,6 +200,67 @@ cannot be restarted inside a transaction
 statement ok
 ROLLBACK;
 
+# A hook runs in the transaction of its refresh, so it cannot restart the daemon either. The refresh fails and
+# leaves the view as it was.
+statement ok
+CREATE TABLE restart_hook_src(id INTEGER);
+
+statement ok
+CREATE MATERIALIZED VIEW restart_hook_mv AS SELECT id FROM restart_hook_src;
+
+statement ok
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'PRAGMA refresh_start_daemon', 'before' FROM openivm_views WHERE view_sql_name = 'restart_hook_mv';
+
+statement ok
+INSERT INTO restart_hook_src VALUES (1), (2);
+
+statement error
+PRAGMA refresh('restart_hook_mv');
+----
+before-hook for 'main.restart_hook_mv' failed: The OpenIVM refresh daemon cannot be restarted inside a transaction
+
+query I
+SELECT count(*) FROM restart_hook_mv;
+----
+0
+
+statement ok
+UPDATE openivm_refresh_hooks SET mode = 'after' WHERE hook_sql = 'PRAGMA refresh_start_daemon';
+
+statement error
+PRAGMA refresh('restart_hook_mv');
+----
+after-hook for 'main.restart_hook_mv' failed: The OpenIVM refresh daemon cannot be restarted inside a transaction
+
+query I
+SELECT count(*) FROM restart_hook_mv;
+----
+0
+
+statement ok
+DELETE FROM openivm_refresh_hooks WHERE hook_sql = 'PRAGMA refresh_start_daemon';
+
+statement ok
+PRAGMA refresh('restart_hook_mv');
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT id FROM restart_hook_src
+    EXCEPT ALL
+    SELECT id FROM restart_hook_mv
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT id FROM restart_hook_mv
+    EXCEPT ALL
+    SELECT id FROM restart_hook_src
+);
+----
+0
+
 # The scheduled-hook exactly-once and MV bag assertions run in
 # test/integration/concurrency_test.cpp, waiting on hook completion rather than sleep.
 

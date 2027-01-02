@@ -72,21 +72,21 @@ bool IsUserVisible(AttachedDatabase &database) {
 	return !database.IsSystem() && !database.IsTemporary() && database.GetVisibility() != AttachVisibility::HIDDEN;
 }
 
-AttachedCatalog DescribeCatalog(Connection &con, const string &catalog) {
+AttachedCatalog DescribeCatalog(DatabaseInstance &db, const string &catalog) {
 	if (catalog.empty()) {
 		return AttachedCatalog();
 	}
 	// Attached-database names compare case-insensitively (ASCII), like catalog lookup.
-	auto database = DatabaseManager::Get(*con.context->db).GetDatabase(Identifier(catalog));
-	if (!database || !(IsUserVisible(*database) || LakeTransaction::IsMetadataCatalog(*con.context->db, catalog))) {
+	auto database = DatabaseManager::Get(db).GetDatabase(Identifier(catalog));
+	if (!database || !(IsUserVisible(*database) || LakeTransaction::IsMetadataCatalog(db, catalog))) {
 		return AttachedCatalog();
 	}
 	return Describe(*database);
 }
 
 // Whether metadata outside the lake, where older versions kept it, has views of `lake`.
-bool RegistersViewsOf(Connection &con, const MetadataLocation &location, const string &lake) {
-	auto views = ReadMetadata(con, {openivm::VIEWS_TABLE, {"view_catalog"}, {}, "", location});
+bool RegistersViewsOf(ClientContext &reader, const MetadataLocation &location, const string &lake) {
+	auto views = ReadMetadata(reader, location, {openivm::VIEWS_TABLE, {"view_catalog"}, {}});
 	return std::any_of(views.rows.begin(), views.rows.end(),
 	                   [&](const vector<Value> &row) { return StringUtil::CIEquals(row[0].ToString(), lake); });
 }
@@ -115,80 +115,72 @@ MetadataLocation FromCatalog(const AttachedCatalog &info, const string &schema, 
 }
 
 // A marker records which metadata location owns the OpenIVM objects of a native catalog.
-bool ReadMarker(Connection &con, const string &catalog, MetadataLocation &out) {
-	auto info = DescribeCatalog(con, catalog);
+bool ReadMarker(ClientContext &reader, const string &catalog, MetadataLocation &out) {
+	auto &db = DatabaseInstance::GetDatabase(reader);
+	auto info = DescribeCatalog(db, catalog);
 	if (!info.found || !StringUtil::CIEquals(info.type, NATIVE_CATALOG_TYPE)) {
 		return false;
 	}
-	if (!con.TableInfo(Identifier(info.name), Identifier(DEFAULT_SCHEMA), Identifier(openivm::METADATA_MARKER_TABLE))) {
+	MetadataLocation home(info.name, DEFAULT_SCHEMA);
+	if (!MetadataTableExists(reader, home, openivm::METADATA_MARKER_TABLE)) {
 		return false;
 	}
-	auto marker = SqlUtils::FullName(info.name, DEFAULT_SCHEMA, openivm::METADATA_MARKER_TABLE);
-	auto rows = SqlUtils::QueryOrThrow(con, "SELECT metadata_catalog, metadata_schema FROM " + marker,
-	                                   "OpenIVM could not read metadata location marker %s: %s", marker);
-	if (rows->RowCount() != 1 || rows->Collection().GetValue(0, 0).IsNull() ||
-	    rows->Collection().GetValue(1, 0).IsNull()) {
+	auto marker = home.Table(openivm::METADATA_MARKER_TABLE);
+	auto rows =
+	    ReadMetadata(reader, home, {openivm::METADATA_MARKER_TABLE, {"metadata_catalog", "metadata_schema"}, {}});
+	if (rows.error.HasError()) {
+		throw CatalogException("OpenIVM could not read metadata location marker %s: %s", marker, rows.error.Message());
+	}
+	if (rows.rows.size() != 1 || rows.rows[0][0].IsNull() || rows.rows[0][1].IsNull()) {
 		throw CatalogException("OpenIVM metadata location marker %s must contain exactly one non-NULL row", marker);
 	}
-	auto target_catalog = rows->Collection().GetValue(0, 0).ToString();
-	auto target_schema = rows->Collection().GetValue(1, 0).ToString();
-	auto target = DescribeCatalog(con, target_catalog);
+	auto target_catalog = rows.rows[0][0].ToString();
+	auto target_schema = rows.rows[0][1].ToString();
+	auto target = DescribeCatalog(db, target_catalog);
 	if (!target.found) {
 		throw CatalogException("OpenIVM metadata for materialized views in catalog '%s' is stored in %s.%s, which is "
 		                       "not attached. ATTACH that database as '%s' before using these materialized views.",
 		                       info.name, target_catalog, target_schema, target_catalog);
 	}
 	RequireSupportedType(target);
-	if (!StringUtil::CIEquals(target.type, NATIVE_CATALOG_TYPE)) {
+	out = FromCatalog(target, target_schema, true, false);
+	if (out.IsNative()) {
+		out.schema = RefreshMetadata::ResolveMetadataSchema(reader, target.name, target_schema);
+	} else {
 		unordered_set<string> visited;
-		while (con.TableInfo(Identifier(target.name), Identifier(target_schema),
-		                     Identifier(openivm::METADATA_REDIRECT_TABLE))) {
-			if (!visited.insert(StringUtil::Lower(target_schema)).second) {
+		while (MetadataTableExists(reader, out, openivm::METADATA_REDIRECT_TABLE)) {
+			if (!visited.insert(StringUtil::Lower(out.schema)).second) {
 				throw CatalogException("OpenIVM metadata schema redirect cycle in catalog '%s'", target.name);
 			}
-			auto redirect = SqlUtils::QueryOrThrow(
-			    con,
-			    "SELECT metadata_schema FROM " +
-			        SqlUtils::FullName(target.name, target_schema, openivm::METADATA_REDIRECT_TABLE),
-			    "%s");
-			if (redirect->RowCount() != 1 || redirect->Collection().GetValue(0, 0).IsNull()) {
-				throw CatalogException("OpenIVM metadata redirect in '%s.%s' must contain one non-NULL schema",
-				                       target.name, target_schema);
+			auto redirect = ReadMetadata(reader, out, {openivm::METADATA_REDIRECT_TABLE, {"metadata_schema"}, {}});
+			if (redirect.error.HasError()) {
+				throw CatalogException("%s", redirect.error.Message());
 			}
-			target_schema = redirect->Collection().GetValue(0, 0).ToString();
+			if (redirect.rows.size() != 1 || redirect.rows[0][0].IsNull()) {
+				throw CatalogException("OpenIVM metadata redirect in '%s.%s' must contain one non-NULL schema",
+				                       target.name, out.schema);
+			}
+			out.schema = redirect.rows[0][0].ToString();
 		}
 	}
-	out = FromCatalog(target,
-	                  StringUtil::CIEquals(target.type, NATIVE_CATALOG_TYPE)
-	                      ? RefreshMetadata::ResolveMetadataSchema(con, target.name, target_schema)
-	                      : target_schema,
-	                  true, false);
 	OPENIVM_DEBUG_PRINT("[METADATA] Marker in %s selects %s\n", info.name.c_str(), out.DisplayName().c_str());
 	return true;
 }
 
 } // namespace
 
-MetadataLocation MetadataLocator::At(Connection &con, const string &catalog, const string &schema) {
-	auto info = DescribeCatalog(con, catalog);
-	if (!info.found) {
-		throw CatalogException("OpenIVM metadata catalog '%s' is not attached", catalog);
-	}
-	RequireSupportedType(info);
-	return FromCatalog(info, schema, true, false);
-}
-
-static MetadataLocation Locate(ClientContext &context, Connection &con, const string &view_catalog,
+static MetadataLocation Locate(ClientContext &context, ClientContext &reader, const string &view_catalog,
                                const string &configured_catalog, optional_ptr<MetadataLocation> old_location) {
+	auto &db = DatabaseInstance::GetDatabase(context);
 	auto catalog = view_catalog.empty()
 	                   ? ClientData::Get(context).catalog_search_path->GetDefault().GetCatalog().GetIdentifierName()
 	                   : view_catalog;
-	auto info = DescribeCatalog(con, catalog);
+	auto info = DescribeCatalog(db, catalog);
 	if (!info.found || !StringUtil::CIEquals(info.type, NATIVE_CATALOG_TYPE)) {
-		info = DescribeCatalog(con, MetadataLocator::PhysicalDefaultCatalog(DatabaseInstance::GetDatabase(context)));
+		info = DescribeCatalog(db, MetadataLocator::PhysicalDefaultCatalog(db));
 	}
 	MetadataLocation marked;
-	bool has_marker = info.found && ReadMarker(con, info.name, marked);
+	bool has_marker = info.found && ReadMarker(reader, info.name, marked);
 	auto configured_schema = SqlUtils::GetStringSetting(context, openivm::METADATA_SCHEMA_SETTING);
 	if (!configured_catalog.empty()) {
 		if (has_marker && !StringUtil::CIEquals(marked.catalog, configured_catalog)) {
@@ -196,9 +188,9 @@ static MetadataLocation Locate(ClientContext &context, Connection &con, const st
 			                       "selects '%s'. Reset the setting or explicitly migrate the metadata catalog.",
 			                       catalog, marked.DisplayName(), configured_catalog);
 		}
-		info = DescribeCatalog(con, configured_catalog);
+		info = DescribeCatalog(db, configured_catalog);
 	} else if (has_marker) {
-		info = DescribeCatalog(con, marked.catalog);
+		info = DescribeCatalog(db, marked.catalog);
 	}
 	if (!info.found) {
 		throw CatalogException(
@@ -215,37 +207,39 @@ static MetadataLocation Locate(ClientContext &context, Connection &con, const st
 		return FromCatalog(info, schema, true, !configured_catalog.empty());
 	}
 	auto preferred = configured_schema.empty() && has_marker ? marked.schema : configured_schema;
-	auto location = FromCatalog(info, RefreshMetadata::ResolveMetadataSchema(con, info.name, preferred),
+	auto location = FromCatalog(info, RefreshMetadata::ResolveMetadataSchema(reader, info.name, preferred),
 	                            has_marker || !configured_catalog.empty() || !configured_schema.empty(),
 	                            !configured_catalog.empty());
-	auto lake = LakeTransaction::MetadataCatalog(DatabaseInstance::GetDatabase(context), catalog);
+	auto lake = LakeTransaction::MetadataCatalog(db, catalog);
 	if (lake.empty() || has_marker || !configured_catalog.empty()) {
 		return location;
 	}
 	auto schema = configured_schema.empty() ? openivm::LAKE_METADATA_SCHEMA : configured_schema;
-	auto inside = FromCatalog(DescribeCatalog(con, lake), RefreshMetadata::ResolveMetadataSchema(con, lake, schema),
+	auto inside = FromCatalog(DescribeCatalog(db, lake), RefreshMetadata::ResolveMetadataSchema(reader, lake, schema),
 	                          false, false);
-	if (RegistersViewsOf(con, location, catalog)) {
+	if (RegistersViewsOf(reader, location, catalog)) {
 		if (old_location) {
 			*old_location = location;
-		} else if (!con.TableInfo(Identifier(lake), Identifier(inside.schema), Identifier(openivm::VIEWS_TABLE))) {
+		} else if (!MetadataTableExists(reader, inside, openivm::VIEWS_TABLE)) {
 			return location;
 		}
 	}
 	return inside;
 }
 
-MetadataLocation MetadataLocator::Resolve(ClientContext &context, Connection &con, const string &view_catalog,
-                                          optional_ptr<MetadataLocation> old_location) {
-	return Locate(context, con, view_catalog, SqlUtils::GetStringSetting(context, openivm::METADATA_CATALOG_SETTING),
-	              old_location);
+MetadataLocation MetadataLocator::Resolve(ClientContext &context, const string &view_catalog,
+                                          optional_ptr<MetadataLocation> old_location,
+                                          optional_ptr<ClientContext> reader) {
+	return Locate(context, reader ? *reader : context, view_catalog,
+	              SqlUtils::GetStringSetting(context, openivm::METADATA_CATALOG_SETTING), old_location);
 }
 
-MetadataLocation MetadataLocator::Owner(ClientContext &context, Connection &con, const string &view_catalog) {
-	return Locate(context, con, view_catalog, "", nullptr);
+MetadataLocation MetadataLocator::Owner(ClientContext &context, const string &view_catalog) {
+	return Locate(context, context, view_catalog, "", nullptr);
 }
 
-vector<MetadataLocation> MetadataLocator::All(Connection &con, const string &table, bool only_attached) {
+vector<MetadataLocation> MetadataLocator::All(ClientContext &context, const string &table, bool only_attached) {
+	auto &db = DatabaseInstance::GetDatabase(context);
 	vector<MetadataLocation> result;
 	auto find = [&](const std::function<void()> &resolve) {
 		try {
@@ -261,46 +255,48 @@ vector<MetadataLocation> MetadataLocator::All(Connection &con, const string &tab
 	auto add = [&](const MetadataLocation &location) {
 		if (!std::any_of(result.begin(), result.end(),
 		                 [&](const MetadataLocation &existing) { return existing.Matches(location); }) &&
-		    con.TableInfo(Identifier(location.catalog), Identifier(location.schema), Identifier(table))) {
+		    MetadataTableExists(context, location, table)) {
 			result.push_back(location);
 		}
 	};
-	find([&]() { add(Resolve(*con.context, con, "")); });
+	find([&]() { add(Resolve(context, "")); });
 	// Source metadata lives in native catalogs. Enumerating external tables also
 	// opens their metadata transactions and can block on unrelated DuckLake writes.
-	auto catalogs = MetadataLocator::AttachedCatalogs(*con.context->db, NATIVE_CATALOG_TYPE);
-	for (auto &lake : MetadataLocator::AttachedCatalogs(*con.context->db, "ducklake")) {
-		auto metadata = LakeTransaction::MetadataCatalog(*con.context->db, lake.name);
+	auto catalogs = MetadataLocator::AttachedCatalogs(db, NATIVE_CATALOG_TYPE);
+	for (auto &lake : MetadataLocator::AttachedCatalogs(db, "ducklake")) {
+		auto metadata = LakeTransaction::MetadataCatalog(db, lake.name);
 		if (!metadata.empty()) {
-			catalogs.push_back(DescribeCatalog(con, metadata));
+			catalogs.push_back(DescribeCatalog(db, metadata));
 		}
 	}
 	for (auto &info : catalogs) {
 		find([&]() {
 			MetadataLocation marked;
-			if (ReadMarker(con, info.name, marked)) {
+			if (ReadMarker(context, info.name, marked)) {
 				add(marked);
 			}
 		});
-		for (auto &schema : RefreshMetadata::FindMetadataSchemas(con, info.name, table)) {
+		for (auto &schema : RefreshMetadata::FindMetadataSchemas(context, info.name, table)) {
 			add(FromCatalog(info, schema, false, false));
 		}
 	}
 	return result;
 }
 
-void MetadataLocator::ValidateExclusive(Connection &con, const MetadataLocation &location) {
+void MetadataLocator::ValidateExclusive(ClientContext &context, const MetadataLocation &location) {
 	if (!location.configured) {
 		return;
 	}
-	for (auto &other : All(con)) {
-		if (other.Matches(location) ||
-		    !con.TableInfo(Identifier(other.catalog), Identifier(other.schema), Identifier(openivm::VIEWS_TABLE))) {
+	for (auto &other : All(context)) {
+		if (other.Matches(location) || !MetadataTableExists(context, other, openivm::VIEWS_TABLE)) {
 			continue;
 		}
-		auto count = SqlUtils::QueryOrThrow(con, "SELECT count(*) FROM " + other.Table(openivm::VIEWS_TABLE),
-		                                    "OpenIVM could not inspect metadata in %s: %s", other.DisplayName());
-		auto registered = count->Collection().GetValue(0, 0).GetValue<int64_t>();
+		auto views = ReadMetadata(context, other, {openivm::VIEWS_TABLE, {"view_name"}, {}});
+		if (views.error.HasError()) {
+			throw CatalogException("OpenIVM could not inspect metadata in %s: %s", other.DisplayName(),
+			                       views.error.Message());
+		}
+		auto registered = views.rows.size();
 		if (registered > 0) {
 			throw CatalogException(
 			    "openivm_metadata_catalog/openivm_metadata_schema select %s, but %s materialized view(s) are already "
@@ -347,9 +343,9 @@ void MetadataLocator::RejectExplicitTransaction(ClientContext &context, const Me
 	    operation, location.DisplayName(), data_catalog);
 }
 
-vector<string> MetadataLocator::MarkerDDL(Connection &con, const MetadataLocation &location,
+vector<string> MetadataLocator::MarkerDDL(DatabaseInstance &db, const MetadataLocation &location,
                                           const string &data_catalog) {
-	if (!location.explicit_placement || data_catalog.empty() || !IsNativeCatalog(con, data_catalog) ||
+	if (!location.explicit_placement || data_catalog.empty() || !IsNativeCatalog(db, data_catalog) ||
 	    StringUtil::CIEquals(location.catalog, data_catalog)) {
 		return {};
 	}
@@ -359,12 +355,12 @@ vector<string> MetadataLocator::MarkerDDL(Connection &con, const MetadataLocatio
 	        "::VARCHAR AS metadata_catalog, " + Value(location.schema).ToSQLString() + "::VARCHAR AS metadata_schema"};
 }
 
-bool MetadataLocator::IsNativeCatalog(Connection &con, const string &catalog) {
-	return IsCatalogType(con, catalog, NATIVE_CATALOG_TYPE);
+bool MetadataLocator::IsNativeCatalog(DatabaseInstance &db, const string &catalog) {
+	return IsCatalogType(db, catalog, NATIVE_CATALOG_TYPE);
 }
 
-bool MetadataLocator::IsCatalogType(Connection &con, const string &catalog, const string &type) {
-	auto info = DescribeCatalog(con, catalog);
+bool MetadataLocator::IsCatalogType(DatabaseInstance &db, const string &catalog, const string &type) {
+	auto info = DescribeCatalog(db, catalog);
 	return info.found && StringUtil::CIEquals(info.type, type);
 }
 
@@ -381,8 +377,7 @@ vector<AttachedCatalog> MetadataLocator::AttachedCatalogs(DatabaseInstance &db, 
 }
 
 string MetadataLocator::PhysicalDefaultCatalog(DatabaseInstance &db) {
-	Connection con(db);
-	return DatabaseManager::GetDefaultDatabase(*con.context).GetIdentifierName();
+	return DatabaseManager::Get(db).GetDefaultDatabase().GetIdentifierName();
 }
 
 int64_t MetadataLocator::LeaseSeconds(ClientContext &context) {
@@ -416,6 +411,7 @@ void MetadataLocator::ConcurrentCommit(ClientContext &context, const string &poi
 	    sql.ToString().empty()) {
 		throw InvalidInputException("openivm_test_fail_point '%s' requires openivm_test_concurrent_sql", point);
 	}
+	// The other connection whose commit the test point stands for.
 	HelperConnection writer(context);
 	SqlUtils::QueryOrThrow<InvalidInputException>(writer, sql.ToString(), "openivm_test_concurrent_sql failed: %s");
 }
@@ -574,6 +570,8 @@ RefreshLease::RefreshLease(ClientContext &context, const MetadataLocation &locat
 	auto candidate = "openivm-" + to_string(generator()) + "-" + to_string(generator());
 	auto row = MakeLeaseRow(location, view_name, candidate, lease_seconds);
 	auto view_literal = Value(view_name).ToSQLString();
+	// Other clients must see a lease at once, so it commits on a connection of its own, as its release and its
+	// heartbeat do.
 	Connection con(db);
 	con.BeginTransaction();
 	string server_now, lease_until;

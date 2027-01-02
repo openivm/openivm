@@ -42,17 +42,17 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 	vector<unique_ptr<LogicalOperator>> terms;
 
 	// Collect last_snapshot_id for all leaves upfront in one metadata query.
-	auto &con = input.context.metadata_con;
+	auto &metadata = input.context.metadata;
 	vector<int64_t> old_snapshots(N);
 	vector<int64_t> current_snapshots(N, -1);
 	vector<string> table_catalogs(N);
 	vector<string> table_schemas(N);
 	vector<string> table_names(N);
 	unordered_map<string, int64_t> stored_snapshots;
-	auto sources =
-	    ReadMetadata(con, MetadataRead {openivm::DELTA_TABLES_TABLE,
-	                                    {"table_name", "last_snapshot_id", "source_catalog", "source_schema"},
-	                                    {{"view_name", input.context.view}}});
+	auto sources = ReadMetadata(context, metadata.Location(),
+	                            {openivm::DELTA_TABLES_TABLE,
+	                             {"table_name", "last_snapshot_id", "source_catalog", "source_schema"},
+	                             {{"view_name", input.context.view}}});
 	if (sources.error.HasError()) {
 		throw Exception(ExceptionType::CATALOG, "IVM: could not read DuckLake snapshot metadata for view '" +
 		                                            input.context.view + "': " + sources.error.Message());
@@ -135,7 +135,7 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 				auto delta = BuildDuckLakeSignedDeltaRelation({table_catalogs[i], table_schemas[i], table_names[i]},
 				                                              old_snapshots[i], current_snapshots[i]);
 				vector<string> columns;
-				if (NetDeltaProbeColumns(con, get, columns)) {
+				if (NetDeltaProbeColumns(context, get, columns)) {
 					string proof;
 					bool partial = false;
 					auto change = compile_facts.ducklake_single_changes.find(delta);
@@ -196,7 +196,7 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 				checks.push_back(probe.first);
 			}
 			auto start = std::chrono::steady_clock::now();
-			auto result = QueryRefreshTransaction(context, con, "SELECT " + StringUtil::Join(checks, ", "));
+			auto result = QueryRefreshTransaction(context, "SELECT " + StringUtil::Join(checks, ", "));
 			if (compile_facts.profiler) {
 				compile_facts.profiler->AddStep("join_input_probe", start);
 			}
@@ -223,7 +223,6 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 		}
 		OPENIVM_DEBUG_PRINT("[DuckLakeJoin] Reused source activity for %zu/%zu leaves\n",
 		                    (size_t)std::count(activity_known.begin(), activity_known.end(), true), N);
-		RefreshMetadata metadata(con);
 		// Skipping table-activity probes only retains extra terms; it cannot omit a required delta term.
 		for (size_t i = 0; i < N; i++) { // mull-ignore: cxx_lt_to_ge
 			if (activity_known[i]) {
@@ -239,7 +238,7 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 				continue;
 			}
 			auto metadata_activity =
-			    ProbeDuckLakeSnapshotActivity(metadata, con, input.context.view, table_names[i], table_catalogs[i],
+			    ProbeDuckLakeSnapshotActivity(metadata, input.context.view, table_names[i], table_catalogs[i],
 			                                  table_schemas[i], old_snapshots[i], current_snapshots[i]);
 			if (metadata_activity.ok) {
 				if (!metadata_activity.has_changes) {
@@ -250,7 +249,7 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 			auto changes = SqlUtils::DuckLakeChangesSQL("1", table_catalogs[i], table_schemas[i], table_names[i],
 			                                            old_snapshots[i], current_snapshots[i]);
 			// Failed probes fail open; the metadata path normally handles this before the SQL fallback.
-			if (!DeltaJoinProbeExists(con, "(" + changes + ") openivm_delta_probe", "DuckLakeJoin")) {
+			if (!DeltaJoinProbeExists(context, "(" + changes + ") openivm_delta_probe", "DuckLakeJoin")) {
 				empty_table_delta[i] = true;
 			}
 		}
@@ -294,8 +293,8 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 				// both the delta interval and the other table's snapshot.
 				auto &known = input.context.empty_changes;
 				auto previous = known.find(relation);
-				bool empty =
-				    previous == known.end() ? !DeltaJoinProbeExists(con, relation, "DuckLakeJoin") : previous->second;
+				bool empty = previous == known.end() ? !DeltaJoinProbeExists(context, relation, "DuckLakeJoin")
+				                                     : previous->second;
 				if (other_snapshot >= 0 && previous == known.end()) {
 					known.emplace(std::move(relation), empty);
 				}

@@ -42,11 +42,10 @@ struct RefreshCostEstimate {
 /// Plans the query, walks the plan tree to collect base table and pending delta
 /// cardinalities, and computes a cost estimate for both strategies. If sufficient
 /// execution history exists, applies learned regression to calibrate predictions.
-/// Runs inside the caller's transaction on `context`.
-RefreshCostEstimate EstimateViewRefreshCost(ClientContext &context, const string &view_query_sql,
+/// Plans, and reads the view's metadata and history, in the transaction of `metadata`.
+RefreshCostEstimate EstimateViewRefreshCost(RefreshMetadata &metadata, const string &view_query_sql,
                                             const string &view_name, const DeltaActivityResult &delta_activity,
-                                            const Value &creation_search_path,
-                                            shared_ptr<const RefreshMetadata::ViewRecord> record = nullptr);
+                                            const Value &creation_search_path);
 
 /// Pragma function: returns the refresh cost estimate for a view as a string.
 string RefreshCostQuery(ClientContext &context, const FunctionParameters &parameters);

@@ -55,11 +55,12 @@ DeltaPlanFragment CreateRegularOldNode(Binder &binder, unique_ptr<LogicalOperato
 vector<vector<DeltaJoinKeyProbe>> BuildJoinKeyProbes(LogicalOperator *root, const vector<JoinLeafInfo> &leaves,
                                                      bool trace_wrapped_leaves);
 
-// SELECT EXISTS over relation_sql. A failed or NULL probe answers true, so callers keep the term (fail open).
-bool DeltaJoinProbeExists(Connection &con, const string &relation_sql, const char *label);
+// SELECT EXISTS over relation_sql, read with QueryCommitted. A failed or NULL probe answers true, so callers keep the
+// term (fail open).
+bool DeltaJoinProbeExists(ClientContext &context, const string &relation_sql, const char *label);
 
 // Virtual columns cannot be checked against the physical change feed.
-bool NetDeltaProbeColumns(Connection &con, LogicalGet &get, vector<string> &columns);
+bool NetDeltaProbeColumns(ClientContext &context, LogicalGet &get, vector<string> &columns);
 string NetDeltaProbeSQL(const vector<string> &columns, const string &pending_rows);
 
 unique_ptr<LogicalOperator> &GetNodeAtPath(unique_ptr<LogicalOperator> &root, const vector<size_t> &path);

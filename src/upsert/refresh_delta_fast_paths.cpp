@@ -4,6 +4,7 @@
 #include "core/openivm_debug.hpp"
 #include "core/published_view.hpp"
 #include "core/sql_utils.hpp"
+#include "core/transaction_program.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
@@ -73,13 +74,14 @@ struct DuckLakeWriteRange {
 	};
 	unordered_map<string, Writes> tables;
 
-	bool Read(Connection &con, const string &catalog, int64_t lo, int64_t hi) {
+	// The history of a lake up to a snapshot is committed, so QueryCommitted reads it.
+	bool Read(ClientContext &context, const string &catalog, int64_t lo, int64_t hi) {
 		if (lo < 0 || hi <= lo) {
 			return false;
 		}
 		// SQLite's scan doesn't push down the interval. Use the same SQLite transaction
 		// as the attached catalog, keeping the join and the history-gap checks below.
-		auto sqlite = RefreshMetadata::DuckLakeSQLiteCatalog(con, catalog);
+		auto sqlite = RefreshMetadata::DuckLakeSQLiteCatalog(*context.db, catalog);
 		auto prefix = sqlite.empty() ? SqlUtils::QuoteIdentifier("__ducklake_metadata_" + catalog) + "." : "main.";
 		auto sql = "SELECT snapshot_id, changes_made FROM " + prefix + "ducklake_snapshot JOIN " + prefix +
 		           "ducklake_snapshot_changes USING (snapshot_id) WHERE snapshot_id BETWEEN " + to_string(lo) +
@@ -88,7 +90,7 @@ struct DuckLakeWriteRange {
 			sql = "SELECT snapshot_id::BIGINT, changes_made FROM system.main.sqlite_query(" +
 			      Value(sqlite).ToSQLString() + ", " + Value(sql).ToSQLString() + ")";
 		}
-		auto result = con.Query(sql);
+		auto result = QueryCommitted(context, sql);
 		if (result->HasError() || result->RowCount() != static_cast<idx_t>(hi - lo) + 1) {
 			return false;
 		}
@@ -360,8 +362,7 @@ static string BindCurrentPublications(SelectStatement &query, const vector<DuckL
 
 // A wide join can read the same DuckLake manifest many times. Resolve each table
 // at its own watermark, then check all outstanding ranges in one scan per catalog.
-static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metadata, Connection &con,
-                                                          const string &view_name,
+static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metadata, const string &view_name,
                                                           const vector<DuckLakeSourceSpec> &sources,
                                                           vector<PublicationScan> &publications) {
 	vector<DuckLakeTableActivity> results(sources.size());
@@ -440,7 +441,7 @@ static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metad
 			lo = MinValue(lo, pin < 0 ? source.old_snap : MinValue(pin, source.old_snap));
 		}
 		DuckLakeWriteRange writes;
-		if (writes.Read(con, entry.first, lo, hi)) {
+		if (writes.Read(metadata.Context(), entry.first, lo, hi)) {
 			for (auto &probe : pending) {
 				const auto &table = writes.tables[to_string(probe.table)];
 				auto watermark = sources[probe.index].old_snap;
@@ -479,7 +480,7 @@ static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metad
 			      "') ON snapshot_id BETWEEN least(p.lo,p.published) AND p.hi"
 			      " GROUP BY p.idx, p.lo, p.hi, p.published ORDER BY p.idx ASC";
 		}
-		auto result = con.Query(sql);
+		auto result = QueryCommitted(metadata.Context(), sql);
 		if (result->HasError() || result->RowCount() != pending.size()) {
 			continue; // Caller falls back to the row-level probes for these sources.
 		}
@@ -502,14 +503,14 @@ static vector<DuckLakeTableActivity> ProbeDuckLakeSources(RefreshMetadata &metad
 	return results;
 }
 
-DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, Connection &con, const string &view_name,
+DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, const string &view_name,
                                                     const string &table_name, const string &catalog_name,
                                                     const string &schema_name, int64_t last_snapshot_id,
                                                     int64_t current_snapshot_id) {
 	DuckLakeSourceSpec source {
 	    table_name, {catalog_name, schema_name, table_name}, last_snapshot_id, current_snapshot_id};
 	vector<PublicationScan> publications(1);
-	return ProbeDuckLakeSources(metadata, con, view_name, {source}, publications).front();
+	return ProbeDuckLakeSources(metadata, view_name, {source}, publications).front();
 }
 
 // Records a source. One whose changes could not be verified (`!ok`) counts as changed with deletes.
@@ -600,7 +601,7 @@ static bool IsInsertOnlyDeltaSummary(const DeltaActivityResult &summary, const v
 	       (summary.tables_with_changes <= 1 && delta_table_names.size() > 1);
 }
 
-DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
+DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, const RefreshTarget &target,
                                              const vector<string> &delta_table_names,
                                              optional_ptr<const DeltaStatsBySource> known_stats) {
 	const auto &view_name = target.view_name;
@@ -644,11 +645,12 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 	    })) {
 		query = SqlUtils::TryParseSelect(metadata.GetViewQuery(view_name));
 		if (query) {
-			RefreshMetadata::ReadCatalog(
-			    con, [&](ClientContext &client) { FindPublicationScans(client, *query, lake_sources, publications); });
+			SqlUtils::RunInTransaction(metadata.Context(), [&](ClientContext &client) {
+				FindPublicationScans(client, *query, lake_sources, publications);
+			});
 		}
 	}
-	auto lake_stats = ProbeDuckLakeSources(metadata, con, view_name, lake_sources, publications);
+	auto lake_stats = ProbeDuckLakeSources(metadata, view_name, lake_sources, publications);
 	idx_t standard_index = 0, lake_index = 0;
 	for (auto &dt : delta_table_names) {
 		if (lake_index < lake_sources.size() && lake_sources[lake_index].metadata_key == dt) {
@@ -698,7 +700,7 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 	return summary;
 }
 
-DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMetadata &metadata, Connection &con,
+DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMetadata &metadata,
                                              const RefreshTarget &target, RefreshType view_type,
                                              const vector<string> &delta_table_names,
                                              const DeltaActivityResult *precomputed_delta_activity,
@@ -713,7 +715,7 @@ DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMeta
 		flags.insert_only = facts->assume_insert_only;
 	} else {
 		auto summary = precomputed_delta_activity ? *precomputed_delta_activity
-		                                          : BuildDeltaActivityResult(metadata, con, target, delta_table_names);
+		                                          : BuildDeltaActivityResult(metadata, target, delta_table_names);
 		flags.insert_only = IsInsertOnlyDeltaSummary(summary, delta_table_names);
 		flags.active_delta_table_names = summary.active_delta_table_names;
 	}

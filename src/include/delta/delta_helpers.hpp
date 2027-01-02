@@ -1,6 +1,7 @@
 #ifndef OPENIVM_DELTA_HELPERS_HPP
 #define OPENIVM_DELTA_HELPERS_HPP
 
+#include "core/refresh_metadata.hpp"
 #include "delta/delta_plan_fragment.hpp"
 #include "duckdb.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -27,11 +28,11 @@ struct DeltaSourceState {
 using DeltaSourceCache = unordered_map<const TableCatalogEntry *, DeltaSourceState>;
 
 // The view's last_update watermark (and delta key) for source, memoized in cache.
-DeltaSourceState &LoadDeltaWatermark(Connection &con, const string &view_name, TableCatalogEntry &source,
+DeltaSourceState &LoadDeltaWatermark(RefreshMetadata &metadata, const string &view_name, TableCatalogEntry &source,
                                      DeltaSourceCache &cache);
 
 // The DuckLake snapshot `view_name` last applied from `table`, memoized in state.
-int64_t LoadDuckLakeLastSnapshot(Connection &con, const string &view_name, TableCatalogEntry &table,
+int64_t LoadDuckLakeLastSnapshot(RefreshMetadata &metadata, const string &view_name, TableCatalogEntry &table,
                                  DeltaSourceState &state);
 
 // An empty relation of `types`, whose last column is the multiplicity.
@@ -63,8 +64,8 @@ unique_ptr<Expression> CompareWeightToZero(ExpressionType comparison, const Logi
 // Restore the SQL arguments that DuckLake plan serialization omits.
 void PopulateDuckLakeChangeScanParameters(LogicalGet &get);
 
-DeltaPlanFragment CreateDeltaGetNode(ClientContext &context, Connection &con, Binder &binder, LogicalGet *old_get,
-                                     const string &view_name, DeltaSourceCache *cache = nullptr,
+DeltaPlanFragment CreateDeltaGetNode(ClientContext &context, RefreshMetadata &metadata, Binder &binder,
+                                     LogicalGet *old_get, const string &view_name, DeltaSourceCache *cache = nullptr,
                                      bool honor_source_projection = false);
 
 } // namespace duckdb

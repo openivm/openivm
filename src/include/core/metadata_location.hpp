@@ -75,22 +75,27 @@ public:
 	// The metadata location for a view stored in `view_catalog` (empty: the caller's
 	// default catalog). Throws when the selected catalog is missing or unsupported,
 	// or when a durable marker contradicts the configured placement.
-	static MetadataLocation At(Connection &con, const string &catalog, const string &schema);
+	// Native metadata belongs to the view catalog; external catalogs use the native default. Within that catalog,
+	// metadata stays in the schema that already holds it. New metadata uses openivm_metadata_schema, or main when it is
+	// unset. The transaction of `context` finds its own schemas and registries, so it keeps its registry even if the
+	// setting changes before it ends. A statement that committed a registry on another connection names that one as
+	// the `reader`: its own snapshot can predate what it committed there.
 	// Older versions kept the metadata of a lake outside it, where it stays until PRAGMA openivm_migrate_metadata moves
 	// it. `old_location` receives that place, and the result is then the one in the lake.
-	static MetadataLocation Resolve(ClientContext &context, Connection &con, const string &view_catalog,
-	                                optional_ptr<MetadataLocation> old_location = nullptr);
+	static MetadataLocation Resolve(ClientContext &context, const string &view_catalog = "",
+	                                optional_ptr<MetadataLocation> old_location = nullptr,
+	                                optional_ptr<ClientContext> reader = nullptr);
 	// The location that already has the views of `view_catalog`, whatever openivm_metadata_catalog selects.
-	static MetadataLocation Owner(ClientContext &context, Connection &con, const string &view_catalog);
+	static MetadataLocation Owner(ClientContext &context, const string &view_catalog);
 	// Every location that holds OpenIVM delta-table metadata: the configured location,
 	// marker targets and legacy native catalogs. Delta cleanup must consult all of them.
 	// Throws when a location is not attached, unless `only_attached` asks for the ones that can be read now.
-	static vector<MetadataLocation> All(Connection &con, const string &table = openivm::DELTA_TABLES_TABLE,
+	static vector<MetadataLocation> All(ClientContext &context, const string &table = openivm::DELTA_TABLES_TABLE,
 	                                    bool only_attached = false);
 
 	// Configured placement only refuses to coexist with materialized views registered
 	// in another location; existing databases must be migrated explicitly.
-	static void ValidateExclusive(Connection &con, const MetadataLocation &location);
+	static void ValidateExclusive(ClientContext &context, const MetadataLocation &location);
 	static void RequireWritable(const MetadataLocation &location, const string &operation);
 	// The first of these catalogs that is attached read-only; empty when all can be written.
 	static string ReadOnlyDatabase(ClientContext &context, const vector<string> &catalogs);
@@ -99,10 +104,10 @@ public:
 	static void RejectExplicitTransaction(ClientContext &context, const MetadataLocation &location,
 	                                      const string &data_catalog, const string &operation);
 	// DDL that records `location` as the owner of the OpenIVM objects in `data_catalog`.
-	static vector<string> MarkerDDL(Connection &con, const MetadataLocation &location, const string &data_catalog);
-	static bool IsNativeCatalog(Connection &con, const string &catalog);
+	static vector<string> MarkerDDL(DatabaseInstance &db, const MetadataLocation &location, const string &data_catalog);
+	static bool IsNativeCatalog(DatabaseInstance &db, const string &catalog);
 	// Whether `catalog` is attached with catalog type `type` ("duckdb", "ducklake", ...).
-	static bool IsCatalogType(Connection &con, const string &catalog, const string &type);
+	static bool IsCatalogType(DatabaseInstance &db, const string &catalog, const string &type);
 	// User-visible attached databases of catalog type `type`, in name order. Read from the
 	// database manager instead of duckdb_databases(), which costs a planned statement.
 	static vector<AttachedCatalog> AttachedCatalogs(DatabaseInstance &db, const string &type);

@@ -63,10 +63,10 @@ static string DeltaJoinProbeSQL(const string &relation_sql) {
 	return "SELECT EXISTS(SELECT 1 FROM " + relation_sql + " LIMIT 1)";
 }
 
-bool DeltaJoinProbeExists(Connection &con, const string &relation_sql, const char *label) {
+bool DeltaJoinProbeExists(ClientContext &context, const string &relation_sql, const char *label) {
 	auto sql = DeltaJoinProbeSQL(relation_sql);
 	OPENIVM_DEBUG_PRINT("[%s] Key probe SQL: %s\n", label, sql.c_str());
-	auto result = con.Query(sql);
+	auto result = QueryCommitted(context, sql);
 	if (result->HasError() || result->RowCount() == 0 || result->Collection().GetValue(0, 0).IsNull()) {
 		OPENIVM_DEBUG_PRINT("[%s] Could not probe key-domain intersection: %s\n", label,
 		                    result->HasError() ? result->GetError().c_str() : "no result");
@@ -84,11 +84,10 @@ static string DeltaKeysSQL(ClientContext &context, const JoinProbeSource &ref, c
 	       (filter.empty() ? "" : " AND " + filter) + ")";
 }
 
-// Whether delta_ref's pending keys meet other_ref's pending delta keys (other_is_delta) or its current base rows.
-// Without a connection the probe runs in the transaction program that is compiling this join.
-static bool DeltaKeyHasMatch(ClientContext &context, optional_ptr<Connection> con, const JoinProbeSource &delta_ref,
-                             const string &delta_column, const JoinProbeSource &other_ref, const string &other_column,
-                             bool other_is_delta) {
+// Whether delta_ref's pending keys meet other_ref's pending delta keys (other_is_delta) or its current base rows. The
+// probe runs in the transaction program that is compiling this join when there is one.
+static bool DeltaKeyHasMatch(ClientContext &context, const JoinProbeSource &delta_ref, const string &delta_column,
+                             const JoinProbeSource &other_ref, const string &other_column, bool other_is_delta) {
 	string relation = DeltaKeysSQL(context, delta_ref, delta_column, "openivm_delta") + " openivm_delta_keys JOIN ";
 	if (other_is_delta) {
 		relation += DeltaKeysSQL(context, other_ref, other_column, "openivm_other") +
@@ -101,8 +100,8 @@ static bool DeltaKeyHasMatch(ClientContext &context, optional_ptr<Connection> co
 		    " openivm_other ON openivm_delta_keys.openivm_key = " + QualifyColumn("openivm_other", other_column) +
 		    (filter.empty() ? "" : " WHERE " + filter);
 	}
-	if (con) {
-		return DeltaJoinProbeExists(*con, relation, "DeltaJoin");
+	if (!RunsTransactionProgram(context)) {
+		return DeltaJoinProbeExists(context, relation, "DeltaJoin");
 	}
 	return BooleanValue::Get(QueryTransactionProgram(context, DeltaJoinProbeSQL(relation))->GetRows().GetValue(0, 0));
 }
@@ -519,10 +518,10 @@ using TransitionKeyCTEIndexes = map<std::tuple<size_t, idx_t, bool>, idx_t>;
 // appearing in the delta is NOT sufficient: for a 1:many relationship (e.g. one customer with many
 // orders) a single changed order must not suppress the customer's row when other, unchanged orders
 // still match.
-static unique_ptr<LogicalOperator> BuildTransitioningKeySet(ClientContext &context, Connection &con, Binder &binder,
-                                                            LogicalGet *base_get, idx_t key_pos,
+static unique_ptr<LogicalOperator> BuildTransitioningKeySet(ClientContext &context, RefreshMetadata &metadata,
+                                                            Binder &binder, LogicalGet *base_get, idx_t key_pos,
                                                             const string &view_name, bool old_state) {
-	auto delta_result = CreateDeltaGetNode(context, con, binder, base_get, view_name, nullptr, true);
+	auto delta_result = CreateDeltaGetNode(context, metadata, binder, base_get, view_name, nullptr, true);
 	auto delta_renumbered = renumber_and_rebind_subtree(std::move(delta_result.op), binder);
 	auto delta_bindings = delta_renumbered.op->GetColumnBindings();
 	auto delta_types = delta_renumbered.op->types;
@@ -633,15 +632,15 @@ static unique_ptr<LogicalOperator> BuildTransitioningKeySet(ClientContext &conte
 	return std::move(projection);
 }
 
-static unique_ptr<LogicalOperator> GetTransitioningKeySetRef(ClientContext &context, Connection &con, Binder &binder,
-                                                             LogicalGet *base_get, idx_t key_pos, size_t leaf_index,
-                                                             const string &view_name, bool old_state,
+static unique_ptr<LogicalOperator> GetTransitioningKeySetRef(ClientContext &context, RefreshMetadata &metadata,
+                                                             Binder &binder, LogicalGet *base_get, idx_t key_pos,
+                                                             size_t leaf_index, const string &view_name, bool old_state,
                                                              TransitionKeyCTEIndexes &transition_cte_indexes,
                                                              vector<TransitioningKeyCTEDefinition> &transition_ctes) {
 	auto cached =
 	    transition_cte_indexes.emplace(std::make_tuple(leaf_index, key_pos, old_state), transition_ctes.size());
 	if (cached.second) {
-		auto node = BuildTransitioningKeySet(context, con, binder, base_get, key_pos, view_name, old_state);
+		auto node = BuildTransitioningKeySet(context, metadata, binder, base_get, key_pos, view_name, old_state);
 		D_ASSERT(node->types.size() == 1);
 		auto cte_index = binder.GenerateTableIndex();
 		auto types = node->types;
@@ -850,17 +849,17 @@ static const LogicalOperator *FindNodeAtPathConst(const LogicalOperator *root, c
 // rows whose full ON condition fails in the higher-order term (leaving no term to emit the
 // affected key). Guard those joins with an exact ANTI JOIN against the negative delta of the
 // null-supplying subtree under the join's full ON conditions instead.
-static void GuardKeptOuterJoinsForMask(ClientContext &context, Connection &con, Binder &binder, LogicalOperator *node,
-                                       const vector<JoinLeafInfo> &leaves, uint64_t leaf_has_delta_mask,
-                                       uint64_t old_state_mask, const string &view_name, bool portable_anti_guard,
-                                       TransitionKeyCTEIndexes &transition_cte_indexes,
+static void GuardKeptOuterJoinsForMask(ClientContext &context, RefreshMetadata &metadata, Binder &binder,
+                                       LogicalOperator *node, const vector<JoinLeafInfo> &leaves,
+                                       uint64_t leaf_has_delta_mask, uint64_t old_state_mask, const string &view_name,
+                                       bool portable_anti_guard, TransitionKeyCTEIndexes &transition_cte_indexes,
                                        vector<TransitioningKeyCTEDefinition> &transition_ctes, vector<size_t> &path,
                                        const KeptOuterJoinExactGuardContext *exact_guard = nullptr) {
 	// Guard children before wrapping the preserved subtree in an anti-join.
 	// The leaf paths describe the original tree and would be shifted by that wrapper.
 	for (size_t ci = 0; ci < node->children.size(); ci++) { // mull-ignore: cxx_lt_to_ge
 		path.push_back(ci);
-		GuardKeptOuterJoinsForMask(context, con, binder, node->children[ci].get(), leaves, leaf_has_delta_mask,
+		GuardKeptOuterJoinsForMask(context, metadata, binder, node->children[ci].get(), leaves, leaf_has_delta_mask,
 		                           old_state_mask, view_name, portable_anti_guard, transition_cte_indexes,
 		                           transition_ctes, path, exact_guard);
 		path.pop_back();
@@ -990,7 +989,7 @@ static void GuardKeptOuterJoinsForMask(ClientContext &context, Connection &con, 
 		// Only a true 0<->>0 match-count transition (see BuildTransitioningKeySet) means
 		// the key is fully owned by the higher-order term.
 		auto transitioning_keys = GetTransitioningKeySetRef(
-		    context, con, binder,
+		    context, metadata, binder,
 		    old_state_mask & (1ULL << null_leaf_idx) ? GetLeafScan(leaves[null_leaf_idx]) : current_null_side_get,
 		    key_pos, null_leaf_idx, view_name, (old_state_mask & (1ULL << null_leaf_idx)) != 0, transition_cte_indexes,
 		    transition_ctes);
@@ -1239,8 +1238,8 @@ bool FactsProveSourceUnchanged(const openivm::CompileFacts &facts, TableCatalogE
 }
 
 // Use the same value identities for both whole-feed and per-group cancellation checks.
-bool NetDeltaProbeColumns(Connection &con, LogicalGet &get, vector<string> &columns) {
-	auto collation = Settings::Get<DefaultCollationSetting>(*con.context);
+bool NetDeltaProbeColumns(ClientContext &context, LogicalGet &get, vector<string> &columns) {
+	auto collation = Settings::Get<DefaultCollationSetting>(context);
 	for (auto &id : get.GetColumnIds()) {
 		if (id.IsVirtualColumn() || id.GetPrimaryIndex() >= get.names.size()) {
 			return false;
@@ -1260,16 +1259,16 @@ string NetDeltaProbeSQL(const vector<string> &columns, const string &pending_row
 	       " HAVING SUM(" + mul + ") <> 0 LIMIT 1";
 }
 
-static bool DeltaNetsToNothing(ClientContext &context, Connection &con, LogicalGet &get, const string &pending_rows,
+static bool DeltaNetsToNothing(ClientContext &context, LogicalGet &get, const string &pending_rows,
                                unordered_map<string, bool> &known) {
 	vector<string> columns;
-	if (!NetDeltaProbeColumns(con, get, columns)) {
+	if (!NetDeltaProbeColumns(context, get, columns)) {
 		return false;
 	}
 	auto changes = NetDeltaProbeSQL(columns, pending_rows);
 	auto entry = known.find(changes);
 	if (entry == known.end()) {
-		entry = known.emplace(changes, QueryFindsNoRow(context, con, changes)).first;
+		entry = known.emplace(changes, QueryFindsNoRow(context, changes)).first;
 	}
 	return entry->second;
 }
@@ -1278,7 +1277,7 @@ static bool DeltaNetsToNothing(ClientContext &context, Connection &con, LogicalG
 /// refresh's delta activity (CompileFacts::delta_activity) when it already counted that source.
 /// Returns both insert_only_mask (no deletes) and empty_mask (no rows at all).
 /// Also records each catalog leaf's watermark and physical delta in probe_sources for key-domain probes.
-static DeltaStatus DetectDeltaStatus(ClientContext &context, Connection &con, const string &view_name,
+static DeltaStatus DetectDeltaStatus(ClientContext &context, RefreshMetadata &metadata, const string &view_name,
                                      const vector<JoinLeafInfo> &leaves, DeltaSourceCache &cache,
                                      unordered_map<string, bool> &empty_changes, vector<JoinProbeSource> &probe_sources,
                                      const openivm::CompileFacts &facts) {
@@ -1338,12 +1337,12 @@ static DeltaStatus DetectDeltaStatus(ClientContext &context, Connection &con, co
 			continue;
 		} else {
 			// Get last_update timestamp for this view+table pair
-			auto &watermark = LoadDeltaWatermark(con, view_name, *table_ref, cache);
+			auto &watermark = LoadDeltaWatermark(metadata, view_name, *table_ref, cache);
 			if (!watermark.watermark_error.empty() || watermark.last_update.IsNull()) {
 				continue;
 			}
 			string last_update = watermark.last_update.ToString();
-			auto delta_table_sql = RefreshMetadata(con).ResolveDeltaQualifiedName(
+			auto delta_table_sql = metadata.ResolveDeltaQualifiedName(
 			    view_name, watermark.delta_key, table_ref->ParentCatalog().GetName().GetIdentifierName(),
 			    table_ref->schema.name.GetIdentifierName());
 			probe_sources[i] = {get, delta_table_sql, last_update};
@@ -1353,11 +1352,12 @@ static DeltaStatus DetectDeltaStatus(ClientContext &context, Connection &con, co
 			// 5% of the source table), avoiding both a hard-coded absolute-only
 			// threshold and silly behavior on very small tables.
 			auto pending = delta_table_sql + " WHERE " + SqlUtils::DeltaSinceWatermarkSQL(last_update);
-			auto result = con.Query(
+			auto result = QueryCommitted(
+			    context,
 			    "SELECT (SELECT COUNT(*) FROM " + pending + "), (SELECT COUNT(*) FROM " + pending + " AND " +
-			    string(openivm::MULTIPLICITY_COL) + " < 0), (SELECT COUNT(*) FROM " +
-			    SqlUtils::FullName(table_ref->ParentCatalog().GetName(), table_ref->schema.name, table_ref->name) +
-			    ")");
+			        string(openivm::MULTIPLICITY_COL) + " < 0), (SELECT COUNT(*) FROM " +
+			        SqlUtils::FullName(table_ref->ParentCatalog().GetName(), table_ref->schema.name, table_ref->name) +
+			        ")");
 			if (result->HasError()) {
 				continue;
 			}
@@ -1384,7 +1384,7 @@ static DeltaStatus DetectDeltaStatus(ClientContext &context, Connection &con, co
 				OPENIVM_DEBUG_PRINT("[DeltaJoin] Leaf %zu (%s) has insert-only delta\n", i,
 				                    table_ref.get()->name.c_str());
 			} else if (facts.left_join_scope_keys_only &&
-			           DeltaNetsToNothing(context, con, *get,
+			           DeltaNetsToNothing(context, *get,
 			                              probe_sources[i].delta_table_sql + " WHERE " +
 			                                  SqlUtils::DeltaSinceWatermarkSQL(probe_sources[i].last_update),
 			                              empty_changes)) {
@@ -1990,9 +1990,6 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 	bool key_domain_probe_enabled =
 	    !compile_only && skip_empty_enabled && !has_left_join &&
 	    (non_empty_leaf_count == 1 || all_non_empty_deltas_are_tiny); // mull-ignore: cxx_eq_to_ne
-	const bool probe_in_program = RunsTransactionProgram(context);
-	unique_ptr<Connection> key_probe_con;
-	unique_ptr<ScopedDefaultCollation> probe_collation;
 	uint64_t raw_delta_key_mask = 0;
 	if (key_domain_probe_enabled) {
 		// Non-linear inputs can emit keys outside their source delta, as when a LIMIT refills.
@@ -2000,15 +1997,6 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 			if (!key_probes[i].empty() && LeafPreservesInsertOnly(leaves[i])) {
 				raw_delta_key_mask |= 1ULL << i;
 			}
-		}
-		if (raw_delta_key_mask && !probe_in_program) {
-			key_probe_con = make_uniq<Connection>(HelperConnection(context));
-			// Probe committed watermarks in the metadata schema the compiler selected.
-			RefreshMetadata::UseSameLocation(*input.context.metadata_con.context, *key_probe_con);
-			probe_collation = make_uniq<ScopedDefaultCollation>(*key_probe_con->context,
-			                                                    Value(Settings::Get<DefaultCollationSetting>(context)));
-			// Key expressions can cast through TIMESTAMPTZ; probe them in the TimeZone the program plans under.
-			SqlUtils::CopyTimeZone(context, *key_probe_con->context);
 		}
 	}
 
@@ -2049,8 +2037,8 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 					                       i > probe.other_leaf)) { // mull-ignore: cxx_gt_to_ge,cxx_gt_to_le
 						continue;
 					}
-					if (!DeltaKeyHasMatch(context, key_probe_con.get(), leaf_refs[i], probe.delta_column,
-					                      leaf_refs[probe.other_leaf], probe.other_column, other_is_delta)) {
+					if (!DeltaKeyHasMatch(context, leaf_refs[i], probe.delta_column, leaf_refs[probe.other_leaf],
+					                      probe.other_column, other_is_delta)) {
 						key_domain_empty = true;
 						break;
 					}
@@ -2114,7 +2102,7 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 				const KeptOuterJoinExactGuardContext *exact_guard_ptr =
 				    input.context.model.type == RefreshType::SIMPLE_PROJECTION ? &exact_guard : nullptr;
 				vector<size_t> path;
-				GuardKeptOuterJoinsForMask(context, input.context.metadata_con, binder, term.get(), leaves,
+				GuardKeptOuterJoinsForMask(context, input.context.metadata, binder, term.get(), leaves,
 				                           leaf_has_delta_mask, 0, input.context.view, portable_anti_guard,
 				                           transition_cte_indexes, transition_ctes, path, exact_guard_ptr);
 			}
@@ -2183,8 +2171,8 @@ DeltaPlanFragment CompileRegularLeafDelta(const DeltaOperatorInput &input, Clien
 	if (leaf_node->type == LogicalOperatorType::LOGICAL_GET) {
 		auto &get = leaf_node->Cast<LogicalGet>();
 		auto original_bindings = leaf_node->GetColumnBindings();
-		auto delta = CreateDeltaGetNode(context, input.context.metadata_con, binder, &get, input.context.view,
-		                                &source_cache, true);
+		auto delta =
+		    CreateDeltaGetNode(context, input.context.metadata, binder, &get, input.context.view, &source_cache, true);
 		auto delta_bindings = delta.op->GetColumnBindings();
 		// DuckDB 2.0 can expose projected GET bindings using their sparse physical
 		// positions (for example 1,2,3 when position 0 is filter-only). Delta
@@ -3104,7 +3092,7 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	DeltaStatus delta_status = {0, 0, 0, 0};
 	vector<JoinProbeSource> probe_sources(N);
 	if (!all_ducklake) {
-		delta_status = DetectDeltaStatus(context, input.context.metadata_con, input.context.view, leaves, source_cache,
+		delta_status = DetectDeltaStatus(context, input.context.metadata, input.context.view, leaves, source_cache,
 		                                 input.context.empty_changes, probe_sources, compile_facts);
 	}
 	// A native refresh knows which deltas are pending: inclusion-exclusion builds 2^k - 1 terms for k changed leaves,
@@ -3150,7 +3138,7 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 		TransitionKeyCTEIndexes transition_cte_indexes;
 		DuckLakeNullPaddingGuard guard;
 		if (!input.context.model.group_columns.empty() && !input.context.model.aggregate_types.empty()) {
-			RefreshMetadata metadata(input.context.metadata_con);
+			auto &metadata = input.context.metadata;
 			RefreshMetadata::LeftJoinSecondaryMeta secondary;
 			// Old stored correction programs use the previous primary-delta convention.
 			if (metadata.GetLeftJoinSecondaryMeta(input.context.view, secondary) &&
@@ -3158,8 +3146,8 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 			     secondary.sql.find(openivm::LJSEC_OLD_NATIVE_DELTA_PREFIX) != string::npos)) {
 				guard = [&](unique_ptr<LogicalOperator> &term, uint64_t active_mask, uint64_t old_mask) {
 					vector<size_t> path;
-					GuardKeptOuterJoinsForMask(context, input.context.metadata_con, binder, term.get(), leaves,
-					                           active_mask, old_mask, input.context.view,
+					GuardKeptOuterJoinsForMask(context, input.context.metadata, binder, term.get(), leaves, active_mask,
+					                           old_mask, input.context.view,
 					                           compile_facts.target_dialect != SqlDialect::DUCKDB,
 					                           transition_cte_indexes, transition_ctes, path);
 				};

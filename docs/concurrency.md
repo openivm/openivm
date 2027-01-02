@@ -96,6 +96,12 @@ call, including uncommitted changes. Cross-system refreshes that run on helper
 connections, including DuckLake targets with implicit control metadata, read
 committed changes. Commit source writes before refreshing those views.
 
+`PRAGMA refresh_status`, `refresh_cost`, `refresh_history`, `openivm_files` and
+`openivm_compile_with_facts` read the registry in the caller's transaction, so they
+know a view that the transaction created and no longer know one that it dropped.
+`PRAGMA refresh_cost` still counts committed rows: a pragma cannot run a query in
+its caller's transaction. A refresh counts the rows its own transaction sees.
+
 ## Side effects of loading OpenIVM
 
 OpenIVM respects the caller's `preserve_insertion_order` setting and DuckDB's database default. Internal helper

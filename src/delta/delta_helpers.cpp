@@ -48,7 +48,7 @@ void PopulateDuckLakeChangeScanParameters(LogicalGet &get) {
 	                  Value::BIGINT(static_cast<int64_t>(info.snapshot.snapshot_id))};
 }
 
-DeltaSourceState &LoadDeltaWatermark(Connection &con, const string &view_name, TableCatalogEntry &source,
+DeltaSourceState &LoadDeltaWatermark(RefreshMetadata &metadata, const string &view_name, TableCatalogEntry &source,
                                      DeltaSourceCache &cache) {
 	auto &state = cache[&source];
 	if (state.watermark_loaded) {
@@ -56,9 +56,8 @@ DeltaSourceState &LoadDeltaWatermark(Connection &con, const string &view_name, T
 	}
 	state.watermark_loaded = true;
 	state.delta_key = SqlUtils::DeltaName(source.name.GetIdentifierName());
-	auto stored = RefreshMetadata(con).ReadSource(
-	    view_name, state.delta_key, source.ParentCatalog().GetName().GetIdentifierName(),
-	    source.schema.name.GetIdentifierName(), {"last_update", "table_name"});
+	auto stored = metadata.ReadSource(view_name, state.delta_key, source.ParentCatalog().GetName().GetIdentifierName(),
+	                                  source.schema.name.GetIdentifierName(), {"last_update", "table_name"});
 	if (stored.error.HasError()) {
 		state.watermark_error = stored.error.Message();
 	} else if (!stored.rows.empty()) {
@@ -261,7 +260,7 @@ DeltaPlanFragment CompactDeltaNode(ClientContext &context, Binder &binder, uniqu
 	return {std::move(remap_proj), compact_mul_binding};
 }
 
-int64_t LoadDuckLakeLastSnapshot(Connection &con, const string &view_name, TableCatalogEntry &table,
+int64_t LoadDuckLakeLastSnapshot(RefreshMetadata &metadata, const string &view_name, TableCatalogEntry &table,
                                  DeltaSourceState &state) {
 	if (state.has_last_snapshot) {
 		return state.last_snapshot;
@@ -269,9 +268,7 @@ int64_t LoadDuckLakeLastSnapshot(Connection &con, const string &view_name, Table
 	auto catalog_name = table.ParentCatalog().GetName().GetIdentifierName();
 	auto schema_name = table.schema.name.GetIdentifierName();
 	auto table_name = table.name.GetIdentifierName();
-	// Reuse the compiler metadata connection, including its transaction-local snapshot.
-	auto stored =
-	    RefreshMetadata(con).ReadSource(view_name, table_name, catalog_name, schema_name, {"last_snapshot_id"});
+	auto stored = metadata.ReadSource(view_name, table_name, catalog_name, schema_name, {"last_snapshot_id"});
 	if (stored.error.HasError()) {
 		throw Exception(ExceptionType::CATALOG, "IVM: could not read DuckLake snapshot metadata for view '" +
 		                                            view_name + "': " + stored.error.Message());
@@ -292,7 +289,7 @@ int64_t LoadDuckLakeLastSnapshot(Connection &con, const string &view_name, Table
 
 /// Build a DuckLake delta scan by directly constructing LogicalGet nodes
 /// with SCAN_INSERTIONS / SCAN_DELETIONS, avoiding SQL string round-trips.
-static DeltaPlanFragment CreateDuckLakeDeltaNode(ClientContext &context, Connection &con, Binder &binder,
+static DeltaPlanFragment CreateDuckLakeDeltaNode(ClientContext &context, RefreshMetadata &metadata, Binder &binder,
                                                  LogicalGet *old_get, const string &view_name, DeltaSourceState &state,
                                                  bool honor_source_projection) {
 	// Copied DuckDB 2.0 scans can expose their projected bindings before their
@@ -315,7 +312,7 @@ static DeltaPlanFragment CreateDuckLakeDeltaNode(ClientContext &context, Connect
 	}
 	OPENIVM_DEBUG_PRINT("\n");
 
-	int64_t last_snap = LoadDuckLakeLastSnapshot(con, view_name, table_ref->Cast<TableCatalogEntry>(), state);
+	int64_t last_snap = LoadDuckLakeLastSnapshot(metadata, view_name, table_ref->Cast<TableCatalogEntry>(), state);
 
 	// Get current snapshot from the old_get's existing DuckLake scan info (no SQL needed).
 	auto &old_func_info = old_get->function.function_info->Cast<DuckLakeFunctionInfo>();
@@ -458,14 +455,15 @@ unique_ptr<Expression> CompareWeightToZero(ExpressionType comparison, const Logi
 	    make_uniq<BoundConstantExpression>(Value::INTEGER(0).DefaultCastAs(mul_type)));
 }
 
-DeltaPlanFragment CreateDeltaGetNode(ClientContext &context, Connection &con, Binder &binder, LogicalGet *old_get,
-                                     const string &view_name, DeltaSourceCache *cache, bool honor_source_projection) {
+DeltaPlanFragment CreateDeltaGetNode(ClientContext &context, RefreshMetadata &metadata, Binder &binder,
+                                     LogicalGet *old_get, const string &view_name, DeltaSourceCache *cache,
+                                     bool honor_source_projection) {
 	DeltaSourceCache local_cache;
 	auto &sources = cache ? *cache : local_cache;
 	// DuckLake tables: use native change tracking via direct plan construction
 	auto table_ref = old_get->GetTable();
 	if (table_ref.get() && table_ref->ParentCatalog().GetCatalogType() == "ducklake") {
-		return CreateDuckLakeDeltaNode(context, con, binder, old_get, view_name, sources[table_ref.get()],
+		return CreateDuckLakeDeltaNode(context, metadata, binder, old_get, view_name, sources[table_ref.get()],
 		                               honor_source_projection);
 	}
 	OPENIVM_DEBUG_PRINT("[CreateDeltaGet] Creating delta get for view '%s', original table_index=%lu\n",
@@ -550,7 +548,7 @@ DeltaPlanFragment CreateDeltaGetNode(ClientContext &context, Connection &con, Bi
 	CopyTableFilters(*old_get, *delta_get_node);
 
 	// Timestamp filter
-	auto &watermark = LoadDeltaWatermark(con, view_name, *source_table, sources);
+	auto &watermark = LoadDeltaWatermark(metadata, view_name, *source_table, sources);
 	if (!watermark.watermark_error.empty()) {
 		throw Exception(ExceptionType::EXECUTOR, "IVM: failed to read last_update for view '" + view_name +
 		                                             "', table '" + table_name + "': " + watermark.watermark_error);

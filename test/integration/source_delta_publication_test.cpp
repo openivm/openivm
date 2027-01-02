@@ -646,8 +646,8 @@ static void TestSchemaCascade(bool explicit_transaction, bool commit, bool cross
 	string auxiliary_table;
 	RefreshMetadata::CountDistinctAuxMeta auxiliary_meta;
 	for (idx_t index = 0; index < removed.size(); index++) {
-		RefreshMetadata::UseCatalog(*owner.context, helper, removed[index].first);
-		RefreshMetadata metadata(helper);
+		RefreshMetadata metadata(*helper.context,
+		                         RefreshMetadata::ResolveLocation(*owner.context, removed[index].first));
 		auto key = metadata.FindViewKey(removed[index].first, removed[index].second, removed_names[index]);
 		if (key.empty()) {
 			throw InvalidInputException("Schema CASCADE fixture has no registered MV");
@@ -676,9 +676,9 @@ static void TestSchemaCascade(bool explicit_transaction, bool commit, bool cross
 		}
 	}
 	auto check_auxiliary_state = [&]() {
-		if (!RefreshMetadata(helper).TableColumnsMatch(
-		        "memory", "Internal Space", auxiliary_meta.aux_table,
-		        RefreshMetadata::ExpectedCountDistinctAuxColumns(auxiliary_meta))) {
+		if (!RefreshMetadata(*helper.context, RefreshMetadata::ResolveLocation(*owner.context, "memory"))
+		         .TableColumnsMatch("memory", "Internal Space", auxiliary_meta.aux_table,
+		                            RefreshMetadata::ExpectedCountDistinctAuxColumns(auxiliary_meta))) {
 			throw InvalidInputException("Schema CASCADE changed the auxiliary column identity");
 		}
 		auto expected =

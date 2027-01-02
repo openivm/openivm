@@ -27,8 +27,8 @@ shared_ptr<SeparateMetadata> SeparateMetadata::TryGet(ClientContext &refresh) {
 
 SeparateMetadata::SeparateMetadata(ClientContext &refresh, const string &view_catalog, const string &view_name_p,
                                    Commit order)
-    : con(refresh), location(RefreshMetadata::UseCatalog(refresh, con, view_catalog)), view_name(view_name_p),
-      order(order), lease(refresh, location, view_name) {
+    : con(refresh), location(RefreshMetadata::ResolveLocation(refresh, view_catalog, con.context.get())),
+      view_name(view_name_p), order(order), lease(refresh, location, view_name) {
 	if (lease.Active() && order == Commit::MARKED) {
 		epoch = ReadEpoch();
 	}

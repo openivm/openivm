@@ -122,7 +122,7 @@ static unique_ptr<LogicalOperator> BuildOldScanBag(const DeltaOperatorInput &inp
 			return scan;
 		}
 		auto old_snapshot =
-		    LoadDuckLakeLastSnapshot(input.context.metadata_con, input.context.view, *table, source_cache[table.get()]);
+		    LoadDuckLakeLastSnapshot(input.context.metadata, input.context.view, *table, source_cache[table.get()]);
 		OPENIVM_DEBUG_PRINT("[DeltaTopK] DuckLake scan pinned to snapshot %lld\n",
 		                    static_cast<long long>(old_snapshot));
 		info.snapshot.snapshot_id = static_cast<idx_t>(old_snapshot);

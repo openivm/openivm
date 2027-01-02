@@ -176,8 +176,6 @@ public:
 	static void CopySessionSetting(ClientContext &from, ClientContext &to, const string &name);
 	// Copies TimeZone and Calendar, the two settings ICU binds timestamp casts with.
 	static void CopyTimeZone(ClientContext &from, ClientContext &to);
-	// Copies max_expression_depth, a built-in setting that CopySessionSetting (extension options only) skips.
-	static void CopyExpressionDepth(ClientContext &from, ClientContext &to);
 	static void CopyDefaultCollation(ClientContext &from, ClientContext &to);
 	/// The connection's current_database(), or empty when it cannot be read.
 	static string CurrentDatabase(Connection &con);

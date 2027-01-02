@@ -4,7 +4,6 @@
 #include "core/ivm_view_classifier.hpp"
 #include "delta/delta_helpers.hpp"
 #include "delta/delta_plan_fragment.hpp"
-#include "duckdb/main/connection.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 
 #include <unordered_map>
@@ -13,7 +12,8 @@ namespace duckdb {
 
 struct DeltaCompileContext {
 	OptimizerExtensionInput &input;
-	Connection &metadata_con;
+	//! Reads the registry of the view in the transaction that plans, without a cached record.
+	RefreshMetadata metadata;
 	const string &view;
 	const DeltaViewModel &model;
 	// The persisted type decides if DISTINCT and aggregates emit result rows or aggregate state.
@@ -34,7 +34,7 @@ struct DeltaCompileContext {
 
 class DeltaCompiler {
 public:
-	DeltaCompiler(OptimizerExtensionInput &input, Connection &metadata_con, const string &view,
+	DeltaCompiler(OptimizerExtensionInput &input, const MetadataLocation &location, const string &view,
 	              const DeltaViewModel &model, RefreshType storage_type, vector<idx_t> scope_key_positions = {});
 
 	// A copied subtree has no model nodes: it is compiled by operator kind.

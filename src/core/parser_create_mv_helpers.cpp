@@ -357,11 +357,12 @@ void InitializeMVMetadata(ClientContext &context, Connection &con, const string 
 }
 
 void UpgradeExistingMetadata(DatabaseInstance &db) {
+	// LOAD has no session: the upgrade runs and commits on a connection of its own.
 	Connection con(db);
 	auto &context = *con.context;
 	MetadataLocation location;
 	try {
-		location = RefreshMetadata::UseCatalog(context, con);
+		location = RefreshMetadata::ResolveLocation(context);
 	} catch (std::exception &ex) {
 		// The location can name a database that is attached after LOAD. Statements that need the metadata resolve it
 		// again and report what is wrong with it.

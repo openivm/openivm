@@ -128,6 +128,12 @@ SELECT type FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_nam
 ----
 3
 
+# The macro is in the caller's default database, not in the lake. A compilation for Spark finds it there too.
+query I
+SELECT count(*) > 0 FROM openivm_compile_with_facts('dl.mv_emp_dynamic', '{"target_dialect":"spark","compile_only":true}');
+----
+true
+
 statement ok
 SET openivm_profile_refresh = true;
 

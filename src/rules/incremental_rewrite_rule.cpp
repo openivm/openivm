@@ -116,7 +116,8 @@ static unique_ptr<SQLStatement> LoadStoredViewStatement(ClientContext &context, 
 	return std::move(parser.statements[0]);
 }
 
-unique_ptr<LogicalOperator> IncrementalRewriteRule::PlanDelta(ClientContext &context, Binder &binder, Connection &con,
+unique_ptr<LogicalOperator> IncrementalRewriteRule::PlanDelta(ClientContext &context, Binder &binder,
+                                                              const MetadataLocation &location,
                                                               shared_ptr<const RefreshMetadata::ViewRecord> record,
                                                               const string &view_catalog, const string &view_schema,
                                                               const string &view, bool window_partition_keys) {
@@ -124,7 +125,7 @@ unique_ptr<LogicalOperator> IncrementalRewriteRule::PlanDelta(ClientContext &con
 	OptimizerExtensionInput input {context, delta_optimizer, nullptr};
 	unique_ptr<LogicalOperator> plan;
 
-	RefreshMetadata metadata(con);
+	RefreshMetadata metadata(context, location);
 	metadata.UseView(std::move(record));
 	Planner planner(context);
 	Value creation_search_path;
@@ -244,7 +245,7 @@ unique_ptr<LogicalOperator> IncrementalRewriteRule::PlanDelta(ClientContext &con
 			scope_key_positions.push_back(key - output_names.begin());
 		}
 	}
-	DeltaCompiler compiler(input, con, view, delta_model, storage_type, scope_key_positions);
+	DeltaCompiler compiler(input, location, view, delta_model, storage_type, scope_key_positions);
 
 	OPENIVM_DEBUG_PRINT("[IVM Rewrite] === Starting IR delta compilation ===\n");
 	auto root = optimized_plan.get();

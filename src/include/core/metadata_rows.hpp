@@ -16,8 +16,6 @@ struct MetadataRead {
 	vector<string> columns;
 	vector<pair<string, string>> keys;
 	string skipped_column = "";
-	// Reads the table of this location instead of the one `con` selected.
-	optional_ptr<const MetadataLocation> location = nullptr;
 };
 
 struct MetadataRows {
@@ -35,11 +33,14 @@ void ScanNativeTable(ClientContext &context, TableCatalogEntry &table, const vec
                      optional_ptr<TableFilterSet> filters, const std::function<void(DataChunk &)> &consume,
                      bool append_row_id = false);
 
-// Reads metadata tables in one snapshot. A connection that reads through another transaction
-// (RefreshMetadata::ReadThroughTransaction) scans native tables there; any other in its own. Native tables are scanned
-// directly, without planning a statement; tables of a remote metadata catalog are queried.
-vector<MetadataRows> ReadMetadata(Connection &con, const vector<MetadataRead> &reads);
-MetadataRows ReadMetadata(Connection &con, const MetadataRead &read);
+// Reads metadata tables of `location` in one snapshot. Native tables are scanned in the transaction of `context`,
+// including its own changes, without planning a statement. A statement cannot run a query in its own transaction, so
+// the tables of a remote metadata catalog are queried on a connection of its own, which reads what is committed.
+vector<MetadataRows> ReadMetadata(ClientContext &context, const MetadataLocation &location,
+                                  const vector<MetadataRead> &reads);
+MetadataRows ReadMetadata(ClientContext &context, const MetadataLocation &location, const MetadataRead &read);
+// Whether ReadMetadata would find the table.
+bool MetadataTableExists(ClientContext &context, const MetadataLocation &location, const string &table);
 
 } // namespace duckdb
 

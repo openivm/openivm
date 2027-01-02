@@ -25,7 +25,8 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
                            bool direct_native_refresh = false, const RowIdentity &identity = {},
                            const string &previous_rows = "");
 // Whether any view consumes the visible delta in catalog.schema.
-bool PublishedDeltaHasConsumers(Connection &con, const string &view_name, const string &catalog, const string &schema);
+bool PublishedDeltaHasConsumers(ClientContext &context, const string &view_name, const string &catalog,
+                                const string &schema);
 string BuildSharedProjectionDeltaSQL(const string &view_name, const string &prefix, const string &appended_rows,
                                      const vector<string> &publication_columns, const string &metadata_table,
                                      const vector<string> &delta_metadata_tables, const string &net_table,

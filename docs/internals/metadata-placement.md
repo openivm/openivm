@@ -26,9 +26,9 @@ rejected; a catalog name alone never enables a new backend.
 
 Code: `src/include/core/metadata_location.hpp` defines `MetadataLocation` and
 `MetadataLocator`. Every metadata read and write resolves its location there:
-`RefreshMetadata::UseCatalog` selects it on helper connections, and every generated
-statement that names a metadata table qualifies it with the resolved catalog **and**
-schema. When enabled with `SET openivm_archive_compiled_sql = true`, the compiled-SQL
+`RefreshMetadata::ResolveLocation` finds it once per statement, every read names it, and
+every generated statement that names a metadata table qualifies it with the resolved
+catalog **and** schema. When enabled with `SET openivm_archive_compiled_sql = true`, the compiled-SQL
 archive (#83) follows the same rule: native refreshes write it
 in their data transaction, transactional refreshes in the caller's transaction, and
 cross-catalog or remote refreshes in one metadata transaction after the refresh committed,
@@ -515,9 +515,9 @@ Inside an explicit transaction, lifecycle planning scans the metadata tables in 
 transaction, so ownership it added or removed is visible to its later statements. The
 consumers of a shared source delta also include views that others committed after its
 snapshot; `LifecycleChanges` records the views this transaction created, replaced or
-dropped, whose committed rows no longer count. Every read names its metadata location:
-source planning may change a helper's search path without redirecting replacement,
-DROP, or commit-time consumer checks to a user schema.
+dropped, whose committed rows no longer count. Every read names its metadata location,
+so no search path can redirect replacement, DROP, or commit-time consumer checks to a
+user schema.
 Ordinary table DROP binds through the native planner after earlier batch statements
 execute. Scratch tables are therefore resolved in the temporary catalog, rather
 than assigned the control metadata schema before their CREATE has executed.
