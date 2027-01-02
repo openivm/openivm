@@ -4,6 +4,10 @@
 
 require openivm
 
+# These assertions read the statements that maintain a window view's separate published table.
+statement ok
+SET openivm_shared_native_publication = false;
+
 statement ok
 SET openivm_files_path='__TEST_DIR__';
 
@@ -40,9 +44,9 @@ CREATE MATERIALIZED VIEW cwj_mv AS
       ON c.tax_id = t.tx_id;
 
 # ==========================================
-# Native publication needs a signed raw delta to restrict the old/new comparison
-# to affected partitions even without an explicit cascade request. The program
-# must use that scope and clean up the raw delta afterward.
+# Without an explicit cascade request nothing reads the raw delta. Native publication
+# restricts the old/new comparison to the affected partition keys, and the program
+# writes no raw delta rows.
 # ==========================================
 
 query IT
@@ -57,12 +61,12 @@ LIMIT 1;
 
 query I
 SELECT CASE WHEN
-       string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE OR REPLACE TEMP TABLE openivm_affected___openivm_mv_6d656d6f7279_6d61696e_63776a5f6d76_ AS%'
+       string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE TEMP TABLE openivm_affected___openivm_mv_6d656d6f7279_6d61696e_63776a5f6d76_ AS%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%DELETE FROM %openivm_data___openivm_mv_6d656d6f7279_6d61696e_63776a5f6d76_%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%INSERT INTO %openivm_data___openivm_mv_6d656d6f7279_6d61696e_63776a5f6d76_%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%DELETE FROM memory.main.openivm_delta___openivm_mv_6d656d6f7279_6d61696e_63776a5f6d76_%'
-   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%INSERT INTO memory.main.openivm_delta___openivm_mv_6d656d6f7279_6d61696e_63776a5f6d76_%'
-   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%SEMI JOIN memory.main.openivm_delta___openivm_mv_6d656d6f7279_6d61696e_63776a5f6d76_ d ON%'
+   AND string_agg(sql, ' ' ORDER BY stmt_order) NOT LIKE '%INSERT INTO memory.main.openivm_delta___openivm_mv_6d656d6f7279_6d61696e_63776a5f6d76_%'
+   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%SEMI JOIN openivm_affected___openivm_mv_6d656d6f7279_6d61696e_63776a5f6d76_ d ON%'
    THEN 1 ELSE 0 END
 FROM openivm_compile_with_facts(
     'cwj_mv',
@@ -89,7 +93,7 @@ LIMIT 1;
 
 query I
 SELECT CASE WHEN
-       string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE OR REPLACE TEMP TABLE openivm_affected___openivm_mv_6d656d6f7279_6d61696e_63776a5f6d76_ AS%'
+       string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE TEMP TABLE openivm_affected___openivm_mv_6d656d6f7279_6d61696e_63776a5f6d76_ AS%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%openivm_old___openivm_mv_6d656d6f7279_6d61696e_63776a5f6d76_ AS MATERIALIZED (SELECT%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%openivm_new___openivm_mv_6d656d6f7279_6d61696e_63776a5f6d76_ AS MATERIALIZED (SELECT%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%INSERT INTO memory.main.openivm_delta___openivm_mv_6d656d6f7279_6d61696e_63776a5f6d76_%'

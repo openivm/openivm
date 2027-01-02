@@ -1,0 +1,221 @@
+# name: test/sql/ducklake_rejected_commit.test
+# description: A lake that refuses the commit of a hook or a refresh also undoes the temporary tables written with it
+# group: [sql]
+
+include test/sql/load_ducklake.test_template
+
+# DuckLake refuses a commit without a message once a lake requires one. state() has the rows of the view, those that
+# the hook wrote to either lake and to the temporary table, the temporary tables that it created, and whether it is
+# still owed.
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_cascade_refresh = 'off';
+ATTACH 'ducklake:{TEST_DIR}/rejected_commit.db' AS dl (DATA_PATH '{TEST_DIR}/rejected_commit');
+ATTACH 'ducklake:{TEST_DIR}/rejected_commit_other.db' AS lb (DATA_PATH '{TEST_DIR}/rejected_commit_other');
+CREATE TABLE dl.t(i INT);
+INSERT INTO dl.t VALUES (1);
+CREATE TABLE dl.audit(i INT);
+CREATE TABLE lb.audit(i INT);
+CREATE TEMP TABLE tmp(i INT);
+CREATE MATERIALIZED VIEW dl.a AS SELECT count(*) AS n FROM dl.t;
+CREATE MACRO state() AS TABLE
+SELECT (SELECT n FROM dl.a), (SELECT count(*) FROM dl.audit) + (SELECT count(*) FROM lb.audit), (SELECT count(*) FROM tmp),
+       (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'made'), coalesce(pending_after_hook, false)
+FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+
+# The hook uses the lake or the temporary table first. An external target is rejected before commit.
+foreach lake dl lb
+
+foreach mode before after
+
+foreach first audit tmp
+
+statement ok
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'SELECT count(*) FROM ' ||
+    CASE '{first}' WHEN 'audit' THEN '{lake}.audit' ELSE 'tmp' END ||
+    '; INSERT INTO {lake}.audit VALUES (9); INSERT INTO tmp VALUES (9); CREATE TEMP TABLE made(i INT)', '{mode}'
+FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+INSERT INTO dl.t VALUES (2);
+CALL {lake}.set_option('require_commit_message', true);
+
+onlyif lake=dl
+statement error
+PRAGMA refresh('dl.a');
+----
+commit message
+
+onlyif lake=lb
+statement error
+PRAGMA refresh('dl.a');
+----
+refresh hook cannot write to database
+
+query IIIII
+SELECT * FROM state();
+----
+1	0	0	0	false
+
+# The same in the caller's transaction, which has used the lake before. There a hook cannot write to the other lake.
+statement ok
+BEGIN;
+SELECT count(*) FROM dl.t;
+
+onlyif lake=dl
+statement ok
+PRAGMA refresh('dl.a');
+
+onlyif lake=dl
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
+----
+
+onlyif lake=dl
+statement error
+COMMIT;
+----
+commit message
+
+onlyif lake=lb
+statement error
+PRAGMA refresh('dl.a');
+----
+refresh hook cannot write to database
+
+onlyif lake=lb
+statement ok
+ROLLBACK;
+
+query III
+SELECT audit_rows, tmp_rows, made FROM state() result(n, audit_rows, tmp_rows, made, owed);
+----
+0	0	0
+
+# The next refresh runs the hook once.
+statement ok
+CALL {lake}.set_option('require_commit_message', false);
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = replace(hook_sql, 'lb.audit', 'dl.audit');
+PRAGMA refresh('dl.a');
+
+include test/sql/check_lake_count.test_template
+
+query IIIII
+SELECT * FROM state();
+----
+2	1	1	1	false
+
+statement ok
+DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_hooks;
+DELETE FROM dl.audit;
+DELETE FROM tmp;
+DROP TABLE temp.main.made;
+DELETE FROM dl.t WHERE i = 2;
+PRAGMA refresh('dl.a');
+
+include test/sql/check_lake_count.test_template
+
+endloop
+
+endloop
+
+endloop
+
+# A flush can write a delete file during binding. The file and the refreshed view would commit
+# in opposite orders depending on which lake was opened first.
+statement ok
+CALL lb.set_option('data_inlining_row_limit', 10);
+CREATE TABLE lb.files(i INT);
+INSERT INTO lb.files SELECT i FROM range(1000) r(i);
+DELETE FROM lb.files WHERE i = 7;
+INSERT INTO dl.t VALUES (2);
+CREATE TEMP TABLE baseline AS SELECT count(*) n FROM __ducklake_metadata_lb.ducklake_delete_file;
+CREATE TEMP TABLE commands(label VARCHAR, sql VARCHAR);
+INSERT INTO commands VALUES
+    ('explained', 'EXPLAIN FROM ducklake_flush_inlined_data(''lb'')'),
+    ('prepared', 'PREPARE flush_later AS FROM ducklake_flush_inlined_data(''lb'')'),
+    ('eliminated', 'FROM ducklake_flush_inlined_data(''lb'') LIMIT 0');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, '', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+
+foreach first dl lb
+
+statement ok
+CALL {first}.set_option('require_commit_message', true);
+
+foreach command explained prepared eliminated
+
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM commands WHERE label = '{command}');
+BEGIN;
+SELECT count(*) FROM {first}.audit;
+
+statement error
+PRAGMA refresh('dl.a');
+----
+refresh hook cannot write to database
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT n FROM dl.a), (SELECT count(*) FROM __ducklake_metadata_lb.ducklake_delete_file) = n FROM baseline;
+----
+1	true
+
+endloop
+
+statement ok
+CALL {first}.set_option('require_commit_message', false);
+
+endloop
+
+# An earlier bind leaves evidence even if it has no executable plan.
+statement ok
+DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_hooks;
+BEGIN;
+EXPLAIN FROM ducklake_flush_inlined_data('lb');
+
+statement error
+PRAGMA refresh('dl.a');
+----
+already modified database "lb"
+
+statement ok
+ROLLBACK;
+BEGIN;
+PRAGMA refresh('dl.a');
+
+include test/sql/check_lake_count.test_template
+
+statement error
+EXPLAIN FROM ducklake_flush_inlined_data('lb');
+----
+already modified database "dl"
+
+statement ok
+ROLLBACK;
+PREPARE checkpoint_lake AS FROM checkpoint('lb');
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'EXECUTE checkpoint_lake', 'after' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'a';
+
+statement error
+PRAGMA refresh('dl.a');
+----
+cannot run CHECKPOINT
+
+query II
+SELECT (SELECT n FROM dl.a), (SELECT count(*) FROM __ducklake_metadata_lb.ducklake_delete_file) = n FROM baseline;
+----
+1	true
+
+# The real function still works on its own. A macro with the same name is only a local read.
+statement ok
+CALL ducklake_flush_inlined_data('lb');
+CREATE TEMP MACRO ducklake_flush_inlined_data(x) AS TABLE SELECT x;
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET hook_sql = 'FROM ducklake_flush_inlined_data(''lb'')';
+PRAGMA refresh('dl.a');
+
+include test/sql/check_lake_count.test_template
+
+query III
+SELECT (SELECT n FROM dl.a), (SELECT count(*) FROM __ducklake_metadata_lb.ducklake_delete_file) > n,
+       (SELECT count(*) FROM lb.files) FROM baseline;
+----
+2	true	999

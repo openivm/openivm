@@ -9,8 +9,8 @@
 namespace duckdb {
 
 DeltaCompiler::DeltaCompiler(OptimizerExtensionInput &input, Connection &metadata_con, const string &view,
-                             const DeltaViewModel &model, RefreshType storage_type)
-    : context {input, metadata_con, view, model, storage_type} {
+                             const DeltaViewModel &model, RefreshType storage_type, vector<idx_t> scope_key_positions)
+    : context {input, metadata_con, view, model, storage_type, false, std::move(scope_key_positions)} {
 	for (idx_t node_id = 0; node_id < model.nodes.size(); node_id++) {
 		node_by_plan[model.nodes[node_id].plan_node] = node_id;
 	}
@@ -47,12 +47,13 @@ DeltaPlanFragment DeltaCompiler::Compile(unique_ptr<LogicalOperator> &plan, Logi
 }
 
 DeltaViewModel BuildRefreshDeltaViewModel(OptimizerExtensionInput &input, LogicalOperator *optimized_plan,
-                                          const vector<string> &output_names) {
+                                          const vector<string> &output_names, bool pinned_timezone) {
 	// TODO: Store/cache the create-time DeltaViewModel and reuse it here. For now refresh planning rebuilds the IR
 	// from the optimized view plan so the recursive rewriter can consume one coherent node model.
 	auto facts = BuildCreateMVPlanFacts(
 	    optimized_plan,
-	    ClientData::Get(input.context).catalog_search_path->GetDefault().GetCatalog().GetIdentifierName());
+	    ClientData::Get(input.context).catalog_search_path->GetDefault().GetCatalog().GetIdentifierName(),
+	    pinned_timezone);
 	DeltaViewModelInput model_input;
 	model_input.facts = &facts;
 	model_input.output_names = &output_names;

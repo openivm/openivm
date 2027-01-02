@@ -256,6 +256,7 @@ SELECT count(*) FROM (
 # Ownership follows the source even when controller and maintenance schemas differ.
 statement ok
 SET openivm_metadata_schema='drop_control';
+PRAGMA openivm_migrate_metadata('memory');
 SET openivm_internal_schema='drop_state';
 CREATE TABLE placed_source(k INTEGER,v INTEGER);
 INSERT INTO placed_source VALUES (1,10),(2,20);

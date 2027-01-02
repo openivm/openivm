@@ -315,6 +315,14 @@ bool SqlUtils::EqualityCanHideValueIdentity(const LogicalType &type) {
 	});
 }
 
+void SqlUtils::RunInTransaction(ClientContext &context, const std::function<void(ClientContext &context)> &function) {
+	if (context.transaction.HasActiveTransaction()) {
+		function(context);
+	} else {
+		context.RunFunctionInTransaction([&]() { function(context); });
+	}
+}
+
 void SqlUtils::CopyExpressionDepth(ClientContext &from, ClientContext &to) {
 	auto depth = Settings::Get<MaxExpressionDepthSetting>(from);
 	if (depth != Settings::Get<MaxExpressionDepthSetting>(to)) {
@@ -483,40 +491,6 @@ void SessionCollation::Restore(ClientContext &context) const {
 	}
 }
 
-SessionExtensionSetting SessionExtensionSetting::Capture(ClientContext &context, const string &name) {
-	SessionExtensionSetting result;
-	ExtensionOption option;
-	if (!DBConfig::GetConfig(context).TryGetExtensionOption(Identifier(name), option) ||
-	    !option.setting_index.IsValid()) {
-		return result;
-	}
-	result.index = option.setting_index.GetIndex();
-	result.is_set = context.config.user_settings.IsSet(result.index);
-	if (result.is_set) {
-		context.TryGetCurrentSetting(Identifier(name), result.value);
-	}
-	return result;
-}
-
-bool SessionExtensionSetting::Set(ClientContext &context, const Value &new_value) {
-	if (index == DConstants::INVALID_INDEX) {
-		return false;
-	}
-	context.config.user_settings.SetUserSetting(index, new_value);
-	return true;
-}
-
-void SessionExtensionSetting::Restore(ClientContext &context) const {
-	if (index == DConstants::INVALID_INDEX) {
-		return;
-	}
-	if (is_set) {
-		context.config.user_settings.SetUserSetting(index, value);
-	} else {
-		context.config.user_settings.ClearSetting(index);
-	}
-}
-
 ScopedDefaultCollation::ScopedDefaultCollation(ClientContext &context, const Value &collation_p) : context(context) {
 	if (collation_p.IsNull()) {
 		return;
@@ -534,6 +508,103 @@ ScopedDefaultCollation::ScopedDefaultCollation(ClientContext &context, const Val
 
 ScopedDefaultCollation::~ScopedDefaultCollation() {
 	if (applied && Settings::Get<DefaultCollationSetting>(context) == collation) {
+		previous.Restore(context);
+	}
+}
+
+static constexpr const char *TIME_ZONE_SETTING = "TimeZone";
+static constexpr const char *CALENDAR_SETTING = "Calendar";
+// The calendar of the views that record a TimeZone: ICU's default, which reads local times as the SQL types do.
+static constexpr const char *PINNED_CALENDAR = "gregorian";
+
+void SqlUtils::CopyTimeZone(ClientContext &from, ClientContext &to) {
+	CopySessionSetting(from, to, TIME_ZONE_SETTING);
+	CopySessionSetting(from, to, CALENDAR_SETTING);
+}
+
+static void CaptureSessionSetting(ClientContext &context, const char *name, optional_idx &setting_index, Value &value) {
+	ExtensionOption option;
+	if (!DBConfig::GetConfig(context).TryGetExtensionOption(Identifier(name), option)) {
+		return;
+	}
+	setting_index = option.setting_index;
+	if (setting_index.IsValid() && context.config.user_settings.IsSet(setting_index.GetIndex())) {
+		context.TryGetCurrentSetting(Identifier(name), value);
+	}
+}
+
+// Sets a session value; NULL clears it, so the context follows the database default.
+static void SetSessionSetting(ClientContext &context, const optional_idx &setting_index, const Value &value) {
+	if (!setting_index.IsValid()) {
+		return;
+	}
+	auto &settings = context.config.user_settings;
+	if (value.IsNull()) {
+		settings.ClearSetting(setting_index.GetIndex());
+	} else {
+		settings.SetUserSetting(setting_index.GetIndex(), value);
+	}
+}
+
+SessionTimeZone SessionTimeZone::Capture(ClientContext &context) {
+	SessionTimeZone result;
+	CaptureSessionSetting(context, TIME_ZONE_SETTING, result.setting_index, result.value);
+	CaptureSessionSetting(context, CALENDAR_SETTING, result.calendar_index, result.calendar);
+	return result;
+}
+
+string SessionTimeZone::CreationTimeZone(ClientContext &context) {
+	auto calendar = SqlUtils::GetStringSetting(context, CALENDAR_SETTING, PINNED_CALENDAR);
+	if (!StringUtil::CIEquals(calendar, PINNED_CALENDAR)) {
+		OPENIVM_DEBUG_PRINT("[TIMEZONE] Calendar '%s' leaves the view's TimeZone unpinned\n", calendar.c_str());
+		return "";
+	}
+	return SqlUtils::GetStringSetting(context, TIME_ZONE_SETTING);
+}
+
+void SessionTimeZone::Restore(ClientContext &context) const {
+	SetSessionSetting(context, setting_index, value);
+	SetSessionSetting(context, calendar_index, calendar);
+}
+
+bool SessionTimeZone::Pins(const Value &time_zone) const {
+	if (value.IsNull() || value.ToString() != time_zone.ToString()) {
+		return false;
+	}
+	return !calendar_index.IsValid() ||
+	       (!calendar.IsNull() && StringUtil::CIEquals(calendar.ToString(), PINNED_CALENDAR));
+}
+
+void SessionTimeZone::Pin(ClientContext &context, const Value &time_zone) const {
+	SetSessionSetting(context, setting_index, time_zone);
+	SetSessionSetting(context, calendar_index, Value(PINNED_CALENDAR));
+}
+
+ScopedTimeZone::ScopedTimeZone(ClientContext &context, const Value &time_zone_p) : context(context) {
+	if (time_zone_p.IsNull()) {
+		return;
+	}
+	previous = SessionTimeZone::Capture(context);
+	if (!previous.setting_index.IsValid()) {
+		// Without the setting, casts would use UTC and mix with rows computed under the recorded TimeZone.
+		throw InvalidInputException("Cannot maintain a materialized view created under TimeZone '%s': the TimeZone "
+		                            "setting is not available. Load the icu extension (LOAD icu) and retry",
+		                            time_zone_p.ToString());
+	}
+	if (previous.Pins(time_zone_p)) {
+		return;
+	}
+	time_zone = time_zone_p;
+	previous.Pin(context, time_zone);
+	applied = true;
+	OPENIVM_DEBUG_PRINT("[TIMEZONE] Using TimeZone '%s' instead of '%s'\n", time_zone.ToString().c_str(),
+	                    previous.value.ToString().c_str());
+}
+
+ScopedTimeZone::~ScopedTimeZone() {
+	Value current;
+	if (applied && context.TryGetCurrentSetting(Identifier(TIME_ZONE_SETTING), current) &&
+	    current.ToString() == time_zone.ToString()) {
 		previous.Restore(context);
 	}
 }
@@ -755,6 +826,20 @@ void SqlUtils::VisitSourceReferences(SQLStatement &statement, const std::functio
 	SourceVisitStatement(statement, SourceRefVisitor {visit, {}, nullptr, has_table_function});
 }
 
+// AND `predicate` over the base table's alias into the WHERE of the SELECT that reads only that table.
+static void AddBaseTableFilter(SelectNode &select, const std::function<string(const string &)> &predicate) {
+	auto &base = select.from_table->Cast<BaseTableRef>();
+	auto alias = base.alias.empty() ? base.Table().GetIdentifierName() : base.alias.GetIdentifierName();
+	auto filters = Parser::GetBuiltinParser().ParseExpressionList(predicate(alias));
+	D_ASSERT(filters.size() == 1);
+	auto condition = std::move(filters.front());
+	if (select.where_clause) {
+		condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(select.where_clause),
+		                                             std::move(condition));
+	}
+	select.where_clause = std::move(condition);
+}
+
 optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const QualifiedName &source,
                                                     const optional<QualifiedName> &public_source,
                                                     const std::function<string(const string &)> &predicate) {
@@ -793,17 +878,45 @@ optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const Qua
 	if (!linear || sources != 1 || !source_select || selects != ctes + 1) {
 		return {};
 	}
-	auto &base = source_select->from_table->Cast<BaseTableRef>();
-	auto alias = base.alias.empty() ? base.Table().GetIdentifierName() : base.alias.GetIdentifierName();
-	auto filters = Parser::GetBuiltinParser().ParseExpressionList(predicate(alias));
-	D_ASSERT(filters.size() == 1);
-	auto condition = std::move(filters.front());
-	if (source_select->where_clause) {
-		condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
-		                                             std::move(source_select->where_clause), std::move(condition));
-	}
-	source_select->where_clause = std::move(condition);
+	AddBaseTableFilter(*source_select, predicate);
 	return statement->ToString();
+}
+
+string SqlUtils::AddSourceFilters(const string &sql, const vector<SourceFilter> &filters) {
+	auto statement = TryParseSelect(sql);
+	if (!statement) {
+		return sql;
+	}
+	// The visitor reports references to tables, never to a CTE of the same name.
+	unordered_set<TableRef *> tables;
+	vector<SelectNode *> selects;
+	const std::function<void(unique_ptr<TableRef> &)> collect_table = [&](unique_ptr<TableRef> &ref) {
+		tables.insert(ref.get());
+	};
+	const std::function<void(QueryNode &)> collect_select = [&](QueryNode &node) {
+		if (node.type == QueryNodeType::SELECT_NODE) {
+			selects.push_back(&node.Cast<SelectNode>());
+		}
+	};
+	SourceVisitStatement(*statement, SourceRefVisitor {collect_table, {}, &collect_select});
+	bool filtered = false;
+	for (auto *select : selects) {
+		if (!select->from_table || !tables.count(select->from_table.get()) || select->sample ||
+		    select->from_table->sample) {
+			continue;
+		}
+		auto &base = select->from_table->Cast<BaseTableRef>();
+		const auto &name = base.GetQualifiedName();
+		for (auto &filter : filters) {
+			if (base.column_name_alias.empty() &&
+			    (name == filter.source || (filter.public_source && name == *filter.public_source))) {
+				AddBaseTableFilter(*select, filter.predicate);
+				filtered = true;
+				break;
+			}
+		}
+	}
+	return filtered ? statement->ToString() : sql;
 }
 
 // Whether any SELECT of the query, including CTE bodies, set operations and subqueries, has HAVING.
@@ -919,8 +1032,15 @@ string SqlUtils::ApplyCastSpec(const string &column_expression, const string &ca
 	if (placeholder == string::npos) {
 		throw InternalException("OpenIVM cast expression is missing its column placeholder");
 	}
-	expression.replace(placeholder, strlen(CAST_COLUMN_PLACEHOLDER), column_expression);
-	return expression;
+	return StringUtil::Replace(expression, CAST_COLUMN_PLACEHOLDER, column_expression);
+}
+
+string SqlUtils::ColumnPlaceholder() {
+	return CAST_COLUMN_PLACEHOLDER;
+}
+
+string SqlUtils::BuildColumnExpressionSpec(const string &expression) {
+	return CAST_EXPRESSION_PREFIX + expression;
 }
 
 string SqlUtils::ComposeCastSpecs(const string &outer_cast_spec, const string &inner_cast_spec) {
@@ -1266,15 +1386,6 @@ string SqlUtils::CurrentDatabase(Connection &con) {
 	return DatabaseManager::TryGetDefaultDatabase(*con.context).GetIdentifierName();
 }
 
-string SqlUtils::RequireCurrentDatabase(Connection &con, const string &format) {
-	try {
-		return DatabaseManager::GetDefaultDatabase(*con.context).GetIdentifierName();
-	} catch (std::exception &ex) {
-		ErrorData error(ex);
-		throw CatalogException(format, error.RawMessage());
-	}
-}
-
 SessionLocation SqlUtils::SessionDefaultLocation(ClientContext &context) {
 	auto &entry = ClientData::Get(context).catalog_search_path->GetDefault();
 	return {entry.GetCatalog().empty() ? DatabaseManager::GetDefaultDatabase(context).GetIdentifierName()
@@ -1287,10 +1398,6 @@ optional_idx SqlUtils::StorageRowCount(TableCatalogEntry &table) {
 		return optional_idx();
 	}
 	return table.Cast<DuckTableEntry>().GetStorage().GetTotalRows();
-}
-
-string SqlUtils::DeleteViewRowsSQL(const string &table, const string &view_name, const string &column) {
-	return "DELETE FROM " + table + " WHERE " + column + " = '" + EscapeValue(view_name) + "'";
 }
 
 bool SqlUtils::IsDelta(const string &name) {
@@ -1392,6 +1499,11 @@ string SqlUtils::BuildNullSafeMatch(const vector<string> &columns, const string 
 	return BuildNullSafeKeyPredicate(columns, lhs_alias + ".", rhs_alias + ".");
 }
 
+string SqlUtils::BuildNullSafeKeyMembership(const string &outer_key, const string &keys_from, const string &inner_key) {
+	return "(" + outer_key + " IN (SELECT " + inner_key + " FROM " + keys_from + ") OR (" + outer_key +
+	       " IS NULL AND EXISTS (SELECT 1 FROM " + keys_from + " WHERE " + inner_key + " IS NULL)))";
+}
+
 string SqlUtils::BuildNullSafeKeyPredicate(const vector<string> &columns, const string &left_prefix,
                                            const string &right_prefix, SqlDialect dialect) {
 	return StringUtil::Join(columns, " AND ", [&](const string &c) {
@@ -1459,7 +1571,7 @@ string SqlUtils::BuildFullRecomputeSQL(const string &data_table, const string &v
 	// conflict in a UNIQUE index, so remove them explicitly before the upsert to avoid duplicates.
 	string keep_match = BuildNullSafeKeyPredicate(unique_keys, "openivm_new.", "openivm_old.");
 	string nullable_key = BuildAnyNullPredicate(unique_keys, "openivm_old.");
-	string sql = "CREATE OR REPLACE TEMP TABLE " + temp_table + " AS " + view_query_sql + ";\n";
+	string sql = "CREATE TEMP TABLE " + temp_table + " AS " + view_query_sql + ";\n";
 	sql += "DELETE FROM " + data_table + " AS openivm_old\nWHERE (" + nullable_key +
 	       ")\n   OR NOT EXISTS (\n  SELECT 1 FROM " + temp_table + " AS openivm_new WHERE " + keep_match + "\n);\n";
 	sql += BuildKeyedUpsertSQL(data_table, temp_table, unique_keys, columns);
@@ -1705,6 +1817,83 @@ static bool HasTableAlias(const string &sql, idx_t pos) {
 	}
 	auto category = KeywordHelper::KeywordCategoryType(word);
 	return category != KeywordCategory::KEYWORD_RESERVED && category != KeywordCategory::KEYWORD_TYPE_FUNC;
+}
+
+string SqlUtils::RetargetDataModifications(const string &sql, const string &table_name, const string &replacement,
+                                           const string &insert_columns) {
+	auto target_parts = ParseQualifiedIdentifier(table_name);
+	string result;
+	idx_t copied = 0;
+	// The two keywords before a name tell a written table (`INSERT INTO t`, `DELETE FROM t`, `UPDATE t`,
+	// `MERGE INTO t`) from one that is read.
+	string keyword;
+	string previous_keyword;
+	bool expect_table = false;
+	bool in_single_quote = false;
+	for (idx_t i = 0; i < sql.size();) {
+		char c = sql[i];
+		if (c == '\'') {
+			i++;
+			if (in_single_quote && i < sql.size() && sql[i] == '\'') {
+				i++;
+				continue;
+			}
+			in_single_quote = !in_single_quote;
+			continue;
+		}
+		if (!in_single_quote && (c == '"' || IsIdentStart(c))) {
+			idx_t start = i;
+			idx_t end;
+			auto parts = ReadQualifiedIdentifier(sql, start, end);
+			if (!parts.empty()) {
+				bool written =
+				    StringUtil::CIEquals(keyword, "into") || StringUtil::CIEquals(keyword, "update") ||
+				    (StringUtil::CIEquals(keyword, "from") && StringUtil::CIEquals(previous_keyword, "delete"));
+				if (expect_table && written && parts.size() >= target_parts.size() &&
+				    std::equal(target_parts.rbegin(), target_parts.rend(), parts.rbegin(),
+				               [](const string &a, const string &b) { return StringUtil::CIEquals(a, b); })) {
+					result.append(sql, copied, start - copied);
+					result += replacement;
+					if (StringUtil::CIEquals(previous_keyword, "insert")) {
+						// A positional insert names the columns the replacement shares with the table.
+						auto next = SkipWhitespace(sql, end);
+						bool has_columns = false;
+						if (next < sql.size() && sql[next] == '(') {
+							idx_t word_end;
+							string word;
+							has_columns =
+							    !TryReadIdentifierToken(sql, SkipWhitespace(sql, next + 1), word_end, word) ||
+							    (!StringUtil::CIEquals(word, "select") && !StringUtil::CIEquals(word, "with") &&
+							     !StringUtil::CIEquals(word, "values") && !StringUtil::CIEquals(word, "from"));
+						}
+						if (!has_columns && !StringUtil::CIStartsWith(sql.substr(next, 3), "by ")) {
+							result += " (" + insert_columns + ")";
+						}
+					} else if (!HasTableAlias(sql, end)) {
+						result += " AS " + QuoteIdentifier(parts.back());
+					}
+					copied = end;
+				}
+				i = end;
+				if (parts.size() == 1 && sql[start] != '"') {
+					previous_keyword = std::move(keyword);
+					keyword = parts[0];
+				} else {
+					keyword.clear();
+				}
+				expect_table = parts.size() == 1 && sql[start] != '"' && IsTableReferenceKeyword(parts[0]);
+				continue;
+			}
+		}
+		if (!std::isspace(static_cast<unsigned char>(c)) && c != '(') {
+			expect_table = false;
+		}
+		i++;
+	}
+	if (copied == 0) {
+		return sql;
+	}
+	return result.append(sql, copied, string::npos);
 }
 
 // A subquery in place of an unaliased table must keep the table's implicit alias,

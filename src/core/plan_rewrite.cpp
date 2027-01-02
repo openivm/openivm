@@ -670,18 +670,6 @@ void InlineMaterializedCteRefs(ClientContext &context, Binder &binder, unique_pt
 // never be folded.
 // ===========================================================================
 
-// A constant-zone timezone() depends on the Calendar. Folding it would freeze the creation Calendar's result into the
-// stored SQL, which a rebuild under another Calendar would not recompute (#383).
-static bool ContainsConstantZoneTimezone(const Expression &expr) {
-	if (IsConstantZoneTimezoneExpression(expr)) {
-		return true;
-	}
-	bool found = false;
-	ExpressionIterator::EnumerateChildren(
-	    expr, [&](const Expression &child) { found = found || ContainsConstantZoneTimezone(child); });
-	return found;
-}
-
 // Fold a (constant) expression to a Value. CASE is evaluated lazily: only the
 // taken branch is folded, so an untaken branch that is itself non-foldable — the
 // scalar-subquery guard's `error(...)` THEN branch — is never inspected.
@@ -699,7 +687,7 @@ static bool TryFoldConstExpr(ClientContext &context, Expression &expr, Value &re
 		}
 		return TryFoldConstExpr(context, *case_expr.ElseExpression(), result);
 	}
-	if (expr.IsVolatile() || !expr.IsFoldable() || ContainsConstantZoneTimezone(expr)) {
+	if (expr.IsVolatile() || !expr.IsFoldable()) {
 		return false;
 	}
 	return ExpressionExecutor::TryEvaluateScalar(context, expr, result);
@@ -1478,6 +1466,101 @@ static void PropagateBindingThroughOperatorPath(ClientContext &context, Binder &
 	binding = current;
 }
 
+// The first base-table scan every preserved row reads, in the order the query names its tables.
+static LogicalGet *FirstPreservedScan(LogicalOperator &plan) {
+	switch (plan.type) {
+	case LogicalOperatorType::LOGICAL_GET: {
+		auto &get = plan.Cast<LogicalGet>();
+		return get.GetTable().get() ? &get : nullptr;
+	}
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+		auto join_type = plan.Cast<LogicalComparisonJoin>().join_type;
+		if (join_type != JoinType::LEFT && join_type != JoinType::INNER) {
+			return nullptr;
+		}
+		auto *scan = FirstPreservedScan(*plan.children[0]);
+		return scan || join_type == JoinType::LEFT ? scan : FirstPreservedScan(*plan.children[1]);
+	}
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_FILTER:
+		return FirstPreservedScan(*plan.children[0]);
+	default:
+		return nullptr;
+	}
+}
+
+// The plan's outer joins, or 0 when one preserved row is not one output row's source: a window view is refreshed
+// by partition, and each branch of a set operation has its own preserved rows.
+static idx_t CountKeyScopedOuterJoins(const LogicalOperator &plan, bool &has_window) {
+	has_window |= plan.type == LogicalOperatorType::LOGICAL_WINDOW || plan.type == LogicalOperatorType::LOGICAL_UNION ||
+	              plan.type == LogicalOperatorType::LOGICAL_EXCEPT ||
+	              plan.type == LogicalOperatorType::LOGICAL_INTERSECT;
+	idx_t count = plan.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	              IsOuterJoin(plan.Cast<LogicalComparisonJoin>().join_type);
+	for (auto &child : plan.children) {
+		count += CountKeyScopedOuterJoins(*child, has_window);
+	}
+	return has_window ? 0 : count;
+}
+
+LogicalGet *FindScopeIdentityScan(LogicalOperator &plan) {
+	auto *key_join = FindProjectionKeyJoin(plan);
+	// A single outer join keeps its join key: its exact single-join refresh predicts cardinalities per join key.
+	bool has_window = false;
+	if (!key_join || key_join->join_type != JoinType::LEFT || CountKeyScopedOuterJoins(plan, has_window) < 2) {
+		return nullptr;
+	}
+	auto *scan = FirstPreservedScan(*key_join->children[0]);
+	return scan && !scan->GetColumnBindings().empty() ? scan : nullptr;
+}
+
+static unique_ptr<LogicalOperator> *FindOperatorSlot(unique_ptr<LogicalOperator> &node, const LogicalOperator &target) {
+	if (node.get() == &target) {
+		return &node;
+	}
+	for (auto &child : node->children) {
+		if (auto *slot = FindOperatorSlot(child, target)) {
+			return slot;
+		}
+	}
+	return nullptr;
+}
+
+// A LEFT JOIN projection refreshes every row sharing its scope key with a changed row. The top join's key can have
+// few values, so that one change rewrites most of the view. A hash of the scan's row scopes a refresh to the output
+// rows of the preserved rows that changed, whatever the data: rows with equal hashes are only refreshed together.
+static OuterJoinKey AddScopeIdentity(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan,
+                                     LogicalGet &scan, OuterJoinKey key) {
+	auto &slot = *FindOperatorSlot(plan, scan);
+	slot->ResolveOperatorTypes();
+	auto bindings = slot->GetColumnBindings();
+	auto expressions = OutputColumnRefs(*slot, bindings);
+	ErrorData error;
+	FunctionBinder function_binder(binder);
+	auto identity = function_binder.BindScalarFunction(DEFAULT_SCHEMA, Identifier("hash"),
+	                                                   OutputColumnRefs(*slot, bindings), error, false);
+	if (!identity) {
+		return key;
+	}
+	identity->SetAlias(Identifier("openivm_scope_identity"));
+	key.type = identity->GetReturnType();
+	expressions.push_back(std::move(identity));
+	auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(expressions));
+	projection->children.push_back(std::move(slot));
+	key.binding = ColumnBinding(projection->table_index, ProjectionIndex(bindings.size()));
+	ColumnBindingReplacer replacer;
+	for (idx_t i = 0; i < bindings.size(); i++) {
+		replacer.replacement_bindings.emplace_back(bindings[i],
+		                                           ColumnBinding(projection->table_index, ProjectionIndex(i)));
+	}
+	replacer.stop_operator = projection.get();
+	projection->ResolveOperatorTypes();
+	slot = std::move(projection);
+	replacer.VisitOperator(*plan);
+	OPENIVM_DEBUG_PRINT("[PlanRewrite] LEFT JOIN scope key is the row identity of its first preserved scan\n");
+	return key;
+}
+
 /// Add openivm_left_key (and openivm_right_key for FULL OUTER) projection at
 /// the top of the plan.
 static void RewriteLeftJoinKey(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan,
@@ -1606,6 +1689,9 @@ static void RewriteOuterJoinSupport(ClientContext &context, Binder &binder, uniq
 		return;
 	}
 
+	if (auto *scan = FindScopeIdentityScan(*plan)) {
+		preserved = AddScopeIdentity(context, binder, plan, *scan, preserved);
+	}
 	RewriteLeftJoinKey(context, binder, plan, preserved, nullable, key_join->join_type == JoinType::OUTER);
 
 	// Nested outer joins can change an ancestor's computed key when they start
@@ -1806,6 +1892,10 @@ void PlanRewrite(ClientContext &context, Binder &binder, unique_ptr<LogicalOpera
 	run(needs.outer_join_support, "outer_join_support", [&] {
 		if (needs.blocking_set_operation) {
 			OPENIVM_DEBUG_PRINT("[PlanRewrite] Skipped outer-join state across blocking set operation\n");
+			return;
+		}
+		if (needs.has_window && !needs.has_aggregate) {
+			// A view with a window recomputes its rows from the query: nothing reads a stored join key.
 			return;
 		}
 		RewriteOuterJoinSupport(context, binder, plan, needs.has_aggregate);

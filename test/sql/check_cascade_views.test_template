@@ -1,0 +1,12 @@
+query IIIIII
+WITH expected_a AS (SELECT g, sum(v) AS s FROM dl.t GROUP BY g),
+     expected_b AS (SELECT g, count(*) AS n FROM dl.t GROUP BY g),
+     expected_c AS (SELECT CASE WHEN s > 1000 THEN error('stop') ELSE s END AS s FROM expected_a)
+SELECT (SELECT count(*) FROM (FROM dl.a EXCEPT ALL FROM expected_a)),
+       (SELECT count(*) FROM (FROM expected_a EXCEPT ALL FROM dl.a)),
+       (SELECT count(*) FROM (FROM dl.b EXCEPT ALL FROM expected_b)),
+       (SELECT count(*) FROM (FROM expected_b EXCEPT ALL FROM dl.b)),
+       (SELECT count(*) FROM (FROM dl.c EXCEPT ALL FROM expected_c)),
+       (SELECT count(*) FROM (FROM expected_c EXCEPT ALL FROM dl.c));
+----
+0	0	0	0	0	0

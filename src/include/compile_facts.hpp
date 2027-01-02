@@ -6,6 +6,7 @@
 #include "duckdb/common/unordered_map.hpp"
 
 namespace duckdb {
+class MVProfiler;
 namespace openivm {
 
 struct CompileFactsFkRelation {
@@ -45,10 +46,14 @@ public:
 	// Defaults false — conservative.
 	bool assume_insert_only = false;
 	bool append_projection_delta = false; // Internal upsert decision, never supplied by the caller.
+	// Internal upsert decision: the refresh reads only openivm_left_key from a LEFT JOIN projection's delta, to
+	// delete and recompute the rows of those keys.
+	bool left_join_scope_keys_only = false;
+	// Internal upsert decision: lookups (qualified names) whose changes the refresh applies to the stored rows of
+	// a LEFT JOIN projection, so the scope-key delta treats them as unchanged.
+	vector<string> left_join_patched_sources;
 	bool running_window_incremental = false;
 	bool emit_spark_hints = false;
-	// The Calendar the caller pinned for this program (#383). Empty means the context's current Calendar.
-	string zone_calendar;
 
 	// Per-source delta shape and RELY FK declarations supplied by the caller.
 	// Compile-time facts only; the compile path may not see source catalog
@@ -58,6 +63,15 @@ public:
 	// Keyed by the source's qualified catalog.schema.table name. Lets join compilation reuse the
 	// refresh's delta-activity counts and watermarks instead of re-querying every leaf.
 	unordered_map<string, SourceDeltaActivity> delta_activity;
+	// Native only. Map the exact signed DuckLake scan (including bounds) to its one published change.
+	unordered_map<string, string> ducklake_single_changes;
+	optional_ptr<MVProfiler> profiler;
+	// A single projection source whose change feed was verified insert-only at runtime.
+	struct {
+		string source;
+		int64_t after = -1;
+		int64_t through = -1;
+	} ducklake_append;
 };
 
 // RAII installer for `CompileFacts` on the active ClientContext. The
@@ -82,6 +96,8 @@ public:
 	// CompileFacts when no slot is present (preserves native-refresh
 	// semantics). Safe to call from any optimizer-rule entry point.
 	static CompileFacts Get(ClientContext &ctx);
+	static bool CanAppendDuckLakeProjection(ClientContext &ctx, TableCatalogEntry &source, int64_t after,
+	                                        int64_t through);
 	static void MarkStoredResultDelta(ClientContext &ctx);
 	bool UsesStoredResultDelta() const;
 

@@ -26,11 +26,12 @@ static void CheckBag(Connection &con, const string &view, const string &expected
 
 // The caller holds an explicit transaction's mutation gate. Release it only
 // after the competing SQL has actually reached its blocked acquisition.
-static void RunBlockedMutation(Connection &owner, Connection &waiter, const string &sql, const string &release) {
+static void RunBlockedMutation(Connection &owner, Connection &waiter, const string &sql, const string &release,
+                               const string &source = "", bool publication = false) {
 	auto gate = RefreshLocks::AcquireGate(DatabaseInstance::GetDatabase(*owner.context));
 	auto competing = std::async(std::launch::async, [&]() { Execute(waiter, sql); });
 	try {
-		MutationGateTestAccess::WaitForBlockedOwner(*gate);
+		MutationGateTestAccess::WaitForBlockedOwner(*gate, source, publication);
 		Execute(owner, release);
 	} catch (const std::exception &) {
 		// Unblock the worker before its future is destroyed, including on a failed
@@ -205,6 +206,20 @@ static void TestParentPublication(const string &path) {
 	CheckBag(waiter, "child", "SELECT SUM(v) FROM source");
 }
 
+static void TestRegistryMoveWaitsForHookEdit(const string &path) {
+	std::cerr << "CASE registry move waits for an open hook edit" << std::endl;
+	DuckDB db(nullptr);
+	Connection owner(db), waiter(db);
+	Configure(owner, path);
+	Execute(owner, "CREATE TABLE source(i INTEGER); CREATE MATERIALIZED VIEW mv AS SELECT i FROM source; "
+	               "INSERT INTO openivm_refresh_hooks SELECT view_name, 'SELECT 1', 'after' FROM openivm_views;");
+	Execute(waiter, "SET openivm_metadata_schema='alt';");
+	Execute(owner, "BEGIN; UPDATE openivm_refresh_hooks SET hook_sql = 'SELECT 2';");
+	RunBlockedMutation(owner, waiter, "PRAGMA openivm_migrate_metadata('memory');", "COMMIT;",
+	                   SqlUtils::FullName("memory", "main", "openivm_refresh_hooks"), true);
+	CheckBag(waiter, "(SELECT hook_sql FROM alt.openivm_refresh_hooks)", "SELECT 'SELECT 2'");
+}
+
 static void TestDaemonHook(const string &path) {
 	std::cerr << "CASE daemon hook completion" << std::endl;
 	DuckDB db(nullptr);
@@ -251,8 +266,74 @@ static void TestDaemonHook(const string &path) {
 	CheckBag(con, "mv", "SELECT COUNT(*) FROM source");
 }
 
+// An interrupt while a step of the refresh runs on several threads undoes the whole refresh, and the connection stays
+// usable.
+static void TestInterruptedRefresh(const string &path, idx_t threads, const string &mode, bool explicit_transaction) {
+	std::cerr << "CASE interrupt running " << mode << "-hook threads=" << threads
+	          << " explicit_transaction=" << explicit_transaction << std::endl;
+	DuckDB db(nullptr);
+	Connection con(db);
+	Configure(con, path);
+	Execute(con, "SET threads=" + to_string(threads) +
+	                 "; CREATE TABLE source(i INTEGER); INSERT INTO source VALUES (1); CREATE TABLE audit(n BIGINT); "
+	                 "CREATE MATERIALIZED VIEW mv AS SELECT count(*) n FROM source; INSERT INTO source VALUES (2); "
+	                 "INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO audit VALUES (1); "
+	                 "INSERT INTO audit SELECT count(*) FROM range(3000000) a(x), range(1000000) b(y) "
+	                 "WHERE (x * y) % 7 = 3', '" +
+	                 mode + "' FROM openivm_views;");
+	if (explicit_transaction) {
+		Execute(con, "BEGIN;");
+	}
+	auto refresh = std::async(std::launch::async, [&]() { return con.Query("PRAGMA refresh('mv');"); });
+	// The hook runs for hours. Repeat the interrupt: one that arrives before the query starts has no effect.
+	while (refresh.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready) {
+		con.Interrupt();
+	}
+	auto result = refresh.get();
+	if (!result->HasError() || result->GetErrorType() != ExceptionType::INTERRUPT) {
+		throw InvalidInputException("Running refresh was not interrupted: %s",
+		                            result->HasError() ? result->GetError() : string("succeeded"));
+	}
+	if (explicit_transaction) {
+		// DuckDB rolls an aborted transaction back on COMMIT, so nothing may be left below.
+		con.Query("COMMIT;");
+	}
+	Execute(con, "SELECT CASE WHEN (SELECT n FROM mv)=1 AND (SELECT count(*) FROM audit)=0 THEN true "
+	             "ELSE error('Interrupted refresh left changes') END;");
+	Execute(con, "DELETE FROM openivm_refresh_hooks; PRAGMA refresh('mv');");
+	CheckBag(con, "mv", "SELECT count(*) FROM source");
+}
+
+// A statement on a lake waits until the refresh of another view commits, and only then fixes its snapshot. With an
+// older one it would work on metadata from before that refresh, and DuckLake would have to refuse its commit.
+static void TestLakeSnapshotAfterWait(const string &path, const string &ducklake, const string &sql, idx_t views) {
+	static idx_t lakes = 0;
+	std::cerr << "CASE lake refresh blocks " << sql << std::endl;
+	DBConfig config;
+	config.SetOptionByName("allow_unsigned_extensions", true);
+	DuckDB db(nullptr, &config);
+	Connection owner(db), waiter(db);
+	Configure(owner, path);
+	const auto lake = path + "/lake" + to_string(lakes++);
+	Execute(owner, "LOAD " + Value(ducklake).ToSQLString() + "; ATTACH " + Value("ducklake:" + lake).ToSQLString() +
+	                   " AS dl (DATA_PATH " + Value(lake + "_files").ToSQLString() +
+	                   "); CREATE SCHEMA dl.s; CREATE TABLE dl.t(i INTEGER); CREATE TABLE dl.s.u(i INTEGER); "
+	                   "CREATE MATERIALIZED VIEW dl.a AS SELECT count(*) n FROM dl.t; "
+	                   "CREATE MATERIALIZED VIEW dl.s.c AS SELECT count(*) n FROM dl.s.u; "
+	                   "INSERT INTO dl.t VALUES (1); INSERT INTO dl.s.u VALUES (1);");
+	Execute(owner, "BEGIN;");
+	Execute(owner, "PRAGMA refresh('dl.a');");
+	CheckBag(owner, "dl.a", "SELECT count(*) FROM dl.t");
+	RunBlockedMutation(owner, waiter, sql, "COMMIT;");
+	// Had the statement put back the old metadata, this refresh would apply the same row again.
+	Execute(owner, "PRAGMA refresh('dl.a');");
+	CheckBag(owner, "dl.a", "SELECT count(*) FROM dl.t");
+	CheckBag(owner, "(SELECT count(*) FROM __ducklake_metadata_dl.openivm.openivm_views)",
+	         "SELECT " + to_string(views));
+}
+
 int main(int argc, char **argv) {
-	if (argc != 2) {
+	if (argc != 2 && argc != 3) {
 		return 2;
 	}
 	try {
@@ -262,14 +343,31 @@ int main(int argc, char **argv) {
 		TestWriterRefresh(argv[1], true);
 		TestWriterExpansion(argv[1], false);
 		TestRefreshRollback(argv[1]);
-		// PRAGMA refresh waits while DuckDB expands the pragma, before the query deadline
-		// exists (#35, #134), so only an interrupt can end its wait.
-		TestInterruptedWait(argv[1], true, false);
+		for (bool explicit_transaction : {false, true}) {
+			TestInterruptedRefresh(argv[1], 1, "after", explicit_transaction);
+			TestInterruptedRefresh(argv[1], 8, "after", explicit_transaction);
+			TestInterruptedRefresh(argv[1], 8, "before", explicit_transaction);
+		}
 		for (bool timeout : {false, true}) {
+			TestInterruptedWait(argv[1], true, timeout);
 			TestInterruptedWait(argv[1], false, timeout);
 			TestInterruptedPublication(argv[1], timeout);
 		}
+		TestRegistryMoveWaitsForHookEdit(argv[1]);
 		TestDaemonHook(argv[1]);
+		if (argc == 3) {
+			for (auto sql :
+			     {"DROP MATERIALIZED VIEW dl.s.c;", "DROP VIEW IF EXISTS dl.s.c;", "DROP TABLE dl.s.u CASCADE;",
+			      "DROP SCHEMA dl.s CASCADE;", "BEGIN; DROP MATERIALIZED VIEW dl.s.c; COMMIT;"}) {
+				TestLakeSnapshotAfterWait(argv[1], argv[2], sql, 1);
+			}
+			for (auto sql : {"PRAGMA refresh('dl.s.c');", "ALTER MATERIALIZED VIEW dl.s.c SET REFRESH EVERY '1 hour';",
+			                 "CREATE OR REPLACE MATERIALIZED VIEW dl.s.c AS SELECT sum(i) n FROM dl.s.u;"}) {
+				TestLakeSnapshotAfterWait(argv[1], argv[2], sql, 2);
+			}
+			TestLakeSnapshotAfterWait(argv[1], argv[2], "CREATE MATERIALIZED VIEW dl.b AS SELECT sum(i) n FROM dl.t;",
+			                          3);
+		}
 		std::cout << "PASS" << std::endl;
 	} catch (const std::exception &ex) {
 		std::cerr << ex.what() << std::endl;

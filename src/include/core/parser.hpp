@@ -57,6 +57,7 @@ void RegisterMaterializedViewGrammar(DatabaseInstance &db);
 //! `openivm_input_dialect` set callback: validates the value and mirrors it onto the parser extension.
 void SetOpenIvmInputDialect(ClientContext &context, SetScope scope, Value &parameter);
 
+void AdmitMaterializedViewLifecycle(PlannerExtensionInput &input, SQLStatement &statement);
 void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement &statement);
 
 struct MaterializedViewParseData : ParserExtensionParseData {

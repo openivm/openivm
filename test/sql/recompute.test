@@ -1884,7 +1884,7 @@ query I
 SELECT count(*) FROM openivm_compiled_statements
 WHERE operation = 'refresh'
   AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = '{mv}')
-  AND sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_current_%';
+  AND sql LIKE 'CREATE TEMP TABLE openivm_current_%';
 ----
 1
 

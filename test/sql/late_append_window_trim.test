@@ -4,6 +4,10 @@
 
 require openivm
 
+# The tests below compare rowids, which a checkpoint at commit renumbers when it compacts deleted rows.
+statement ok
+SET debug_skip_checkpoint_on_commit = true;
+
 statement ok
 SET openivm_cascade_refresh = 'off';
 
@@ -98,7 +102,7 @@ SELECT 'downstream', count(*) FROM (
 
 statement ok
 CREATE VIEW lat_rows AS
-SELECT k, rowid AS rid FROM openivm_data___openivm_mv_6d656d6f7279_6d61696e_6c61745f6c6174657374_;
+SELECT k, rowid AS rid FROM openivm_visible___openivm_mv_6d656d6f7279_6d61696e_6c61745f6c6174657374_;
 
 statement ok
 CREATE TABLE lat_pin AS SELECT * FROM lat_rows;
@@ -520,7 +524,7 @@ FROM ranked LEFT JOIN seed ON ranked.tag = seed.tag WHERE rn = 1;
 
 statement ok
 CREATE VIEW lat_renamed_rows AS
-SELECT k, rowid AS rid FROM openivm_data___openivm_mv_6d656d6f7279_6d61696e_6c61745f72656e616d6564_;
+SELECT k, rowid AS rid FROM openivm_visible___openivm_mv_6d656d6f7279_6d61696e_6c61745f72656e616d6564_;
 
 statement ok
 CREATE TABLE lat_renamed_pin AS SELECT * FROM lat_renamed_rows;

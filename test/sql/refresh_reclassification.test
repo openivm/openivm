@@ -98,8 +98,13 @@ SELECT (SELECT COUNT(*) FROM (FROM parent EXCEPT ALL FROM expected)),
 0	0	0	0	0	0
 
 # An older projection with the same physical layout can keep its pending deltas.
+# Older builds stored it as a separate maintenance table.
+statement ok
+SET openivm_shared_native_publication = false;
+
 statement ok
 CREATE MATERIALIZED VIEW projection AS SELECT id, k, v FROM s WHERE id > 0;
+RESET openivm_shared_native_publication;
 UPDATE openivm_views
 SET type = 3, sql_string = 'SELECT id, k, v FROM memory.main.s WHERE id > 0',
     reclassification_query = 'SELECT id, k, v FROM memory.main.s WHERE id > 0',
@@ -151,8 +156,13 @@ SELECT (SELECT COUNT(*) FROM (FROM unsupported EXCEPT ALL FROM expected)),
 
 # A failure while populating replacement data rolls back the native lifecycle
 # program. Refresh continues against the original definition and backing table.
+# As above, the view predates shared storage: the check below compares its maintenance table.
+statement ok
+SET openivm_shared_native_publication = false;
+
 statement ok
 CREATE MATERIALIZED VIEW failing_upgrade AS SELECT id, k, v FROM s WHERE id > 0;
+RESET openivm_shared_native_publication;
 UPDATE openivm_views
 SET type = 3, sql_string = 'SELECT id, k, v FROM memory.main.s WHERE id > 0',
     reclassification_query = 'SELECT id, k, CAST(CASE WHEN id = 15 THEN ''bad'' ELSE v::VARCHAR END AS INT) AS v FROM memory.main.s WHERE id > 0',

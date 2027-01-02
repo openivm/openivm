@@ -1,0 +1,3 @@
+query I
+(FROM m EXCEPT ALL SELECT count(*) AS n FROM t) UNION ALL (SELECT count(*) AS n FROM t EXCEPT ALL FROM m);
+----

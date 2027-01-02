@@ -53,6 +53,10 @@ void LowerNegativeSignWitness(ClientContext &context, LogicalOperator &root, Sql
 /// Keep the first usable projection refresh key whose lineage stays on
 /// preserved inputs; search its preserved subtree when that key is unsafe.
 LogicalComparisonJoin *FindProjectionKeyJoin(LogicalOperator &plan);
+/// The preserved scan whose row identity (a hash of its columns, in scan order) a LEFT JOIN projection uses as
+/// its refresh scope in place of the join's key; nullptr when the join's key stays. Structural, so the rewrite and
+/// the recorded lineage agree.
+LogicalGet *FindScopeIdentityScan(LogicalOperator &plan);
 
 struct PlanRewriteNeeds {
 	bool inline_cte_refs = false;
@@ -62,6 +66,7 @@ struct PlanRewriteNeeds {
 	bool derived_aggregates = false;
 	bool has_aggregate = false;
 	bool outer_join_support = false;
+	bool has_window = false;
 	bool blocking_set_operation = false;
 	bool semi_anti_subqueries = false;
 	bool running_window_state = false;

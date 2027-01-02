@@ -14,7 +14,7 @@ These columns live on the physical data table (`openivm_data_<view_name>`) and a
 
 ### `openivm_left_key` and `openivm_right_key`
 
-Added when a join refresh path needs key-based partial recompute. `openivm_left_key` stores the preserved-side key for LEFT/RIGHT JOINs. FULL OUTER JOIN projection views can also store `openivm_right_key` so either side's changed key can delete and reinsert the affected rows. See [Left Join](../operators/left-join.md) and [Full Outer Join](../operators/full-outer-join.md).
+Added when a join refresh path needs key-based partial recompute. A view with a window function recomputes its rows from the query and stores no join key. `openivm_left_key` stores the preserved-side key for LEFT/RIGHT JOINs. FULL OUTER JOIN projection views can also store `openivm_right_key` so either side's changed key can delete and reinsert the affected rows. See [Left Join](../operators/left-join.md) and [Full Outer Join](../operators/full-outer-join.md).
 
 ```sql
 -- Original

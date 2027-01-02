@@ -10,6 +10,7 @@
 #include "core/refresh_metadata.hpp"
 #include "core/parser_plan_helpers.hpp"
 #include "core/plan_rewrite.hpp"
+#include "core/plan_rewrite_internal.hpp"
 #include "core/scoped_optimizer_settings.hpp"
 #include "core/sql_utils.hpp"
 #include "core/time_travel_pins.hpp"
@@ -96,20 +97,11 @@ static unique_ptr<LogicalOperator> BuildWindowPartitionKeyPlan(Binder &binder, u
 	return std::move(projection);
 }
 
-unique_ptr<SQLStatement> IncrementalRewriteRule::LoadStoredViewStatement(ClientContext &context, Connection &con,
-                                                                         const string &view_catalog, const string &view,
-                                                                         const string &missing_error,
-                                                                         Value &search_path) {
-	RefreshMetadata::UseCatalog(context, con, view_catalog);
-	RefreshMetadata metadata(con);
-	if (RefreshMetadata::TransactionMayHoldMetadata(context)) {
-		metadata.SnapshotTransaction(context);
-	} else {
-		metadata.UseView(RefreshMetadata::PlanningView(context, view));
-	}
+static unique_ptr<SQLStatement> LoadStoredViewStatement(ClientContext &context, RefreshMetadata &metadata,
+                                                        const string &view, Value &search_path) {
 	auto view_query = metadata.GetViewQuery(view, search_path);
 	if (view_query.empty()) {
-		throw Exception(ExceptionType::CATALOG, missing_error);
+		throw Exception(ExceptionType::CATALOG, "IVM: missing view definition for '" + view + "'");
 	}
 	OPENIVM_DEBUG_PRINT("[IVM] View: %s, Query: %s\n", view.c_str(), view_query.c_str());
 	Parser parser(SqlUtils::BuiltinParserOptions(context));
@@ -124,58 +116,37 @@ unique_ptr<SQLStatement> IncrementalRewriteRule::LoadStoredViewStatement(ClientC
 	return std::move(parser.statements[0]);
 }
 
-void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionInput &input,
-                                                            duckdb::unique_ptr<LogicalOperator> &plan) {
-	WarnSnapshotHistoryDeletion(input.context, *plan);
-	if (plan->children.empty()) {
-		return;
-	}
+unique_ptr<LogicalOperator> IncrementalRewriteRule::PlanDelta(ClientContext &context, Binder &binder, Connection &con,
+                                                              shared_ptr<const RefreshMetadata::ViewRecord> record,
+                                                              const string &view_catalog, const string &view_schema,
+                                                              const string &view, bool window_partition_keys) {
+	Optimizer delta_optimizer(binder, context);
+	OptimizerExtensionInput input {context, delta_optimizer, nullptr};
+	unique_ptr<LogicalOperator> plan;
 
-	auto child = plan.get();
-	while (!child->children.empty()) {
-		child = child->children[0].get();
-	}
-	auto marker = dynamic_cast<LogicalGet *>(child);
-	if (!marker || !StringUtil::CIEquals(marker->function.GetName().GetIdentifierName(), "ComputeDelta")) {
-		return;
-	}
-
-	OPENIVM_DEBUG_PRINT("Activating the rewrite rule\n");
-
-	// ComputeDelta(view_catalog_name, view_schema_name, view_name[, mode])
-	auto view_catalog = StringValue::Get(marker->parameters[0]);
-	auto view_schema = StringValue::Get(marker->parameters[1]);
-	auto view = StringValue::Get(marker->parameters[2]);
-	bool window_partition_keys = marker->parameters.size() > 3 && StringValue::Get(marker->parameters[3]) ==
-	                                                                  openivm::COMPUTE_DELTA_WINDOW_PARTITION_KEYS;
-
-	Connection con(*input.context.db);
-	Planner planner(input.context);
-	OPENIVM_DEBUG_PRINT("[REWRITE] About to CreatePlan for view query\n");
-	Value creation_search_path;
-	auto stored = LoadStoredViewStatement(input.context, con, view_catalog, view,
-	                                      "IVM: missing view definition for '" + view + "'", creation_search_path);
 	RefreshMetadata metadata(con);
-	metadata.UseView(RefreshMetadata::PlanningView(input.context, view));
+	metadata.UseView(std::move(record));
+	Planner planner(context);
+	Value creation_search_path;
+	auto stored = LoadStoredViewStatement(context, metadata, view, creation_search_path);
 	{
-		ScopedViewSearchPath binding_path(input.context, creation_search_path);
+		ScopedViewSearchPath binding_path(context, creation_search_path);
 		PlanWithSourceColumns(planner, std::move(stored));
 	}
 	// The normalized stored SQL may contain counting aggregates absent in the original definition.
 	auto storage_type = metadata.GetViewType(view);
-	if (!window_partition_keys &&
-	    openivm::CompileFactsContextSlot::Get(input.context).target_dialect == SqlDialect::DUCKDB &&
-	    !HasObservableTopKOrder(input.context, *planner.binder, *planner.plan)) {
+	if (!window_partition_keys && openivm::CompileFactsContextSlot::Get(context).target_dialect == SqlDialect::DUCKDB &&
+	    !HasObservableTopKOrder(context, *planner.binder, *planner.plan)) {
 		if (storage_type == RefreshType::SIMPLE_PROJECTION || storage_type == RefreshType::SIMPLE_AGGREGATE) {
 			auto data_table = SqlUtils::FullName(view_catalog, view_schema, IncrementalTableNames::DataTableName(view));
 			{
-				ScopedViewSearchPath binding_path(input.context, creation_search_path);
-				plan = DiffStoredResult(input.context, input.optimizer.binder, metadata.GetViewQuery(view), data_table);
+				ScopedViewSearchPath binding_path(context, creation_search_path);
+				plan = DiffStoredResult(context, binder, metadata.GetViewQuery(view), data_table);
 			}
-			AddInsertNode(input.context, input.optimizer.binder, plan, view, view_catalog, view_schema);
-			openivm::CompileFactsContextSlot::MarkStoredResultDelta(input.context);
+			AddInsertNode(context, binder, plan, view, view_catalog, view_schema);
+			openivm::CompileFactsContextSlot::MarkStoredResultDelta(context);
 			OPENIVM_DEBUG_PRINT("[IVM Rewrite] Top-k input without a proven order uses a signed result diff\n");
-			return;
+			return plan;
 		}
 	}
 	auto derived_outputs = metadata.GetDerivedAggregateOutputs(view);
@@ -187,7 +158,7 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 		planner.plan->ResolveOperatorTypes();
 		// Foreign INSERT SQL can use bare NULL, including for complex outputs
 		// whose target dialect has no verified cast type mapping.
-		bool native = openivm::CompileFactsContextSlot::Get(input.context).target_dialect == SqlDialect::DUCKDB;
+		bool native = openivm::CompileFactsContextSlot::Get(context).target_dialect == SqlDialect::DUCKDB;
 		auto bindings = planner.plan->GetColumnBindings();
 		vector<unique_ptr<Expression>> expressions;
 		for (idx_t i = 0; i < bindings.size(); i++) {
@@ -216,7 +187,7 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	};
 	bool preserve_dollar_names = false;
 	if (std::any_of(planner_names.begin(), planner_names.end(), has_dollar)) {
-		auto &delta = SqlUtils::GetTable(input.context, view_catalog, view_schema, SqlUtils::DeltaName(view));
+		auto &delta = SqlUtils::GetTable(context, view_catalog, view_schema, SqlUtils::DeltaName(view));
 		const auto columns = delta.GetColumns().GetColumnNames();
 		preserve_dollar_names = std::any_of(columns.begin(), columns.end(), has_dollar);
 	}
@@ -224,7 +195,7 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	if (window_partition_keys) {
 		// The output filter or a pruned window result may disappear during optimization. Its input
 		// still identifies a conservative set of affected partitions.
-		InlineMaterializedCteRefs(input.context, *planner.binder, planner.plan);
+		InlineMaterializedCteRefs(context, *planner.binder, planner.plan);
 		for (auto &column : metadata.GetWindowPartitionColumns(view)) {
 			key_columns.push_back(RefreshMetadata::ParseWindowColumn(column).first);
 		}
@@ -236,21 +207,21 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	// This is still the stored base-view plan. Its scans have not been replaced with delta scans yet,
 	// so current base-table facts must never be folded into it. The user setting only controls the
 	// subsequent optimization of the finished incremental plan in GenerateRefreshSQL().
-	ScopedDisabledOptimizers disabled_optimizers(input.context, openivm::TEMPLATE_DISABLED_OPTIMIZERS);
-	Optimizer optimizer(*planner.binder, input.context);
+	ScopedDisabledOptimizers disabled_optimizers(context, openivm::TEMPLATE_DISABLED_OPTIMIZERS);
+	Optimizer optimizer(*planner.binder, context);
 	auto optimized_plan = optimizer.Optimize(std::move(planner.plan));
 	// LPTS stores repeated logical subplans once in a compact CTE graph so DuckDB
 	// can bind and optimize large generated SQL without recursive-plan blow-up.
 	// Delta joins, however, need one independently renumbered leaf per reference
 	// to generate all inclusion-exclusion terms (including delta/delta terms).
-	InlineMaterializedCteRefs(input.context, *planner.binder, optimized_plan);
+	InlineMaterializedCteRefs(context, *planner.binder, optimized_plan);
 
 	OPENIVM_DEBUG_PRINT("Optimized plan: \n%s\n", optimized_plan->ToString().c_str());
 
 	if (optimized_plan->children.empty()) {
 		if (window_partition_keys && optimized_plan->type == LogicalOperatorType::LOGICAL_EMPTY_RESULT) {
 			plan = std::move(optimized_plan);
-			return;
+			return plan;
 		}
 		throw NotImplementedException("Plan contains single node, this is not supported");
 	}
@@ -258,14 +229,22 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	auto output_names = window_partition_keys
 	                        ? key_columns
 	                        : PrepareOutputNames(optimized_plan.get(), planner_names, preserve_dollar_names);
-	auto delta_model = BuildRefreshDeltaViewModel(input, optimized_plan.get(), output_names);
+	auto delta_model = BuildRefreshDeltaViewModel(input, optimized_plan.get(), output_names,
+	                                              !metadata.GetCreationTimeZone(view).IsNull());
 	LogDeltaModelSummary(delta_model);
 
-	// Join delta compilation uses input.optimizer.binder, which may not have been advanced by the local optimizer.
-	while (input.optimizer.binder.GenerateTableIndex().index <= delta_model.max_table_index) {
+	// Join delta compilation uses binder, which may not have been advanced by the local optimizer.
+	while (binder.GenerateTableIndex().index <= delta_model.max_table_index) {
 	}
 
-	DeltaCompiler compiler(input, con, view, delta_model, storage_type);
+	vector<idx_t> scope_key_positions;
+	if (openivm::CompileFactsContextSlot::Get(context).left_join_scope_keys_only) {
+		auto key = std::find(output_names.begin(), output_names.end(), string(openivm::LEFT_KEY_COL));
+		if (key != output_names.end()) {
+			scope_key_positions.push_back(key - output_names.begin());
+		}
+	}
+	DeltaCompiler compiler(input, con, view, delta_model, storage_type, scope_key_positions);
 
 	OPENIVM_DEBUG_PRINT("[IVM Rewrite] === Starting IR delta compilation ===\n");
 	auto root = optimized_plan.get();
@@ -278,16 +257,39 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 		for (idx_t i = 0; i < key_columns.size(); i++) {
 			keys.push_back(make_uniq<BoundColumnRefExpression>(fragment.op->types[i], bindings[i]));
 		}
-		plan = make_uniq<LogicalProjection>(input.optimizer.binder.GenerateTableIndex(), std::move(keys));
+		plan = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(keys));
 		plan->children.push_back(std::move(fragment.op));
 		plan->ResolveOperatorTypes();
 		OPENIVM_DEBUG_PRINT("[IVM Rewrite] === WINDOW PARTITION KEY PLAN ===\n%s\n", plan->ToString().c_str());
-		return;
+		return plan;
+	}
+	if (!scope_key_positions.empty()) {
+		// The refresh reads the distinct scope keys only: store nothing else, so no other column is computed.
+		fragment.op->ResolveOperatorTypes();
+		auto bindings = fragment.op->GetColumnBindings();
+		auto types = fragment.op->types;
+		auto key = scope_key_positions[0];
+		vector<unique_ptr<Expression>> groups;
+		groups.push_back(make_uniq<BoundColumnRefExpression>(types[key], bindings[key]));
+		auto keys = MakeGroupedAggregate(binder, std::move(groups), {}, std::move(fragment.op));
+		keys->ResolveOperatorTypes();
+		vector<unique_ptr<Expression>> columns;
+		for (idx_t i = 0; i < bindings.size(); i++) {
+			if (i == key) {
+				columns.push_back(make_uniq<BoundColumnRefExpression>(types[i], keys->GetColumnBindings()[0]));
+			} else {
+				columns.push_back(make_uniq<BoundConstantExpression>(
+				    bindings[i] == fragment.mul_binding ? Value::INTEGER(1) : Value(types[i])));
+			}
+		}
+		fragment.op = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(columns));
+		fragment.op->children.push_back(std::move(keys));
+		fragment.op->ResolveOperatorTypes();
 	}
 	OPENIVM_DEBUG_PRINT("[IVM Rewrite] === Delta compilation done, running AddInsertNode ===\n");
-	AddInsertNode(input.context, input.optimizer.binder, fragment.op, view, view_catalog, view_schema);
+	AddInsertNode(context, binder, fragment.op, view, view_catalog, view_schema);
 	OPENIVM_DEBUG_PRINT("[IVM Rewrite] === FINAL PLAN ===\n%s\n", fragment.op->ToString().c_str());
-	plan = std::move(fragment.op);
+	return std::move(fragment.op);
 }
 
 } // namespace duckdb

@@ -4,7 +4,7 @@
 
 require openivm
 
-# ICU makes a DATE to TIMESTAMPTZ cast depend on the session time zone, which is the non-deterministic case.
+# random() is the non-deterministic case. The DATE to TIMESTAMPTZ cast reads the TimeZone, which the view pins.
 require icu
 
 statement ok
@@ -31,11 +31,11 @@ SELECT u.root, u.d FROM (
   UNION ALL
   SELECT why_n.root, NULL::DATE, why_n.hop_row FROM why_n
   WHERE NOT EXISTS (SELECT 1 FROM why_m WHERE why_m.hop_row = why_n.hop_row)
-) u CROSS JOIN why_clock WHERE u.d <= why_clock.now_ts;
+) u CROSS JOIN why_clock WHERE u.d <= why_clock.now_ts AND random() >= 0;
 
 statement ok
 CREATE MATERIALIZED VIEW why2_tz AS
-SELECT why_m.root, why_m.d FROM why_m CROSS JOIN why_clock WHERE why_m.d <= why_clock.now_ts;
+SELECT why_m.root, why_m.d FROM why_m CROSS JOIN why_clock WHERE why_m.d <= why_clock.now_ts AND random() >= 0;
 
 statement ok
 CREATE MATERIALIZED VIEW why2_union_anti AS
@@ -49,9 +49,9 @@ SELECT u.root, u.d FROM (
 query IIT
 SELECT view_sql_name, type, full_refresh_reason FROM openivm_views WHERE view_sql_name LIKE 'why2_%' ORDER BY 1;
 ----
-why2_tz	3	non-deterministic expression (CAST(d AS TIMESTAMP WITH TIME ZONE) <= now_ts)
+why2_tz	3	non-deterministic expression (random() >= CAST(0 AS DOUBLE))
 why2_union_anti	2	NULL
-why2_union_anti_tz	3	non-deterministic expression (CAST(d AS TIMESTAMP WITH TIME ZONE) <= now_ts)
+why2_union_anti_tz	3	non-deterministic expression (random() >= CAST(0 AS DOUBLE))
 
 statement ok
 INSERT INTO why_m VALUES (2, DATE '2026-02-01', 2);
@@ -63,10 +63,10 @@ query II
 SELECT (SELECT count(*) FROM (FROM why2_union_anti_tz EXCEPT ALL
           SELECT u.root, u.d FROM (SELECT * FROM why_m UNION ALL SELECT why_n.root, NULL::DATE, why_n.hop_row FROM why_n
             WHERE NOT EXISTS (SELECT 1 FROM why_m WHERE why_m.hop_row = why_n.hop_row)) u
-          CROSS JOIN why_clock WHERE u.d <= why_clock.now_ts)),
+          CROSS JOIN why_clock WHERE u.d <= why_clock.now_ts AND random() >= 0)),
        (SELECT count(*) FROM (SELECT u.root, u.d FROM (SELECT * FROM why_m UNION ALL SELECT why_n.root, NULL::DATE, why_n.hop_row FROM why_n
             WHERE NOT EXISTS (SELECT 1 FROM why_m WHERE why_m.hop_row = why_n.hop_row)) u
-          CROSS JOIN why_clock WHERE u.d <= why_clock.now_ts EXCEPT ALL FROM why2_union_anti_tz));
+          CROSS JOIN why_clock WHERE u.d <= why_clock.now_ts AND random() >= 0 EXCEPT ALL FROM why2_union_anti_tz));
 ----
 0	0
 

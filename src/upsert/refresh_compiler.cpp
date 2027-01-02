@@ -3,6 +3,7 @@
 #include "core/openivm_constants.hpp"
 #include "core/incremental_checker.hpp"
 #include "core/openivm_debug.hpp"
+#include "core/parser_plan_helpers.hpp"
 #include "core/sql_utils.hpp"
 #include "core/vector_utils.hpp"
 #include "rules/column_hider.hpp"
@@ -154,7 +155,7 @@ static bool AreConsistentScalarFunctions(ClientContext &context,
 		return true;
 	}
 	bool scalar = false;
-	context.RunFunctionInTransaction([&] {
+	SqlUtils::RunInTransaction(context, [&](ClientContext &context) {
 		scalar = std::all_of(functions.begin(), functions.end(), [&](const FunctionExpression &function) {
 			EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, function.GetQualifiedName());
 			auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
@@ -983,7 +984,8 @@ static bool GuardExpression(ClientContext &context, unique_ptr<ParsedExpression>
 	}
 	if (may_fail) {
 		unordered_set<const MacroFunction *> expanding;
-		context.RunFunctionInTransaction([&] { may_fail = CanGuardExpression(context, *expression, expanding); });
+		SqlUtils::RunInTransaction(
+		    context, [&](ClientContext &context) { may_fail = CanGuardExpression(context, *expression, expanding); });
 	}
 	if (!may_fail) {
 		ParsedExpressionIterator::EnumerateChildren(*expression, guard_child);
@@ -1026,7 +1028,7 @@ static bool DeduplicationMayChangeIdentity(const LogicalOperator &node, const st
 
 static bool DeduplicationMayChangeIdentity(ClientContext &context, SelectStatement &query) {
 	bool result = false;
-	context.RunFunctionInTransaction([&] {
+	SqlUtils::RunInTransaction(context, [&](ClientContext &context) {
 		Planner planner(context);
 		planner.CreatePlan(query.Copy());
 		planner.plan->ResolveOperatorTypes();
@@ -1255,6 +1257,63 @@ static string BuildAffectedGroupCascadeSQL(const string &view_name, const string
 	       "DROP TABLE IF EXISTS " + affected_temp + ";\n";
 }
 
+// A semi join outside COUNT(DISTINCT ...) can leave DuckDB grouping every
+// row. For a direct grouping column, restricting the input to touched keys
+// retains every row of each group, including NULLs and duplicate values.
+static void ScopeDuckLakeDistinctCount(string &sql, const string &key, const string &affected) {
+	auto statement = SqlUtils::TryParseSelect(sql);
+	if (!statement || statement->node->type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = statement->node->Cast<SelectNode>();
+	auto &groups = select.groups;
+	if (!IsPositiveJoinSelect(select) || select.from_table->type != TableReferenceType::BASE_TABLE ||
+	    groups.group_expressions.size() != 1 || groups.grouping_sets.size() != 1 ||
+	    groups.grouping_sets.front().size() != 1) {
+		return;
+	}
+	auto &source = select.from_table->Cast<BaseTableRef>();
+	auto &group = *groups.group_expressions.front();
+	if (!source.alias.empty() || !source.column_name_alias.empty() || source.sample || source.at_clause ||
+	    !source.GetQualifiedName().Schema().empty() || !source.GetQualifiedName().Catalog().empty() ||
+	    select.cte_map.map.find(source.Table()) == select.cte_map.map.end() ||
+	    group.GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+	    group.Cast<ColumnRefExpression>().ColumnNames().size() != 1 ||
+	    StringUtil::Contains(StringUtil::Lower(sql), "openivm_group_rows")) {
+		return;
+	}
+	bool direct_key = false;
+	bool distinct = false;
+	for (auto &expr : select.select_list) {
+		if (expr->Equals(group) && expr->GetName().GetIdentifierName() == key) {
+			direct_key = true;
+			continue;
+		}
+		if (expr->GetExpressionClass() != ExpressionClass::FUNCTION || expr->HasSubquery()) {
+			return;
+		}
+		auto &call = expr->Cast<FunctionExpression>();
+		auto &name = call.FunctionName().GetIdentifierName();
+		if (call.GetQualifiedName().Catalog().GetIdentifierName() != "system" ||
+		    (name != "count" && name != "count_star")) {
+			return;
+		}
+		distinct |= call.Distinct();
+	}
+	if (!direct_key || !distinct) {
+		return;
+	}
+	auto match = "s." + SqlUtils::QuoteIdentifier(group.GetName().GetIdentifierName()) + " IS NOT DISTINCT FROM a." +
+	             SqlUtils::QuoteIdentifier(key);
+	auto scoped = SqlUtils::TryParseSelect("WITH openivm_group_rows AS MATERIALIZED (SELECT s.* FROM " +
+	                                       source.ToString() + " AS s SEMI JOIN " + affected + " AS a ON " + match +
+	                                       ") SELECT * FROM openivm_group_rows");
+	if (scoped) {
+		select.from_table = make_uniq<SubqueryRef>(std::move(scoped), source.Table());
+		sql = statement->ToString();
+	}
+}
+
 static string BuildAffectedGroupRecomputeSQL(const string &view_name, const string &data_table,
                                              const string &view_query_sql, const string &affected_subquery,
                                              const string &affected_temp, const vector<string> &keys,
@@ -1268,7 +1327,7 @@ static string BuildAffectedGroupRecomputeSQL(const string &view_name, const stri
 	return BuildAffectedKeyRefreshSQL(data_table, view_query_sql, affected_subquery, "openivm_tgt", "AS openivm_tgt",
 	                                  "openivm_aff", match, match, affected_temp, output.indexed ? keys : no_keys,
 	                                  recompute_temp, output.publication_scope, output.data_columns, dialect,
-	                                  /*replace_affected_table=*/true, output.data_column_types);
+	                                  output.data_column_types);
 }
 
 // Columns whose equal values can differ in representation (-0.0 and 0.0), so the current diff
@@ -1279,7 +1338,7 @@ static string RepresentationWitnesses(ClientContext &context, const string &data
 	if (!table || table->type != TableReferenceType::BASE_TABLE) {
 		return witnesses;
 	}
-	context.RunFunctionInTransaction([&] {
+	SqlUtils::RunInTransaction(context, [&](ClientContext &context) {
 		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, table->Cast<BaseTableRef>().GetQualifiedName());
 		auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
 		if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
@@ -1321,10 +1380,19 @@ static string BuildCurrentDiffGroupRecomputeSQL(const string &view_name, const s
 	string affected_temp = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
 	affected_temp = QualifySparkRefreshStage(affected_temp, data_table, dialect);
 	// A group whose stored row differs only by case under the view's collation has still changed.
-	string rows = identity.DiffSelect(group_columns) + witnesses + " FROM ";
-	string changed_groups = "SELECT DISTINCT " + SqlUtils::JoinQuotedColumns(group_columns, dialect) + "\nFROM (\n  (" +
-	                        rows + current_temp + " EXCEPT ALL " + rows + data_table + ")\n  UNION ALL\n  (" + rows +
-	                        data_table + " EXCEPT ALL " + rows + current_temp + ")\n) openivm_changed";
+	string row = identity.DiffSelect(group_columns) + witnesses;
+	string rows = row + " FROM ";
+	string changed_groups = "SELECT DISTINCT " + SqlUtils::JoinQuotedColumns(group_columns, dialect) + "\nFROM (\n  ";
+	if (dialect == SqlDialect::DUCKDB) {
+		// One grouping pass over both bags; EXCEPT ALL in each direction hashes them twice.
+		changed_groups += "SELECT * EXCLUDE (openivm_bag_weight) FROM (" + row + ", 1 AS openivm_bag_weight FROM " +
+		                  current_temp + " UNION ALL " + row + ", -1 FROM " + data_table +
+		                  ") GROUP BY ALL HAVING SUM(openivm_bag_weight) <> 0";
+	} else {
+		changed_groups += "(" + rows + current_temp + " EXCEPT ALL " + rows + data_table + ")\n  UNION ALL\n  (" +
+		                  rows + data_table + " EXCEPT ALL " + rows + current_temp + ")";
+	}
+	changed_groups += "\n) openivm_changed";
 	string current_rows = "SELECT * FROM " + current_temp;
 	string sql = BuildRefreshStageSQL(current_temp, view_query_sql, dialect);
 	if (emit_cascade_delta) {
@@ -1998,8 +2066,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		return BuildAffectedKeyRefreshSQL(data_table, recompute_query, "  " + affected, "openivm_tgt",
 		                                  "openivm_recompute", "openivm_aff", match_delete, match_insert,
 		                                  /*affected_temp_table=*/"", upsert_keys, recompute_temp, nullptr,
-		                                  SqlUtils::WithoutMultiplicity(column_names), options.dialect,
-		                                  /*replace_affected_table=*/true, upsert_types) +
+		                                  SqlUtils::WithoutMultiplicity(column_names), options.dialect, upsert_types) +
 		       (upsert_types.empty() ? sign_fixup : "");
 	}
 
@@ -2465,7 +2532,7 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 string CompileProjectionDelta(const string &data_table, const string &delta_view, const vector<string> &column_names,
                               const vector<LogicalType> &column_types, const string &delta_ts_filter, bool insert_only,
                               string *appended_rows, const RowIdentity &identity, bool name_insert_columns,
-                              const string &net_table) {
+                              const string &net_table, const string &net_limit, const string &after_net_sql) {
 	string mul = string(openivm::MULTIPLICITY_COL);
 	string ts_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 
@@ -2562,7 +2629,9 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 	string prepare_net;
 	if (!net_table.empty()) {
 		// Shared publication consumes the same net tuples that drive this upsert.
-		prepare_net = "CREATE TEMP TABLE " + net_table + " AS " + cte_body + ";\n";
+		// A caller that abandons a large net caps it, then decides in `after_net_sql` whether to apply it.
+		prepare_net = "CREATE TEMP TABLE " + net_table + " AS " + cte_body +
+		              (net_limit.empty() ? "" : "\n  LIMIT " + net_limit) + ";\n" + after_net_sql;
 		cte_body = "SELECT * FROM " + net_table;
 	}
 
@@ -2621,10 +2690,8 @@ string CompileFullRecompute(const string &view_name, const string &view_query_sq
 	string delta_table = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string old_temp_table = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name);
 	string new_temp_table = SqlUtils::QuoteIdentifier(string("openivm_new_") + view_name);
-	string sql =
-	    "CREATE OR REPLACE TEMP TABLE " + old_temp_table + " AS\nSELECT * FROM " + data_table + " openivm_old;\n\n";
-	sql += "CREATE OR REPLACE TEMP TABLE " + new_temp_table + " AS\nSELECT * FROM (" + view_query_sql +
-	       ") openivm_recompute;\n\n";
+	string sql = "CREATE TEMP TABLE " + old_temp_table + " AS\nSELECT * FROM " + data_table + " openivm_old;\n\n";
+	sql += "CREATE TEMP TABLE " + new_temp_table + " AS\nSELECT * FROM (" + view_query_sql + ") openivm_recompute;\n\n";
 	sql += SqlUtils::BuildFullRecomputeSQL(data_table, "SELECT * FROM " + new_temp_table, unique_keys, recompute_temp,
 	                                       columns, column_types);
 	sql += "\n" + BuildSignedMultisetDeltaInsertSQL(delta_table, old_temp_table, new_temp_table);
@@ -2711,6 +2778,37 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		}
 		affected_mode = GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER;
 	}
+	// Substituting one delta in a grouped UNION leaves every other arm in the
+	// discovery query. When every grouping column comes through unchanged
+	// from each arm, just read those columns from the changed row images.
+	if (dialect == SqlDialect::DUCKDB && !emit_cascade_delta && !output.render_query && affected_query_sql.empty() &&
+	    (affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA ||
+	     affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER) &&
+	    StringUtil::Contains(view_query_sql, "UNION ALL") && Settings::Get<DefaultCollationSetting>(context).empty() &&
+	    std::all_of(delta_table_specs.begin(), delta_table_specs.end(),
+	                [](const auto &spec) { return spec.is_ducklake; })) {
+		vector<string> projection;
+		auto &current = output.union_source_query.empty() ? view_query_sql : output.union_source_query;
+		try {
+			SqlUtils::RunInTransaction(context, [&](ClientContext &context) {
+				projection = DirectUnionGroupKeys(context, current, group_columns);
+			});
+		} catch (const Exception &ex) {
+			OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] skipped direct UNION keys: %s\n", ex.what());
+		}
+		if (!projection.empty()) {
+			vector<string> arms;
+			for (auto &spec : delta_table_specs) {
+				auto delta =
+				    BuildDuckLakeSignedDeltaRelation({spec.ducklake_catalog, spec.ducklake_schema, spec.base_table},
+				                                     spec.last_snapshot_id, spec.current_snapshot_id);
+				arms.emplace_back("SELECT DISTINCT " + StringUtil::Join(projection, ", ") + " FROM " + delta +
+				                  " openivm_group_keys");
+			}
+			return BuildAffectedGroupRecomputeSQL(view_name, data_table, current, StringUtil::Join(arms, " UNION "),
+			                                      affected_temp_table, group_columns, output, dialect);
+		}
+	}
 	// DIRECT_SOURCE_KEYS embeds this relation in the recompute query as well as its final filter.
 	affected_temp_table = QualifySparkRefreshStage(affected_temp_table, data_table, dialect);
 	if (affected_query_sql.empty() && affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS &&
@@ -2786,6 +2884,21 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			}
 		}
 	}
+	// Rows of source `qualifier` whose key names an affected group.
+	auto affected_source_filter = [&](const string &source_key, const string &output_key, const string &qualifier) {
+		auto keys = affected_temp_table + " AS openivm_aff";
+		bool single_key = !source_key.empty() || group_columns.size() == 1;
+		auto source_column =
+		    qualifier + "." +
+		    SqlUtils::QuoteIdentifier(source_key.empty() ? group_columns.front() : source_key, dialect);
+		if (single_key && dialect == SqlDialect::DUCKDB) {
+			return SqlUtils::BuildNullSafeKeyMembership(source_column, keys, "openivm_aff." + output_key);
+		}
+		auto match = source_key.empty()
+		                 ? SqlUtils::BuildNullSafeKeyPredicate(group_columns, "openivm_aff.", qualifier + ".", dialect)
+		                 : "openivm_aff." + output_key + " IS NOT DISTINCT FROM " + source_column;
+		return "EXISTS (SELECT 1 FROM " + keys + " WHERE " + match + ")";
+	};
 	// For each source, the view over its delta rows (one variant per occurrence) yields the affected keys.
 	string affected_subquery;
 	for (size_t i = 0; i < delta_table_specs.size(); i++) {
@@ -2822,12 +2935,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 					guard.source_path.push_back(part.GetIdentifierName());
 				}
 				guard.predicate = [&, spec, output_key](const string &qualifier) {
-					auto match = spec.source_key.empty()
-					                 ? SqlUtils::BuildNullSafeKeyPredicate(group_columns, "openivm_aff.",
-					                                                       qualifier + ".", dialect)
-					                 : "openivm_aff." + output_key + " IS NOT DISTINCT FROM " + qualifier + "." +
-					                       SqlUtils::QuoteIdentifier(spec.source_key, dialect);
-					return "EXISTS (SELECT 1 FROM " + affected_temp_table + " AS openivm_aff WHERE " + match + ")";
+					return affected_source_filter(spec.source_key, output_key, qualifier);
 				};
 				scan_guards.push_back(std::move(guard));
 				continue;
@@ -2839,11 +2947,21 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			if (source_ref.empty()) {
 				throw InternalException("Missing group-recompute source %s in %s", source_full, view_name);
 			}
-			auto source_match = spec.source_key.empty()
-			                        ? SqlUtils::BuildNullSafeMatch(group_columns, "openivm_aff", "openivm_src")
-			                        : "openivm_aff." + output_key + " IS NOT DISTINCT FROM openivm_src." + source_key;
-			string restricted_source = "(SELECT * FROM " + source_ref + " AS openivm_src WHERE EXISTS (SELECT 1 FROM " +
-			                           affected_temp_table + " AS openivm_aff WHERE " + source_match + "))";
+			// Two summaries of the same DuckLake input can share the restricted rows.
+			// Use a semi join on the entire key to preserve NULLs and bag multiplicity.
+			if (dialect == SqlDialect::DUCKDB && spec.is_ducklake && spec.source_occurrences == 2 &&
+			    delta_table_specs.size() == 1 && group_columns.size() > 1 &&
+			    StringUtil::Lower(view_query_sql).find("openivm_group_input") == string::npos) {
+				auto match = SqlUtils::BuildNullSafeKeyPredicate(group_columns, "openivm_aff.", "openivm_src.");
+				auto shared = SqlUtils::ReplaceTableReferences(recompute_query, source_ref,
+				                                               "(SELECT * FROM openivm_group_input)");
+				recompute_query = "WITH openivm_group_input AS MATERIALIZED (SELECT * FROM " + source_ref +
+				                  " AS openivm_src SEMI JOIN " + affected_temp_table + " AS openivm_aff ON " + match +
+				                  ") SELECT * FROM (" + shared + ") AS openivm_group_result";
+				continue;
+			}
+			string restricted_source = "(SELECT * FROM " + source_ref + " AS openivm_src WHERE " +
+			                           affected_source_filter(spec.source_key, output_key, "openivm_src") + ")";
 			recompute_query = SqlUtils::ReplaceTableReferences(recompute_query, source_ref, restricted_source);
 			continue;
 		}
@@ -2902,7 +3020,10 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			}
 		}
 		if (filtered_variants.empty()) {
-			filtered_variants.push_back(affected_view_query_sql);
+			// The view over its current rows cannot name a group that lost all of them.
+			OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys; '%s' does not read %s\n",
+			                    view_name.c_str(), spec.source_sql.c_str());
+			return current_diff();
 		}
 
 		for (idx_t occurrence = 0; occurrence < filtered_variants.size(); occurrence++) {
@@ -2942,6 +3063,10 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		affected_subquery = output.render_guarded_query(affected_subquery, group_columns, {});
 	}
 	if (!emit_cascade_delta) {
+		if (dialect == SqlDialect::DUCKDB && delta_table_specs.size() == 1 && delta_table_specs[0].is_ducklake &&
+		    group_columns.size() == 1 && recompute_query == view_query_sql) {
+			ScopeDuckLakeDistinctCount(recompute_query, group_columns[0], affected_temp_table);
+		}
 		return BuildAffectedGroupRecomputeSQL(view_name, data_table, recompute_query, affected_subquery,
 		                                      affected_temp_table, group_columns, output, dialect);
 	}

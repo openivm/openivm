@@ -194,7 +194,7 @@ void BuildDeltaModelNodes(DeltaViewModel &model, const CreateMVPlanFacts &facts,
 	D_ASSERT(facts.plan_nodes_post_order.empty() || facts.plan_nodes_post_order.back() == facts.root);
 }
 
-void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFacts &facts,
+void PopulateDeltaViewModelLineage(ClientContext &context, DeltaViewModel &model, const CreateMVPlanFacts &facts,
                                    const vector<string> &output_names, bool has_ducklake_source,
                                    bool window_reads_top_k, const vector<string> &topk_window_partitions) {
 	const auto &analysis = facts.analysis;
@@ -224,9 +224,33 @@ void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFact
 			                                                          model.window_lineage);
 			has_lineage = has_lineage || has_linear_lineage;
 		}
+		if (!has_lineage && lineage_partition_columns.empty()) {
+			// No key partitions every window, so the view keeps no partition columns and every existing refresh
+			// path treats it as unscoped. Only the recorded global rank lets refresh scope it.
+			has_lineage = BuildLinearWindowPartitionLineageOps(facts, lineage_partition_columns, output_names,
+			                                                   model.window_lineage, /*global_rank=*/true);
+		}
+		vector<string> lookup_scope;
+		if (!has_lineage && lineage_partition_columns.empty()) {
+			has_lineage = BuildLinearWindowPartitionLineageOps(facts, lineage_partition_columns, output_names,
+			                                                   model.window_lineage, false, &lookup_scope);
+		} else if (has_ducklake_source && model.window_lineage.proven_columns &&
+		           model.window_lineage.proven_columns->empty()) {
+			// A single preserved key suffices if every window partitions by it.
+			for (auto &partition : lineage_partition_columns) {
+				if (BuildLinearWindowPartitionLineageOps(facts, {partition}, output_names, model.window_lineage, false,
+				                                         &lookup_scope)) {
+					has_lineage = true;
+					break;
+				}
+			}
+		}
 		// Linear lineage proves the visible binding even when the key is computed above a UNION ALL.
-		model.window_partition_columns = ProjectedWindowPartitionColumns(
-		    lineage_partition_columns, output_names, facts.first_projection != nullptr && !has_linear_lineage);
+		model.window_partition_columns =
+		    !lookup_scope.empty()
+		        ? std::move(lookup_scope)
+		        : ProjectedWindowPartitionColumns(lineage_partition_columns, output_names,
+		                                          facts.first_projection != nullptr && !has_linear_lineage);
 		if (!analysis.found_asof_join) {
 			// A visible output merely named like the partition key is not proof that it carries
 			// that key once the aggregate regroups by another column, so this builder wins.
@@ -255,6 +279,8 @@ void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFact
 			model.type = RefreshType::FULL_REFRESH;
 			model.full_refresh_reason = "a window over an ASOF join whose partitions do not trace to every source";
 			model.window_lineage = RefreshMetadata::WindowPartitionLineage();
+		} else {
+			BuildDerivedWindowKeys(context, facts, output_names, model.window_lineage.derived_keys);
 		}
 		return;
 	}

@@ -1,0 +1,202 @@
+# name: test/sql/ducklake_nterm_opt_out.test
+# description: Joins with DuckLake inputs keep inclusion-exclusion when the DuckLake N-term rule does not apply
+# group: [sql]
+
+# A native refresh telescopes a regular projection join when three or more inputs changed. A DuckLake
+# input has no pending-row count, so it always looks changed. A join with a DuckLake input must not take
+# that path: with openivm_ducklake_nterm=false it falls back to inclusion-exclusion, as documented.
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+ATTACH '__TEST_DIR__/ducklake_nterm_opt_out.db' AS dl (TYPE ducklake);
+
+statement ok
+SET openivm_files_path='__TEST_DIR__';
+
+# ==========================================
+# Three DuckLake inputs. The outputs are expressions, so the refresh compiles a join delta. j_optout refreshes
+# with only the DuckLake rule disabled, j_incex with both telescoping rules disabled, j_nterm with the defaults.
+# ==========================================
+
+statement ok
+CREATE TABLE dl.a(id INTEGER, v INTEGER);
+CREATE TABLE dl.b(id INTEGER, v INTEGER);
+CREATE TABLE dl.c(id INTEGER, v INTEGER);
+INSERT INTO dl.a VALUES (1, 10), (2, 20), (3, 30), (3, 30);
+INSERT INTO dl.b VALUES (1, 100), (2, 200), (3, 300);
+INSERT INTO dl.c VALUES (1, 1000), (2, 2000), (3, 3000), (NULL, 0);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.j_optout AS
+    SELECT a.v + 0 AS av, b.v + 0 AS bv, c.v + 0 AS cv FROM dl.a a JOIN dl.b b ON a.id = b.id JOIN dl.c c ON a.id = c.id;
+CREATE MATERIALIZED VIEW dl.j_incex AS
+    SELECT a.v + 0 AS av, b.v + 0 AS bv, c.v + 0 AS cv FROM dl.a a JOIN dl.b b ON a.id = b.id JOIN dl.c c ON a.id = c.id;
+CREATE MATERIALIZED VIEW dl.j_nterm AS
+    SELECT a.v + 0 AS av, b.v + 0 AS bv, c.v + 0 AS cv FROM dl.a a JOIN dl.b b ON a.id = b.id JOIN dl.c c ON a.id = c.id;
+CREATE VIEW j_expected AS
+    SELECT a.v + 0 AS av, b.v + 0 AS bv, c.v + 0 AS cv FROM dl.a a JOIN dl.b b ON a.id = b.id JOIN dl.c c ON a.id = c.id;
+
+# Change all three inputs, with duplicates, a NULL key, an update and a delete.
+statement ok
+INSERT INTO dl.a VALUES (4, 40), (4, 40), (NULL, 1);
+UPDATE dl.b SET v = v + 1 WHERE id = 2;
+INSERT INTO dl.b VALUES (4, 400);
+DELETE FROM dl.c WHERE id = 3;
+INSERT INTO dl.c VALUES (4, 4000);
+
+statement ok
+PRAGMA refresh('dl.j_nterm');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.j_nterm EXCEPT ALL FROM j_expected)),
+       (SELECT count(*) FROM (FROM j_expected EXCEPT ALL FROM dl.j_nterm));
+----
+0	0
+
+statement ok
+SET openivm_ducklake_nterm=false;
+PRAGMA refresh('dl.j_optout');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.j_optout EXCEPT ALL FROM j_expected)),
+       (SELECT count(*) FROM (FROM j_expected EXCEPT ALL FROM dl.j_optout));
+----
+0	0
+
+statement ok
+SET openivm_regular_nterm=false;
+PRAGMA refresh('dl.j_incex');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.j_incex EXCEPT ALL FROM j_expected)),
+       (SELECT count(*) FROM (FROM j_expected EXCEPT ALL FROM dl.j_incex));
+----
+0	0
+
+# The opt-out builds the same seven inclusion-exclusion terms as the view with both rules disabled,
+# counted by their joins, and more than the three DuckLake telescoping terms.
+query II
+SELECT (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_646c_6d61696e_6a5f6f70746f7574_.sql')) =
+       (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_646c_6d61696e_6a5f696e636578_.sql')),
+       (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_646c_6d61696e_6a5f6f70746f7574_.sql')) >
+       (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_646c_6d61696e_6a5f6e7465726d_.sql'));
+----
+true	true
+
+statement ok
+RESET openivm_regular_nterm;
+RESET openivm_ducklake_nterm;
+
+# ==========================================
+# One DuckLake input beside two regular tables, with the default settings.
+# ==========================================
+
+statement ok
+CREATE TABLE rb(id INTEGER, v INTEGER);
+CREATE TABLE rc(id INTEGER, v INTEGER);
+INSERT INTO rb VALUES (1, 100), (2, 200), (3, 300), (4, 400);
+INSERT INTO rc VALUES (1, 1000), (2, 2000), (4, 4000), (NULL, 0);
+
+statement ok
+CREATE MATERIALIZED VIEW m_default AS
+    SELECT a.v + 0 AS av, rb.v + 0 AS bv, rc.v + 0 AS cv FROM dl.a a JOIN rb ON a.id = rb.id JOIN rc ON a.id = rc.id;
+CREATE MATERIALIZED VIEW m_incex AS
+    SELECT a.v + 0 AS av, rb.v + 0 AS bv, rc.v + 0 AS cv FROM dl.a a JOIN rb ON a.id = rb.id JOIN rc ON a.id = rc.id;
+CREATE VIEW m_expected AS
+    SELECT a.v + 0 AS av, rb.v + 0 AS bv, rc.v + 0 AS cv FROM dl.a a JOIN rb ON a.id = rb.id JOIN rc ON a.id = rc.id;
+
+statement ok
+INSERT INTO dl.a VALUES (5, 50), (2, 21);
+DELETE FROM dl.a WHERE id = 1;
+UPDATE rb SET v = v + 1 WHERE id = 2;
+INSERT INTO rb VALUES (5, 500);
+DELETE FROM rc WHERE id = 4;
+INSERT INTO rc VALUES (5, 5000), (5, 5001);
+
+statement ok
+PRAGMA refresh('m_default');
+
+query II
+SELECT (SELECT count(*) FROM (FROM m_default EXCEPT ALL FROM m_expected)),
+       (SELECT count(*) FROM (FROM m_expected EXCEPT ALL FROM m_default));
+----
+0	0
+
+statement ok
+SET openivm_regular_nterm=false;
+PRAGMA refresh('m_incex');
+
+query II
+SELECT (SELECT count(*) FROM (FROM m_incex EXCEPT ALL FROM m_expected)),
+       (SELECT count(*) FROM (FROM m_expected EXCEPT ALL FROM m_incex));
+----
+0	0
+
+query I
+SELECT (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_6d5f64656661756c74_.sql')) =
+       (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_6d5f696e636578_.sql'));
+----
+true
+
+# ==========================================
+# A DuckLake input hidden under a projected join, beside two regular tables that both change. The opt-out
+# must still keep inclusion-exclusion.
+# ==========================================
+
+statement ok
+CREATE TABLE rd(k INTEGER, v INTEGER);
+CREATE TABLE re(k INTEGER, v INTEGER);
+INSERT INTO rd VALUES (221, 1), (330, 2), (440, 3);
+INSERT INTO re VALUES (221, 10), (330, 20), (550, 30);
+
+statement ok
+CREATE MATERIALIZED VIEW p_optout AS
+    SELECT p.k + 0 AS k, rd.v + 0 AS dv, re.v + 0 AS ev
+    FROM (SELECT a.v + b.v AS k FROM dl.a a JOIN rb b USING (id)) p JOIN rd ON p.k = rd.k JOIN re ON p.k = re.k;
+CREATE MATERIALIZED VIEW p_incex AS
+    SELECT p.k + 0 AS k, rd.v + 0 AS dv, re.v + 0 AS ev
+    FROM (SELECT a.v + b.v AS k FROM dl.a a JOIN rb b USING (id)) p JOIN rd ON p.k = rd.k JOIN re ON p.k = re.k;
+CREATE VIEW p_expected AS
+    SELECT p.k + 0 AS k, rd.v + 0 AS dv, re.v + 0 AS ev
+    FROM (SELECT a.v + b.v AS k FROM dl.a a JOIN rb b USING (id)) p JOIN rd ON p.k = rd.k JOIN re ON p.k = re.k;
+
+statement ok
+INSERT INTO rd VALUES (550, 4), (222, 5);
+DELETE FROM re WHERE k = 330;
+INSERT INTO re VALUES (440, 40), (222, 50);
+
+statement ok
+SET openivm_regular_nterm=true;
+SET openivm_ducklake_nterm=false;
+PRAGMA refresh('p_optout');
+
+query II
+SELECT (SELECT count(*) FROM (FROM p_optout EXCEPT ALL FROM p_expected)),
+       (SELECT count(*) FROM (FROM p_expected EXCEPT ALL FROM p_optout));
+----
+0	0
+
+statement ok
+SET openivm_regular_nterm=false;
+PRAGMA refresh('p_incex');
+
+query II
+SELECT (SELECT count(*) FROM (FROM p_incex EXCEPT ALL FROM p_expected)),
+       (SELECT count(*) FROM (FROM p_expected EXCEPT ALL FROM p_incex));
+----
+0	0
+
+query I
+SELECT (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_705f6f70746f7574_.sql')) =
+       (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_705f696e636578_.sql'));
+----
+true

@@ -254,12 +254,19 @@ INSERT INTO cspj_tri_customer VALUES (10, 'Alice');
 statement ok
 INSERT INTO cspj_tri_broker VALUES (100, 'North');
 
+# The union count below includes the one that publishes into the separate copy.
+statement ok
+SET openivm_shared_native_publication = false;
+
 statement ok
 CREATE MATERIALIZED VIEW cspj_tri_mv AS
     SELECT a.account_id, c.customer_name, b.broker_name, a.balance
     FROM cspj_tri_account a
     JOIN cspj_tri_customer c ON a.customer_id = c.customer_id
     JOIN cspj_tri_broker b ON a.broker_id = b.broker_id;
+
+statement ok
+RESET openivm_shared_native_publication;
 
 statement ok
 SELECT COUNT(*) FROM openivm_compile_with_facts(
@@ -527,6 +534,10 @@ INSERT INTO cspj_self_event VALUES
 statement ok
 INSERT INTO cspj_self_account VALUES (1, 'one'), (2, 'two');
 
+# The union count below includes the one that publishes into the separate copy.
+statement ok
+SET openivm_shared_native_publication = false;
+
 statement ok
 CREATE MATERIALIZED VIEW cspj_self_mv AS
     SELECT cur.event_id AS current_id,
@@ -538,6 +549,9 @@ CREATE MATERIALIZED VIEW cspj_self_mv AS
       ON cur.account_id = prev.account_id
      AND prev.event_ts < cur.event_ts
     JOIN cspj_self_account a ON cur.account_id = a.account_id;
+
+statement ok
+RESET openivm_shared_native_publication;
 
 statement ok
 SELECT COUNT(*) FROM openivm_compile_with_facts(

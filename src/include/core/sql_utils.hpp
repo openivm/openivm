@@ -82,6 +82,15 @@ public:
 	static optional<string> TryAddSingleSourceFilter(const string &sql, const QualifiedName &source,
 	                                                 const optional<QualifiedName> &public_source,
 	                                                 const std::function<string(const string &)> &predicate);
+	struct SourceFilter {
+		QualifiedName source;
+		optional<QualifiedName> public_source;
+		// The predicate over the alias the source is read under.
+		std::function<string(const string &)> predicate;
+	};
+	// Add each source's predicate to every SELECT that reads only that base table; a source read in any
+	// other position stays unfiltered. Sound only where rows the predicates drop cannot reach the result.
+	static string AddSourceFilters(const string &sql, const vector<SourceFilter> &filters);
 	// Whether any query node of the SELECT has a LIMIT, OFFSET or LIMIT PERCENT; true when it does not parse.
 	static bool HasRowLimit(const string &query_sql, bool *has_set_operation = nullptr);
 	static bool HasRowLimit(SQLStatement &statement);
@@ -161,23 +170,23 @@ public:
 		}
 		return default_value;
 	}
+	// Runs `function` in the open transaction of `context`, or in one of its own.
+	static void RunInTransaction(ClientContext &context, const std::function<void(ClientContext &context)> &function);
 	// Copy a registered extension setting to a helper connection without changing the database default.
 	static void CopySessionSetting(ClientContext &from, ClientContext &to, const string &name);
+	// Copies TimeZone and Calendar, the two settings ICU binds timestamp casts with.
+	static void CopyTimeZone(ClientContext &from, ClientContext &to);
 	// Copies max_expression_depth, a built-in setting that CopySessionSetting (extension options only) skips.
 	static void CopyExpressionDepth(ClientContext &from, ClientContext &to);
 	static void CopyDefaultCollation(ClientContext &from, ClientContext &to);
 	/// The connection's current_database(), or empty when it cannot be read.
 	static string CurrentDatabase(Connection &con);
-	/// The connection's current_database(), read without a statement; throws CatalogException(format, error)
-	/// when there is none (for example, the default database was detached).
-	static string RequireCurrentDatabase(Connection &con, const string &format);
 	/// The caller's default catalog and schema; an unset session catalog is the default database.
 	static SessionLocation SessionDefaultLocation(ClientContext &context);
 	/// Rows in a native table's storage, without a COUNT(*) statement. An estimate: it includes deleted
 	/// rows not yet vacuumed. Invalid for tables of other catalogs (DuckLake, attached SQL databases).
 	static optional_idx StorageRowCount(TableCatalogEntry &table);
 	/// `DELETE FROM <table> WHERE <column> = '<view_name>'` for per-view metadata rows.
-	static string DeleteViewRowsSQL(const string &table, const string &view_name, const string &column = "view_name");
 	static bool IsDelta(const string &name);
 	/// The columns other than the multiplicity column, in their original order.
 	static vector<string> WithoutMultiplicity(const vector<string> &columns);
@@ -191,6 +200,9 @@ public:
 	static string BuildAnyNullPredicate(const vector<string> &columns, const string &prefix = "",
 	                                    SqlDialect dialect = SqlDialect::DUCKDB);
 	static string BuildNullSafeMatch(const vector<string> &columns, const string &lhs_alias, const string &rhs_alias);
+	// `outer_key IS NOT DISTINCT FROM` some `inner_key` of `keys_from`, without correlation: refreshes
+	// run without the deliminator, which makes a correlated EXISTS several times slower.
+	static string BuildNullSafeKeyMembership(const string &outer_key, const string &keys_from, const string &inner_key);
 	// Repeat each input row count times, preserving an empty result for nonpositive counts.
 	static string BuildRowRepetitionSQL(const string &count, const string &alias, SqlDialect dialect);
 	// A Spark array with max(count, 0) elements, for explode(); Spark has no scalar range().
@@ -202,6 +214,9 @@ public:
 	                                        const string &right_prefix, SqlDialect dialect = SqlDialect::DUCKDB);
 	/// Cast specs retain the legacy single-target-type representation while encoding nested/TRY_CAST expressions.
 	static string BuildCastSpec(const string &target_type, bool try_cast);
+	/// A cast spec for any expression over one column, written with ColumnPlaceholder() wherever it reads the column.
+	static string ColumnPlaceholder();
+	static string BuildColumnExpressionSpec(const string &expression);
 	static string ComposeCastSpecs(const string &outer_cast_spec, const string &inner_cast_spec);
 	static string ApplyCastSpec(const string &column_expression, const string &cast_spec);
 	// Pass unique_keys + temp_table + the data table's columns and types when it carries a UNIQUE
@@ -225,6 +240,10 @@ public:
 	// Table-reference helpers accept SQL identifier spellings. Use QuoteIdentifier for
 	// raw table names from the catalog so embedded dots and quotes retain their meaning.
 	static string ReplaceTableReferences(const string &sql, const string &table_name, const string &replacement);
+	//! Point the statements that write `table_name` at `replacement`, leaving the statements that read it.
+	//! An INSERT without a column list names `insert_columns`.
+	static string RetargetDataModifications(const string &sql, const string &table_name, const string &replacement,
+	                                        const string &insert_columns);
 	static string ReplaceTableReferenceOccurrence(const string &sql, const string &table_name, idx_t occurrence,
 	                                              const string &replacement, bool &replaced);
 	static vector<string> ReplaceEachTableReference(const string &sql, const string &table_name,
@@ -319,43 +338,6 @@ struct SessionCollation {
 	void Restore(ClientContext &context) const;
 };
 
-// A context's own value of an extension setting such as Calendar: a session value, or none (it then follows the
-// global value).
-struct SessionExtensionSetting {
-	idx_t index = DConstants::INVALID_INDEX;
-	bool is_set = false;
-	Value value;
-	static SessionExtensionSetting Capture(ClientContext &context, const string &name);
-	// Sets `value` at session scope. False when the setting isn't registered.
-	bool Set(ClientContext &context, const Value &value);
-	void Restore(ClientContext &context) const;
-};
-
-// Pins a Calendar at session scope for the lifetime of the object, so neither a SET nor a concurrent SET GLOBAL changes
-// what runs under it. NULL pins nothing. The context's own value (or its inheritance of the global one) returns after.
-class ScopedSessionCalendar {
-public:
-	ScopedSessionCalendar(ClientContext &context, const Value &calendar) : context(context) {
-		if (calendar.IsNull()) {
-			return;
-		}
-		previous = SessionExtensionSetting::Capture(context, "Calendar");
-		applied = previous.Set(context, calendar);
-	}
-	~ScopedSessionCalendar() {
-		if (applied) {
-			previous.Restore(context);
-		}
-	}
-	ScopedSessionCalendar(const ScopedSessionCalendar &) = delete;
-	ScopedSessionCalendar &operator=(const ScopedSessionCalendar &) = delete;
-
-private:
-	ClientContext &context;
-	bool applied = false;
-	SessionExtensionSetting previous;
-};
-
 // Pins a view's `collation` at session scope, even when already effective, so neither a SET nor a concurrent SET
 // GLOBAL changes its maintenance. NULL pins nothing. The context's own value returns unless changed meanwhile.
 class ScopedDefaultCollation {
@@ -370,6 +352,42 @@ private:
 	bool applied = false;
 	string collation;
 	SessionCollation previous;
+};
+
+// A context's own TimeZone and Calendar: session values, or NULL (each then follows the database default). Without
+// ICU there are no settings to capture or restore.
+struct SessionTimeZone {
+	optional_idx setting_index;
+	Value value;
+	optional_idx calendar_index;
+	Value calendar;
+	static SessionTimeZone Capture(ClientContext &context);
+	// The TimeZone a view created now records: the current one, or empty without ICU or under a calendar other than
+	// the Gregorian one its refreshes pin with it. A cast of a calendar's local time reads both settings.
+	static string CreationTimeZone(ClientContext &context);
+	void Restore(ClientContext &context) const;
+	// Whether these session values already are the ones Pin(time_zone) sets, whatever the database defaults become.
+	bool Pins(const Value &time_zone) const;
+	// Sets `time_zone` and the Gregorian calendar at session scope, the settings a view that recorded `time_zone`
+	// is maintained under.
+	void Pin(ClientContext &context, const Value &time_zone) const;
+};
+
+// Pins a view's creation `time_zone`, with the Gregorian calendar, at session scope like ScopedDefaultCollation.
+// NULL (a view that recorded no TimeZone) pins nothing, so the context keeps its own settings. Throws when a recorded
+// TimeZone cannot be applied because ICU, which owns the setting, is not loaded.
+class ScopedTimeZone {
+public:
+	ScopedTimeZone(ClientContext &context, const Value &time_zone);
+	~ScopedTimeZone();
+	ScopedTimeZone(const ScopedTimeZone &) = delete;
+	ScopedTimeZone &operator=(const ScopedTimeZone &) = delete;
+
+private:
+	ClientContext &context;
+	bool applied = false;
+	Value time_zone;
+	SessionTimeZone previous;
 };
 
 } // namespace duckdb

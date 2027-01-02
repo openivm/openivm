@@ -1833,6 +1833,12 @@ statement ok
 CREATE VIEW sph_ex_d_win_expected AS SELECT id, d, SUM(v) OVER (PARTITION BY d) w FROM sph_ex;
 
 statement ok
+CREATE MATERIALIZED VIEW sph_ex_d_dwin AS SELECT DISTINCT d, g, SUM(v) OVER (PARTITION BY g) w FROM sph_ex;
+
+statement ok
+CREATE VIEW sph_ex_d_dwin_expected AS SELECT DISTINCT d, g, SUM(v) OVER (PARTITION BY g) w FROM sph_ex;
+
+statement ok
 RESET openivm_stateful_auxstate;
 
 query II
@@ -1841,6 +1847,7 @@ SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'sph\_ex\
 sph_ex_d_agg	0
 sph_ex_d_cd	11
 sph_ex_d_dist	6
+sph_ex_d_dwin	5
 sph_ex_d_min	0
 sph_ex_d_win	5
 sph_ex_k_agg	0
@@ -1906,6 +1913,64 @@ true
 
 endloop
 
+# A DISTINCT over a window (sph_ex_d_dwin) is a window-partition view whose stored query counts the zero signs of its
+# floating DISTINCT column. Its Spark program recomputes partitions from that stored query, embedded as DuckDB text
+# that the private Spark bridge (openivm_spark_schema_only) translates, so the lowered sign check keeps DuckDB's ~~
+# spelling of LIKE there and never calls openivm_neg_sign.
+foreach cascade false true
+
+foreach dialect postgres trino
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_|prefix\()'))
+FROM openivm_compile_with_facts('sph_ex_d_dwin', '{"target_dialect":"${dialect}","compile_only":true,"force_view_delta_cascade":${cascade}}');
+----
+true
+
+endloop
+
+statement ok
+SET openivm_spark_schema_only = true;
+
+query I
+SELECT any_value(refresh_type_name) = 'WINDOW_PARTITION'
+   AND bool_or(regexp_matches(sql, 'CAST\(\w+ AS VARCHAR\) ~~ CAST\(''-%'' AS VARCHAR\)'))
+   AND NOT bool_or(contains(lower(sql), 'openivm_neg_sign'))
+   AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_|prefix\()'))
+FROM openivm_compile_with_facts('sph_ex_d_dwin', '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":${cascade}}');
+----
+true
+
+statement ok
+RESET openivm_spark_schema_only;
+
+endloop
+
+# Outer joins also embed the stored SELECT when replacing affected keys. Only
+# the private Spark bridge translates DuckDB's spelling of LIKE on the way out.
+statement ok
+SET openivm_spark_schema_only = true;
+
+foreach join LEFT FULL
+
+statement ok
+CREATE MATERIALIZED VIEW sph_${join}_pattern AS
+    SELECT a.id, CASE WHEN a.txt LIKE '%.%' THEN b.v ELSE 0 END AS label
+    FROM sph_empty_src a ${join} JOIN sph_lj_lhs b ON a.id = b.k;
+
+query I
+SELECT any_value(refresh_type_name) = 'SIMPLE_PROJECTION'
+   AND bool_or(contains(sql, '~~') AND contains(lower(sql), 'insert into'))
+   AND NOT bool_or(contains(lower(sql), 'openivm_neg_sign'))
+FROM openivm_compile_with_facts('sph_${join}_pattern', '{"target_dialect":"spark","compile_only":true}');
+----
+true
+
+endloop
+
+statement ok
+RESET openivm_spark_schema_only;
+
 foreach view d_agg d_dist d_min d_cd d_win
 
 query I
@@ -1935,7 +2000,7 @@ endloop
 statement ok
 SET openivm_refresh_mode = 'full';
 
-foreach view k_agg k_dist k_min k_cd k_win st_agg st_dist st_min st_cd st_win d_agg d_dist d_min d_cd d_win
+foreach view k_agg k_dist k_min k_cd k_win st_agg st_dist st_min st_cd st_win d_agg d_dist d_min d_cd d_win d_dwin
 
 foreach dialect postgres trino spark
 
@@ -1952,7 +2017,7 @@ endloop
 statement ok
 RESET openivm_refresh_mode;
 
-foreach view k_agg k_dist k_min k_cd k_win st_agg st_dist st_min st_cd st_win d_agg d_dist d_min d_cd d_win
+foreach view k_agg k_dist k_min k_cd k_win st_agg st_dist st_min st_cd st_win d_agg d_dist d_min d_cd d_win d_dwin
 
 statement ok
 PRAGMA refresh('sph_ex_${view}');

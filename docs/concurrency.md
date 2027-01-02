@@ -16,6 +16,7 @@ day to day. For the mechanics behind this (the mutation gate, cursor bookkeeping
 | Writing to a table no MV depends on | Not affected by OpenIVM. |
 | Two sessions creating the same MV | Exactly one succeeds and metadata stays consistent; the other fails with a write-write conflict naming an internal table ([#91](https://github.com/ila/openivm/issues/91)). |
 | `DROP VIEW` or `ALTER TABLE` during a refresh | Waits for the refresh to finish, then runs. |
+| A transaction reads a DuckLake, then another one refreshes, creates or drops a view of that lake, and then the first one does the same | The first one can fail, and then nothing of it remains: at its `COMMIT` with `Another transaction changed the OpenIVM metadata of this lake`, or at the statement with a DuckDB conflict, for example when both refresh the same view. Run it again, starting with the refresh. It then waits for the others, unless the lake is the default database (`USE`), where DuckDB looks up the `PRAGMA` first. |
 | Writers outside this DuckDB process (e.g. other DuckLake clients) | Not blocked by OpenIVM. A change committed before a refresh starts is applied by it; one committed while it runs is applied by it or by the next refresh, never lost or applied twice (see [below](#ducklake-sources-changing-during-a-refresh)). |
 | Refresh with metadata in another database (`openivm_metadata_catalog`) | Committed in three autocommit steps; a crash between them makes the next refresh a full recompute. Rejected inside explicit transactions. See [metadata placement](internals/metadata-placement.md). |
 | Two processes refreshing one view through shared PostgreSQL metadata | Serialized by a refresh lease; the second fails with `locked by another OpenIVM client` and can retry. |
@@ -41,8 +42,9 @@ Two consequences matter in practice:
 - **Tracked writers serialize with each other**, not only with refreshes. Two sessions inserting into two different
   tracked tables take turns. For write-heavy workloads, batch changes into fewer, larger transactions.
 - **An open transaction can hold the gate indefinitely.** An explicit transaction holds the gate from its first
-  write to a tracked table until commit or rollback. The wait honors query cancellation and DuckDB's
-  `max_execution_time` setting. Release the holder by committing or rolling back its transaction.
+  write to a tracked table, refresh, `DROP` or change of a view until commit or rollback, even if that
+  statement fails. The wait honors query cancellation and DuckDB's `max_execution_time` setting. Release
+  the holder by committing or rolling back its transaction.
 
 Keep transactions that touch tracked tables short, and commit before doing slow work in the same session.
 
@@ -103,10 +105,14 @@ connections use unordered execution for materialization and refresh without chan
 
 A row in `openivm_refresh_hooks` makes the matching refresh execute its `hook_sql` as part of the refresh. Treat
 write access to that table like write access to a stored procedure: anyone who can insert there can make a refresh
-run any statement. See [refresh hooks](refresh_hooks.md).
+run SQL with the refreshing session's privileges. Hooks can read attached databases and write
+the view's database and temporary tables. External effects can survive a rollback. A refresh
+that needs independent database commits refuses selected hooks before it starts.
 
 ## Upgrading OpenIVM
 
+- Check [hook destinations and pending deliveries](refresh_hooks.md#migrating-existing-hooks).
+  Cross-database hook writes now fail the refresh.
 - OpenIVM must run with the DuckDB version it was built for; see
   [databases created by other DuckDB versions](build/building.md#databases-created-by-other-duckdb-versions) for file
   compatibility.
@@ -129,7 +135,7 @@ run any statement. See [refresh hooks](refresh_hooks.md).
 | `DuckLake source table '<table>' changed while refreshing '<view>' in each of 3 attempts` | Another client kept committing to a source during every attempt. No change was lost; refresh again once the writes pause. See [DuckLake sources changing during a refresh](#ducklake-sources-changing-during-a-refresh). |
 | `OpenIVM refresh committed; external delta cleanup deferred` | Consumed deltas in another attached database couldn't be deleted after commit. The view is correct; the rows are retried on a later refresh. |
 | `... does not exist in IVM metadata` right after `CREATE` | Check that creation succeeded and that the refresh uses the view's catalog and schema. |
-| A scheduled view stopped updating | Check that a process with the database open is still running, then `PRAGMA refresh_status('<view>')` for the effective interval and last refresh. |
+| A scheduled view stopped updating | Check that a process with the database open is still running, then `PRAGMA refresh_status('<view>')` for the effective interval and last refresh. After `Warning: OpenIVM could not complete a scheduled refresh cycle`, no view is refreshed until its cause is gone, such as a metadata catalog that is not attached. |
 | A refresh is slower than recomputing | `PRAGMA refresh_cost('<view>')` compares the estimates; `SET openivm_profile_refresh = true` records per-step timings in `openivm_refresh_profile`. |
 | Unsure what a refresh runs | `SET openivm_files_path = '<dir>'` writes the compiled SQL; see [inspect the generated SQL](build/building.md#inspect-the-generated-sql). |
 

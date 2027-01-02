@@ -9,6 +9,9 @@ namespace duckdb {
 
 using DuckLakeNullPaddingGuard = std::function<void(unique_ptr<LogicalOperator> &, uint64_t, uint64_t)>;
 
+// The only column needed from a lookup that tests membership in an affected-key program.
+string DuckLakeScopeLookupColumn(const DeltaOperatorInput &input, const vector<JoinLeafInfo> &leaves, size_t i);
+
 /// Build N join delta terms using DuckLake time-travel (AT VERSION).
 ///
 /// Instead of inclusion-exclusion (2^N - 1 terms), produces exactly N terms

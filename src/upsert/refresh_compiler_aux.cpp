@@ -46,21 +46,26 @@ static string DeltaSourceRef(const string &source, const string &catalog_prefix)
 
 static string BuildAffectedTableFilter(const vector<string> &columns, const string &outer_alias,
                                        const string &affected_table) {
+	if (columns.size() == 1) {
+		auto column = "." + SqlUtils::QuoteIdentifier(columns[0]);
+		return SqlUtils::BuildNullSafeKeyMembership(outer_alias + column, affected_table + " openivm_aff",
+		                                            "openivm_aff" + column);
+	}
 	string match = SqlUtils::BuildNullSafeMatch(columns, "openivm_aff", outer_alias);
 	return "EXISTS (SELECT 1 FROM " + affected_table + " openivm_aff WHERE " + match + ")";
 }
 
 static string BuildDeltaAffectedFilter(const vector<WindowPartitionDeltaSpec> &partition_delta_specs,
-                                       const string &delta_where, const string &outer_alias) {
+                                       const string &outer_alias) {
 	return StringUtil::Join(partition_delta_specs, " OR ", [&](const WindowPartitionDeltaSpec &spec) {
 		string output_col = SqlUtils::QuoteIdentifier(spec.output_column);
 		string source_col = SqlUtils::QuoteIdentifier(spec.source_column);
 		string delta_table =
 		    spec.delta_table_sql.empty() ? SqlUtils::QuoteIdentifier(spec.delta_table) : spec.delta_table_sql;
-		string affected_keys =
-		    "SELECT DISTINCT " + source_col + " AS " + output_col + " FROM " + delta_table + delta_where;
-		return "EXISTS (SELECT 1 FROM (" + affected_keys + ") openivm_aff WHERE " + outer_alias + "." + output_col +
-		       " IS NOT DISTINCT FROM openivm_aff." + output_col + ")";
+		string affected_keys = "SELECT DISTINCT " + source_col + " AS " + output_col + " FROM " + delta_table +
+		                       " WHERE " + SqlUtils::DeltaSinceWatermarkSQL(spec.last_update);
+		return SqlUtils::BuildNullSafeKeyMembership(outer_alias + "." + output_col,
+		                                            "(" + affected_keys + ") openivm_aff", "openivm_aff." + output_col);
 	});
 }
 
@@ -405,8 +410,7 @@ static string RunningAdjustedExpr(const RunningWindowExpr &expr, const RunningWi
 }
 
 static string BuildRunningWindowSuffixRefreshSQL(const string &view_name, const string &view_query_sql,
-                                                 const string &delta_ts_filter, const string &catalog_prefix,
-                                                 const vector<string> &partition_columns,
+                                                 const string &catalog_prefix, const vector<string> &partition_columns,
                                                  const vector<WindowPartitionDeltaSpec> &partition_delta_specs,
                                                  const vector<string> &column_names, bool emit_cascade_delta) {
 	if (partition_delta_specs.size() != 1 || partition_columns.size() != 1) {
@@ -453,9 +457,8 @@ static string BuildRunningWindowSuffixRefreshSQL(const string &view_name, const 
 	string delta_table = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string old_temp_table = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name);
 	string new_temp_table = SqlUtils::QuoteIdentifier(string("openivm_new_") + view_name);
-	string portable_delta_ts_filter = SparkPortableRefreshSQL(delta_ts_filter);
-	string delta_filter = portable_delta_ts_filter.empty() ? "" : " AND " + portable_delta_ts_filter;
-	string delta_positive = QualifiedColumn("d", openivm::MULTIPLICITY_COL) + " > 0" + delta_filter;
+	string delta_positive = QualifiedColumn("d", openivm::MULTIPLICITY_COL) + " > 0 AND " +
+	                        SparkPortableRefreshSQL(SqlUtils::DeltaSinceWatermarkSQL(spec.last_update));
 	string part_q = SqlUtils::QuoteIdentifier(plan.partition_column);
 	string order_q = SqlUtils::QuoteIdentifier(plan.order_column);
 	string key_match_d_fk = SqlUtils::BuildNullSafeMatch(vector<string> {plan.partition_column}, "d", "fk");
@@ -463,7 +466,7 @@ static string BuildRunningWindowSuffixRefreshSQL(const string &view_name, const 
 	    BuildAffectedTableFilter(vector<string> {plan.partition_column}, "dt", affected_table);
 
 	string sql;
-	sql += "CREATE OR REPLACE TEMP TABLE " + affected_table + " AS\nSELECT DISTINCT " +
+	sql += "CREATE TEMP TABLE " + affected_table + " AS\nSELECT DISTINCT " +
 	       QualifiedColumn("d", plan.partition_column) + " AS " + part_q + "\nFROM " + delta_q + " d\nWHERE " +
 	       delta_positive + ";\n\n";
 	// One scan supplies both append bounds and seeds. AVG retains its exact sum
@@ -492,8 +495,8 @@ static string BuildRunningWindowSuffixRefreshSQL(const string &view_name, const 
 		}
 		seeds += ", " + seed + " AS " + SqlUtils::QuoteIdentifier(expr.output_column);
 	}
-	sql += "CREATE OR REPLACE TEMP TABLE " + state_table + " AS SELECT " + seeds + " FROM " + data_table +
-	       " dt WHERE " + affected_data_filter + " GROUP BY dt." + part_q + ";\n\n";
+	sql += "CREATE TEMP TABLE " + state_table + " AS SELECT " + seeds + " FROM " + data_table + " dt WHERE " +
+	       affected_data_filter + " GROUP BY dt." + part_q + ";\n\n";
 	string old_null =
 	    plan.nulls_first ? "m.openivm_running_nulls = m.openivm_running_count" : "m.openivm_running_nulls > 0";
 	string new_null = plan.nulls_first ? "b.openivm_running_delta_nulls > 0"
@@ -503,17 +506,16 @@ static string BuildRunningWindowSuffixRefreshSQL(const string &view_name, const 
 	                  ") THEN " + (plan.nulls_first ? "(" + old_null + ")" : "(" + new_null + ")") +
 	                  " ELSE b.openivm_running_delta_min_order " + (rows_only ? ">= " : "> ") +
 	                  "m.openivm_running_max END";
-	sql += "CREATE OR REPLACE TEMP TABLE " + bounds_table + " AS\nWITH delta_min AS (\n SELECT d." + part_q +
-	       ", MIN(d." + order_q +
-	       ") AS openivm_running_delta_min_order, COUNT(*) AS openivm_running_delta_count, "
-	       "COUNT(*)-COUNT(d." +
-	       order_q + ") AS openivm_running_delta_nulls FROM " + delta_q + " d WHERE " + delta_positive +
-	       " GROUP BY d." + part_q + "\n) SELECT b." + part_q + ", " + advances +
-	       " AS openivm_running_append FROM delta_min b LEFT JOIN " + state_table + " m ON b." + part_q +
-	       " IS NOT DISTINCT FROM m." + part_q + ";\n\n";
-	sql += "CREATE OR REPLACE TEMP TABLE " + fast_table + " AS SELECT " + part_q + " FROM " + bounds_table +
+	sql +=
+	    "CREATE TEMP TABLE " + bounds_table + " AS\nWITH delta_min AS (\n SELECT d." + part_q + ", MIN(d." + order_q +
+	    ") AS openivm_running_delta_min_order, COUNT(*) AS openivm_running_delta_count, "
+	    "COUNT(*)-COUNT(d." +
+	    order_q + ") AS openivm_running_delta_nulls FROM " + delta_q + " d WHERE " + delta_positive + " GROUP BY d." +
+	    part_q + "\n) SELECT b." + part_q + ", " + advances + " AS openivm_running_append FROM delta_min b LEFT JOIN " +
+	    state_table + " m ON b." + part_q + " IS NOT DISTINCT FROM m." + part_q + ";\n\n";
+	sql += "CREATE TEMP TABLE " + fast_table + " AS SELECT " + part_q + " FROM " + bounds_table +
 	       " WHERE openivm_running_append;\n\n";
-	sql += "CREATE OR REPLACE TEMP TABLE " + fallback_table + " AS SELECT " + part_q + " FROM " + bounds_table +
+	sql += "CREATE TEMP TABLE " + fallback_table + " AS SELECT " + part_q + " FROM " + bounds_table +
 	       " WHERE NOT openivm_running_append;\n\n";
 	string suffix_table;
 	if (!plan.position_columns.empty()) {
@@ -521,7 +523,7 @@ static string BuildRunningWindowSuffixRefreshSQL(const string &view_name, const 
 		string order = QualifiedColumn("d", plan.order_column) + (plan.nulls_first ? " NULLS FIRST" : " NULLS LAST");
 		// Materialize positions once so repeated data/cascade statements use the
 		// same peer order, independent of join or parallel scan scheduling.
-		sql += "CREATE OR REPLACE TEMP TABLE " + suffix_table + " AS SELECT " +
+		sql += "CREATE TEMP TABLE " + suffix_table + " AS SELECT " +
 		       SqlUtils::JoinQualifiedQuotedColumns(plan.source_columns, "d") + ", d." + openivm::MULTIPLICITY_COL +
 		       ", d." + openivm::TIMESTAMP_COL +
 		       ", "
@@ -537,9 +539,9 @@ static string BuildRunningWindowSuffixRefreshSQL(const string &view_name, const 
 	D_ASSERT(scan && !scan->where_clause);
 	auto &source = scan->from_table->Cast<BaseTableRef>();
 	auto source_alias = source.alias.empty() ? source.Table().GetIdentifierName() : source.alias.GetIdentifierName();
-	auto predicate = "EXISTS (SELECT 1 FROM " + fallback_table + " openivm_aff WHERE " +
-	                 QualifiedColumn("openivm_aff", plan.partition_column) + " IS NOT DISTINCT FROM " +
-	                 QualifiedColumn(source_alias, spec.source_column) + ")";
+	auto predicate = SqlUtils::BuildNullSafeKeyMembership(QualifiedColumn(source_alias, spec.source_column),
+	                                                      fallback_table + " openivm_aff",
+	                                                      QualifiedColumn("openivm_aff", plan.partition_column));
 	auto filters = Parser::GetBuiltinParser().ParseExpressionList(predicate);
 	scan->where_clause = std::move(filters[0]);
 	string fallback_query = statement->ToString();
@@ -656,7 +658,7 @@ static string BuildRunningWindowSuffixRefreshSQL(const string &view_name, const 
 	// Materialize the computed suffix once, including its window calculations,
 	// so data and cascade consumers share both the work and the chosen peer order.
 	string result_table = SqlUtils::QuoteIdentifier("openivm_run_result_" + view_name);
-	sql += "CREATE OR REPLACE TEMP TABLE " + result_table + " AS " + suffix_query + ";\n";
+	sql += "CREATE TEMP TABLE " + result_table + " AS " + suffix_query + ";\n";
 	sql += "INSERT INTO " + data_table + " (" + insert_cols + ") SELECT * FROM " + result_table + ";\n";
 	if (emit_cascade_delta) {
 		sql += "INSERT INTO " + delta_table + " SELECT *, CAST(1 AS INTEGER), " + string(openivm::UTC_NOW_SQL) +
@@ -880,8 +882,7 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 	                      " FROM (SELECT " + source_select + ", " + mult + " FROM " + delta_q + ts_filter +
 	                      filter_clause + ") openivm_signed_input GROUP BY " + distinct_cols_csv + " HAVING " +
 	                      StringUtil::Join(keep, " OR ");
-	string sql =
-	    "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(dinput_table) + " AS " + dinput_query + ";\n\n";
+	string sql = "CREATE TEMP TABLE " + SqlUtils::QuoteIdentifier(dinput_table) + " AS " + dinput_query + ";\n\n";
 
 	string aux_match_aliased = SqlUtils::BuildNullSafeMatch(distinct_cols, "_aux", "i");
 	string update_aux = "MERGE INTO " + aux_q + " _aux USING " + SqlUtils::QuoteIdentifier(dinput_table) + " i ON " +
@@ -946,7 +947,7 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 		// Differentiate the bounded input after integrating source deltas into its candidate bag.
 		// Both eviction and refill rows reach the aggregate, even for an insert-only source batch.
 		if (selection_table.empty()) {
-			sql += "CREATE OR REPLACE TEMP TABLE " + selected_old + " AS " + meta.selected_input_sql + ";\n";
+			sql += "CREATE TEMP TABLE " + selected_old + " AS " + meta.selected_input_sql + ";\n";
 		}
 		sql += update_aux;
 		if (meta.representative_input) {
@@ -972,7 +973,7 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 			       chosen_column + ";\n";
 			OPENIVM_DEBUG_PRINT("[CompileDistinctIncremental] Retaining supported DISTINCT representatives\n");
 		}
-		sql += "CREATE OR REPLACE TEMP TABLE " + selected_new + " AS " + meta.selected_input_sql + ";\n";
+		sql += "CREATE TEMP TABLE " + selected_new + " AS " + meta.selected_input_sql + ";\n";
 		auto selected_rows = [&](const string &table) {
 			vector<string> columns {"*"};
 			for (idx_t i = 0; i < meta.selected_identity_exprs.size(); i++) {
@@ -1240,19 +1241,18 @@ string CompileCountDistinctIncremental(const string &view_name, const RefreshMet
 	auto sign_cols_dg = sign_cols.empty() ? "" : ", " + StringUtil::Join(sign_cols, ", ");
 
 	string sql;
-	sql += "CREATE OR REPLACE TEMP TABLE " + dinput_table + " AS\n  SELECT " + groups.select + ", " +
-	       meta.distinct_expr + " AS " + SqlUtils::QuoteIdentifier(meta.distinct_col) + ", SUM(" + mul +
-	       ")::BIGINT AS dmult\n  FROM " + delta_q + "\n  WHERE " + base_filter + " AND " + meta.distinct_expr +
-	       " IS NOT NULL\n  GROUP BY " + groups.group + ", " + meta.distinct_expr + "\n  HAVING SUM(" + mul +
-	       ") <> 0;\n\n";
-	sql += "CREATE OR REPLACE TEMP TABLE " + dgroups_table + " AS\n  SELECT " + groups.select + ", SUM(" + mul +
+	sql += "CREATE TEMP TABLE " + dinput_table + " AS\n  SELECT " + groups.select + ", " + meta.distinct_expr + " AS " +
+	       SqlUtils::QuoteIdentifier(meta.distinct_col) + ", SUM(" + mul + ")::BIGINT AS dmult\n  FROM " + delta_q +
+	       "\n  WHERE " + base_filter + " AND " + meta.distinct_expr + " IS NOT NULL\n  GROUP BY " + groups.group +
+	       ", " + meta.distinct_expr + "\n  HAVING SUM(" + mul + ") <> 0;\n\n";
+	sql += "CREATE TEMP TABLE " + dgroups_table + " AS\n  SELECT " + groups.select + ", SUM(" + mul +
 	       ")::BIGINT AS d_count_star" + sign_deltas + "\n  FROM " + delta_q + "\n  WHERE " + base_filter +
 	       "\n  GROUP BY " + groups.group + "\n  HAVING SUM(" + mul + ") <> 0" + sign_delta_changed + ";\n\n";
 
 	vector<string> aux_match_cols = meta.group_cols;
 	aux_match_cols.push_back(meta.distinct_col);
 	string aux_match = SqlUtils::BuildNullSafeMatch(aux_match_cols, "_aux", "i");
-	sql += "CREATE OR REPLACE TEMP TABLE " + dagg_table + " AS\nWITH ddist AS (\n  SELECT " + group_csv_i +
+	sql += "CREATE TEMP TABLE " + dagg_table + " AS\nWITH ddist AS (\n  SELECT " + group_csv_i +
 	       ", CASE WHEN COALESCE(_aux._count, 0) = 0 AND i.dmult > 0 THEN 1 "
 	       "WHEN COALESCE(_aux._count, 0) > 0 AND COALESCE(_aux._count, 0) + i.dmult <= 0 THEN -1 ELSE 0 END AS dd\n"
 	       "  FROM " +
@@ -1306,18 +1306,23 @@ string CompileCountDistinctIncremental(const string &view_name, const RefreshMet
 	return sql;
 }
 
+pair<vector<string>, vector<LogicalType>> BindQueryColumns(ClientContext &context, const string &query) {
+	Parser parser(SqlUtils::BuiltinParserOptions(context));
+	parser.ParseQuery(query);
+	Planner planner(context);
+	planner.CreatePlan(std::move(parser.statements[0]));
+	return {IdentifiersToStrings(planner.names), std::move(planner.types)};
+}
+
 RowIdentity BindRefreshRowIdentity(ClientContext &context, SqlDialect dialect, const string &relation,
                                    const string &alias, const vector<string> &columns,
                                    const vector<string> &expressions) {
 	RowIdentity identity {Settings::Get<DefaultCollationSetting>(context), dialect};
 	if (dialect == SqlDialect::DUCKDB) {
 		auto select = columns.empty() ? "*" : BuildAliasedSourceLists(columns, expressions, alias).select;
-		Parser parser(SqlUtils::BuiltinParserOptions(context));
-		parser.ParseQuery("SELECT " + select + " FROM " + relation + " " + alias);
-		Planner planner(context);
-		planner.CreatePlan(std::move(parser.statements[0]));
-		identity.columns = columns.empty() ? IdentifiersToStrings(planner.names) : columns;
-		identity.types = std::move(planner.types);
+		auto bound = BindQueryColumns(context, "SELECT " + select + " FROM " + relation + " " + alias);
+		identity.columns = columns.empty() ? bound.first : columns;
+		identity.types = std::move(bound.second);
 	}
 	return identity;
 }
@@ -2120,7 +2125,7 @@ string CompileSemiAntiRecompute(const string &view_name, const RefreshMetadata::
 	string sql;
 	auto create_temp = [&](const string &name, const string &as_query) {
 		temp_tables.push_back(name);
-		sql += "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(name) + " AS" + as_query + ";\n\n";
+		sql += "CREATE TEMP TABLE " + SqlUtils::QuoteIdentifier(name) + " AS" + as_query + ";\n\n";
 	};
 	// A side without changes reads an empty relation instead of a statement-built temp table.
 	if (has_left_delta) {
@@ -2351,8 +2356,8 @@ string CompileFilteredGroupCount(const string &view_name, const RefreshMetadata:
 	string filter = meta.filter.empty() ? "" : " AND (" + meta.filter + ")";
 
 	string sql;
-	sql += "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(dsum_table) + " AS\n  SELECT " + source_group +
-	       " AS " + group_q + ", " + dsum_expr + " AS openivm_delta_sum\n  FROM " + delta_q + "\n  WHERE " +
+	sql += "CREATE TEMP TABLE " + SqlUtils::QuoteIdentifier(dsum_table) + " AS\n  SELECT " + source_group + " AS " +
+	       group_q + ", " + dsum_expr + " AS openivm_delta_sum\n  FROM " + delta_q + "\n  WHERE " +
 	       SqlUtils::DeltaSinceWatermarkSQL(source.last_update) + filter + "\n  GROUP BY " + source_group +
 	       "\n  HAVING " + dsum_expr + " <> 0;\n\n";
 
@@ -2375,12 +2380,13 @@ string CompileFilteredGroupCount(const string &view_name, const RefreshMetadata:
 	return sql;
 }
 
-string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &delta_ts_filter,
-                              const string &catalog_prefix, const vector<string> &partition_columns,
+string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &catalog_prefix,
+                              const vector<string> &partition_columns,
                               const vector<WindowPartitionDeltaSpec> &partition_delta_specs, bool emit_cascade_delta,
                               const string &affected_keys_sql, const vector<string> &column_names,
                               bool running_window_incremental, bool *uses_running_suffix, bool use_data_modifying_ctes,
-                              bool isolate_affected_table) {
+                              bool isolate_affected_table, const AffectedScopedQuery &scoped_query,
+                              RefreshPublicationScope *key_scope) {
 	if (uses_running_suffix) {
 		*uses_running_suffix = false;
 	}
@@ -2392,9 +2398,9 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
 		return CompileFullRecompute(view_name, view_query_sql, catalog_prefix, emit_cascade_delta);
 	}
 	if (running_window_incremental) {
-		auto suffix_sql = BuildRunningWindowSuffixRefreshSQL(view_name, view_query_sql, delta_ts_filter, catalog_prefix,
-		                                                     partition_columns, partition_delta_specs, column_names,
-		                                                     emit_cascade_delta);
+		auto suffix_sql =
+		    BuildRunningWindowSuffixRefreshSQL(view_name, view_query_sql, catalog_prefix, partition_columns,
+		                                       partition_delta_specs, column_names, emit_cascade_delta);
 		if (!suffix_sql.empty()) {
 			if (uses_running_suffix) {
 				*uses_running_suffix = true;
@@ -2403,7 +2409,6 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
 		}
 	}
 	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
-	string delta_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 	string affected_temp_table;
 	if (have_affected_keys) {
 		// An explicit transaction shares the caller's temporary catalog.
@@ -2413,25 +2418,37 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
 		        : SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
 	}
 	auto output_columns = PartitionOutputColumns(partition_columns);
+	const auto recompute_query =
+	    have_affected_keys && scoped_query ? scoped_query(affected_temp_table) : view_query_sql;
 
 	OPENIVM_DEBUG_PRINT(
 	    "[CompileWindowRecompute] Partition columns: %zu, delta specs: %zu, lineage keys: %s, cascade delta: %s\n",
 	    partition_columns.size(), partition_delta_specs.size(), have_affected_keys ? "yes" : "no",
 	    emit_cascade_delta ? "enabled" : "disabled");
-	if (!emit_cascade_delta) {
+	// The delta rows would only tell publication which partitions changed; the affected keys already do.
+	const bool publish_keys = key_scope && emit_cascade_delta && have_affected_keys &&
+	                          std::all_of(output_columns.begin(), output_columns.end(), [&](const string &column) {
+		                          return !IncrementalTableNames::IsInternalColumn(column) &&
+		                                 std::any_of(column_names.begin(), column_names.end(), [&](const string &name) {
+			                                 return StringUtil::CIEquals(name, column);
+		                                 });
+	                          });
+	if (publish_keys) {
+		key_scope->columns = output_columns;
+	}
+	if (!emit_cascade_delta || publish_keys) {
 		if (!have_affected_keys) {
-			string target_filter = BuildDeltaAffectedFilter(partition_delta_specs, delta_where, "openivm_target");
-			string recompute_filter = BuildDeltaAffectedFilter(partition_delta_specs, delta_where, "openivm_recompute");
+			string target_filter = BuildDeltaAffectedFilter(partition_delta_specs, "openivm_target");
+			string recompute_filter = BuildDeltaAffectedFilter(partition_delta_specs, "openivm_recompute");
 			return "DELETE FROM " + data_table + " AS openivm_target WHERE " + target_filter + ";\n" + "INSERT INTO " +
 			       data_table + "\nSELECT * FROM (" + view_query_sql + ") openivm_recompute\nWHERE " +
 			       recompute_filter + ";\n";
 		}
 		string target_match = SqlUtils::BuildNullSafeMatch(output_columns, "openivm_aff", "openivm_target");
 		string recompute_match = SqlUtils::BuildNullSafeMatch(output_columns, "openivm_aff", "openivm_recompute");
-		return BuildAffectedKeyRefreshSQL(data_table, view_query_sql, affected_keys_sql, "openivm_target",
+		return BuildAffectedKeyRefreshSQL(data_table, recompute_query, affected_keys_sql, "openivm_target",
 		                                  "openivm_recompute", "openivm_aff", target_match, recompute_match,
-		                                  affected_temp_table, {}, "", nullptr, {}, SqlDialect::DUCKDB,
-		                                  !isolate_affected_table);
+		                                  affected_temp_table, {}, "", publish_keys ? key_scope : nullptr);
 	}
 
 	string delta_table = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
@@ -2439,13 +2456,12 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
 	string new_temp_table = SqlUtils::QuoteIdentifier(string("openivm_new_") + view_name);
 	string sql;
 	if (have_affected_keys) {
-		sql = isolate_affected_table ? "CREATE TEMP TABLE " : "CREATE OR REPLACE TEMP TABLE ";
-		sql += affected_temp_table + " AS\n" + affected_keys_sql + ";\n\n";
+		sql = BuildRefreshStageSQL(affected_temp_table, affected_keys_sql, SqlDialect::DUCKDB);
 	}
 	string filter = have_affected_keys ? BuildAffectedTableFilter(output_columns, "openivm_target", affected_temp_table)
-	                                   : BuildDeltaAffectedFilter(partition_delta_specs, delta_where, "openivm_target");
-	sql += BuildSnapshotDeltaRefreshSQL(data_table, view_query_sql, delta_table, old_temp_table, new_temp_table, filter,
-	                                    use_data_modifying_ctes);
+	                                   : BuildDeltaAffectedFilter(partition_delta_specs, "openivm_target");
+	sql += BuildSnapshotDeltaRefreshSQL(data_table, recompute_query, delta_table, old_temp_table, new_temp_table,
+	                                    filter, use_data_modifying_ctes);
 	if (have_affected_keys) {
 		sql += "\nDROP TABLE IF EXISTS " + affected_temp_table + ";\n";
 	}

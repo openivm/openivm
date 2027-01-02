@@ -33,6 +33,10 @@ struct GroupRecomputeDeltaSpec {
 	int64_t last_snapshot_id = -1;
 	int64_t current_snapshot_id = -1;
 	string source_key;
+	// The query publishing this source from its maintenance table; empty when the view reads the table itself.
+	string published_query;
+	// Only for a verified insert-only range of this physical source.
+	string ducklake_insertions = {};
 };
 
 using GroupRecomputeQueryRenderer = std::function<string(const string &, const vector<string> &)>;
@@ -58,6 +62,8 @@ struct GroupRecomputeOutputOptions {
 	GroupRecomputeQueryRenderer render_query;
 	// DIRECT_SOURCE_KEYS only: renders the recompute query with its source scans guarded.
 	GroupRecomputeGuardedRenderer render_guarded_query;
+	// Bind current publications only for direct UNION key repair. Variant substitution needs the original references.
+	string union_source_query;
 };
 
 struct WindowPartitionDeltaSpec {
@@ -65,6 +71,8 @@ struct WindowPartitionDeltaSpec {
 	string delta_table_sql;
 	string output_column;
 	string source_column;
+	// The view's watermark on this source. Only later change rows belong to the refresh.
+	string last_update;
 };
 
 enum class NonFiniteRepairGuard { NONE, RETURNING, PROBE };
@@ -130,16 +138,20 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
                               const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
                               bool insert_only = false, string *appended_rows = nullptr,
                               const RowIdentity &identity = {}, bool name_insert_columns = false,
-                              const string &net_table = "");
+                              const string &net_table = "", const string &net_limit = "",
+                              const string &after_net_sql = "");
 vector<string> PartitionOutputColumns(const vector<string> &partition_columns);
 
-string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &delta_ts_filter = "",
-                              const string &catalog_prefix = "", const vector<string> &partition_columns = {},
+/// The view query with source scans narrowed to the keys in the given affected-partitions table.
+using AffectedScopedQuery = std::function<string(const string &affected_table)>;
+string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &catalog_prefix = "",
+                              const vector<string> &partition_columns = {},
                               const vector<WindowPartitionDeltaSpec> &partition_delta_specs = {},
                               bool emit_cascade_delta = false, const string &affected_keys_sql = "",
                               const vector<string> &column_names = {}, bool running_window_incremental = false,
                               bool *uses_running_suffix = nullptr, bool use_data_modifying_ctes = true,
-                              bool isolate_affected_table = false);
+                              bool isolate_affected_table = false, const AffectedScopedQuery &scoped_query = nullptr,
+                              RefreshPublicationScope *key_scope = nullptr);
 /// Full recompute, optionally emitting new_bag - old_bag into the view's delta table.
 /// Unscopable group/window refreshes must preserve the requested cascade delta for downstream MVs.
 /// Supply the data table's unique keys to avoid deleting and reinserting surviving indexed keys.
@@ -216,6 +228,8 @@ string BuildCountDistinctAuxStateCreateSQL(const string &target_table,
                                            const RefreshMetadata::CountDistinctAuxMeta &meta,
                                            const string &source_relation, bool replace);
 
+// The names and types of the columns of a query, as the transaction of `context` sees them.
+pair<vector<string>, vector<LogicalType>> BindQueryColumns(ClientContext &context, const string &query);
 RowIdentity BindRefreshRowIdentity(ClientContext &context, SqlDialect dialect, const string &relation,
                                    const string &alias, const vector<string> &columns,
                                    const vector<string> &expressions = {});

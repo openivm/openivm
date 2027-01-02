@@ -16,12 +16,8 @@ The check runs **after** upstream cascade refreshes, so upstream views have a ch
 populate delta tables before the check. Skipping a view does not stop the cascade:
 downstream views are still visited and each skips itself when its own deltas are empty.
 
-An autocommit `refresh_pipeline` reads native candidates together and checks
-each input after its upstream views run. A view can skip when every delta has
-zero stored rows or native storage statistics put all retained rows below that
-view's watermark. If storage cannot prove the delta is empty, the normal
-watermark check runs. With profiling enabled, the shortcut batches
-`pipeline_empty_delta` steps for consecutive skipped views.
+A [pipeline](../refresh/pipelines.md) checks each view as it is reached. If a staged pipeline
+selects a view with a registered hook, the request fails before these checks.
 
 ## Detection
 
@@ -106,13 +102,14 @@ SET openivm_skip_empty_deltas = false;  -- disable: always run the refresh pipel
 - A `FULL_REFRESH` view has a refresh hook or needs interrupted-refresh recovery
 - `openivm_refresh_mode` is set to `'full'`
 - The view's auxiliary state needs repair
-- The refresh runs inside an explicit transaction (`BEGIN ... COMMIT`): the refresh program is
-  compiled conservatively over all registered sources
+- Inside an explicit transaction (`BEGIN ... COMMIT`), a `FULL_REFRESH` view or a view with a DuckLake
+  source. Other views are skipped when that transaction, including its own uncommitted writes, sees no
+  pending change
 - Compile-only callers such as `openivm_compile_with_facts`
 - `openivm_skip_empty_deltas` is set to `false`
 
 A view with a [refresh hook](../refresh_hooks.md) that is skipped also skips its hook, unless a
-staged after-hook is still pending.
+[previous after-hook delivery](../refresh_hooks.md#migrating-existing-hooks) is still pending.
 
 When the setting is `false`, an empty-delta refresh still executes the selected refresh
 path. The adaptive cost model includes this fixed overhead in `PRAGMA refresh_cost`.

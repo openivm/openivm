@@ -564,19 +564,6 @@ static void ChildWorkerMain(int read_fd, int write_fd, const string &db_path, co
 		}
 		string quoted_native_catalog = duckdb::KeywordHelper::WriteOptionallyQuoted(native_catalog);
 		string native_use = "USE " + quoted_native_catalog + ".main";
-		// OpenIVM keeps control metadata in the native catalog's metadata schema
-		// (openivm_metadata_schema, main by default). Find it rather than assume main.
-		auto metadata_table = [&](const string &table) {
-			string schema = "main";
-			auto found = con.Query("SELECT schema_name FROM duckdb_tables() WHERE database_name = " +
-			                       duckdb::Value(native_catalog).ToSQLString() +
-			                       " AND table_name = 'openivm_views' ORDER BY schema_name LIMIT 1");
-			if (found && !found->HasError() && found->RowCount() > 0) {
-				schema = found->Collection().GetValue(0, 0).ToString();
-			}
-			return quoted_native_catalog + "." + duckdb::KeywordHelper::WriteOptionallyQuoted(schema) + "." + table;
-		};
-
 		// DuckLake support is only for the tpcc workload — tpcdi has no DuckLake variants.
 		bool ducklake_ok = false;
 		if (workload == "tpcc") {
@@ -614,7 +601,7 @@ static void ChildWorkerMain(int read_fd, int write_fd, const string &db_path, co
 		{
 			// Metadata is keyed by an encoded internal key, not the SQL-facing mv_q* name. Record the
 			// leftover keys (and their data-table locations) before any DROP VIEW removes the rows.
-			auto leftover_keys = openivm_bench::ListLeftoverViews(con, native_catalog, "mv_q%");
+			auto leftover_keys = openivm_bench::ListLeftoverViews(con, "mv_q%");
 			// Drop views from all catalogs
 			auto leftover = con.Query("SELECT table_catalog, table_name FROM information_schema.views "
 			                          "WHERE table_name LIKE 'mv_q%' AND table_schema = 'main'");
@@ -641,13 +628,15 @@ static void ChildWorkerMain(int read_fd, int write_fd, const string &db_path, co
 				con.Query("DROP TABLE IF EXISTS " +
 				          duckdb::SqlUtils::FullName(view.catalog, view.schema, "openivm_data_" + view.key));
 			}
-			// Clean orphaned metadata rows in the native catalog. Views are keyed internally;
-			// match their SQL names as well as legacy keys equal to the SQL name.
-			string orphan_views = "SELECT view_name FROM " + metadata_table("openivm_views") +
-			                      " WHERE COALESCE(view_sql_name, view_name) LIKE 'mv_q%' OR view_name LIKE 'mv_q%'";
-			con.Query("DELETE FROM " + metadata_table("openivm_delta_tables") + " WHERE view_name IN (" + orphan_views +
-			          ")");
-			con.Query("DELETE FROM " + metadata_table("openivm_views") + " WHERE view_name IN (" + orphan_views + ")");
+			// Clean orphaned metadata rows. Views are keyed internally; match their SQL names as well as
+			// legacy keys equal to the SQL name.
+			for (auto &views : duckdb::RefreshMetadata::MetadataTables(con, "openivm_views")) {
+				string orphans = " WHERE COALESCE(view_sql_name, view_name) LIKE 'mv_q%' OR view_name LIKE 'mv_q%'";
+				auto deltas = views.substr(0, views.rfind("openivm_views")) + "openivm_delta_tables";
+				con.Query("DELETE FROM " + deltas + " WHERE view_name IN (SELECT view_name FROM " + views + orphans +
+				          ")");
+				con.Query("DELETE FROM " + views + orphans);
+			}
 		}
 
 		int delta_idx = 0;
@@ -766,12 +755,9 @@ static void ChildWorkerMain(int read_fd, int write_fd, const string &db_path, co
 
 					if (phase_reached == PHASE_DELTA_FAILED) {
 						// Phase 2b: Check incrementability (type=3 is FULL_REFRESH, rest are incremental).
-						// Qualify with native_catalog so the lookup works both when the active catalog
-						// is a DuckLake catalog (USE dl.main) and when the DB is file-based (catalog
-						// name = filename, never "memory").
 						// openivm_views.view_name holds an encoded internal key; the SQL-facing name is in
 						// view_sql_name. Resolve the qualified identity to its key via RefreshMetadata.
-						auto lookup = openivm_bench::LookupViewType(db, con, native_catalog, mv_name);
+						auto lookup = openivm_bench::LookupViewType(db, con, mv_name);
 						if (lookup.found) {
 							is_incremental = (lookup.type != 3) ? 1 : 0;
 						} else {

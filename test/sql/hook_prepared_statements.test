@@ -1,0 +1,166 @@
+# name: test/sql/hook_prepared_statements.test
+# description: EXECUTE in a hook writes to the table that the statement was prepared for, in the caller session
+# group: [sql]
+
+require openivm
+
+# Schema logs.other has a table of the same name too, so comparing databases is not enough.
+statement ok
+SET openivm_disable_daemon = true;
+ATTACH '{TEST_DIR}/hook_prepared.db' AS logs;
+CREATE SCHEMA logs.other;
+CREATE TABLE logs.main.audit(i INT);
+CREATE TABLE logs.other.audit(i INT);
+CREATE TABLE memory.main.audit(i INT);
+CREATE TABLE memory.main.t(i INT);
+INSERT INTO memory.main.t VALUES (1);
+CREATE MATERIALIZED VIEW memory.main.a AS SELECT count(*) AS n FROM memory.main.t;
+INSERT INTO memory.main.openivm_refresh_hooks SELECT view_name, '', 'after' FROM memory.main.openivm_views;
+CREATE MACRO memory.main.state() AS TABLE
+SELECT (SELECT n FROM memory.main.a), (SELECT list(i ORDER BY i) FROM memory.main.audit), (SELECT list(i ORDER BY i) FROM logs.main.audit),
+       (SELECT list(i ORDER BY i) FROM logs.other.audit), (SELECT coalesce(pending_after_hook, false) FROM memory.main.openivm_views);
+
+# Prepared for the view's database, so the hook is part of the refresh, wherever the session is by now.
+statement ok
+PREPARE q AS INSERT INTO audit VALUES (9);
+PREPARE other AS INSERT INTO logs.other.audit VALUES ($1::INT);
+USE logs;
+UPDATE memory.main.openivm_refresh_hooks SET hook_sql = 'EXECUTE q; SELECT error(''stop'')';
+INSERT INTO memory.main.t VALUES (2);
+
+statement error
+PRAGMA refresh('memory.main.a');
+----
+stop
+
+query IIIII
+SELECT * FROM memory.main.state();
+----
+1	NULL	NULL	NULL	false
+
+statement ok
+UPDATE memory.main.openivm_refresh_hooks SET hook_sql = 'EXECUTE q';
+PRAGMA refresh('memory.main.a');
+
+query I
+(FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL FROM memory.main.a);
+----
+
+query IIIII
+SELECT * FROM memory.main.state();
+----
+2	[9]	NULL	NULL	false
+
+# A prepared statement can be the first and only write. The caller still owns it after rejection.
+statement ok
+USE logs.other;
+PREPARE q AS INSERT INTO audit VALUES ($1::INT);
+USE memory;
+UPDATE memory.main.openivm_refresh_hooks SET mode = 'replace', hook_sql = 'EXECUTE q(1)';
+INSERT INTO memory.main.t VALUES (3);
+
+statement error
+PRAGMA refresh('memory.main.a');
+----
+refresh hook cannot write to database
+
+query IIIII
+SELECT * FROM memory.main.state();
+----
+2	[9]	NULL	NULL	false
+
+statement ok
+EXECUTE q(8);
+UPDATE memory.main.openivm_refresh_hooks SET mode = 'after', hook_sql = 'USE logs; PREPARE mine AS INSERT INTO memory.main.audit VALUES (7); DEALLOCATE other';
+PRAGMA refresh('memory.main.a');
+EXECUTE mine;
+EXECUTE mine;
+
+query I
+(FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL FROM memory.main.a);
+----
+
+statement error
+EXECUTE other(1);
+----
+does not exist
+
+query IIIII
+SELECT * FROM memory.main.state();
+----
+3	[7, 7, 9]	NULL	[8]	false
+
+# A catalog change forces a rebind under the current search path, now local.
+statement ok
+CREATE TABLE logs.main.unrelated(i INT);
+UPDATE memory.main.openivm_refresh_hooks SET hook_sql = 'EXECUTE q(11); EXECUTE q(''12'')';
+INSERT INTO memory.main.t VALUES (4);
+PRAGMA refresh('memory.main.a');
+
+query I
+(FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL FROM memory.main.a);
+----
+
+query IIIII
+SELECT * FROM memory.main.state();
+----
+4	[7, 7, 9, 11, 12]	NULL	[8]	false
+
+# With no forced rebind, the temporary table created after PREPARE cannot redirect a cached insert.
+statement ok
+PREPARE q AS INSERT INTO audit VALUES ($1::INT);
+UPDATE memory.main.openivm_refresh_hooks SET hook_sql = 'CREATE TEMP TABLE audit(i INT); EXECUTE q(13)';
+INSERT INTO memory.main.t VALUES (5);
+PRAGMA refresh('memory.main.a');
+
+query I
+(FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL FROM memory.main.a);
+----
+
+query IIIII
+SELECT * FROM memory.main.state();
+----
+5	[7, 7, 9, 11, 12, 13]	NULL	[8]	false
+
+query I
+SELECT count(*) FROM temp.main.audit;
+----
+0
+
+# The same tables with a rebound predicate could silently omit an insert. Keep the actual plan.
+statement ok
+CREATE MACRO allowed() AS true;
+PREPARE keep AS INSERT INTO memory.main.audit SELECT 14 WHERE allowed();
+CREATE TEMP MACRO allowed() AS false;
+UPDATE memory.main.openivm_refresh_hooks SET hook_sql = 'EXECUTE keep; EXPLAIN ANALYZE PREPARE later AS INSERT INTO memory.main.audit VALUES (15)';
+INSERT INTO memory.main.t VALUES (6);
+PRAGMA refresh('memory.main.a');
+DROP MACRO temp.main.allowed;
+EXECUTE later;
+
+query I
+(FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL FROM memory.main.a);
+----
+
+query IIIII
+SELECT * FROM memory.main.state();
+----
+6	[7, 7, 9, 11, 12, 13, 14, 15]	NULL	[8]	false
+
+# The hook prepares an insert before the caller shadows its macro.
+statement ok
+EXPLAIN ANALYZE PREPARE earlier AS INSERT INTO memory.main.audit VALUES (16);
+UPDATE memory.main.openivm_refresh_hooks SET hook_sql = 'EXECUTE earlier; PREPARE returned AS INSERT INTO memory.main.audit SELECT 17 WHERE allowed()';
+INSERT INTO memory.main.t VALUES (7);
+PRAGMA refresh('memory.main.a');
+CREATE TEMP MACRO allowed() AS false;
+EXECUTE returned;
+
+query I
+(FROM memory.main.a EXCEPT ALL SELECT count(*) FROM memory.main.t) UNION ALL (SELECT count(*) FROM memory.main.t EXCEPT ALL FROM memory.main.a);
+----
+
+query IIIII
+SELECT * FROM memory.main.state();
+----
+7	[7, 7, 9, 11, 12, 13, 14, 15, 16, 17]	NULL	[8]	false

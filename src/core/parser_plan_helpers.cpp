@@ -937,6 +937,7 @@ static bool PrepareCtesForInlining(LogicalOperator *op, PlanRewriteNeeds &needs)
 			needs.derived_aggregates = needs.derived_aggregates || IsDerivedAggregate(bound_aggregate);
 		}
 	} else if (op->type == LogicalOperatorType::LOGICAL_WINDOW) {
+		needs.has_window = true;
 		for (auto &expression : op->expressions) {
 			auto &window = expression->Cast<BoundWindowExpression>();
 			needs.running_window_state = needs.running_window_state || IsRunningWindowCandidate(window);
@@ -1294,7 +1295,7 @@ PlanRewriteNeeds InlineCtesIfPresent(ClientContext &context, Binder &binder, uni
 string QualifyCreateSourceTable(ClientContext &context, const string &table_name, const CreateMVPlanFacts &facts,
                                 const string &current_catalog, const string &current_schema, const string &default_db,
                                 const string &default_schema) {
-	// The staged executor builds auxiliary state with the metadata schema selected. Name the
+	// The CREATE program builds auxiliary state with the metadata schema selected. Name the
 	// relation the view actually bound, which can come from any schema on the search path.
 	vector<string> parts;
 	try {
@@ -1361,6 +1362,31 @@ static string RenderPlanSQL(ClientContext &context, unique_ptr<LogicalOperator> 
 	auto ast =
 	    LogicalPlanToAst(context, plan, SqlDialect::DUCKDB, {}, CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
 	return SqlUtils::StripTrailingSemicolon(AstToCteList(*ast, SqlDialect::DUCKDB)->ToQuery(true, columns));
+}
+
+string SparkBridgeInitialLoadSQL(ClientContext &context, const string &view_query,
+                                 const vector<string> &selected_input_columns, const vector<string> &output_columns) {
+	if (!StringUtil::Contains(view_query, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX) &&
+	    !StringUtil::Contains(view_query, openivm::NEGATIVE_SIGN_FUNCTION)) {
+		return "";
+	}
+	auto statement = SqlUtils::TryParseSelect(view_query);
+	if (!statement) {
+		throw InternalException("The stored view query is not a single SELECT");
+	}
+	Planner planner(context);
+	planner.CreatePlan(std::move(statement));
+	// Rebinding a DISTINCT over a window can replace the original aliases with
+	// generated aggregate names. Publication still refers to the bound names.
+	auto names = IdentifiersToStrings(planner.names);
+	NeutralizeNestedZeroCounts(*planner.plan, names);
+	LowerNegativeSignWitness(context, *planner.plan, SqlDialect::SPARK);
+	if (selected_input_columns.empty()) {
+		return RenderPlanSQL(context, planner.plan, names);
+	}
+	auto ast = LogicalPlanToAst(context, planner.plan, SqlDialect::DUCKDB, {},
+	                            CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
+	return BuildDistinctSelectedViewSQL(*ast, selected_input_columns, output_columns);
 }
 
 // Compress paths as we go, including on long chains of join keys.
@@ -1478,7 +1504,7 @@ static void CollectCreateMVPlanFacts(LogicalOperator *op, const string &current_
 		                       input->Cast<LogicalCTERef>().cte_index == internal_delim_cte;
 	}
 	if (!internal_delim_dedup) {
-		AnalyzePlanOperator(*op, analysis);
+		AnalyzePlanOperator(*op, analysis, facts.pinned_timezone);
 	}
 	auto *logical_join = dynamic_cast<LogicalJoin *>(op);
 	if (logical_join && (logical_join->join_type == JoinType::LEFT || logical_join->join_type == JoinType::RIGHT ||
@@ -2500,7 +2526,8 @@ static LogicalOperator *SelectRoot(LogicalOperator *root) {
 }
 
 static pair<string, string> FindSourcePartition(const CreateMVPlanFacts &facts, const vector<string> &output_names,
-                                                bool grouped_distinct) {
+                                                bool grouped_distinct,
+                                                case_insensitive_map_t<string> *all_keys = nullptr) {
 	if (!facts.root || facts.source_occurrences.empty()) {
 		return {};
 	}
@@ -2518,6 +2545,10 @@ static pair<string, string> FindSourcePartition(const CreateMVPlanFacts &facts, 
 		auto keys = DirectSourceKeyBindings(*root, facts, column, source, 0, grouped_distinct);
 		for (idx_t i = 0; i < first_output; i++) {
 			if (!IncrementalTableNames::IsInternalColumn(output_names[i]) && VectorContains(keys, outputs[i])) {
+				if (all_keys) {
+					(*all_keys)[output_names[i]] = column;
+					continue;
+				}
 				partition = {output_names[i], column};
 				// Grouped DISTINCT prefers the first output. Ordinary groups prefer the first source column.
 				if (!grouped_distinct) {
@@ -2814,9 +2845,10 @@ bool IsRedundantDistinctOverGroupKeys(LogicalOperator &node) {
 	return true;
 }
 
-CreateMVPlanFacts BuildCreateMVPlanFacts(LogicalOperator *plan, const string &current_catalog) {
+CreateMVPlanFacts BuildCreateMVPlanFacts(LogicalOperator *plan, const string &current_catalog, bool pinned_timezone) {
 	CreateMVPlanFacts facts;
 	facts.root = plan;
+	facts.pinned_timezone = pinned_timezone;
 	auto spine = ViewOutputSpine(plan, /*include_distinct=*/true);
 	facts.output_projection = spine.projections.empty() ? nullptr : spine.projections.front();
 	LogicalOperator *top = plan;
@@ -2944,8 +2976,24 @@ bool BuildLeftJoinKeySource(const CreateMVPlanFacts &facts, RefreshMetadata::Lef
 	if (!join || join->join_type != JoinType::LEFT) {
 		return false;
 	}
-	auto *preserved_key = GetColumnRefThroughCasts(join->conditions[0].LeftReference().get(), &out.cast_type);
 	OccurrenceColumnRef source;
+	if (auto *scan = FindScopeIdentityScan(*facts.root)) {
+		// The rewrite stored a hash of this scan's columns as the scope in place of the join's key.
+		scan->ResolveOperatorTypes();
+		auto bindings = scan->GetColumnBindings();
+		for (idx_t i = 0; i < bindings.size(); i++) {
+			string cast_type;
+			if (!ResolveBindingToOccurrenceRefWithCast(bindings[i], facts, source, cast_type, scan->types[i]) ||
+			    !cast_type.empty() || (i > 0 && (source.table != out.table || source.occurrence != out.occurrence))) {
+				return false;
+			}
+			out.table = source.table;
+			out.occurrence = source.occurrence;
+			out.identity_columns.push_back(source.column);
+		}
+		return true;
+	}
+	auto *preserved_key = GetColumnRefThroughCasts(join->conditions[0].LeftReference().get(), &out.cast_type);
 	if (!preserved_key || !ResolveBindingToOccurrenceRefWithCast(preserved_key->Binding(), facts, source, out.cast_type,
 	                                                             preserved_key->GetReturnType())) {
 		return false;
@@ -2956,6 +3004,203 @@ bool BuildLeftJoinKeySource(const CreateMVPlanFacts &facts, RefreshMetadata::Lef
 	out.cardinality_transition_check_safe = facts.outer_joins.size() == 1 && join->conditions.size() == 1 &&
 	                                        join->conditions[0].GetComparisonType() == ExpressionType::COMPARE_EQUAL;
 	return true;
+}
+
+// The scan and other bindings an expression reads, through the plan's projections.
+static void CollectLeafBindings(Expression &expr, const CreateMVPlanFacts &facts, column_binding_set_t &leaves,
+                                column_binding_set_t &active) {
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(expr, [&](const BoundColumnRefExpression &ref) {
+		auto binding = ref.Binding();
+		auto *projection = LookupOperator(facts.projections_by_index, binding.table_index);
+		if (!projection || binding.column_index >= projection->expressions.size() || !active.insert(binding).second) {
+			leaves.insert(binding);
+			return;
+		}
+		CollectLeafBindings(*projection->expressions[binding.column_index], facts, leaves, active);
+		active.erase(binding);
+	});
+}
+
+static bool ReadsScan(Expression &expr, const CreateMVPlanFacts &facts, TableIndex scan, bool *only_scan = nullptr) {
+	column_binding_set_t leaves;
+	column_binding_set_t active;
+	CollectLeafBindings(expr, facts, leaves, active);
+	idx_t from_scan = 0;
+	for (auto &leaf : leaves) {
+		from_scan += leaf.table_index == scan;
+	}
+	if (only_scan) {
+		*only_scan = from_scan == leaves.size();
+	}
+	return from_scan > 0;
+}
+
+// Records `join`'s lookup when nothing in `above` reads it but outputs computed from it alone, and its key
+// compares stored outputs with its columns.
+static void TryBuildLookupPatch(ClientContext &context, LogicalOperator &root, const CreateMVPlanFacts &facts,
+                                const vector<string> &output_names, LogicalComparisonJoin &join,
+                                const vector<LogicalOperator *> &above, RefreshMetadata::LeftJoinKeySource &out) {
+	// A projection that only renames columns is NULL where the join pads the scan. One that computes a value is not.
+	auto *lookup_node = join.children[1].get();
+	while (lookup_node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		for (auto &expression : lookup_node->expressions) {
+			if (expression->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+				return;
+			}
+		}
+		lookup_node = lookup_node->children[0].get();
+	}
+	if (lookup_node->type != LogicalOperatorType::LOGICAL_GET) {
+		return;
+	}
+	auto &scan = lookup_node->Cast<LogicalGet>();
+	auto occurrence = facts.occurrence_by_index.find(scan.table_index);
+	if (!scan.GetTable().get() || scan.table_filters.HasFilters() || occurrence == facts.occurrence_by_index.end()) {
+		return;
+	}
+	auto uses = facts.source_name_counts.find(occurrence->second.table);
+	if (uses == facts.source_name_counts.end() || uses->second != 1) {
+		return;
+	}
+	auto column_name = [&](ColumnBinding binding, string &name) {
+		auto &ids = scan.GetColumnIds();
+		if (binding.column_index >= ids.size() || ids[binding.column_index].IsVirtualColumn() ||
+		    ids[binding.column_index].GetPrimaryIndex() >= scan.names.size()) {
+			return false;
+		}
+		name = scan.names[ids[binding.column_index].GetPrimaryIndex()].GetIdentifierName();
+		return true;
+	};
+	for (auto *node : above) {
+		vector<reference<Expression>> read;
+		if (node->type == LogicalOperatorType::LOGICAL_FILTER) {
+			for (auto &expression : node->expressions) {
+				read.push_back(*expression);
+			}
+		} else if (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+			for (auto &condition : node->Cast<LogicalComparisonJoin>().conditions) {
+				if (!condition.IsComparison()) {
+					return;
+				}
+				read.push_back(*condition.LeftReference());
+				read.push_back(*condition.RightReference());
+			}
+		}
+		for (auto &expression : read) {
+			if (ReadsScan(expression.get(), facts, scan.table_index)) {
+				return;
+			}
+		}
+	}
+
+	RefreshMetadata::LeftJoinKeySource::LookupPatch patch;
+	patch.table = occurrence->second.table;
+	for (auto &condition : join.conditions) {
+		if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
+			return;
+		}
+		auto *stored = condition.LeftReference().get();
+		auto *lookup = condition.RightReference().get();
+		if (stored->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+		    lookup->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return;
+		}
+		// The lookup's side renames a scan column, possibly through projections.
+		auto scan_column = [&](Expression &side) {
+			auto binding = side.Cast<BoundColumnRefExpression>().Binding();
+			while (auto *projection = LookupOperator(facts.projections_by_index, binding.table_index)) {
+				if (binding.column_index >= projection->expressions.size() ||
+				    projection->expressions[binding.column_index]->GetExpressionClass() !=
+				        ExpressionClass::BOUND_COLUMN_REF) {
+					break;
+				}
+				binding = projection->expressions[binding.column_index]->Cast<BoundColumnRefExpression>().Binding();
+			}
+			return binding;
+		};
+		if (scan_column(*stored).table_index == scan.table_index) {
+			std::swap(stored, lookup);
+		}
+		string lookup_key;
+		auto lookup_binding = scan_column(*lookup);
+		if (lookup_binding.table_index != scan.table_index || !column_name(lookup_binding, lookup_key)) {
+			return;
+		}
+		auto view_key =
+		    ResolvePlanOutputColumn(stored->Cast<BoundColumnRefExpression>().Binding(), root, facts, output_names);
+		if (view_key.empty() || IncrementalTableNames::IsInternalColumn(view_key)) {
+			return;
+		}
+		patch.view_keys.push_back(std::move(view_key));
+		patch.lookup_keys.push_back(std::move(lookup_key));
+	}
+
+	bool resolved = true;
+	column_binding_set_t active;
+	LptsExpressionRenderer *self = nullptr;
+	LptsExpressionRenderer renderer(context, SqlDialect::DUCKDB, [&](const ColumnBinding &binding, const char *) {
+		string name;
+		if (binding.table_index == scan.table_index) {
+			resolved = resolved && column_name(binding, name);
+			return string(RefreshMetadata::LeftJoinKeySource::LOOKUP_ALIAS) + "." + SqlUtils::QuoteIdentifier(name);
+		}
+		auto *projection = LookupOperator(facts.projections_by_index, binding.table_index);
+		if (!projection || binding.column_index >= projection->expressions.size() || !active.insert(binding).second) {
+			resolved = false;
+			return string("NULL");
+		}
+		auto sql = self->ExpressionToAliasedString(*projection->expressions[binding.column_index]);
+		active.erase(binding);
+		return sql;
+	});
+	self = &renderer;
+	auto bindings = root.GetColumnBindings();
+	if (bindings.size() > output_names.size() || bindings.size() != root.types.size()) {
+		return;
+	}
+	for (idx_t i = 0; i < bindings.size(); i++) {
+		BoundColumnRefExpression output(root.types[i], bindings[i]);
+		bool only_lookup = false;
+		if (!ReadsScan(output, facts, scan.table_index, &only_lookup)) {
+			continue;
+		}
+		string sql;
+		try {
+			sql = renderer.ExpressionToAliasedString(output);
+		} catch (const NotImplementedException &) {
+			resolved = false;
+		}
+		if (!only_lookup || !resolved || IncrementalTableNames::IsInternalColumn(output_names[i])) {
+			return;
+		}
+		patch.columns.push_back(output_names[i]);
+		patch.expressions.push_back(std::move(sql));
+	}
+	if (!patch.view_keys.empty() && !patch.columns.empty()) {
+		out.patches.push_back(std::move(patch));
+	}
+}
+
+void BuildLeftJoinLookupPatches(ClientContext &context, LogicalOperator &plan, const CreateMVPlanFacts &facts,
+                                const vector<string> &output_names, RefreshMetadata::LeftJoinKeySource &out) {
+	if (out.identity_columns.empty()) {
+		return;
+	}
+	plan.ResolveOperatorTypes();
+	vector<LogicalOperator *> above;
+	for (auto *node = &plan; node; node = node->children[0].get()) {
+		if (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+			auto &join = node->Cast<LogicalComparisonJoin>();
+			if (join.join_type != JoinType::LEFT) {
+				return;
+			}
+			TryBuildLookupPatch(context, plan, facts, output_names, join, above, out);
+		} else if (node->type != LogicalOperatorType::LOGICAL_PROJECTION &&
+		           node->type != LogicalOperatorType::LOGICAL_FILTER) {
+			return;
+		}
+		above.push_back(node);
+	}
 }
 
 static string NullableGetTableName(LogicalGet &get) {
@@ -3626,6 +3871,15 @@ vector<string> DuckLakeWindowScope(const vector<string> &partition_cols, const v
 	return {std::move(physical_spec)};
 }
 
+static const BoundWindowExpression *GetSingleRowNumber(const LogicalWindow &window) {
+	if (window.expressions.size() != 1 ||
+	    window.expressions.front()->GetExpressionClass() != ExpressionClass::BOUND_WINDOW ||
+	    window.expressions.front()->GetExpressionType() != ExpressionType::WINDOW_ROW_NUMBER) {
+		return nullptr;
+	}
+	return &window.expressions.front()->Cast<BoundWindowExpression>();
+}
+
 bool WindowPlanRequiresResultDiff(const CreateMVPlanFacts &facts, vector<string> &partition_columns,
                                   const vector<string> &output_names,
                                   const RefreshMetadata::WindowPartitionLineage &lineage) {
@@ -3649,6 +3903,17 @@ bool WindowPlanRequiresResultDiff(const CreateMVPlanFacts &facts, vector<string>
 		}
 	}
 	if (distinct_ops.empty()) {
+		// DuckLake can scope a composite latest-row partition by one proven
+		// component. Every partition it retains is still complete.
+		if (!facts.ducklake_table_info.empty() && facts.source_occurrences.size() == 1 &&
+		    partition_columns.size() > 1 && facts.windows.size() == 1 && GetSingleRowNumber(*facts.windows.front()) &&
+		    std::all_of(partition_columns.begin(), partition_columns.end(), [&](const string &column) {
+			    auto key = RefreshMetadata::ParseWindowColumn(column);
+			    return !RefreshMetadata::IsTaggedWindowColumn(column) && key.first == key.second &&
+			           lineage.IsProven(key.first);
+		    })) {
+			partition_columns.resize(1);
+		}
 		return false;
 	}
 
@@ -3719,15 +3984,6 @@ static bool RawWindowKeyIsProjected(const CreateMVPlanFacts &facts, const vector
 		}
 	}
 	return false;
-}
-
-static const BoundWindowExpression *GetSingleRowNumber(const LogicalWindow &window) {
-	if (window.expressions.size() != 1 ||
-	    window.expressions.front()->GetExpressionClass() != ExpressionClass::BOUND_WINDOW ||
-	    window.expressions.front()->GetExpressionType() != ExpressionType::WINDOW_ROW_NUMBER) {
-		return nullptr;
-	}
-	return &window.expressions.front()->Cast<BoundWindowExpression>();
 }
 
 static bool HasSinglePartitionRowNumber(const BoundWindowExpression &row_number) {
@@ -3905,6 +4161,25 @@ static bool BuildWindowOrderTrim(const CreateMVPlanFacts &facts, const vector<st
 	return decline("leading ORDER BY key is not exposed by the output");
 }
 
+// DuckDB decorrelates EXISTS through a CTE containing the ranked input. Its output
+// still denotes the same key. An IN mark can depend on NULLs of unrelated keys.
+static const Expression *RankedCorrelationKey(const CreateMVPlanFacts &facts, const Expression &output) {
+	if (facts.ducklake_table_info.empty() || facts.windows.size() != 1 || facts.source_occurrences.size() != 2 ||
+	    facts.comparison_joins.size() != 1 || facts.cte_defs_by_index.size() != 1 ||
+	    output.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+		return nullptr;
+	}
+	auto &join = *facts.comparison_joins.front();
+	auto binding = output.Cast<BoundColumnRefExpression>().Binding();
+	if (join.join_type != JoinType::MARK || join.conditions.size() != 1 || !join.conditions.front().IsComparison() ||
+	    join.conditions.front().GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM ||
+	    !ResolveCTEOutput(facts, binding)) {
+		return nullptr;
+	}
+	auto *column = ProjectionExpression(facts, binding);
+	return column ? &WindowKeyExpression(*column, facts) : nullptr;
+}
+
 bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &partition_columns,
                                     const vector<string> &output_names, RefreshMetadata::WindowPartitionLineage &out,
                                     vector<RefreshMetadata::WindowPartitionLineageOp> *direct_out) {
@@ -3941,11 +4216,20 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 	const WindowKeyEquality equal_keys {facts, edges, nullable_sources};
 	vector<WindowLineageOp> direct_ops;
 	unordered_map<string, const Expression *> window_keys;
+	string correlated_key;
 	if (facts.output_projection) {
 		const auto &projection = *facts.output_projection;
 		for (idx_t i = 0; i < projection.expressions.size() && i < output_names.size(); i++) {
-			window_keys.emplace(StringUtil::Lower(output_names[i]),
-			                    &OutputKeyExpression(*projection.expressions[i], facts));
+			auto *output = &OutputKeyExpression(*projection.expressions[i], facts);
+			if (auto *key = RankedCorrelationKey(facts, *output)) {
+				if (partition_columns.size() == 1 &&
+				    StringUtil::CIEquals(RefreshMetadata::ParseWindowColumn(partition_columns.front()).first,
+				                         output_names[i])) {
+					correlated_key = output_names[i];
+				}
+				output = key;
+			}
+			window_keys.emplace(StringUtil::Lower(output_names[i]), output);
 		}
 	}
 	unordered_set<string> coalesce_candidates;
@@ -4158,6 +4442,12 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 		}
 		out.ops.push_back(std::move(op));
 	}
+	if (!correlated_key.empty() && out.IsProven(correlated_key) && out.ops.size() == 2 &&
+	    std::all_of(out.ops.begin(), out.ops.end(), [&](const auto &op) {
+		    return op.kind == WindowLineageKind::DIRECT && out.IsProven(op.output_col) && op.source_cast.empty();
+	    })) {
+		out.keyed_sources = true;
+	}
 	// Ops without a proven key still identify every source a partition reads.
 	return !out.ops.empty();
 }
@@ -4167,6 +4457,37 @@ static bool IsGroupScopeTieSafeType(const LogicalType &type) {
 	return type.IsIntegral() || LogicalType::TypeIsTimestamp(type) || id == LogicalTypeId::BOOLEAN ||
 	       id == LogicalTypeId::DECIMAL || id == LogicalTypeId::DATE || id == LogicalTypeId::TIME ||
 	       id == LogicalTypeId::UUID || (id == LogicalTypeId::VARCHAR && StringType::GetCollation(type).empty());
+}
+
+vector<string> DirectUnionGroupKeys(ClientContext &context, const string &query, const vector<string> &keys) {
+	auto statement = SqlUtils::TryParseSelect(query);
+	if (!statement) {
+		return {};
+	}
+	Planner planner(context);
+	PlanWithSourceColumns(planner, std::move(statement));
+	auto facts = BuildCreateMVPlanFacts(planner.plan.get(), SqlUtils::SessionDefaultLocation(context).catalog);
+	if (facts.setops_by_index.empty() || facts.aggregates.empty()) {
+		return {};
+	}
+	case_insensitive_map_t<string> columns;
+	auto outputs = IdentifiersToStrings(planner.names);
+	// Follow only bare keys present in every grouping set and every arm.
+	// An alias is fine, an expression or a different source column is not.
+	FindSourcePartition(facts, outputs, true, &columns);
+	vector<string> projections;
+	for (auto &key : keys) {
+		auto entry = columns.find(key);
+		if (entry == columns.end() || std::count(outputs.begin(), outputs.end(), key) != 1) {
+			return {};
+		}
+		auto pos = std::find(outputs.begin(), outputs.end(), key) - outputs.begin();
+		if (!IsGroupScopeTieSafeType(planner.types[NumericCast<idx_t>(pos)])) {
+			return {};
+		}
+		projections.push_back(SqlUtils::QuoteIdentifier(entry->second) + " AS " + SqlUtils::QuoteIdentifier(key));
+	}
+	return projections;
 }
 
 bool BuildWindowGroupScopeLineage(const CreateMVPlanFacts &facts, const vector<string> &output_names,
@@ -4425,17 +4746,20 @@ static bool AllRowLocalDeterministic(const vector<unique_ptr<Expression>> &expre
 
 // True when the predicate is a bound on the row number that row 1 always satisfies, so every
 // non-empty partition keeps at least one output row.
-static bool KeepsFirstRowNumber(const Expression &expr, const ColumnBinding &row_number,
-                                const CreateMVPlanFacts &facts) {
+// With `only_first`, the predicate must also reject every other row number.
+static bool KeepsFirstRowNumber(const Expression &expr, const ColumnBinding &row_number, const CreateMVPlanFacts &facts,
+                                bool only_first = false) {
 	if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND &&
 	    expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
 		auto &children = expr.Cast<BoundConjunctionExpression>().GetChildren();
+		bool rejects_others = !only_first;
 		for (auto &child : children) {
 			if (!child || !KeepsFirstRowNumber(*child, row_number, facts)) {
 				return false;
 			}
+			rejects_others = rejects_others || KeepsFirstRowNumber(*child, row_number, facts, true);
 		}
-		return !children.empty();
+		return !children.empty() && rejects_others;
 	}
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
 	    !BoundComparisonExpression::IsComparison(expr)) {
@@ -4481,9 +4805,9 @@ static bool KeepsFirstRowNumber(const Expression &expr, const ColumnBinding &row
 	case ExpressionType::COMPARE_EQUAL:
 		return limit == 1;
 	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-		return limit >= 1;
+		return only_first ? limit == 1 : limit >= 1;
 	case ExpressionType::COMPARE_LESSTHAN:
-		return limit >= 2;
+		return only_first ? limit == 2 : limit >= 2;
 	default:
 		return false;
 	}
@@ -4495,20 +4819,663 @@ static bool RegisterLinearProjection(LogicalProjection &projection, const Create
 	       table_indexes.insert(projection.table_index).second && AllRowLocalDeterministic(projection.expressions);
 }
 
+// A single ROW_NUMBER over one plain partition column, ordered by row-local deterministic expressions.
+// With `composite`, it may partition by several plain columns.
+static const BoundWindowExpression *GetLinearRowNumber(const LogicalWindow &window, bool composite = false) {
+	auto *row_number = GetSingleRowNumber(window);
+	if (!row_number || row_number->Partitions().empty() || (!composite && row_number->Partitions().size() != 1) ||
+	    !row_number->GetChildren().empty() || !row_number->ArgOrders().empty() || row_number->Filter() ||
+	    row_number->StartExpr() || row_number->EndExpr()) {
+		return nullptr;
+	}
+	for (auto &partition : row_number->Partitions()) {
+		if (!GetLocalIdentityRef(*partition)) {
+			return nullptr;
+		}
+	}
+	for (auto &order : row_number->OrderBy()) {
+		if (!order.expression || !IsRowLocalDeterministicExpression(*order.expression)) {
+			return nullptr;
+		}
+	}
+	return row_number;
+}
+
+// A single deterministic ROW_NUMBER. Return the leading order column for a
+// rank-one filter, or the bare rank column if the projection keeps all rows.
+string WindowAppendColumn(ClientContext &context, const string &query, const vector<string> &outputs,
+                          const string &partition, bool first_only) {
+	auto statement = SqlUtils::TryParseSelect(query);
+	if (!statement) {
+		return "";
+	}
+	Planner planner(context);
+	PlanWithSourceColumns(planner, std::move(statement));
+	InlineCtesIfPresent(context, *planner.binder, planner.plan);
+	auto facts = BuildCreateMVPlanFacts(planner.plan.get(), SqlUtils::SessionDefaultLocation(context).catalog);
+	if (facts.windows.size() != 1 || facts.source_occurrences.size() != 1 || facts.gets_by_index.size() != 1) {
+		return "";
+	}
+	auto &window = *facts.windows.front();
+	auto rank = GetLinearRowNumber(window);
+	auto &scan = *facts.gets_by_index.begin()->second;
+	auto &source = facts.source_occurrences.front();
+	WindowLineageOp key(partition, {source.table, source.occurrence, partition}, "");
+	string order, output;
+	if (!rank || !scan.GetTable() || scan.extra_info.sample_options ||
+	    !IsRawWindowKey(*rank->Partitions().front(), facts, key) ||
+	    !IsGroupScopeTieSafeType(rank->Partitions().front()->GetReturnType()) ||
+	    (first_only &&
+	     (!BuildWindowOrderTrim(facts, outputs, key, order, output) || !StringUtil::CIEquals(order, output)))) {
+		return "";
+	}
+	bool above = false;
+	for (auto *node : facts.plan_nodes_post_order) {
+		if (node == &scan) {
+			continue;
+		}
+		if (node == &window) {
+			above = true;
+			continue;
+		}
+		if (!first_only && above && node != facts.root) {
+			return "";
+		}
+		if (node->type == LogicalOperatorType::LOGICAL_FILTER && above) {
+			if (!first_only || node->expressions.size() != 1 ||
+			    !KeepsFirstRowNumber(*node->expressions[0], ColumnBinding(window.window_index, ProjectionIndex(0)),
+			                         facts, true)) {
+				return "";
+			}
+		} else if ((node->type != LogicalOperatorType::LOGICAL_PROJECTION &&
+		            node->type != LogicalOperatorType::LOGICAL_FILTER) ||
+		           !AllRowLocalDeterministic(node->expressions)) {
+			return "";
+		}
+	}
+	if (first_only) {
+		return SqlUtils::QuoteIdentifier(order);
+	}
+	// The output must be a projection immediately above the window. No
+	// column other than the bare rank can depend on the assigned position.
+	if (!RawWindowKeyIsProjected(facts, outputs, key) || facts.first_projection != facts.root ||
+	    facts.root->expressions.size() > outputs.size()) {
+		return "";
+	}
+	string number;
+	for (idx_t i = 0; i < facts.root->expressions.size(); ++i) {
+		auto &expr = *facts.root->expressions[i];
+		if (!IsGroupScopeTieSafeType(expr.GetReturnType())) {
+			return "";
+		}
+		bool reads_rank = false;
+		ExpressionIterator::EnumerateExpression(facts.root->expressions[i], [&](const Expression &child) {
+			if (child.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+			    child.Cast<BoundColumnRefExpression>().Binding().table_index == window.window_index) {
+				reads_rank = true;
+			}
+		});
+		if (reads_rank) {
+			if (!number.empty() || expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+				return "";
+			}
+			number = SqlUtils::QuoteIdentifier(outputs[i]);
+		}
+	}
+	return number;
+}
+
+// A rank-one filter also ignores duplicate copies when its partition and
+// ordering identify the complete input row. Never rely on arbitrary tie order.
+static bool DeduplicatesInput(const CreateMVPlanFacts &facts, LogicalOperator &node) {
+	if (node.type == LogicalOperatorType::LOGICAL_DISTINCT) {
+		return node.Cast<LogicalDistinct>().distinct_type != DistinctType::DISTINCT_ON;
+	}
+	if (node.type != LogicalOperatorType::LOGICAL_WINDOW || node.children.size() != 1) {
+		return false;
+	}
+	auto &window = node.Cast<LogicalWindow>();
+	auto *rank = GetLinearRowNumber(window);
+	if (!rank || rank->OrderBy().empty()) {
+		return false;
+	}
+	column_binding_set_t ordering;
+	auto include = [&](Expression &value) {
+		if (auto *ref = GetLocalIdentityRef(value)) {
+			if (IsGroupScopeTieSafeType(ref->GetReturnType())) {
+				ordering.insert(ref->Binding());
+			}
+		}
+	};
+	include(*rank->Partitions().front());
+	for (auto &order : rank->OrderBy()) {
+		include(*order.expression);
+	}
+	for (auto binding : node.children[0]->GetColumnBindings()) {
+		if (!ordering.count(binding)) {
+			return false;
+		}
+	}
+	auto *filter = facts.positions.at(&node).parent;
+	while (filter && filter->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		filter = facts.positions.at(filter).parent;
+	}
+	return filter && filter->type == LogicalOperatorType::LOGICAL_FILTER &&
+	       std::any_of(filter->expressions.begin(), filter->expressions.end(),
+	                   [&](const auto &expr) { return IsRankEqualsOne(*expr, facts, window); });
+}
+
+// A lookup that exposes the partition columns and one payload. The ordering
+// can change without changing the lookup when the payload is constant per key.
+static bool RankedLookup(const CreateMVPlanFacts &facts, LogicalGet &scan, WindowRankedLookup &lookup) {
+	auto column = [&](Expression &expr, string &name) {
+		auto ref = GetLocalIdentityRef(expr);
+		LogicalGet *get;
+		ProjectionIndex index;
+		if (!ref || !IsGroupScopeTieSafeType(ref->GetReturnType()) ||
+		    !ResolveBareBindingToGet(ref->Binding(), facts, get, index) || get != &scan ||
+		    !GetLogicalGetColumnName(scan, index, name)) {
+			return false;
+		}
+		name = SqlUtils::QuoteIdentifier(name);
+		return true;
+	};
+	auto next = [&](LogicalOperator &op) {
+		auto node = facts.positions.at(&op).parent;
+		while (node && node->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+		       std::all_of(node->expressions.begin(), node->expressions.end(),
+		                   [](auto &e) { return GetLocalIdentityRef(*e) != nullptr; })) {
+			node = facts.positions.at(node).parent;
+		}
+		return node;
+	};
+	auto node = next(scan);
+	if (!node || node->type != LogicalOperatorType::LOGICAL_WINDOW) {
+		return false;
+	}
+	auto &window = node->Cast<LogicalWindow>();
+	auto rank = GetLinearRowNumber(window, true);
+	auto filter = next(window);
+	if (!rank || !filter || filter->type != LogicalOperatorType::LOGICAL_FILTER || filter->expressions.size() != 1 ||
+	    filter->expressions[0]->GetExpressionType() != ExpressionType::COMPARE_EQUAL ||
+	    !IsRankEqualsOne(*filter->expressions[0], facts, window)) {
+		return false;
+	}
+	auto output = facts.positions.at(filter).parent;
+	if (!output || output->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return false;
+	}
+	string name;
+	for (auto &order : rank->OrderBy()) {
+		if (!column(*order.expression, name)) {
+			return false;
+		}
+	}
+	vector<string> partition;
+	for (auto &expr : rank->Partitions()) {
+		if (!column(*expr, name)) {
+			return false;
+		}
+		partition.push_back(name);
+		auto &keys = rank->Partitions().size() == 1 ? lookup.keys : lookup.composite;
+		if (!VectorContains(keys, name)) {
+			keys.push_back(name);
+		}
+	}
+	for (auto &expr : output->expressions) {
+		if (!column(*expr, name)) {
+			return false;
+		}
+		if (!VectorContains(partition, name)) {
+			if (!lookup.value.empty() && lookup.value != name) {
+				return false;
+			}
+			lookup.value = name;
+		}
+	}
+	return true;
+}
+
+// Monthly summaries count entities after a rank-one filter. If the group
+// plus the counted value determines the partition, COUNT(x) already counts
+// each non-NULL value once. Follow only identity projections.
+static bool UniqueRankedCount(const CreateMVPlanFacts &facts) {
+	if (facts.aggregates.size() != 1 || facts.windows.size() != 2 || !facts.comparison_joins.empty()) {
+		return false;
+	}
+	auto &group = *facts.aggregates.front();
+	if (group.grouping_sets.size() > 1 ||
+	    (!group.grouping_sets.empty() && group.grouping_sets.front().size() != group.groups.size())) {
+		return false;
+	}
+	auto filter = SkipUnaryProjections(&group.children[0])->get();
+	if (filter->type != LogicalOperatorType::LOGICAL_FILTER) {
+		return false;
+	}
+	auto input = SkipUnaryProjections(&filter->children[0])->get();
+	if (input->type != LogicalOperatorType::LOGICAL_WINDOW) {
+		return false;
+	}
+	auto &window = input->Cast<LogicalWindow>();
+	auto rank = GetLinearRowNumber(window, true);
+	if (!rank || !std::any_of(filter->expressions.begin(), filter->expressions.end(),
+	                          [&](const auto &expr) { return IsRankEqualsOne(*expr, facts, window); })) {
+		return false;
+	}
+	column_binding_set_t keys;
+	auto include = [&](Expression &expr) {
+		auto ref = GetLocalIdentityRef(expr);
+		if (!ref || !IsGroupScopeTieSafeType(ref->GetReturnType())) {
+			return false;
+		}
+		auto binding = ref->Binding();
+		return ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH) && keys.insert(binding).second;
+	};
+	if (!std::all_of(group.groups.begin(), group.groups.end(), [&](auto &e) { return include(*e); })) {
+		return false;
+	}
+	bool found = false;
+	for (auto &expr : group.expressions) {
+		auto &agg = expr->Cast<BoundAggregateExpression>();
+		if (agg.IsDistinct()) {
+			if (found || agg.GetFilter() || agg.GetOrderBys() ||
+			    agg.Function().GetName().GetIdentifierName() != "count" || agg.GetChildren().size() != 1 ||
+			    !include(*agg.GetChildren().front())) {
+				return false;
+			}
+			found = true;
+		}
+	}
+	return found && std::all_of(rank->Partitions().begin(), rank->Partitions().end(), [&](auto &part) {
+		       auto binding = GetLocalIdentityRef(*part)->Binding();
+		       return ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH) && keys.count(binding);
+	       });
+}
+
+// An additive monthly rollup can subtract the old winners of changed entities
+// and add the new ones. A tie must agree on every column read from the scan.
+// Return the counted entity first, then the integer inputs that must be non-NULL.
+static vector<string> RankedSumInputs(const CreateMVPlanFacts &facts, LogicalGet &scan) {
+	if (facts.gets_by_index.size() != 1) {
+		return {};
+	}
+	auto column = [&](const Expression &expr, string &name) {
+		auto &e = WindowKeyExpression(expr, facts);
+		if (e.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+		    !IsGroupScopeTieSafeType(e.GetReturnType())) {
+			return false;
+		}
+		auto binding = e.Cast<BoundColumnRefExpression>().Binding();
+		return binding.table_index == scan.table_index && GetLogicalGetColumnName(scan, binding.column_index, name);
+	};
+	case_insensitive_set_t seen;
+	auto visit = [&](const Expression &e) {
+		string name;
+		if (column(e, name)) {
+			seen.insert(name);
+		}
+	};
+	for (auto *window : facts.windows) {
+		auto rank = GetLinearRowNumber(*window, true);
+		if (rank && !rank->Partitions().empty()) {
+			for (auto &expr : rank->Partitions()) {
+				visit(*expr);
+			}
+			for (auto &order : rank->OrderBy()) {
+				visit(*order.expression);
+			}
+		}
+	}
+	if (seen.size() != scan.GetColumnIds().size()) {
+		return {};
+	}
+	vector<string> inputs(1);
+	for (auto &expr : facts.aggregates.front()->expressions) {
+		auto &agg = expr->Cast<BoundAggregateExpression>();
+		if (agg.GetChildren().size() != 1 || agg.GetFilter() || agg.GetOrderBys()) {
+			return {};
+		}
+		auto &arg = WindowKeyExpression(*agg.GetChildren().front(), facts);
+		if (agg.IsDistinct()) {
+			// UniqueRankedCount proved there is just one COUNT(DISTINCT ...).
+			if (!column(arg, inputs[0])) {
+				return {};
+			}
+			continue;
+		}
+		if (agg.Function().GetName().GetIdentifierName() != "sum" || arg.GetReturnType() != LogicalType::INTEGER) {
+			return {};
+		}
+		if (arg.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+			auto &c = arg.Cast<BoundCaseExpression>();
+			auto non_null = [](const Expression &e) {
+				auto *v = &e;
+				if (BoundCastExpression::IsCast(e)) {
+					auto &cast = e.Cast<BoundFunctionExpression>();
+					if (BoundCastExpression::IsTryCast(cast)) {
+						return false;
+					}
+					v = &BoundCastExpression::Child(cast);
+				}
+				return v->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+				       !v->Cast<BoundConstantExpression>().GetValue().IsNull();
+			};
+			if (!non_null(c.Else()) || !std::all_of(c.CaseChecks().begin(), c.CaseChecks().end(),
+			                                        [&](auto &check) { return non_null(*check.then_expr); })) {
+				return {};
+			}
+		} else {
+			string name;
+			if (!column(arg, name)) {
+				return {};
+			}
+			inputs.push_back(name);
+		}
+	}
+	return inputs;
+}
+
+static void SimplifyRankedCount(string &query) {
+	// The raw query is attempt-local. Only change the aliased CTE
+	// projection, so users of that name keep the same output schema.
+	auto statement = SqlUtils::TryParseSelect(query);
+	if (!statement) {
+		return;
+	}
+	FunctionExpression *count = nullptr;
+	for (auto &cte : statement->node->cte_map.map) {
+		auto *body = cte.second->query_node.get();
+		if (!body || body->type != QueryNodeType::SELECT_NODE) {
+			continue;
+		}
+		for (auto &expr : body->Cast<SelectNode>().select_list) {
+			if (expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
+				continue;
+			}
+			auto &fn = expr->Cast<FunctionExpression>();
+			if (!fn.Distinct() || fn.FunctionName().GetIdentifierName() != "count") {
+				continue;
+			}
+			if (count || !expr->HasAlias() || fn.GetArguments().size() != 1 || fn.Filter() || fn.ExportState() ||
+			    fn.GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				return;
+			}
+			count = &fn;
+		}
+	}
+	if (count) {
+		count->DistinctMutable() = false;
+		query = statement->ToString();
+	}
+}
+
+// Compare the values read by every occurrence of this input, before filters and normalization.
+vector<string> WindowInputColumns(ClientContext &context, string &query, const string &source, bool &distinct,
+                                  WindowRankedLookup *lookups, vector<string> &sum_inputs) {
+	distinct = true;
+	auto statement = SqlUtils::TryParseSelect(query);
+	if (!statement) {
+		return {};
+	}
+	Planner planner(context);
+	PlanWithSourceColumns(planner, std::move(statement));
+	InlineCtesIfPresent(context, *planner.binder, planner.plan);
+	// A published parent projects all its columns. Keep only the ones read above it.
+	Optimizer optimizer(*planner.binder, context);
+	RemoveUnusedColumns(optimizer).VisitOperator(planner.plan);
+	auto facts = BuildCreateMVPlanFacts(planner.plan.get(), SqlUtils::SessionDefaultLocation(context).catalog);
+	const bool unique_count = UniqueRankedCount(facts);
+	if (unique_count) {
+		SimplifyRankedCount(query);
+	}
+	vector<string> keys;
+	for (auto &entry : facts.gets_by_index) {
+		auto &scan = *entry.second;
+		auto table = scan.GetTable();
+		if (!table || scan.extra_info.sample_options) {
+			return {};
+		}
+		if (!StringUtil::CIEquals(source, SqlUtils::FullName(table->ParentCatalog().GetName(),
+		                                                     table->ParentSchema().name, table->name))) {
+			continue;
+		}
+		auto &ids = scan.GetColumnIds();
+		if (ids.empty() || !scan.children.empty() ||
+		    std::any_of(scan.names.begin(), scan.names.end(), [](const auto &name) {
+			    return StringUtil::CIEquals(name.GetIdentifierName(), openivm::MULTIPLICITY_COL);
+		    })) {
+			return {};
+		}
+		if (unique_count) {
+			sum_inputs = RankedSumInputs(facts, scan);
+		}
+		auto *node = facts.positions.at(&scan).parent;
+		while (node && (node->type == LogicalOperatorType::LOGICAL_FILTER ||
+		                node->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+		                node->type == LogicalOperatorType::LOGICAL_UNION)) {
+			if (!AllRowLocalDeterministic(node->expressions)) {
+				return {};
+			}
+			node = facts.positions.at(node).parent;
+		}
+		if (lookups && !RankedLookup(facts, scan, *lookups)) {
+			return {};
+		}
+		distinct = distinct && node && DeduplicatesInput(facts, *node);
+		for (auto &id : ids) {
+			if (id.IsVirtualColumn() || id.GetPrimaryIndex() >= scan.names.size()) {
+				return {};
+			}
+			auto type = scan.GetColumnType(id);
+			if (type.HasAlias() || (!type.IsFloating() && !IsGroupScopeTieSafeType(type))) {
+				return {};
+			}
+			auto name = SqlUtils::QuoteIdentifier(scan.names[id.GetPrimaryIndex()].GetIdentifierName());
+			if (type.id() == LogicalTypeId::VARCHAR) {
+				name = "system.main.encode(" + name + ")";
+			}
+			if (!VectorContains(keys, name)) {
+				keys.push_back(name);
+				if (type.IsFloating()) {
+					// Grouping alone loses the sign of a zero.
+					keys.push_back("system.main.signbit(" + name + ")");
+					distinct = false;
+				}
+			}
+		}
+	}
+	return keys;
+}
+
+static bool ReadsWindow(const LogicalOperator &node) {
+	return node.type == LogicalOperatorType::LOGICAL_WINDOW ||
+	       std::any_of(node.children.begin(), node.children.end(), [](auto &child) { return ReadsWindow(*child); });
+}
+
+// An aggregate over whole partitions that include `key`, so it reads only rows of the current row's key.
+static bool IsKeyedPartitionAggregate(const Expression &expr, const ColumnBinding &key, bool grouped_join = false) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_WINDOW ||
+	    expr.GetExpressionType() != ExpressionType::WINDOW_AGGREGATE) {
+		return false;
+	}
+	auto &window = expr.Cast<BoundWindowExpression>();
+	// Replaying a complete key also preserves a running integral sum over
+	// date peers. Never split the peers of a RANGE frame.
+	if (!window.OrderBy().empty() &&
+	    (!grouped_join || !window.AggregateFunction() ||
+	     window.AggregateFunction()->GetName().GetIdentifierName() != "sum" || window.GetChildren().size() != 1 ||
+	     !window.GetChildren()[0]->GetReturnType().IsIntegral() || window.OrderBy().size() != 1 ||
+	     !GetLocalIdentityRef(*window.OrderBy()[0].expression) ||
+	     (window.OrderBy()[0].expression->GetReturnType().id() != LogicalTypeId::DATE &&
+	      window.OrderBy()[0].expression->GetReturnType().id() != LogicalTypeId::TIMESTAMP) ||
+	     window.WindowEnd() != WindowBoundary::CURRENT_ROW_RANGE)) {
+		return false;
+	}
+	if (!window.AggregateFunction() || !window.ArgOrders().empty() || window.StartExpr() || window.EndExpr() ||
+	    window.WindowExclude() != WindowExcludeMode::NO_OTHER ||
+	    window.WindowStart() != WindowBoundary::UNBOUNDED_PRECEDING ||
+	    (window.WindowEnd() != WindowBoundary::CURRENT_ROW_RANGE &&
+	     window.WindowEnd() != WindowBoundary::UNBOUNDED_FOLLOWING) ||
+	    window.AggregateFunction()->GetOrderDependent() == AggregateOrderDependent::ORDER_DEPENDENT ||
+	    !AllRowLocalDeterministic(window.GetChildren()) ||
+	    (window.Filter() && !IsRowLocalDeterministicExpression(*window.Filter()))) {
+		return false;
+	}
+	bool keyed = false;
+	for (auto &partition : window.Partitions()) {
+		auto *ref = GetLocalIdentityRef(*partition);
+		if (!ref) {
+			return false;
+		}
+		keyed = keyed || ref->Binding() == key;
+	}
+	return keyed;
+}
+
+// Joins of a keyed input to a lookup: an input that is linear in its own join column instead of the key.
+struct LinearWindowLookups {
+	struct Lookup {
+		// A source the lookup scans, and its scanned column that is the lookup's join column.
+		string source;
+		string source_col;
+		// The keyed input's column that the join equates with it.
+		ColumnBinding spine_column;
+		bool matches_null;
+	};
+	vector<Lookup> lookups;
+	// The scanned key column of every keyed scan that no join above pads with NULLs.
+	unordered_map<TableIndex, string> spine_scans;
+	unordered_set<TableIndex> nullable_scans;
+	// An aggregate proven separately over a second key of the same union.
+	const LogicalWindow *shared_partition = nullptr;
+	// The grouped DuckLake paths check integer-valued DOUBLE sums at refresh.
+	string *exact_sum_input = nullptr;
+	bool preserved = true;
+};
+
+// `key` is the partition key of the window above, while it is still passed through unchanged. Rows of
+// one key then depend only on source rows of that key: a window below must partition by it, and a
+// filter above a window may only bound that window's row number.
+// `key_columns` receives, per source table, the scanned column that is the key itself; empty when
+// some scan of that table computes the key or reads it from another column.
+// With `lookups`, an input that carries the key may also group by it, number rows within partitions
+// finer than it, and LEFT or INNER join a lookup: an input that is linear in a join column of its own.
 static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &facts,
-                                unordered_set<TableIndex> &table_indexes, idx_t &scans, idx_t depth) {
+                                unordered_set<TableIndex> &table_indexes, idx_t &scans, idx_t depth,
+                                optional<ColumnBinding> key, case_insensitive_map_t<string> &key_columns,
+                                LinearWindowLookups *lookups = nullptr) {
 	if (depth > 256) {
 		return false;
 	}
 	switch (node.type) {
-	case LogicalOperatorType::LOGICAL_PROJECTION:
-		if (node.children.size() != 1 ||
-		    !RegisterLinearProjection(node.Cast<LogicalProjection>(), facts, table_indexes)) {
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+		// Groups of one key aggregate only rows of that key.
+		auto &aggregate = node.Cast<LogicalAggregate>();
+		if (!lookups || !key || node.children.size() != 1 || aggregate.grouping_sets.size() > 1 ||
+		    !aggregate.grouping_functions.empty() || key->table_index != aggregate.group_index ||
+		    key->column_index >= aggregate.groups.size() || !AllRowLocalDeterministic(aggregate.groups) ||
+		    !table_indexes.insert(aggregate.group_index).second ||
+		    !table_indexes.insert(aggregate.aggregate_index).second) {
+			return false;
+		}
+		for (auto &expression : aggregate.expressions) {
+			if (expression->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+				return false;
+			}
+			auto &function = expression->Cast<BoundAggregateExpression>();
+			if (function.GetOrderBys() || !AllRowLocalDeterministic(function.GetChildren()) ||
+			    (function.GetFilter() && !IsRowLocalDeterministicExpression(*function.GetFilter()))) {
+				return false;
+			}
+			if (function.Function().GetOrderDependent() == AggregateOrderDependent::ORDER_DEPENDENT) {
+				auto *ref =
+				    function.GetChildren().size() == 1 ? GetLocalIdentityRef(*function.GetChildren()[0]) : nullptr;
+				LogicalGet *get = nullptr;
+				ProjectionIndex index;
+				if (!lookups->exact_sum_input || !lookups->exact_sum_input->empty() ||
+				    function.Function().GetName().GetIdentifierName() != "sum" || !ref ||
+				    ref->GetReturnType().id() != LogicalTypeId::DOUBLE ||
+				    !ResolveBareBindingToGet(ref->Binding(), facts, get, index) ||
+				    !GetLogicalGetColumnName(*get, index, *lookups->exact_sum_input)) {
+					return false;
+				}
+			}
+		}
+		auto *ref = GetLocalIdentityRef(*aggregate.groups[key->column_index]);
+		if (!ref) {
+			return false;
+		}
+		key = ref->Binding();
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto &projection = node.Cast<LogicalProjection>();
+		if (node.children.size() != 1 || !RegisterLinearProjection(projection, facts, table_indexes)) {
+			return false;
+		}
+		auto *ref =
+		    key && key->table_index == projection.table_index && key->column_index < projection.expressions.size()
+		        ? GetLocalIdentityRef(*projection.expressions[key->column_index])
+		        : nullptr;
+		key = ref ? optional<ColumnBinding>(ref->Binding()) : optional<ColumnBinding>();
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_FILTER: {
+		if (node.children.size() != 1) {
+			return false;
+		}
+		auto *ranked = node.children[0].get();
+		while (ranked->children.size() == 1 && (ranked->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+		                                        ranked->type == LogicalOperatorType::LOGICAL_FILTER)) {
+			ranked = ranked->children[0].get();
+		}
+		if (ranked->type != LogicalOperatorType::LOGICAL_WINDOW) {
+			// Filtering the output of a proven keyed join cannot mix its keys.
+			if ((ReadsWindow(node) && (!lookups || facts.ducklake_table_info.empty())) ||
+			    !AllRowLocalDeterministic(node.expressions)) {
+				return false;
+			}
+			break;
+		}
+		if (!GetLinearRowNumber(ranked->Cast<LogicalWindow>(), lookups != nullptr)) {
+			// Column 0 of an aggregate window is not a row number.
+			return false;
+		}
+		ColumnBinding row_number(ranked->Cast<LogicalWindow>().window_index, ProjectionIndex(0));
+		for (auto &expression : node.expressions) {
+			if (!expression || !KeepsFirstRowNumber(*expression, row_number, facts)) {
+				return false;
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_WINDOW: {
+		auto &window = node.Cast<LogicalWindow>();
+		auto *row_number = GetLinearRowNumber(window, lookups != nullptr);
+		if (!key || node.children.size() != 1 || !table_indexes.insert(window.window_index).second) {
+			return false;
+		}
+		if (lookups && lookups->shared_partition == &window) {
+			break;
+		}
+		if (row_number ? std::none_of(row_number->Partitions().begin(), row_number->Partitions().end(),
+		                              [&](const unique_ptr<Expression> &partition) {
+			                              return partition->Cast<BoundColumnRefExpression>().Binding() == *key;
+		                              })
+		               : window.expressions.empty() ||
+		                     !std::all_of(window.expressions.begin(), window.expressions.end(),
+		                                  [&](const unique_ptr<Expression> &expression) {
+			                                  return expression &&
+			                                         IsKeyedPartitionAggregate(*expression, *key,
+			                                                                   lookups && lookups->exact_sum_input &&
+			                                                                       !facts.comparison_joins.empty());
+		                                  })) {
 			return false;
 		}
 		break;
-	case LogicalOperatorType::LOGICAL_FILTER:
-		if (node.children.size() != 1 || !AllRowLocalDeterministic(node.expressions)) {
+	}
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+		if (node.children.size() != 1 || node.Cast<LogicalDistinct>().distinct_type != DistinctType::DISTINCT) {
 			return false;
 		}
 		break;
@@ -4517,84 +5484,599 @@ static bool IsLinearWindowInput(LogicalOperator &node, const CreateMVPlanFacts &
 		if (!setop.setop_all || node.children.size() < 2 || !table_indexes.insert(setop.table_index).second) {
 			return false;
 		}
-		break;
+		for (auto &child : node.children) {
+			auto bindings = child->GetColumnBindings();
+			auto child_key = key && key->table_index == setop.table_index && key->column_index < bindings.size()
+			                     ? optional<ColumnBinding>(bindings[key->column_index])
+			                     : optional<ColumnBinding>();
+			if (!IsLinearWindowInput(*child, facts, table_indexes, scans, depth + 1, child_key, key_columns, lookups)) {
+				return false;
+			}
+		}
+		return true;
 	}
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+		// A conjunct equating both inputs' keys joins rows of one key only with rows of that key. The
+		// key must come from an input the join preserves: its NULL padding carries no source key.
+		auto &join = node.Cast<LogicalComparisonJoin>();
+		bool keeps_right = join.join_type == JoinType::INNER;
+		if (!key || node.children.size() != 2 || !node.expressions.empty() ||
+		    (!keeps_right && join.join_type != JoinType::LEFT && join.join_type != JoinType::SEMI &&
+		     join.join_type != JoinType::ANTI)) {
+			return false;
+		}
+		optional<ColumnBinding> left_key;
+		optional<ColumnBinding> right_key;
+		// The first other conjunct that equates a column of each input.
+		optional<ColumnBinding> spine_column;
+		optional<ColumnBinding> lookup_key;
+		bool matches_null = false;
+		for (auto &condition : join.conditions) {
+			if (!condition.IsComparison() || !IsRowLocalDeterministicExpression(condition.GetLHS()) ||
+			    !IsRowLocalDeterministicExpression(condition.GetRHS())) {
+				return false;
+			}
+			auto *left = GetLocalIdentityRef(condition.GetLHS());
+			auto *right = GetLocalIdentityRef(condition.GetRHS());
+			// Plain columns of one tie-safe type compare without a cast or a collation.
+			if (left_key || !left || !right || left->GetReturnType() != right->GetReturnType() ||
+			    !IsGroupScopeTieSafeType(left->GetReturnType()) ||
+			    (condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL &&
+			     condition.GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM)) {
+				continue;
+			}
+			if (left->Binding() != *key && !(keeps_right && right->Binding() == *key)) {
+				if (!spine_column) {
+					spine_column = left->Binding();
+					lookup_key = right->Binding();
+					matches_null = condition.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+				}
+				continue;
+			}
+			left_key = left->Binding();
+			right_key = right->Binding();
+		}
+		if (left_key) {
+			if (!IsLinearWindowInput(*node.children[0], facts, table_indexes, scans, depth + 1, left_key, key_columns,
+			                         lookups)) {
+				return false;
+			}
+			// A source row below an input the join pads with NULLs does not name every row that reads it.
+			const bool preserved = lookups && lookups->preserved;
+			if (lookups) {
+				lookups->preserved = preserved && keeps_right;
+			}
+			bool linear = IsLinearWindowInput(*node.children[1], facts, table_indexes, scans, depth + 1, right_key,
+			                                  key_columns, lookups);
+			if (lookups) {
+				lookups->preserved = preserved;
+			}
+			return linear;
+		}
+		// The key must stay on the preserved input. Either input of an inner join can carry it.
+		auto *spine = node.children[0].get();
+		auto *lookup = node.children[1].get();
+		if (keeps_right && !facts.ducklake_table_info.empty() && VectorContains(lookup->GetColumnBindings(), *key)) {
+			std::swap(spine, lookup);
+			std::swap(spine_column, lookup_key);
+		}
+		case_insensitive_map_t<string> lookup_columns;
+		if (!lookups || (!spine_column && (facts.ducklake_table_info.empty() || keeps_right)) ||
+		    (!keeps_right && join.join_type != JoinType::LEFT) || !VectorContains(spine->GetColumnBindings(), *key) ||
+		    !IsLinearWindowInput(*spine, facts, table_indexes, scans, depth + 1, key, key_columns, lookups) ||
+		    !IsLinearWindowInput(*lookup, facts, table_indexes, scans, depth + 1, lookup_key, lookup_columns)) {
+			return false;
+		}
+		if (!spine_column) {
+			// A dimension joined on an expression has no inverse key. Leave its scan
+			// unfiltered and require it to be unchanged at refresh. It must not also
+			// occur under another alias that the keyed repair would filter.
+			return lookup_columns.size() == 1 &&
+			       std::count_if(facts.source_occurrences.begin(), facts.source_occurrences.end(),
+			                     [&](const auto &occurrence) {
+				                     return StringUtil::CIEquals(occurrence.table, lookup_columns.begin()->first);
+			                     }) == 1;
+		}
+		for (auto &column : lookup_columns) {
+			if (column.second.empty()) {
+				return false;
+			}
+			lookups->lookups.push_back({column.first, column.second, *spine_column, matches_null});
+		}
+		return true;
+	}
+	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+		// Constant rows never change; their keys are recomputed on every refresh.
+		return node.children.empty();
 	case LogicalOperatorType::LOGICAL_GET: {
 		auto &get = node.Cast<LogicalGet>();
 		scans++;
-		return node.children.empty() && node.expressions.empty() &&
-		       LookupOperator(facts.gets_by_index, get.table_index) == &get &&
-		       facts.occurrence_by_index.count(get.table_index) && table_indexes.insert(get.table_index).second;
+		auto occurrence = facts.occurrence_by_index.find(get.table_index);
+		if (!node.children.empty() || !node.expressions.empty() ||
+		    LookupOperator(facts.gets_by_index, get.table_index) != &get ||
+		    occurrence == facts.occurrence_by_index.end() || !table_indexes.insert(get.table_index).second) {
+			return false;
+		}
+		string column;
+		if (!key || key->table_index != get.table_index || !GetLogicalGetColumnName(get, key->column_index, column)) {
+			column.clear();
+		}
+		auto entry = key_columns.emplace(occurrence->second.table, column);
+		if (!entry.second && !StringUtil::CIEquals(entry.first->second, column)) {
+			entry.first->second.clear();
+		}
+		if (lookups && !column.empty()) {
+			lookups->spine_scans[get.table_index] = column;
+			if (!lookups->preserved) {
+				lookups->nullable_scans.insert(get.table_index);
+			}
+		}
+		return true;
 	}
 	default:
 		return false;
 	}
-	return std::all_of(node.children.begin(), node.children.end(), [&](auto &child) {
-		return IsLinearWindowInput(*child, facts, table_indexes, scans, depth + 1);
-	});
+	return IsLinearWindowInput(*node.children[0], facts, table_indexes, scans, depth + 1, key, key_columns, lookups);
+}
+
+// The output column that is the partition key of the first window below the output, when that window is
+// a ROW_NUMBER over one plain column and exactly one visible output column passes the key through.
+static string TopWindowOutputKey(const CreateMVPlanFacts &facts, const vector<string> &output_names) {
+	LogicalOperator *top = facts.first_projection;
+	while (top->type != LogicalOperatorType::LOGICAL_WINDOW && top->children.size() == 1) {
+		top = top->children[0].get();
+	}
+	auto *row_number =
+	    top->type == LogicalOperatorType::LOGICAL_WINDOW ? GetLinearRowNumber(top->Cast<LogicalWindow>()) : nullptr;
+	ColumnBinding partition;
+	if (row_number) {
+		partition = row_number->Partitions()[0]->Cast<BoundColumnRefExpression>().Binding();
+	} else if (!facts.ducklake_table_info.empty() && facts.windows.size() > 1 &&
+	           top->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		// When each ranking is a lookup, try the exposed key of the first
+		// LEFT JOIN. IsLinearWindowInput must still prove every input.
+		while (top->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+			top = top->children[0].get();
+		}
+		auto &join = top->Cast<LogicalComparisonJoin>();
+		if (join.join_type != JoinType::LEFT || join.conditions.size() != 1 || !join.conditions[0].IsComparison()) {
+			return "";
+		}
+		auto *key = GetLocalIdentityRef(join.conditions[0].GetLHS());
+		if (!key) {
+			return "";
+		}
+		partition = key->Binding();
+	} else {
+		return "";
+	}
+	if (!ChaseIdentityBinding(partition, facts, LINEAR_BINDING_DEPTH)) {
+		return "";
+	}
+	string output_col;
+	for (idx_t i = 0; i < output_names.size() && i < facts.first_projection->expressions.size(); i++) {
+		ColumnBinding output(facts.first_projection->table_index, ProjectionIndex(i));
+		if (ChaseIdentityBinding(output, facts, LINEAR_BINDING_DEPTH) && output == partition) {
+			if (!output_col.empty()) {
+				return "";
+			}
+			output_col = output_names[i];
+		}
+	}
+	return output_col;
+}
+
+// One LOOKUP op per lookup: the keys of the current rows of the scan that supplies the join value. The
+// scan must carry that value and the key unchanged. A NULL-padded row can never match an ordinary equality.
+static bool AddLookupLineageOps(const CreateMVPlanFacts &facts, const LinearWindowLookups &lookups,
+                                const string &output_col, vector<RefreshMetadata::WindowPartitionLineageOp> &out) {
+	auto pending = lookups.lookups;
+	for (idx_t i = 0; i < pending.size(); ++i) {
+		auto lookup = pending[i];
+		auto binding = lookup.spine_column;
+		LogicalGet *get = nullptr;
+		bool expanded_union = false;
+		for (idx_t depth = 0; depth < LINEAR_BINDING_DEPTH && !get; depth++) {
+			if (!ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH)) {
+				return false;
+			}
+			get = LookupOperator(facts.gets_by_index, binding.table_index);
+			if (get) {
+				break;
+			}
+			// Each UNION ALL arm can supply the lookup value for a ranked key.
+			if (auto *setop = LookupOperator(facts.setops_by_index, binding.table_index)) {
+				if (facts.ducklake_table_info.empty() || !setop->setop_all ||
+				    setop->type != LogicalOperatorType::LOGICAL_UNION || setop->children.empty()) {
+					return false;
+				}
+				for (auto &child : setop->children) {
+					auto columns = child->GetColumnBindings();
+					if (binding.column_index >= columns.size()) {
+						return false;
+					}
+					lookup.spine_column = columns[binding.column_index];
+					pending.push_back(lookup);
+				}
+				expanded_union = true;
+				break;
+			}
+			// A GROUP BY column is the grouped value itself.
+			auto aggregate =
+			    std::find_if(facts.aggregates.begin(), facts.aggregates.end(), [&](const LogicalAggregate *candidate) {
+				    return candidate->group_index == binding.table_index;
+			    });
+			auto *group = aggregate != facts.aggregates.end() && binding.column_index < (*aggregate)->groups.size()
+			                  ? GetLocalIdentityRef(*(*aggregate)->groups[binding.column_index])
+			                  : nullptr;
+			if (!group) {
+				return false;
+			}
+			binding = group->Binding();
+		}
+		if (expanded_union) {
+			continue;
+		}
+		auto spine = get ? lookups.spine_scans.find(get->table_index) : lookups.spine_scans.end();
+		auto occurrence = get ? facts.occurrence_by_index.find(get->table_index) : facts.occurrence_by_index.end();
+		RefreshMetadata::WindowPartitionLineageOp op;
+		if (spine == lookups.spine_scans.end() || occurrence == facts.occurrence_by_index.end() ||
+		    (lookups.nullable_scans.count(get->table_index) &&
+		     (lookup.matches_null || facts.ducklake_table_info.empty())) ||
+		    !GetLogicalGetColumnName(*get, binding.column_index, op.lookup_col)) {
+			return false;
+		}
+		op.kind = WindowLineageKind::LOOKUP;
+		op.output_col = output_col;
+		op.source = lookup.source;
+		op.source_col = lookup.source_col;
+		op.lookup = occurrence->second.table;
+		op.lookup_out = spine->second;
+		op.null_safe = true;
+		if (std::none_of(out.begin(), out.end(), [&](const RefreshMetadata::WindowPartitionLineageOp &other) {
+			    return other.kind == op.kind && StringUtil::CIEquals(other.source, op.source) &&
+			           StringUtil::CIEquals(other.source_col, op.source_col) &&
+			           StringUtil::CIEquals(other.lookup, op.lookup) &&
+			           StringUtil::CIEquals(other.lookup_col, op.lookup_col) &&
+			           StringUtil::CIEquals(other.lookup_out, op.lookup_out);
+		    })) {
+			out.push_back(std::move(op));
+		}
+	}
+	return !lookups.lookups.empty();
+}
+
+// How the projections above an unpartitioned ROW_NUMBER use it: `rank_columns` maps the columns of
+// `rank_table` that are the rank itself, under at most one cast, to whether that cast is a TRY_CAST.
+// False when an expression reads the rank in any other way.
+static bool PassRankThroughProjection(const LogicalProjection &projection, TableIndex &rank_table,
+                                      unordered_map<idx_t, bool> &rank_columns, bool &rank_is_cast) {
+	auto rank_use = [&](const Expression &expr) -> optional<bool> {
+		auto *ref = expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF
+		                ? &expr.Cast<BoundColumnRefExpression>()
+		                : nullptr;
+		if (!ref || ref->Depth() != 0 || ref->Binding().table_index != rank_table) {
+			return {};
+		}
+		auto entry = rank_columns.find(ref->Binding().column_index.GetIndex());
+		return entry == rank_columns.end() ? optional<bool>() : optional<bool>(entry->second);
+	};
+	unordered_map<idx_t, bool> passed;
+	bool cast_here = false;
+	for (idx_t i = 0; i < projection.expressions.size(); i++) {
+		const Expression *expr = projection.expressions[i].get();
+		bool is_cast = BoundCastExpression::IsCast(*expr);
+		bool try_cast = false;
+		if (is_cast) {
+			auto &cast = expr->Cast<BoundFunctionExpression>();
+			try_cast = BoundCastExpression::IsTryCast(cast);
+			expr = &BoundCastExpression::Child(cast);
+		}
+		if (auto use = rank_use(*expr)) {
+			if (is_cast && rank_is_cast) {
+				return false;
+			}
+			cast_here = cast_here || is_cast;
+			passed[i] = *use || try_cast;
+			continue;
+		}
+		bool reads_rank = false;
+		ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+		    *projection.expressions[i],
+		    [&](const BoundColumnRefExpression &ref) { reads_rank = reads_rank || rank_use(ref).has_value(); });
+		if (reads_rank) {
+			return false;
+		}
+	}
+	rank_is_cast = rank_is_cast || cast_here;
+	rank_table = projection.table_index;
+	rank_columns = std::move(passed);
+	return true;
+}
+
+// FULL JOIN pads either side with NULL on a miss. Only the coalesced pair of equal
+// join keys therefore identifies both unmatched rows and matches after ranking.
+static bool RankedFullJoinInputs(const CreateMVPlanFacts &facts, const Expression &output,
+                                 unordered_set<TableIndex> &indexes, idx_t &scans,
+                                 case_insensitive_map_t<string> &columns) {
+	auto &join = *facts.comparison_joins.front();
+	if (join.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || join.conditions.size() != 1 ||
+	    !join.expressions.empty() || join.children.size() != 2 || facts.windows.size() != 2 ||
+	    facts.source_occurrences.size() != 2) {
+		return false;
+	}
+	for (auto *parent = facts.positions.at(&join).parent; parent; parent = facts.positions.at(parent).parent) {
+		if (parent->type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
+			break;
+		}
+		if ((parent->type != LogicalOperatorType::LOGICAL_PROJECTION &&
+		     parent->type != LogicalOperatorType::LOGICAL_FILTER) ||
+		    !AllRowLocalDeterministic(parent->expressions)) {
+			return false;
+		}
+	}
+	auto &condition = join.conditions.front();
+	auto &value = WindowKeyExpression(output, facts);
+	if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
+	    value.GetExpressionType() != ExpressionType::OPERATOR_COALESCE ||
+	    !IsGroupScopeTieSafeType(value.GetReturnType())) {
+		return false;
+	}
+	auto &keys = value.Cast<BoundOperatorExpression>().GetChildren();
+	if (keys.size() != 2) {
+		return false;
+	}
+	column_binding_set_t pair;
+	for (auto &expr : keys) {
+		auto *ref = GetLocalIdentityRef(*expr);
+		if (!ref) {
+			return false;
+		}
+		auto binding = ref->Binding();
+		if (!ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH) || !pair.insert(binding).second) {
+			return false;
+		}
+	}
+	for (idx_t side = 0; side < 2; side++) {
+		auto *ref = GetLocalIdentityRef(side ? condition.GetRHS() : condition.GetLHS());
+		if (!ref || ref->GetReturnType() != value.GetReturnType()) {
+			return false;
+		}
+		auto binding = ref->Binding();
+		if (!ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH) || !pair.erase(binding) ||
+		    !IsLinearWindowInput(*join.children[side], facts, indexes, scans, 0, ref->Binding(), columns)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// A daily fact joins two summaries of one DuckLake source. Require an
+// aggregate on each side so every SUM sees at most the source multiplicity.
+static LogicalAggregate *WindowGroupBelow(LogicalOperator *node) {
+	while (node->children.size() == 1 && node->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		node = node->children.front().get();
+	}
+	return node->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ? &node->Cast<LogicalAggregate>()
+	                                                                         : nullptr;
+}
+
+static bool IsJoinedGroupPair(const CreateMVPlanFacts &facts) {
+	if (facts.ducklake_table_info.empty() || facts.aggregates.size() != 2 || facts.comparison_joins.size() != 1 ||
+	    !facts.setops_by_index.empty() || facts.source_occurrences.size() != 2 ||
+	    !StringUtil::CIEquals(facts.source_occurrences.front().table, facts.source_occurrences.back().table)) {
+		return false;
+	}
+	auto &join = *facts.comparison_joins.front();
+	return join.join_type == JoinType::LEFT && join.children.size() == 2 && WindowGroupBelow(join.children[0].get()) &&
+	       WindowGroupBelow(join.children[1].get());
+}
+
+// The same two grouped arms occur without a rank. The preserved key must be
+// exposed unchanged, group both scans and be equated by the join. Keep
+// CURRENT_DIFF as the fallback when the DOUBLE sum cannot be proved exact.
+void SetJoinedGroupScope(const CreateMVPlanFacts &facts, const vector<string> &names,
+                         const vector<string> &group_columns, RefreshMetadata::GroupRecomputeSourceOccurrence &source) {
+	if (!facts.root || !facts.first_projection || !facts.windows.empty() || !IsJoinedGroupPair(facts)) {
+		return;
+	}
+	for (auto *group : facts.aggregates) {
+		if (!group->grouping_sets.empty() && group->grouping_sets.front().size() != group->groups.size()) {
+			return;
+		}
+		for (auto &expr : group->groups) {
+			if (!IsGroupScopeTieSafeType(expr->GetReturnType())) {
+				return;
+			}
+		}
+	}
+	auto *root = SelectRoot(facts.root);
+	if (root != facts.first_projection) {
+		return;
+	}
+	auto bindings = root->GetColumnBindings();
+	for (idx_t i = 0; i < bindings.size() && i < names.size(); i++) {
+		if (!VectorContains(group_columns, names[i]) || !root->expressions[i]->GetReturnType().IsIntegral()) {
+			continue;
+		}
+		LinearWindowLookups scope;
+		unordered_set<TableIndex> inputs;
+		idx_t scans = 0;
+		case_insensitive_map_t<string> columns;
+		string sum_input;
+		scope.exact_sum_input = &sum_input;
+		if (IsLinearWindowInput(*root, facts, inputs, scans, 0, bindings[i], columns, &scope) &&
+		    scans == source.count && scope.lookups.empty() && !sum_input.empty() &&
+		    StringUtil::CIEquals(columns[source.table_name], names[i])) {
+			// Each proof holds independently for both grouped inputs. Their
+			// intersection keeps a change to a common (or NULL) first key local.
+			if (source.exact_sum_input.empty()) {
+				source.source_key = names[i];
+				source.exact_sum_input = std::move(sum_input);
+			} else if (sum_input == source.exact_sum_input) {
+				source.additional_keys.push_back(names[i]);
+			}
+		}
+	}
+}
+
+// Monthly facts group one input, optionally after a per-entity winner.
+// Daily facts join two summaries. ORDER BY must identify every visible group. The last visible leading group key
+// scopes the repair. For equal prefixes even hidden sort fields retain their
+// relative order in the local (or stored) row number.
+static bool GroupedRankLineage(const CreateMVPlanFacts &facts, const vector<string> &names, LogicalWindow &outer,
+                               const BoundWindowExpression &ranking, RefreshMetadata::WindowGlobalRank rank,
+                               RefreshMetadata::WindowPartitionLineage &lineage) {
+	auto *join = facts.comparison_joins.empty() ? nullptr : facts.comparison_joins.front();
+	auto &group = join ? *WindowGroupBelow(join->children[0].get()) : *facts.aggregates.front();
+	auto *right = join ? WindowGroupBelow(join->children[1].get()) : nullptr;
+	// In the joined shape the date is constant and right-side groups can
+	// match through COALESCE. Only their ordered measures may reach the output.
+	if (right) {
+		auto &date = WindowKeyExpression(*ranking.OrderBy().front().expression, facts);
+		if (date.GetReturnType().id() != LogicalTypeId::DATE || !date.IsFoldable() ||
+		    std::any_of(facts.first_projection->expressions.begin(), facts.first_projection->expressions.end(),
+		                [&](const auto &expr) { return ReadsScan(*expr, facts, right->group_index); })) {
+			return false;
+		}
+	}
+	if (ranking.OrderBy().size() != group.groups.size() + (right ? 1 + right->expressions.size() : 0) ||
+	    (!group.grouping_sets.empty() && group.grouping_sets.front().size() != group.groups.size()) ||
+	    (right && !right->grouping_sets.empty() && right->grouping_sets.front().size() != right->groups.size())) {
+		return false;
+	}
+	column_binding_set_t seen;
+	optional<ColumnBinding> key;
+	bool visible_prefix = true;
+	for (idx_t pos = right ? 1 : 0; pos < ranking.OrderBy().size(); pos++) {
+		auto &order = ranking.OrderBy()[pos];
+		auto *ref = GetLocalIdentityRef(*order.expression);
+		if (!ref || !IsGroupScopeTieSafeType(ref->GetReturnType())) {
+			return false;
+		}
+		auto binding = ref->Binding();
+		if (!ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH) || !seen.insert(binding).second) {
+			return false;
+		}
+		if (right && pos > group.groups.size()) {
+			if (binding.table_index != right->aggregate_index || binding.column_index >= right->expressions.size()) {
+				return false;
+			}
+			continue;
+		}
+		if (binding.table_index != group.group_index || binding.column_index >= group.groups.size()) {
+			return false;
+		}
+		if (!visible_prefix) {
+			continue;
+		}
+		visible_prefix = false;
+		if (order.type != OrderType::ASCENDING || order.null_order != OrderByNullType::NULLS_FIRST ||
+		    !ref->GetReturnType().IsIntegral()) {
+			continue;
+		}
+		for (idx_t i = 0; i < names.size(); i++) {
+			ColumnBinding output(facts.first_projection->table_index, ProjectionIndex(i));
+			if (!ChaseIdentityBinding(output, facts, LINEAR_BINDING_DEPTH) || output != binding) {
+				continue;
+			}
+			if (IncrementalTableNames::IsInternalColumn(names[i]) ||
+			    std::count_if(names.begin(), names.end(),
+			                  [&](const string &n) { return StringUtil::CIEquals(n, names[i]); }) != 1) {
+				return false;
+			}
+			visible_prefix = !join;
+			rank.group_order.push_back(names[i]);
+			key = ref->Binding();
+			break;
+		}
+	}
+	if (!key) {
+		return false;
+	}
+	rank.key_col = rank.group_order.back();
+	auto &source = facts.source_occurrences.front().table;
+	LinearWindowLookups scope;
+	string sum_input;
+	scope.exact_sum_input = &sum_input;
+	case_insensitive_map_t<string> shared;
+	for (auto *window : facts.windows) {
+		if (window == &outer) {
+			continue;
+		}
+		auto *winner = GetLinearRowNumber(*window, true);
+		if (!winner || scope.shared_partition || winner->OrderBy().empty()) {
+			return false;
+		}
+		auto &entity = *winner->Partitions().front();
+		unordered_set<TableIndex> inputs;
+		idx_t scans = 0;
+		LinearWindowLookups peers;
+		if (!IsGroupScopeTieSafeType(entity.GetReturnType()) ||
+		    !IsLinearWindowInput(*window, facts, inputs, scans, 0, entity.Cast<BoundColumnRefExpression>().Binding(),
+		                         shared, &peers) ||
+		    scans != 1 || shared[source].empty()) {
+			return false;
+		}
+		scope.shared_partition = window;
+	}
+	unordered_set<TableIndex> inputs;
+	idx_t scans = 0;
+	case_insensitive_map_t<string> columns;
+	if (!IsLinearWindowInput(*outer.children[0], facts, inputs, scans, 0, key, columns, &scope) ||
+	    scans != facts.source_occurrences.size() || !scope.lookups.empty() || columns[source].empty()) {
+		return false;
+	}
+	lineage = RefreshMetadata::WindowPartitionLineage();
+	RefreshMetadata::WindowPartitionLineageOp op;
+	op.kind = WindowLineageKind::LINEAR;
+	op.output_col = rank.key_col;
+	op.source = source;
+	op.source_col = columns[source];
+	lineage.ops.push_back(op);
+	if (scope.shared_partition) {
+		// A moved winner can change the old group and the new group. Include
+		// all competitors of entities contributing to either group.
+		op.kind = WindowLineageKind::LOOKUP;
+		op.lookup_out = op.source_col;
+		op.source_col = op.lookup_col = shared[source];
+		op.lookup = source;
+		op.null_safe = true;
+		lineage.ops.push_back(op);
+	}
+	lineage.proven_columns = vector<string> {rank.key_col};
+	lineage.global_rank = std::move(rank);
+	lineage.exact_sum_input = std::move(sum_input);
+	lineage.keyed_sources = join != nullptr;
+	return true;
 }
 
 bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &partition_columns,
                                           const vector<string> &output_names,
-                                          RefreshMetadata::WindowPartitionLineage &lineage) {
+                                          RefreshMetadata::WindowPartitionLineage &lineage, bool global_rank,
+                                          vector<string> *lookup_scope) {
 	auto decline = [](const char *reason) {
 		OPENIVM_DEBUG_PRINT("[LINEAR WINDOW] lineage declined: %s\n", reason);
 		return false;
 	};
 	vector<RefreshMetadata::WindowPartitionLineageOp> out;
-	if (!facts.root || !facts.first_projection || partition_columns.size() != 1 || facts.windows.size() != 1 ||
-	    facts.source_occurrences.empty() || !facts.comparison_joins.empty() || !facts.outer_joins.empty() ||
-	    !facts.aggregates.empty()) {
+	// Joins leave no single window to start from; the key is followed from the output instead.
+	const bool ranked_union = lookup_scope && !facts.ducklake_table_info.empty() && facts.comparison_joins.empty() &&
+	                          !facts.setops_by_index.empty() && facts.windows.size() == 3 && facts.aggregates.empty();
+	const bool keyed_joins = !facts.comparison_joins.empty() || ranked_union;
+	const bool joined_groups = facts.windows.size() == 1 && IsJoinedGroupPair(facts);
+	const bool grouped_rank =
+	    global_rank &&
+	    (joined_groups || (!facts.ducklake_table_info.empty() && facts.aggregates.size() == 1 &&
+	                       facts.source_occurrences.size() == 1 && facts.setops_by_index.empty() && !keyed_joins));
+	if (!facts.root || !facts.first_projection || (!global_rank && !lookup_scope && partition_columns.size() != 1) ||
+	    facts.source_occurrences.empty() || (!keyed_joins && (lookup_scope || !facts.outer_joins.empty())) ||
+	    (!lookup_scope && !grouped_rank && !facts.aggregates.empty())) {
 		return decline("unsupported plan shape");
 	}
-	auto &window = *facts.windows[0];
-	auto *row_number_expr = GetSingleRowNumber(window);
-	if (!row_number_expr) {
-		return decline("window is not a single ROW_NUMBER");
-	}
-	auto &row_number = *row_number_expr;
-	if (!HasSinglePartitionRowNumber(row_number) || row_number.StartExpr() || row_number.EndExpr() ||
-	    row_number.Partitions()[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-		return decline("unsupported ROW_NUMBER specification");
-	}
-	for (auto &order : row_number.OrderBy()) {
-		if (!order.expression || !IsRowLocalDeterministicExpression(*order.expression)) {
-			return decline("ORDER BY is not row-local and deterministic");
-		}
-	}
-	auto &partition_ref = row_number.Partitions()[0]->Cast<BoundColumnRefExpression>();
-	auto partition_binding = partition_ref.Binding();
-	if (partition_ref.Depth() != 0 || !ChaseIdentityBinding(partition_binding, facts, LINEAR_BINDING_DEPTH)) {
-		return decline("cannot resolve partition binding");
-	}
-
-	auto output_col = RefreshMetadata::ParseWindowColumn(partition_columns[0]).first;
-	if (output_col.empty() || IncrementalTableNames::IsInternalColumn(output_col)) {
-		return decline("partition key is not visible");
-	}
-	// The visible key must be the partition value itself, proven by column binding rather than by name.
-	idx_t output_index = DConstants::INVALID_INDEX;
-	for (idx_t i = 0; i < output_names.size(); i++) {
-		if (StringUtil::CIEquals(output_names[i], output_col)) {
-			if (output_index != DConstants::INVALID_INDEX) {
-				return decline("partition output name is ambiguous");
-			}
-			output_index = i;
-		}
-	}
-	auto &top_expressions = facts.first_projection->expressions;
-	if (output_index == DConstants::INVALID_INDEX || output_index >= top_expressions.size() ||
-	    top_expressions[output_index]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-		return decline("partition output is not a column reference");
-	}
-	auto &output_ref = top_expressions[output_index]->Cast<BoundColumnRefExpression>();
-	auto output_binding = output_ref.Binding();
-	if (output_ref.Depth() != 0 || !ChaseIdentityBinding(output_binding, facts, LINEAR_BINDING_DEPTH) ||
-	    output_binding != partition_binding) {
-		return decline("partition output does not preserve the partition binding");
-	}
-
 	unordered_set<TableIndex> table_indexes;
+	LogicalOperator *top = facts.first_projection;
+	// The operator the linear proof starts from: the output, or the input of the global rank.
 	LogicalOperator *node = facts.root;
 	if (node->type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
 		if (node->children.size() != 1) {
@@ -4605,7 +6087,250 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 	if (node != facts.first_projection) {
 		return decline("root does not expose the top projection");
 	}
+	if (keyed_joins && !grouped_rank) {
+		if (global_rank) {
+			return decline("a joined window needs a partition key");
+		}
+		auto output_col = partition_columns.empty() ? TopWindowOutputKey(facts, output_names)
+		                                            : RefreshMetadata::ParseWindowColumn(partition_columns[0]).first;
+		auto output = std::find_if(output_names.begin(), output_names.end(),
+		                           [&](const string &name) { return StringUtil::CIEquals(name, output_col); });
+		if (output == output_names.end() || IncrementalTableNames::IsInternalColumn(output_col) ||
+		    std::count_if(output_names.begin(), output_names.end(),
+		                  [&](const string &name) { return StringUtil::CIEquals(name, output_col); }) != 1) {
+			return decline("joined windows need one visible partition key");
+		}
+		ColumnBinding output_key(facts.first_projection->table_index,
+		                         ProjectionIndex(static_cast<idx_t>(output - output_names.begin())));
+		idx_t scans = 0;
+		case_insensitive_map_t<string> key_columns;
+		LinearWindowLookups lookups;
+		string sum_input;
+		if (joined_groups) {
+			lookups.exact_sum_input = &sum_input;
+		}
+		case_insensitive_map_t<string> shared_columns;
+		if (ranked_union) {
+			// A ranked union counts peers by one key, then chooses a winner by
+			// another. Prove the input below the count is linear in BOTH keys.
+			for (auto *window : facts.windows) {
+				if (GetLinearRowNumber(*window, true)) {
+					continue;
+				}
+				if (lookups.shared_partition || window->expressions.size() != 1) {
+					return false;
+				}
+				auto &expr = window->expressions.front()->Cast<BoundWindowExpression>();
+				auto *ref = expr.Partitions().size() == 1 ? GetLocalIdentityRef(*expr.Partitions()[0]) : nullptr;
+				unordered_set<TableIndex> seen;
+				idx_t inputs = 0;
+				LinearWindowLookups peers;
+				if (!ref || !IsGroupScopeTieSafeType(ref->GetReturnType()) ||
+				    !IsKeyedPartitionAggregate(expr, ref->Binding()) ||
+				    !IsLinearWindowInput(*window, facts, seen, inputs, 0, ref->Binding(), shared_columns, &peers) ||
+				    inputs != facts.source_occurrences.size()) {
+					return false;
+				}
+				lookups.shared_partition = window;
+			}
+			if (!lookups.shared_partition) {
+				return false;
+			}
+		}
+		bool full_pair = !facts.ducklake_table_info.empty() && !lookup_scope && facts.comparison_joins.size() == 1 &&
+		                 facts.comparison_joins.front()->join_type == JoinType::OUTER;
+		bool linear = full_pair ? output_key.column_index < top->expressions.size() &&
+		                              RankedFullJoinInputs(facts, *top->expressions[output_key.column_index],
+		                                                   table_indexes, scans, key_columns)
+		                        : IsLinearWindowInput(*node, facts, table_indexes, scans, 0, output_key, key_columns,
+		                                              lookup_scope ? &lookups : nullptr);
+		if (!linear || scans != facts.source_occurrences.size()) {
+			return decline("rows of one output key read source rows of other keys");
+		}
+		// A join of delta rows names only keys changed on both sides, so each source names its own.
+		for (auto &occurrence : facts.source_occurrences) {
+			auto source_col = key_columns.find(occurrence.table);
+			if (source_col == key_columns.end()) {
+				// Only lookups scan this source.
+				continue;
+			}
+			if (source_col->second.empty()) {
+				return decline("a joined source does not scan the key as one plain column");
+			}
+			if (std::none_of(out.begin(), out.end(), [&](const RefreshMetadata::WindowPartitionLineageOp &op) {
+				    return StringUtil::CIEquals(op.source, occurrence.table);
+			    })) {
+				out.emplace_back();
+				out.back().output_col = output_col;
+				out.back().source = occurrence.table;
+				out.back().source_col = source_col->second;
+			}
+		}
+		if (ranked_union) {
+			// A change on any arm affects the owners of its old and new peer
+			// groups on every arm. The same lookups retain their competitors.
+			auto owners = out;
+			for (auto &changed : owners) {
+				if (shared_columns[changed.source].empty()) {
+					return false;
+				}
+				for (auto &owner : owners) {
+					auto op = changed;
+					op.kind = WindowLineageKind::LOOKUP;
+					op.source_col = shared_columns[changed.source];
+					op.lookup = owner.source;
+					op.lookup_col = shared_columns[owner.source];
+					op.lookup_out = owner.source_col;
+					op.null_safe = true;
+					out.push_back(std::move(op));
+				}
+			}
+			*lookup_scope = {RefreshMetadata::SerializeWindowColumn(output_col, output_col)};
+		} else if (lookup_scope) {
+			if (joined_groups) {
+				if (out.size() != 1 || !lookups.lookups.empty()) {
+					return decline("both summaries must read the same source key");
+				}
+			} else if (!AddLookupLineageOps(facts, lookups, output_col, out)) {
+				return decline("no lookup reads its join value from a preserved keyed scan");
+			}
+			*lookup_scope = {RefreshMetadata::SerializeWindowColumn(output_col, output_col)};
+		}
+		lineage = RefreshMetadata::WindowPartitionLineage();
+		lineage.ops = std::move(out);
+		lineage.proven_columns = vector<string> {output_col};
+		lineage.exact_sum_input = std::move(sum_input);
+		lineage.keyed_sources = true;
+		return true;
+	}
+	RefreshMetadata::WindowGlobalRank rank;
+	optional<ColumnBinding> rank_key;
+	if (global_rank) {
+		vector<LogicalProjection *> projections;
+		while (top->type == LogicalOperatorType::LOGICAL_PROJECTION && top->children.size() == 1) {
+			projections.push_back(&top->Cast<LogicalProjection>());
+			top = top->children[0].get();
+		}
+		auto *ranking = top->type == LogicalOperatorType::LOGICAL_WINDOW && top->children.size() == 1
+		                    ? GetSingleRowNumber(top->Cast<LogicalWindow>())
+		                    : nullptr;
+		if (!ranking || !ranking->Partitions().empty() || !ranking->GetChildren().empty() ||
+		    !ranking->ArgOrders().empty() || ranking->Filter() || ranking->StartExpr() || ranking->EndExpr() ||
+		    ranking->OrderBy().empty() || (joined_groups && ranking->OrderBy().size() < 2) ||
+		    (!grouped_rank && ranking->OrderBy().size() != 1)) {
+			return decline("no unpartitioned ROW_NUMBER directly under the output projections");
+		}
+		auto &order = ranking->OrderBy()[joined_groups ? 1 : 0];
+		auto *order_ref = GetLocalIdentityRef(*order.expression);
+		// Ordering a numeric key does not depend on a collation.
+		if (!order_ref || !order_ref->GetReturnType().IsNumeric() || order.type == OrderType::ORDER_DEFAULT ||
+		    order.type == OrderType::INVALID || order.null_order == OrderByNullType::ORDER_DEFAULT ||
+		    order.null_order == OrderByNullType::INVALID) {
+			return decline("global rank is not ordered by one numeric column");
+		}
+		rank.descending = order.type == OrderType::DESCENDING;
+		rank.nulls_first = order.null_order == OrderByNullType::NULLS_FIRST;
+		rank_key = order_ref->Binding();
+		if (!ChaseIdentityBinding(*rank_key, facts, LINEAR_BINDING_DEPTH)) {
+			return decline("cannot resolve the global rank order binding");
+		}
+		auto rank_table = top->Cast<LogicalWindow>().window_index;
+		unordered_map<idx_t, bool> rank_columns {{0, false}};
+		bool rank_is_cast = false;
+		for (auto projection = projections.rbegin(); projection != projections.rend(); ++projection) {
+			if (!RegisterLinearProjection(**projection, facts, table_indexes) ||
+			    !PassRankThroughProjection(**projection, rank_table, rank_columns, rank_is_cast)) {
+				return decline("an output expression computes on the global rank");
+			}
+		}
+		if (rank_columns.size() != 1 || rank_columns.begin()->first >= output_names.size() ||
+		    IncrementalTableNames::IsInternalColumn(output_names[rank_columns.begin()->first]) ||
+		    !table_indexes.insert(top->Cast<LogicalWindow>().window_index).second) {
+			return decline("global rank is not exposed exactly once");
+		}
+		rank.rank_col = output_names[rank_columns.begin()->first];
+		rank.try_cast = rank_columns.begin()->second;
+		if (grouped_rank) {
+			auto type = facts.first_projection->expressions[rank_columns.begin()->first]->GetReturnType().id();
+			return (type == LogicalTypeId::BIGINT || type == LogicalTypeId::INTEGER) &&
+			       GroupedRankLineage(facts, output_names, top->Cast<LogicalWindow>(), *ranking, std::move(rank),
+			                          lineage);
+		}
+		node = top->children[0].get();
+		top = node;
+	}
+	while (top->type != LogicalOperatorType::LOGICAL_WINDOW && top->children.size() == 1) {
+		top = top->children[0].get();
+	}
+	if (top->type != LogicalOperatorType::LOGICAL_WINDOW) {
+		return decline("no window on the output path");
+	}
+	auto &window = top->Cast<LogicalWindow>();
+	auto *row_number_expr = GetLinearRowNumber(window);
+	if (!row_number_expr) {
+		return decline("window is not a single row-local ROW_NUMBER over one partition column");
+	}
+	auto &row_number = *row_number_expr;
+	auto &partition_ref = row_number.Partitions()[0]->Cast<BoundColumnRefExpression>();
+	auto partition_binding = partition_ref.Binding();
+	if (!ChaseIdentityBinding(partition_binding, facts, LINEAR_BINDING_DEPTH)) {
+		return decline("cannot resolve partition binding");
+	}
+	if (rank_key && *rank_key != partition_binding) {
+		return decline("global rank is not ordered by the partition key");
+	}
+
+	// The visible key must be the partition value itself, proven by column binding rather than by name.
+	auto &top_expressions = facts.first_projection->expressions;
+	auto preserves_partition = [&](idx_t index) {
+		if (index >= top_expressions.size() ||
+		    top_expressions[index]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return false;
+		}
+		auto &output_ref = top_expressions[index]->Cast<BoundColumnRefExpression>();
+		auto output_binding = output_ref.Binding();
+		return output_ref.Depth() == 0 && ChaseIdentityBinding(output_binding, facts, LINEAR_BINDING_DEPTH) &&
+		       output_binding == partition_binding;
+	};
+	string output_col;
+	idx_t output_index = DConstants::INVALID_INDEX;
+	if (global_rank) {
+		for (idx_t i = 0; i < output_names.size(); i++) {
+			if (preserves_partition(i)) {
+				if (output_index != DConstants::INVALID_INDEX) {
+					return decline("partition key is exposed more than once");
+				}
+				output_index = i;
+			}
+		}
+		if (output_index == DConstants::INVALID_INDEX) {
+			return decline("partition key is not exposed");
+		}
+		output_col = output_names[output_index];
+		rank.key_col = output_col;
+	} else {
+		output_col = RefreshMetadata::ParseWindowColumn(partition_columns[0]).first;
+		for (idx_t i = 0; i < output_names.size(); i++) {
+			if (StringUtil::CIEquals(output_names[i], output_col)) {
+				if (output_index != DConstants::INVALID_INDEX) {
+					return decline("partition output name is ambiguous");
+				}
+				output_index = i;
+			}
+		}
+	}
+	if (output_col.empty() || IncrementalTableNames::IsInternalColumn(output_col)) {
+		return decline("partition key is not visible");
+	}
+	if (std::count_if(output_names.begin(), output_names.end(),
+	                  [&](const string &name) { return StringUtil::CIEquals(name, output_col); }) != 1 ||
+	    !preserves_partition(output_index)) {
+		return decline("partition output does not preserve the partition binding");
+	}
+
 	ColumnBinding row_number_binding(window.window_index, ProjectionIndex(0));
+	// A global rank is a function of the key only when the partition keeps exactly its first row.
+	bool unique_key = !global_rank;
 	while (node != &window) {
 		if (node->children.size() != 1) {
 			return decline("non-unary operator above the window");
@@ -4619,15 +6344,21 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 				if (!expression || !KeepsFirstRowNumber(*expression, row_number_binding, facts)) {
 					return decline("filter can exclude row 1 of a partition");
 				}
+				unique_key = unique_key || KeepsFirstRowNumber(*expression, row_number_binding, facts, true);
 			}
 		} else {
 			return decline("unsupported operator above the window");
 		}
 		node = node->children[0].get();
 	}
+	if (!unique_key) {
+		return decline("global rank input can hold several rows of one key");
+	}
 	idx_t scans = 0;
+	case_insensitive_map_t<string> key_columns;
 	if (!table_indexes.insert(window.window_index).second || window.children.size() != 1 ||
-	    !IsLinearWindowInput(*window.children[0], facts, table_indexes, scans, 0) ||
+	    !IsLinearWindowInput(*window.children[0], facts, table_indexes, scans, 0, partition_ref.Binding(),
+	                         key_columns) ||
 	    scans != facts.source_occurrences.size()) {
 		return decline("window input is not linear over all source occurrences");
 	}
@@ -4641,6 +6372,7 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		op.kind = WindowLineageKind::LINEAR;
 		op.output_col = output_col;
 		op.source = occurrence.table;
+		op.source_col = key_columns[occurrence.table];
 		out.push_back(std::move(op));
 	}
 	if (out.empty()) {
@@ -4650,7 +6382,179 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 	lineage = RefreshMetadata::WindowPartitionLineage();
 	lineage.ops = std::move(out);
 	lineage.proven_columns = vector<string> {output_col};
+	if (global_rank) {
+		lineage.global_rank = std::move(rank);
+	}
 	return true;
+}
+
+// A nullable business key can share its rank-one partition with a fallback row.
+// Only a direct pair from a single scan admits the bucket expansion at refresh.
+static optional<pair<ColumnBinding, ColumnBinding>> NullableLatestPartition(const CreateMVPlanFacts &facts,
+                                                                            const LogicalWindow &window) {
+	auto *rank = GetSingleRowNumber(window);
+	if (facts.ducklake_table_info.empty() || facts.windows.size() != 1 || !rank || rank->Partitions().size() != 1) {
+		return {};
+	}
+	auto &part = WindowKeyExpression(*rank->Partitions().front(), facts);
+	if (part.GetExpressionType() != ExpressionType::OPERATOR_COALESCE ||
+	    !IsGroupScopeTieSafeType(part.GetReturnType())) {
+		return {};
+	}
+	auto &args = part.Cast<BoundOperatorExpression>().GetChildren();
+	if (args.size() != 2) {
+		return {};
+	}
+	auto &primary = WindowKeyExpression(*args[0], facts);
+	auto &fallback = WindowKeyExpression(*args[1], facts);
+	if (primary.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+	    fallback.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+		return {};
+	}
+	return make_pair(primary.Cast<BoundColumnRefExpression>().Binding(),
+	                 fallback.Cast<BoundColumnRefExpression>().Binding());
+}
+
+bool BuildDerivedWindowKeys(ClientContext &context, const CreateMVPlanFacts &facts, const vector<string> &output_names,
+                            vector<RefreshMetadata::WindowPartitionLineageOp> &keys) {
+	auto decline = [&keys](const char *reason) {
+		OPENIVM_DEBUG_PRINT("[DERIVED WINDOW KEY] declined: %s\n", reason);
+		keys.clear();
+		return false;
+	};
+	keys.clear();
+	if (!facts.root || !facts.first_projection || facts.source_occurrences.size() != 1) {
+		return decline("not one source under a top projection");
+	}
+	LogicalOperator *node = facts.root;
+	if (node->type == LogicalOperatorType::LOGICAL_CREATE_TABLE && node->children.size() == 1) {
+		node = node->children[0].get();
+	}
+	if (node != facts.first_projection) {
+		return decline("root does not expose the top projection");
+	}
+	// Row-local projections and filters around windows over one scan: every output row reads only source
+	// rows that share its value of each column all windows partition by.
+	unordered_set<TableIndex> table_indexes;
+	optional<column_binding_set_t> window_keys;
+	optional<ColumnBinding> null_fallback;
+	for (; node->type != LogicalOperatorType::LOGICAL_GET; node = node->children[0].get()) {
+		if (node->children.size() != 1) {
+			return decline("operator is not unary");
+		}
+		if (node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			if (!RegisterLinearProjection(node->Cast<LogicalProjection>(), facts, table_indexes)) {
+				return decline("projection is not row-local and deterministic");
+			}
+		} else if (node->type == LogicalOperatorType::LOGICAL_FILTER) {
+			if (!AllRowLocalDeterministic(node->expressions)) {
+				return decline("filter is not row-local and deterministic");
+			}
+		} else if (node->type == LogicalOperatorType::LOGICAL_WINDOW) {
+			for (auto &expression : node->expressions) {
+				if (!expression || expression->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
+					return decline("window operator computes something other than a window");
+				}
+				column_binding_set_t partitions;
+				if (auto pair = NullableLatestPartition(facts, node->Cast<LogicalWindow>())) {
+					partitions.insert(pair->first);
+					null_fallback = pair->second;
+				}
+				for (auto &partition : expression->Cast<BoundWindowExpression>().Partitions()) {
+					auto *ref = GetLocalIdentityRef(*partition);
+					auto binding = ref ? ref->Binding() : ColumnBinding();
+					if (ref && ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH)) {
+						partitions.insert(binding);
+					}
+				}
+				if (window_keys) {
+					for (auto key = window_keys->begin(); key != window_keys->end();) {
+						key = partitions.count(*key) ? std::next(key) : window_keys->erase(key);
+					}
+				} else {
+					window_keys = std::move(partitions);
+				}
+			}
+		} else {
+			return decline("operator other than projection, filter and window");
+		}
+	}
+	auto &get = node->Cast<LogicalGet>();
+	auto occurrence = facts.occurrence_by_index.find(get.table_index);
+	if (occurrence == facts.occurrence_by_index.end() || !window_keys || window_keys->empty()) {
+		return decline("no scanned column partitions every window");
+	}
+
+	// Each output is rendered over the scan. It is a key when it reads one partition column and nothing else.
+	const auto placeholder = SqlUtils::ColumnPlaceholder();
+	optional<ColumnBinding> key;
+	idx_t reads = 0;
+	bool keyed = true;
+	LptsExpressionRenderer::BindingResolver resolve;
+	LptsExpressionRenderer renderer(context, SqlDialect::DUCKDB, [&](const ColumnBinding &binding, const char *where) {
+		return resolve(binding, where);
+	});
+	resolve = [&](const ColumnBinding &binding, const char *) -> string {
+		if (binding.table_index == get.table_index) {
+			keyed = keyed && window_keys->count(binding) && (!key || *key == binding);
+			key = binding;
+			reads++;
+			return string(placeholder);
+		}
+		auto *projection = LookupOperator(facts.projections_by_index, binding.table_index);
+		// The chain is acyclic, so the rendering ends at the scan or at a window result.
+		if (!keyed || !projection || !table_indexes.count(binding.table_index) ||
+		    binding.column_index >= projection->expressions.size()) {
+			keyed = false;
+			return "NULL";
+		}
+		auto &expression = *projection->expressions[binding.column_index];
+		auto rendered = renderer.ExpressionToAliasedString(expression);
+		return GetLocalIdentityRef(expression) ? rendered : "(" + rendered + ")";
+	};
+	bool derived = false;
+	auto &outputs = facts.first_projection->expressions;
+	for (idx_t i = 0; i < outputs.size() && i < output_names.size(); i++) {
+		key.reset();
+		reads = 0;
+		keyed = true;
+		string rendered;
+		try {
+			rendered = renderer.ExpressionToAliasedString(*outputs[i]);
+		} catch (const std::exception &) {
+			continue;
+		}
+		RefreshMetadata::WindowPartitionLineageOp op;
+		// A literal that spells the placeholder would be read as the column.
+		auto placeholders =
+		    (rendered.size() - StringUtil::Replace(rendered, placeholder, "").size()) / placeholder.size();
+		if (!keyed || !key || placeholders != reads || IncrementalTableNames::IsInternalColumn(output_names[i]) ||
+		    !GetLogicalGetColumnName(get, key->column_index, op.source_col)) {
+			continue;
+		}
+		if (std::count_if(output_names.begin(), output_names.end(),
+		                  [&](const string &name) { return StringUtil::CIEquals(name, output_names[i]); }) != 1) {
+			return decline("a key output name is ambiguous");
+		}
+		op.output_col = output_names[i];
+		op.source = occurrence->second.table;
+		if (rendered != placeholder) {
+			// The view may never evaluate the function on rows its filters drop. An error there is no key.
+			op.source_cast = SqlUtils::BuildColumnExpressionSpec("TRY(" + rendered + ")");
+			derived = true;
+		}
+		if (null_fallback) {
+			if (get.table_index != null_fallback->table_index ||
+			    !GetLogicalGetColumnName(get, null_fallback->column_index, op.null_fallback_col)) {
+				return decline("fallback is not a column of the same input");
+			}
+			keys.push_back(std::move(op));
+			return true;
+		}
+		keys.push_back(std::move(op));
+	}
+	// Plain keys alone are what the partition columns already record.
+	return derived || decline("no output is a function of a partition column");
 }
 
 static bool ContainsTopK(const LogicalOperator &node) {

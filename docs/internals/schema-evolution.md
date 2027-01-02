@@ -40,6 +40,9 @@ The `RefreshInsertRule` optimizer extension intercepts `LOGICAL_ALTER` nodes. Fo
 4. For RENAME: rewrites dependent MV metadata, then syncs the delta table schema
 5. For ADD: syncs the delta table schema
 
+These changes come before the `ALTER` itself. If it then fails, the transaction is invalid and `COMMIT` rolls it back.
+`EXPLAIN ANALYZE` runs its statement, so it takes the same steps. A plain `EXPLAIN` changes nothing.
+
 ## Column ordering
 
 Delta tables store base table columns first, followed by `openivm_multiplicity` and `openivm_timestamp`. After `ALTER TABLE ADD COLUMN`, DuckDB appends the new column at the end of the delta table (after the metadata columns). Delta capture maps delta columns to base columns by name, so the column ordering mismatch is handled correctly.
@@ -49,6 +52,8 @@ Delta tables store base table columns first, followed by `openivm_multiplicity` 
 Some optimized refresh paths maintain auxiliary state tables, such as `openivm_distinct_count_<view>`, `openivm_filtered_group_count_<view>`, and `openivm_semi_anti_state_<view>`, where `<view>` is the internal key. If an aux table schema is stale or missing after a schema change, refresh can rebuild it from the current source data.
 
 Repair is only allowed when no source deltas are pending. If deltas are pending, OpenIVM raises an error and asks you to recreate the view or restore the aux table. This prevents rebuilding aux state from a source table that no longer matches the MV's unprocessed delta cursor.
+
+In an explicit transaction the rebuild is part of the refresh: it sees the transaction's own changes, which count as pending deltas, and a rollback takes it back.
 
 DISTINCT state that retains a representative cannot be rebuilt independently of
 the materialized aggregate, even when no source deltas are pending. Current row

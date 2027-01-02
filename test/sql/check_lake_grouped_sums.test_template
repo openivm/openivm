@@ -1,0 +1,4 @@
+query II
+(FROM dl.v EXCEPT ALL SELECT a, SUM(b) FROM dl.t GROUP BY a)
+UNION ALL (SELECT a, SUM(b) FROM dl.t GROUP BY a EXCEPT ALL FROM dl.v);
+----

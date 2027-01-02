@@ -51,12 +51,16 @@ when its query and layout already match the new plan. Other eligible views use t
 rebuild as `CREATE OR REPLACE MATERIALIZED VIEW`. In a chain, the normal downstream
 cascade applies the rebuilt parent's output changes to its descendants.
 
-If an upgrade fails and the original view is intact, OpenIVM emits a warning, records the
-attempt for the current version, and runs a full refresh. An error after DuckLake replacement
-publication starts reaches the caller because the old backing state may have changed.
+For a native view the upgrade is a step of the refresh: it commits or rolls back with it. OpenIVM first tries
+the upgrade in a transaction that it rolls back, so the first refresh after a version change builds such a view
+twice. A refresh inside an explicit transaction does not upgrade views, and neither does one that runs a hook
+before it reaches the view, because the hook can change the view or its sources.
+
+If an upgrade fails, OpenIVM keeps the original view, emits a warning, records the
+attempt for the current version, and runs a full refresh.
 
 Automatic reclassification covers native MVs with metadata in the same database and
-DuckLake MVs with native metadata. It applies to views without refresh hooks.
+DuckLake MVs. It applies to views without refresh hooks.
 DuckLake snapshot-published views keep their existing refresh strategy. Views created before
 OpenIVM saved reclassification definitions need an explicit `CREATE OR REPLACE`.
 
@@ -76,27 +80,6 @@ MERGE requires a key to match source and target rows. `AGGREGATE_GROUP` views ha
 
 - **Simple aggregates** have a single row with no key columns. MERGE would work (match on a dummy condition, always UPDATE), but adds complexity over a plain UPDATE for no benefit.
 - **Projections/filters** allow duplicate rows. MERGE cannot express "delete exactly 3 copies of tuple (a, b) out of 7" — that requires rowid-based targeting.
-
-### Refresh plan reuse
-
-Set `openivm_cache_refresh_plans = true` to reuse plans across native autocommit
-refreshes with repeatable tracked inputs. The setting defaults to false. It
-covers the data insert of a full refresh without downstream consumers and the
-source-delta query of eligible incremental projections, joins, and aggregates.
-OpenIVM binds each source cutoff and the transaction timestamp on every
-execution, then appends the materialized delta in the same transaction.
-
-The caller session retains up to four plans and prioritizes larger statements
-when the cache is full. Changes to the generated
-statement shape, settings, or a catalog dependency require a new plan.
-DuckDB's generic plans skip cost-based optimization when prepared. A view with
-selective joins can take longer to refresh if it depends on an optimized join
-order. Compare warm refresh times on your workload before enabling the setting.
-Other statements in the refresh still use normal planning. Profiling records
-`refresh_plan_cache_prepare`, `refresh_plan_cache_hit`, and the reason when
-DuckDB cannot reuse a candidate plan. The compiled SQL archive preserves each
-refresh's historical SQL and literal cutoffs for inspection. Refresh a live view
-with `PRAGMA refresh` so OpenIVM uses its current watermarks.
 
 ## Adaptive cost model (experimental)
 

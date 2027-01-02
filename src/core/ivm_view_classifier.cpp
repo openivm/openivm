@@ -683,6 +683,70 @@ static bool IsRepresentationSafeUnionKey(LogicalOperator &op, const unordered_se
 	                   [&](auto &child) { return IsRepresentationSafeUnionKey(*child, keys); });
 }
 
+// SOURCE_DELTA on a DISTINCT ON view discovers displaced winners when the output group keys are
+// the top-level DISTINCT ON targets and nothing below it aggregates, ranks, limits, or unnests.
+static bool DistinctOnKeysAreDirect(const CreateMVPlanFacts &facts, const DeltaViewModel &model,
+                                    const vector<string> &output_names) {
+	auto spine = DistinctSpine(facts);
+	if (!spine.bottom || spine.bottom->type != LogicalOperatorType::LOGICAL_DISTINCT ||
+	    spine.bottom->Cast<LogicalDistinct>().distinct_type != DistinctType::DISTINCT_ON) {
+		return false;
+	}
+	auto on_keys = DistinctOnGroupColumns(facts, output_names);
+	if (on_keys.empty() || on_keys.size() != model.group_columns.size() ||
+	    !std::equal(on_keys.begin(), on_keys.end(), model.group_columns.begin(),
+	                [](const string &a, const string &b) { return StringUtil::CIEquals(a, b); })) {
+		return false;
+	}
+	for (const auto *node : facts.plan_nodes_post_order) {
+		if (node == spine.bottom) {
+			continue;
+		}
+		for (const auto &expr : node->expressions) {
+			if (expr && expr->HasSubquery()) {
+				return false;
+			}
+		}
+		switch (node->type) {
+		case LogicalOperatorType::LOGICAL_CREATE_TABLE:
+		case LogicalOperatorType::LOGICAL_GET:
+		case LogicalOperatorType::LOGICAL_EMPTY_RESULT:
+		case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+		case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+		case LogicalOperatorType::LOGICAL_CHUNK_GET:
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+		case LogicalOperatorType::LOGICAL_FILTER:
+		case LogicalOperatorType::LOGICAL_ORDER_BY:
+		case LogicalOperatorType::LOGICAL_UNION:
+		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case LogicalOperatorType::LOGICAL_ANY_JOIN:
+		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+		case LogicalOperatorType::LOGICAL_CTE_REF:
+			break;
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+			if (node->Cast<LogicalDistinct>().distinct_type == DistinctType::DISTINCT_ON) {
+				return false;
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+			const auto &agg = node->Cast<LogicalAggregate>();
+			if (!agg.expressions.empty() &&
+			    !(agg.expressions.size() == 1 &&
+			      agg.expressions[0]->GetAlias().GetIdentifierName() == openivm::DISTINCT_COUNT_COL)) {
+				return false;
+			}
+			break;
+		}
+		default:
+			return false;
+		}
+	}
+	return true;
+}
+
 static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaViewModelInput &input) {
 	// An ungrouped result has one global aggregate state. A value obtained by
 	// aggregating source deltas cannot identify the old or the new output row.
@@ -697,11 +761,18 @@ static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaV
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS;
 		return;
 	}
-	if (model.type != RefreshType::GROUP_RECOMPUTE || input.facts->analysis.found_distinct_on) {
+	if (model.type != RefreshType::GROUP_RECOMPUTE) {
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::SOURCE_DELTA;
 		return;
 	}
 	auto &facts = *input.facts;
+	if (facts.analysis.found_distinct_on) {
+		const bool direct_distinct_on = !input.stored_query_has_top_k && !facts.analysis.found_asof_join &&
+		                                DistinctOnKeysAreDirect(facts, model, *input.output_names);
+		model.group_recompute_affected_mode =
+		    direct_distinct_on ? GroupRecomputeAffectedMode::SOURCE_DELTA : GroupRecomputeAffectedMode::CURRENT_DIFF;
+		return;
+	}
 	auto *root = facts.root;
 	if (root && root->type == LogicalOperatorType::LOGICAL_CREATE_TABLE && root->children.size() == 1) {
 		root = root->children[0].get();

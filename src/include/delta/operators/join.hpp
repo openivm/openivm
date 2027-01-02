@@ -26,6 +26,9 @@ struct DeltaJoinKeyProbe {
 	string other_column;
 };
 
+// Trace a key through projections. Without a computed output, only direct column references qualify.
+LogicalOperator *TraceKeyInput(LogicalOperator *input, ColumnBinding &binding,
+                               optional_ptr<unique_ptr<Expression>> computed = nullptr);
 // The scan at the bottom of node's unary chain, or nullptr when the chain branches first. When chain is given, the
 // operators above the scan are appended to it, outermost first.
 LogicalGet *FindGetInSubtree(LogicalOperator *node, vector<LogicalOperator *> *chain = nullptr);
@@ -54,6 +57,10 @@ vector<vector<DeltaJoinKeyProbe>> BuildJoinKeyProbes(LogicalOperator *root, cons
 
 // SELECT EXISTS over relation_sql. A failed or NULL probe answers true, so callers keep the term (fail open).
 bool DeltaJoinProbeExists(Connection &con, const string &relation_sql, const char *label);
+
+// Virtual columns cannot be checked against the physical change feed.
+bool NetDeltaProbeColumns(Connection &con, LogicalGet &get, vector<string> &columns);
+string NetDeltaProbeSQL(const vector<string> &columns, const string &pending_rows);
 
 unique_ptr<LogicalOperator> &GetNodeAtPath(unique_ptr<LogicalOperator> &root, const vector<size_t> &path);
 
@@ -85,7 +92,11 @@ unique_ptr<LogicalOperator> FinalizeJoinTerm(Binder &binder, unique_ptr<LogicalO
 
 // The inputs CompileJoinDelta rewrites the join tree rooted at op into: its leaves, or, when flatten_ducklake holds
 // (SIMPLE_PROJECTION with openivm_ducklake_nterm), the DuckLake scans below projection and filter wrappers.
-idx_t CountJoinDeltaInputs(const LogicalOperator &op, bool flatten_ducklake);
+struct JoinDeltaInputs {
+	idx_t count;
+	idx_t limit;
+};
+JoinDeltaInputs CountJoinDeltaInputs(const LogicalOperator &op, bool flatten_ducklake);
 
 unique_ptr<LogicalOperator> AssembleJoinUnionAll(vector<unique_ptr<LogicalOperator>> &terms,
                                                  const vector<LogicalType> &types, Binder &binder);

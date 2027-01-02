@@ -1,0 +1,232 @@
+# name: test/sql/refresh_hook_destinations.test
+# description: A hook is restricted to the view's persistent database, including the first or only writer
+# group: [sql]
+
+require openivm
+
+require parquet
+
+require ducklake
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_cascade_refresh = 'off';
+ATTACH '{TEST_DIR}/hook_sink.db' AS sink;
+CREATE TABLE sink.log(i INT);
+INSERT INTO sink.log VALUES (9);
+CREATE MATERIALIZED VIEW sink.child AS SELECT count(*) n FROM sink.log;
+INSERT INTO sink.log VALUES (10);
+ATTACH 'ducklake:{TEST_DIR}/hook_destinations.db' AS dl (DATA_PATH '{TEST_DIR}/hook_destinations');
+
+foreach db memory dl
+
+statement ok
+CREATE TABLE {db}.src(i INT);
+CREATE TABLE {db}.audit(i INT);
+INSERT INTO {db}.src VALUES (1);
+CREATE MATERIALIZED VIEW {db}.v AS SELECT count(*) n FROM {db}.src;
+INSERT INTO {db}.src VALUES (2);
+
+foreach mode before after replace
+
+onlyif db=memory
+statement ok
+INSERT OR REPLACE INTO memory.openivm_refresh_hooks SELECT view_name, 'USE sink; INSERT INTO log VALUES (3)', '{mode}' FROM memory.openivm_views WHERE view_sql_name = 'v';
+
+onlyif db=dl
+statement ok
+INSERT OR REPLACE INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks SELECT view_name, 'USE sink; INSERT INTO log VALUES (3)', '{mode}' FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'v';
+
+foreach transaction auto explicit
+
+onlyif transaction=explicit
+statement ok
+BEGIN;
+
+statement error
+PRAGMA refresh('{db}.v');
+----
+<REGEX>:.*(before|after|replace)-hook for 'main.v' failed.*cannot write to database.*sink.*
+
+onlyif transaction=explicit
+statement ok
+COMMIT;
+
+statement ok
+USE memory;
+
+query II
+SELECT (SELECT n FROM {db}.v), (SELECT count(*) FROM sink.log);
+----
+1	2
+
+endloop
+
+endloop
+
+# Reading the same sink and writing locally is allowed.
+onlyif db=memory
+statement ok
+UPDATE memory.openivm_refresh_hooks SET mode = 'after', hook_sql = 'INSERT INTO memory.audit SELECT * FROM sink.log';
+
+onlyif db=dl
+statement ok
+UPDATE __ducklake_metadata_dl.openivm.openivm_refresh_hooks SET mode = 'after', hook_sql = 'INSERT INTO dl.audit SELECT * FROM sink.log';
+
+statement ok
+BEGIN;
+PRAGMA refresh('{db}.v');
+
+query I
+(FROM {db}.v EXCEPT ALL SELECT count(*) FROM {db}.src) UNION ALL (SELECT count(*) FROM {db}.src EXCEPT ALL FROM {db}.v);
+----
+
+query II
+SELECT (SELECT n FROM {db}.v), (SELECT sum(i) FROM {db}.audit);
+----
+2	19
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT (SELECT n FROM {db}.v), (SELECT count(*) FROM {db}.audit);
+----
+1	0
+
+endloop
+
+# Generated statements of a nested refresh inherit the restriction. No outer view write precedes them.
+statement ok
+UPDATE memory.openivm_refresh_hooks SET mode = 'replace', hook_sql = 'PRAGMA refresh(''sink.child'')';
+
+statement error
+PRAGMA refresh('memory.v');
+----
+refresh hook cannot write to database
+
+statement ok
+UPDATE memory.openivm_refresh_hooks SET hook_sql = 'ALTER TABLE sink.log ADD COLUMN extra INT';
+
+statement error
+PRAGMA refresh('memory.v');
+----
+refresh hook cannot write to database
+
+statement ok
+DETACH sink;
+ATTACH '{TEST_DIR}/hook_sink.db' AS sink;
+
+query III
+SELECT (SELECT n FROM sink.child), (SELECT count(*) FROM sink.log),
+       (SELECT count(*) FROM duckdb_columns() WHERE database_name = 'sink' AND column_name = 'extra');
+----
+1	2	0
+
+# Outstanding work cannot be hidden by removing a hook or changing its mode.
+statement ok
+UPDATE memory.openivm_views SET pending_after_hook = true WHERE view_sql_name = 'v';
+
+statement error
+PRAGMA refresh('memory.v');
+----
+pending after-hook
+
+statement ok
+DELETE FROM memory.openivm_refresh_hooks;
+
+statement error
+PRAGMA refresh('memory.v');
+----
+pending after-hook
+
+statement ok
+INSERT INTO memory.openivm_refresh_hooks SELECT view_name, 'INSERT INTO sink.log VALUES (3)', 'after' FROM memory.openivm_views WHERE view_sql_name = 'v';
+
+statement error
+PRAGMA refresh('memory.v');
+----
+refresh hook cannot write to database
+
+query II
+SELECT (SELECT n FROM memory.v), pending_after_hook FROM memory.openivm_views WHERE view_sql_name = 'v';
+----
+1	true
+
+statement ok
+UPDATE memory.openivm_refresh_hooks SET hook_sql = 'INSERT INTO memory.audit VALUES (1)';
+PRAGMA refresh('memory.v');
+PRAGMA refresh('memory.v');
+
+query I
+(FROM memory.v EXCEPT ALL SELECT count(*) FROM memory.src) UNION ALL (SELECT count(*) FROM memory.src EXCEPT ALL FROM memory.v);
+----
+
+query III
+SELECT (SELECT n FROM memory.v), (SELECT count(*) FROM memory.audit), pending_after_hook FROM memory.openivm_views WHERE view_sql_name = 'v';
+----
+2	1	false
+
+# Transaction control can be wrapped in EXPLAIN ANALYZE or attempted through the internal executor.
+# Even an attempted COMMIT after the error cannot keep the earlier writes.
+statement ok
+INSERT INTO memory.src VALUES (3);
+CREATE TABLE memory.commands(label VARCHAR, sql VARCHAR);
+INSERT INTO memory.commands VALUES
+    ('begin_tx', 'EXPLAIN ANALYZE BEGIN'),
+    ('commit_tx', 'EXPLAIN ANALYZE COMMIT'),
+    ('rollback_tx', 'EXPLAIN ANALYZE ROLLBACK'),
+    ('nested', 'FROM system.main.openivm_execute_lifecycle()');
+
+foreach command commit_tx rollback_tx nested
+
+statement ok
+UPDATE memory.openivm_refresh_hooks SET hook_sql = 'INSERT INTO memory.audit VALUES (8); ' ||
+    (SELECT sql FROM memory.commands WHERE label = '{command}');
+BEGIN;
+INSERT INTO memory.audit VALUES (9);
+
+statement error
+PRAGMA refresh('memory.v');
+----
+<REGEX>:(?s).*(cannot start or end a transaction|requires a staged lifecycle program).*
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT n FROM memory.v), (SELECT sum(i) FROM memory.audit);
+----
+2	1
+
+endloop
+
+statement ok
+UPDATE memory.openivm_refresh_hooks SET hook_sql = (SELECT sql FROM memory.commands WHERE label = 'begin_tx');
+
+statement error
+PRAGMA refresh('memory.v');
+----
+cannot start or end a transaction
+
+# The last registry exists but is no longer a table. This must block the first view too.
+statement ok
+SET openivm_pipeline_preflight = false;
+DELETE FROM memory.openivm_refresh_hooks;
+INSERT INTO sink.openivm_refresh_hooks SELECT view_name, 'SELECT 1', 'after' FROM sink.openivm_views;
+ALTER TABLE sink.openivm_refresh_hooks RENAME TO saved_hooks;
+CREATE VIEW sink.openivm_refresh_hooks AS SELECT * FROM sink.saved_hooks;
+
+foreach command refresh('sink.child') refresh_pipeline('memory.v','sink.child')
+
+statement error
+PRAGMA {command};
+----
+Could not read the refresh hooks
+
+query II
+SELECT (SELECT n FROM memory.v), (SELECT n FROM sink.child);
+----
+2	1
+
+endloop

@@ -1,9 +1,11 @@
+#include "core/transaction_program.hpp"
 #include "core/parser_create_mv_helpers.hpp"
 #define DUCKDB_EXTENSION_MAIN
 
 #include "core/openivm_extension.hpp"
 #include "compile_facts.hpp"
 #include "spark_scalar_functions.hpp"
+#include "core/lake_transaction.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/refresh_daemon.hpp"
@@ -27,49 +29,11 @@
 #include "core/parser.hpp"
 #include "core/parser_plan_helpers.hpp"
 #include "core/parser_ddl.hpp"
-#include "rules/incremental_rewrite_rule.hpp"
 #include "rules/refresh_insert_rule.hpp"
+#include "rules/write_evidence_rule.hpp"
 #include "core/openivm_debug.hpp"
 
 namespace duckdb {
-
-static duckdb::unique_ptr<FunctionData> ComputeDeltaBind(ClientContext &context, TableFunctionBindInput &input,
-                                                         vector<LogicalType> &return_types, vector<Identifier> &names) {
-	// ComputeDelta(view_catalog_name, view_schema_name, view_name[, mode])
-	if (input.inputs.size() == 4 && (input.inputs[3].IsNull() || StringValue::Get(input.inputs[3]) !=
-	                                                                 openivm::COMPUTE_DELTA_WINDOW_PARTITION_KEYS)) {
-		throw BinderException("Unknown ComputeDelta mode: %s", input.inputs[3].ToSQLString());
-	}
-	string view_catalog_name = StringValue::Get(input.inputs[0]);
-	string view_name = StringValue::Get(input.inputs[2]);
-	OPENIVM_DEBUG_PRINT("View to be incrementally maintained: %s \n", view_name.c_str());
-
-	Connection con(*context.db);
-	Value creation_search_path;
-	auto stored = IncrementalRewriteRule::LoadStoredViewStatement(
-	    context, con, view_catalog_name, view_name,
-	    "IVM: materialized view '" + view_name + "' not found or its definition is missing", creation_search_path);
-	Planner planner(context);
-	{
-		ScopedViewSearchPath binding_path(context, creation_search_path);
-		planner.CreatePlan(std::move(stored));
-	}
-	OPENIVM_DEBUG_PRINT("[ComputeDelta Bind] Plan:\n%s\n", planner.plan->ToString().c_str());
-	for (size_t i = 0; i < planner.names.size(); i++) {
-		return_types.emplace_back(planner.types[i]);
-		names.emplace_back(planner.names[i]);
-		OPENIVM_DEBUG_PRINT("[ComputeDelta Bind] Column %zu: %s (%s)\n", i, planner.names[i].c_str(),
-		                    planner.types[i].ToString().c_str());
-	}
-
-	return_types.emplace_back(LogicalTypeId::INTEGER);
-	names.emplace_back(openivm::MULTIPLICITY_COL);
-	return make_uniq<TableFunctionData>();
-}
-
-// ComputeDelta only marks a plan for IncrementalRewriteRule, which replaces it; it never produces rows.
-static void ComputeDeltaFunction(ClientContext &, TableFunctionInput &, DataChunk &) {
-}
 
 static void ValidateOneOf(const char *name, const vector<string> &allowed, Value &parameter) {
 	auto value = parameter.IsNull() ? string() : StringUtil::Lower(parameter.ToString());
@@ -119,16 +83,19 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     LogicalType::BOOLEAN, on},
 	    {openivm::TEST_FAIL_POINT_SETTING,
 	     "testing only: simulate a crash at a refresh protocol step (after_intent, after_view_delta, "
-	     "before_data_commit, after_data_commit), plan preparation failure (refresh_cache_prepare_error), a failing "
-	     "data statement (data_statement_error), a lease takeover "
+	     "before_data_commit, after_data_commit), a failing "
+	     "statement (before_refresh_data, program_statement_<number>), a lease takeover "
 	     "(lease_lost_before_data, lease_lost_mid_data, lease_lost_before_watermark) or a concurrent commit "
 	     "(concurrent_commit_before_data, concurrent_commit_after_data, concurrent_commit_then_data_error after the "
 	     "interruption marker, followed by a failing data statement, or concurrent_commit_before_create between "
 	     "planning and running a CREATE MATERIALIZED VIEW program)",
 	     LogicalType::VARCHAR, Value("")},
+	    {openivm::TEST_CLOCK_OFFSET_SETTING,
+	     "testing only: seconds added to the clock that stamps change rows and refreshes", LogicalType::BIGINT,
+	     Value::BIGINT(0)},
 	    {openivm::TEST_CONCURRENT_SQL_SETTING,
-	     "testing only: SQL that a concurrent_commit_* fail point commits from another connection during the first "
-	     "refresh attempt",
+	     "testing only: SQL that a concurrent_commit_* fail point commits from another connection during a "
+	     "refresh",
 	     LogicalType::VARCHAR, Value("")},
 	    // Native refresh can optimize the finished incremental plan against the current deltas because the
 	    // generated SQL is executed immediately. The reusable base-view template always stays data-independent.
@@ -136,17 +103,18 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "optimize the finished incremental plan using current delta statistics", LogicalType::BOOLEAN, on},
 	    // Per-optimization flags
 	    {"openivm_skip_empty_deltas", "skip refresh or join terms when deltas are empty", LogicalType::BOOLEAN, on},
-	    {"openivm_pipeline_preflight", "bind selected refresh_pipeline views before starting the refresh",
+	    {"openivm_pipeline_preflight",
+	     "bind selected refresh_pipeline views before starting a refresh that writes several databases",
 	     LogicalType::BOOLEAN, on},
 	    {"openivm_compact_deltas", "compact raw delta rows into net logical Z-set deltas before refresh",
 	     LogicalType::BOOLEAN, on},
-	    {"openivm_cache_refresh_plans", "reuse data-independent plans for eligible native refresh statements",
-	     LogicalType::BOOLEAN, off},
 	    {"openivm_ducklake_nterm", "use N-term telescoping for DuckLake joins (vs 2^N-1 inclusion-exclusion)",
 	     LogicalType::BOOLEAN, on},
-	    {"openivm_regular_nterm", "use N-term telescoping for compile-only regular inner joins", LogicalType::BOOLEAN,
-	     on},
-	    {"openivm_regular_nterm_left", "extend compile-only N-term telescoping to LEFT-join projection views",
+	    {"openivm_regular_nterm",
+	     "use N-term telescoping for regular projection joins: compile-only programs, and native refreshes with three "
+	     "or more changed inputs",
+	     LogicalType::BOOLEAN, on},
+	    {"openivm_regular_nterm_left", "extend regular N-term telescoping to LEFT-join projection views",
 	     LogicalType::BOOLEAN, on},
 	    {"openivm_fk_pruning", "prune inclusion-exclusion join terms using FK constraints", LogicalType::BOOLEAN, on},
 	    {"openivm_emit_spark_hints", "emit Spark optimizer hints in target_dialect=spark compiled refresh SQL",
@@ -187,8 +155,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     Value::BIGINT(31)},
 	    {"openivm_snapshot_publication", "publish unordered DuckLake materialized views through retained snapshots",
 	     LogicalType::BOOLEAN, off},
-	    {"openivm_shared_native_publication", "share storage for unordered native projection materialized views",
-	     LogicalType::BOOLEAN, off},
+	    {"openivm_shared_native_publication",
+	     "publish new unordered native projection and window materialized views from their maintenance table "
+	     "instead of a second physical copy; false keeps the copy",
+	     LogicalType::BOOLEAN, on},
 	    {openivm::INTERNAL_SCHEMA_SETTING,
 	     "schema for OpenIVM internal maintenance tables within each data catalog; empty keeps them beside the "
 	     "materialized view and its sources",
@@ -327,42 +297,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                             LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	db_config.AddExtensionOption("openivm_match_log_retention", "max rows per query_hash retained in openivm_match_log",
 	                             LogicalType::BIGINT, Value::BIGINT(50));
-	{
-		// Internal: hidden like debug options, session-only; the callback rejects unregistered ids.
-		ExtensionOption refresh_collation("internal: a transactional refresh program switches to a view's "
-		                                  "default_collation and back",
-		                                  LogicalType::UBIGINT, RefreshCollationSetting, Value(), SetScope::SESSION,
-		                                  /*is_debug_p=*/true, /*is_deprecated_p=*/false);
-		refresh_collation.supports_global = false;
-		db_config.AddExtensionOption(Identifier(REFRESH_COLLATION_SETTING), std::move(refresh_collation));
-	}
-	Connection con(instance);
-	// Upgrade existing metadata in the schema that already holds it.
-	try {
-		RefreshMetadata::UseCatalog(*con.context, con);
-	} catch (std::exception &ex) {
-		OPENIVM_DEBUG_PRINT("[METADATA] Keeping the default schema for load-time upgrades: %s\n", ex.what());
-	}
-
-	// Use the complete definitions at LOAD as well as CREATE MV. Creating history
-	// without strategy and then ALTERing it leaves a timestamp-default rebind in
-	// the WAL, which cannot run before DuckDB initializes its default database.
-	for (auto &table :
-	     {openivm::HISTORY_TABLE, openivm::PROFILE_TABLE, openivm::MATCH_LOG_TABLE, openivm::MV_DEPS_TABLE}) {
-		con.Query(CreateMetadataTableSQL(table));
-	}
-	// Upgrade view and source metadata created by older releases; fresh databases have none yet, so these
-	// fail harmlessly. CREATE MV runs the same migration for every other metadata location.
-	vector<string> migrations;
-	for (auto &table : {openivm::VIEWS_TABLE, openivm::DELTA_TABLES_TABLE, openivm::HISTORY_TABLE}) {
-		AppendMetadataMigrationSQL(migrations, table);
-	}
-	for (auto &sql : HasJoinBackfillSQL()) {
-		migrations.push_back(sql);
-	}
-	for (auto &sql : migrations) {
-		con.Query(sql);
-	}
+	LakeTransaction::Register(instance);
+	UpgradeExistingMetadata(instance);
 
 	RegisterMaterializedViewGrammar(instance);
 	ParserExtension::Register(db_config,
@@ -372,27 +308,23 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          MaterializedViewParserExtension(MaterializedViewParserExtension::ParseAlterFunction,
 	                                                          MaterializedViewParserExtension::PlanAlterFunction));
 	PlannerExtension mv_lifecycle;
+	mv_lifecycle.pre_bind_function = AdmitMaterializedViewLifecycle;
 	mv_lifecycle.post_bind_function = BindMaterializedViewLifecycle;
 	PlannerExtension::Register(db_config, std::move(mv_lifecycle));
-	OptimizerExtension::Register(db_config, IncrementalRewriteRule());
+	PlannerExtension capture;
+	capture.post_bind_function = RefreshInsertRule::PostBind;
+	PlannerExtension::Register(db_config, std::move(capture));
 	OptimizerExtension::Register(db_config, RefreshInsertRule());
+	OptimizerExtension::Register(db_config, WriteEvidenceRule());
 
-	loader.RegisterFunction(SourceWatermarkFunction());
 	loader.RegisterFunction(SourceColumnsFunction());
 	loader.RegisterFunction(CandidateValueKeyFunction());
 	loader.RegisterFunction(NegativeSignFunction());
 	loader.RegisterFunction(CreateDeltaFromDataFunction());
+	loader.RegisterFunction(ExecuteLifecycleFunction());
 	loader.RegisterFunction(DropEntryFunction(CatalogType::VIEW_ENTRY));
 	loader.RegisterFunction(DropEntryFunction(CatalogType::TABLE_ENTRY));
 	loader.RegisterFunction(DropEntryFunction(CatalogType::SCHEMA_ENTRY));
-
-	// ComputeDelta(view_catalog_name, view_schema_name, view_name[, mode])
-	TableFunctionSet compute_delta(Identifier("ComputeDelta"));
-	vector<LogicalType> arguments(3, LogicalType::VARCHAR);
-	compute_delta.AddFunction(TableFunction(arguments, ComputeDeltaFunction, ComputeDeltaBind));
-	arguments.push_back(LogicalType::VARCHAR);
-	compute_delta.AddFunction(TableFunction(arguments, ComputeDeltaFunction, ComputeDeltaBind));
-	loader.RegisterFunction(compute_delta);
 
 	// openivm_compile_with_facts(view_name VARCHAR, facts_json VARCHAR)
 	//   → (refresh_type INTEGER, refresh_type_name VARCHAR, stmt_order INTEGER,
@@ -407,9 +339,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                                      openivm::OpenIvmCompileWithFactsExecute, openivm::OpenIvmCompileWithFactsBind,
 	                                      openivm::OpenIvmCompileWithFactsInit));
 
+	loader.RegisterFunction(ExecuteRefreshFunction());
 	loader.RegisterFunction(
 	    PragmaFunction::PragmaCall("refresh_options", TransactionalRefreshQuery,
 	                               {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}));
+	loader.RegisterFunction(PragmaFunction::PragmaCall("openivm_migrate_metadata", RefreshMetadata::MigrateMetadata,
+	                                                   {LogicalType::VARCHAR}));
 	loader.RegisterFunction(PragmaFunction::PragmaCall("refresh", TransactionalRefreshQuery, {LogicalType::VARCHAR}));
 	loader.RegisterFunction(PragmaFunction::PragmaCall("refresh_pipeline", RefreshPipelineQuery, {LogicalType::VARCHAR},
 	                                                   LogicalType::VARCHAR));
@@ -426,7 +361,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    [](ClientContext &context, const FunctionParameters &parameters) -> string {
 		    SqlUtils::RequireNonNullArguments(parameters.values, "openivm_files");
 		    auto view_name = StringValue::Get(parameters.values[0]);
-		    Connection con(*context.db);
+		    HelperConnection con(context);
 		    view_name = ResolveViewCatalogFromContext(context, con, view_name).view_name;
 		    RefreshMetadata(con).GetViewType(view_name);
 		    auto directory = SqlUtils::GetStringSetting(context, "openivm_files_path");
@@ -467,7 +402,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    [](ClientContext &context, const FunctionParameters &parameters) -> string {
 		    SqlUtils::RequireNonNullArguments(parameters.values, "refresh_status");
 		    string view_name = StringValue::Get(parameters.values[0]);
-		    Connection con(*context.db.get());
+		    HelperConnection con(context);
 		    view_name = ResolveViewCatalogFromContext(context, con, view_name).view_name;
 		    RefreshMetadata metadata(con);
 
@@ -536,7 +471,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(PragmaFunction::PragmaCall(
 	    "refresh_start_daemon",
 	    [](ClientContext &context, const FunctionParameters &) -> string {
-		    if (!context.transaction.IsAutoCommit()) {
+		    if (!OwnsTransaction(context)) {
 			    throw TransactionException("The OpenIVM refresh daemon cannot be restarted inside a transaction");
 		    }
 		    RefreshDaemon::Start(*context.db, true);
@@ -546,6 +481,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	// Start this database's refresh daemon unless disabled (e.g. shadow/compile-only DBs).
 	// The database owns it, so other databases in the process keep their own daemons.
+	Connection con(instance);
 	if (!SqlUtils::GetBoolSetting(*con.context, "openivm_disable_daemon", false)) {
 		RefreshDaemon::Start(instance);
 	}

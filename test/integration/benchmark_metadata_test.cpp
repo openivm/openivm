@@ -33,12 +33,12 @@ static void CheckLookup(DuckDB &db, Connection &con, const string &native_catalo
                         const string &label) {
 	Check(LegacyLookupRows(con, native_catalog, mv) == 0,
 	      label + ": view_name unexpectedly equals the SQL name; the regression no longer isolates the key lookup");
-	auto lookup = openivm_bench::LookupViewType(db, con, native_catalog, mv);
+	auto lookup = openivm_bench::LookupViewType(db, con, mv);
 	Check(lookup.found, label + ": metadata lookup failed for " + mv + ": " + lookup.error);
 	Check(lookup.key != mv && lookup.key.rfind("__openivm_mv_", 0) == 0,
 	      label + ": expected an encoded internal key, got '" + lookup.key + "'");
 	Check(lookup.type == type, label + ": wrong refresh type " + to_string(lookup.type));
-	Check(!openivm_bench::LookupViewType(db, con, native_catalog, "mv_missing").found,
+	Check(!openivm_bench::LookupViewType(db, con, "mv_missing").found,
 	      label + ": lookup of a missing view must not succeed");
 }
 
@@ -64,26 +64,26 @@ int main(int argc, char **argv) {
 		CheckLookup(db, con, native_catalog, "mv_q1", 2, "native");
 		CheckLookup(db, con, native_catalog, "mv_q2", 0, "native");
 
-		auto leftovers = openivm_bench::ListLeftoverViews(con, native_catalog, "mv_q%");
+		auto leftovers = openivm_bench::ListLeftoverViews(con, "mv_q%");
 		Check(leftovers.size() == 2, "native: expected two leftover views, got " + to_string(leftovers.size()));
 		for (auto &lv : leftovers) {
 			Check(lv.key.rfind("__openivm_mv_", 0) == 0, "native: leftover key is not an internal key");
 			Check(lv.catalog == native_catalog && lv.schema == "main", "native: wrong leftover location");
 		}
-		Check(openivm_bench::ListLeftoverViews(con, native_catalog, "nomatch%").empty(),
+		Check(openivm_bench::ListLeftoverViews(con, "nomatch%").empty(),
 		      "native: unrelated pattern must match nothing");
 
-		// DuckLake catalog: the MV lands in lake.main while its metadata stays in the native catalog.
+		// DuckLake catalog: the MV lands in lake.main with its metadata inside the lake.
 		Execute(con, "ATTACH '" + dir + "/lake.db' AS lake (TYPE ducklake, DATA_PATH '" + dir + "/lake.data')");
 		Execute(con, "CREATE TABLE lake.source(id INTEGER, val INTEGER); INSERT INTO lake.source VALUES (1, 5);");
 		Execute(con, "USE lake.main");
 		Execute(con, "CREATE MATERIALIZED VIEW mv_q3 AS SELECT id, val FROM source");
 		CheckLookup(db, con, native_catalog, "mv_q3", 2, "ducklake");
 		// The native-catalog views must stay invisible from the DuckLake schema.
-		Check(!openivm_bench::LookupViewType(db, con, native_catalog, "mv_q1").found,
+		Check(!openivm_bench::LookupViewType(db, con, "mv_q1").found,
 		      "ducklake: lookup must be scoped to the connection's catalog and schema");
 
-		leftovers = openivm_bench::ListLeftoverViews(con, native_catalog, "mv_q3");
+		leftovers = openivm_bench::ListLeftoverViews(con, "mv_q3");
 		Check(leftovers.size() == 1 && leftovers[0].catalog == "lake" && leftovers[0].schema == "main",
 		      "ducklake: leftover location must point at the DuckLake catalog");
 

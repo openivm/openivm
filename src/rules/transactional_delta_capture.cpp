@@ -1,5 +1,7 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "rules/transactional_delta_capture.hpp"
+#include "rules/schema_evolution.hpp"
+#include "duckdb/execution/operator/schema/physical_alter.hpp"
 
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
@@ -128,6 +130,8 @@ public:
 	PhysicalIndex collection_index = PhysicalIndex(DConstants::INVALID_INDEX);
 	unique_ptr<OptimisticDataWriter> optimistic_writer;
 	bool entered_write_phase = false;
+	// Set on entering the write phase.
+	Value timestamp;
 	bool append_finalized = false;
 };
 
@@ -146,7 +150,11 @@ public:
 		}
 		// Normally a no-op: the statement already took the gate before execution (see
 		// RefreshInsertRule and TransactionalMVLockState::OnRebindPreparedStatement).
-		TransactionalMVLockState::Get(context).AcquireMutationLock(true);
+		auto &locks = TransactionalMVLockState::Get(context);
+		locks.AcquireMutationLock(true);
+		state.timestamp = Value::TIMESTAMP(locks.NextDeltaTimestamp(delta_table.catalog.GetName().GetIdentifierName(),
+		                                                            delta_table.schema.name.GetIdentifierName(),
+		                                                            delta_table.name.GetIdentifierName()));
 		state.entered_write_phase = true;
 	}
 
@@ -165,8 +173,7 @@ public:
 			if (delta_index == multiplicity_index.GetIndex()) {
 				delta_rows.data[delta_index].Reference(Value::INTEGER(multiplicity), count_t(base_rows.size()));
 			} else if (delta_index == timestamp_index.GetIndex()) {
-				delta_rows.data[delta_index].Reference(Value::TIMESTAMP(Timestamp::GetCurrentTimestamp()),
-				                                       count_t(base_rows.size()));
+				delta_rows.data[delta_index].Reference(state.timestamp, count_t(base_rows.size()));
 			} else {
 				auto generated_index = generated_column_map[delta_index];
 				if (generated_index != DConstants::INVALID_INDEX) {
@@ -208,8 +215,8 @@ public:
 		auto transaction_data = TransactionData::Unversioned();
 		collection.FinalizeAppend(transaction_data, state.local_append_state);
 
-		lock_guard<mutex> guard(append_lock);
 		if (collection.GetTotalRows() < storage.GetRowGroupSize()) {
+			lock_guard<mutex> guard(append_lock);
 			vector<unique_ptr<BoundConstraint>> no_constraints;
 			LocalAppendState append_state;
 			storage.InitializeLocalAppend(append_state, delta_table.Cast<DuckTableEntry>(), context, no_constraints);
@@ -220,8 +227,10 @@ public:
 			storage.FinalizeLocalAppend(append_state);
 			return;
 		}
+		// Compress and write this thread's row groups before taking the lock, as DuckDB's insert does.
 		state.optimistic_writer->WriteUnflushedRowGroups(optimistic_collection);
 		state.optimistic_writer->FinalFlush();
+		lock_guard<mutex> guard(append_lock);
 		storage.LocalMerge(context, delta_table.Cast<DuckTableEntry>(), optimistic_collection);
 		storage.GetOptimisticWriter(context).Merge(*state.optimistic_writer);
 	}
@@ -1111,6 +1120,10 @@ public:
 	}
 	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
 	                                 OperatorSourceInput &input) const override {
+		if (delta && create.type == PhysicalOperatorType::ALTER) {
+			auto &alter = create.Cast<PhysicalAlter>().info->Cast<AlterTableInfo>();
+			AlterSourceDelta(context.client, alter, catalog, schema, table, *delta);
+		}
 		return create.GetData(context, chunk, input);
 	}
 	string GetName() const override {

@@ -37,7 +37,7 @@ CREATE MATERIALIZED VIEW oo_probe AS
 query I
 SELECT DISTINCT list_sort(string_split(d, ',')) FROM oo_probe;
 ----
-[deliminator, filter_pushdown, join_filter_pushdown]
+[deliminator, filter_pushdown, join_filter_pushdown, top_n_window_elimination]
 
 query I
 SELECT current_setting('disabled_optimizers');

@@ -1,0 +1,7 @@
+query I
+(FROM dl.a EXCEPT ALL SELECT count(*) FROM dl.t) UNION ALL (SELECT count(*) FROM dl.t EXCEPT ALL FROM dl.a);
+----
+
+query I
+(FROM dl.c EXCEPT ALL SELECT 10 * count(*) FROM dl.t) UNION ALL (SELECT 10 * count(*) FROM dl.t EXCEPT ALL FROM dl.c);
+----

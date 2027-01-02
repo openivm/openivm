@@ -7852,7 +7852,7 @@ SELECT (SELECT count(*) FROM (FROM orphan_avg_mv EXCEPT ALL FROM orphan_avg_expe
 0	0
 
 query II
-SELECT count(*) FILTER (WHERE starts_with(s.sql, 'CREATE OR REPLACE TEMP TABLE openivm_recompute_')),
+SELECT count(*) FILTER (WHERE starts_with(s.sql, 'CREATE TEMP TABLE openivm_recompute_')),
        count(*) FILTER (WHERE contains(s.sql, 'openivm_current_'))
 FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
 WHERE v.view_sql_name = 'orphan_avg_mv';

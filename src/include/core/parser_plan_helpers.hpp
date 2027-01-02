@@ -26,12 +26,32 @@ class Planner;
 
 // Compiler-only source boundary; generated columns retain their logical identity.
 void PlanWithSourceColumns(Planner &planner, unique_ptr<SQLStatement> statement);
+struct WindowRankedLookup {
+	vector<string> keys;
+	vector<string> composite;
+	string value;
+};
+// A single deterministic ROW_NUMBER. Return the leading order column for a
+// rank-one filter, or the bare rank column if the projection keeps all rows.
+string WindowAppendColumn(ClientContext &context, const string &query, const vector<string> &outputs,
+                          const string &partition, bool first_only);
+// Identity of the raw input columns read by the view. When lookups are requested,
+// every scan must also feed a rank-one lookup exposing one value per partition.
+vector<string> WindowInputColumns(ClientContext &context, string &query, const string &source, bool &distinct,
+                                  WindowRankedLookup *lookups, vector<string> &sum_inputs);
 // Throws when a bound, unoptimized plan reads a source's virtual rowid (issue #136).
 void RejectRowIdReferences(LogicalOperator &op);
 TableFunction SourceColumnsFunction();
 ScalarFunction CandidateValueKeyFunction();
 // openivm_neg_sign(DOUBLE) -> BOOLEAN, the sign bit (see openivm::NEGATIVE_SIGN_FUNCTION).
 ScalarFunction NegativeSignFunction();
+// The stored view query as the Spark bridge loads it into a new view: DuckDB text it translates and runs on Spark, so
+// its zero-sign state takes Spark's forms (as in a Spark refresh program; see LowerNegativeSignWitness). With
+// `selected_input_columns`, the query reads its DISTINCT aggregate input from a maintained selection, as
+// BuildDistinctSelectedViewSQL builds it. Empty when the query has no zero-sign state.
+string SparkBridgeInitialLoadSQL(ClientContext &context, const string &view_query,
+                                 const vector<string> &selected_input_columns = {},
+                                 const vector<string> &output_columns = {});
 
 BoundColumnRefExpression *GetColumnRefThroughCasts(Expression *expr, string *cast_type = nullptr);
 bool ScanHasPrimaryKey(LogicalGet &get, const column_binding_set_t &keys);
@@ -79,6 +99,9 @@ struct CreateMVPlanFacts {
 	vector<LogicalOperator *> plan_nodes_post_order;
 	unordered_map<const LogicalOperator *, PlanPosition> positions;
 	idx_t max_table_index = 0;
+	// The view refreshes under its recorded TimeZone, so casts that only read TimeZone are stable.
+	bool pinned_timezone = false;
+	// The refresh scope of a LEFT JOIN projection when FindSelectiveProjectionScopeKey replaced the join's key.
 	PlanAnalysis analysis;
 	unordered_map<string, SourceTableInfo> source_table_info;
 	case_insensitive_map_t<idx_t> source_name_counts;
@@ -158,7 +181,8 @@ PlanRewriteNeeds InlineCtesIfPresent(ClientContext &context, Binder &binder, uni
 string QualifyCreateSourceTable(ClientContext &context, const string &table_name, const CreateMVPlanFacts &facts,
                                 const string &current_catalog, const string &current_schema, const string &default_db,
                                 const string &default_schema);
-CreateMVPlanFacts BuildCreateMVPlanFacts(LogicalOperator *plan, const string &current_catalog);
+CreateMVPlanFacts BuildCreateMVPlanFacts(LogicalOperator *plan, const string &current_catalog,
+                                         bool pinned_timezone = false);
 bool ResolvesToOutputBinding(TableIndex table_index, ProjectionIndex column_index, TableIndex group_index,
                              size_t group_count, const CreateMVPlanFacts &facts, bool through_casts, int depth = 0);
 bool ProducesAtMostOneRow(LogicalOperator &node);
@@ -206,9 +230,22 @@ bool BuildWindowGroupScopeLineage(const CreateMVPlanFacts &facts, const vector<s
 /// Scope a single ROW_NUMBER partition whose input is only projections, filters and UNION ALL over
 /// table scans, and whose visible key is the partition value itself. Emits one LINEAR op per source;
 /// refresh recomputes the view query over every source's delta rows to find the changed keys.
+/// With `global_rank`, the window on the output path must instead be an unpartitioned ROW_NUMBER ordered by
+/// the unique key of such a partition, exposed in one output column that nothing else reads. The key is then
+/// found by binding, `partition_columns` is unused, and the lineage records the rank.
+/// With `lookup_scope`, the windows share no partition key: the key is the partition key of the top window,
+/// each joined input either joins on it or is a lookup that is linear in another column of the keyed
+/// input, and `lookup_scope` receives the partition column to store.
 bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &partition_columns,
                                           const vector<string> &output_names,
-                                          RefreshMetadata::WindowPartitionLineage &lineage);
+                                          RefreshMetadata::WindowPartitionLineage &lineage, bool global_rank = false,
+                                          vector<string> *lookup_scope = nullptr);
+/// A view of row-local projections and filters around windows over a single native scan. `keys` receives the
+/// visible outputs that are each a deterministic function of one scanned column that every window partitions
+/// by: `source_cast` holds the function, empty for the column itself. Rows with one value of such an output
+/// read only source rows whose column maps to that value. False unless some output is a computed function.
+bool BuildDerivedWindowKeys(ClientContext &context, const CreateMVPlanFacts &facts, const vector<string> &output_names,
+                            vector<RefreshMetadata::WindowPartitionLineageOp> &keys);
 /// Whether a stored TOP_N/LIMIT reads a window or supplies its input.
 bool WindowNeedsTopKScope(const LogicalOperator &root);
 /// The window at the bottom of the view's output spine (projections, filters, orders), or nullptr.
@@ -226,8 +263,15 @@ bool BuildProjectionKeyLineage(const CreateMVPlanFacts &facts, const vector<stri
 /// The output key and, when it is renamed, the source column it reads, for a single-source,
 /// key-local plan; empty if unproven. The source column is empty when both names match.
 pair<string, string> DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names);
+void SetJoinedGroupScope(const CreateMVPlanFacts &facts, const vector<string> &names,
+                         const vector<string> &group_columns, RefreshMetadata::GroupRecomputeSourceOccurrence &source);
+vector<string> DirectUnionGroupKeys(ClientContext &context, const string &query, const vector<string> &keys);
 pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts, const vector<string> &output_names);
 bool BuildLeftJoinKeySource(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinKeySource &out);
+/// Records in `out` the lookups of an identity-scoped LEFT JOIN projection `plan` whose changes can rewrite the
+/// stored rows.
+void BuildLeftJoinLookupPatches(ClientContext &context, LogicalOperator &plan, const CreateMVPlanFacts &facts,
+                                const vector<string> &output_names, RefreshMetadata::LeftJoinKeySource &out);
 bool BuildLeftJoinNullableSources(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinNullableSources &out);
 bool PlanNeedsOriginalSqlForLpts(const CreateMVPlanFacts &facts);
 void ResolveAggregateGroupColumnsThroughJoinKeys(const CreateMVPlanFacts &facts, vector<string> &aggregate_columns,

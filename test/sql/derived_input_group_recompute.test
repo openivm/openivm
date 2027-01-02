@@ -192,3 +192,182 @@ SELECT (SELECT COUNT(*) FROM (FROM m_derived_group_key EXCEPT ALL FROM q_derived
        (SELECT COUNT(*) FROM (FROM q_derived_group_key EXCEPT ALL FROM m_derived_group_key));
 ----
 0	0
+
+# Issue #396: grouping by a non-DISTINCT ON column must still recompute the
+# displaced or revealed winner's group, not only the group carried by delta rows.
+
+# Sole winner of a group is replaced into a new group; the old group disappears.
+statement ok
+CREATE TABLE don_replace(id INT, k INT, g INT, v INT);
+INSERT INTO don_replace VALUES (1, 1, 10, 5), (2, 2, 20, 7);
+CREATE VIEW q_don_replace AS
+SELECT g, COUNT(*) AS n, SUM(v) AS s
+FROM (SELECT DISTINCT ON (k) k, g, v FROM don_replace ORDER BY k, id DESC)
+GROUP BY g;
+CREATE MATERIALIZED VIEW m_don_replace AS
+SELECT g, COUNT(*) AS n, SUM(v) AS s
+FROM (SELECT DISTINCT ON (k) k, g, v FROM don_replace ORDER BY k, id DESC)
+GROUP BY g;
+
+statement ok
+INSERT INTO don_replace VALUES (3, 1, 30, 9);
+
+statement ok
+PRAGMA refresh('m_don_replace');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_don_replace EXCEPT ALL FROM q_don_replace)),
+       (SELECT COUNT(*) FROM (FROM q_don_replace EXCEPT ALL FROM m_don_replace));
+----
+0	0
+
+# Winner moves to another existing group while the old group keeps another key.
+statement ok
+CREATE TABLE don_move(id INT, k INT, g INT, v INT);
+INSERT INTO don_move VALUES (1, 1, 10, 5), (2, 2, 20, 7), (3, 3, 10, 4);
+CREATE VIEW q_don_move AS
+SELECT g, COUNT(*) AS n, SUM(v) AS s
+FROM (SELECT DISTINCT ON (k) k, g, v FROM don_move ORDER BY k, id DESC)
+GROUP BY g;
+CREATE MATERIALIZED VIEW m_don_move AS
+SELECT g, COUNT(*) AS n, SUM(v) AS s
+FROM (SELECT DISTINCT ON (k) k, g, v FROM don_move ORDER BY k, id DESC)
+GROUP BY g;
+
+statement ok
+INSERT INTO don_move VALUES (4, 1, 20, 9);
+
+statement ok
+PRAGMA refresh('m_don_move');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_don_move EXCEPT ALL FROM q_don_move)),
+       (SELECT COUNT(*) FROM (FROM q_don_move EXCEPT ALL FROM m_don_move));
+----
+0	0
+
+# Deleting the winner removes its group's last row and exposes a runner-up in another group.
+statement ok
+CREATE TABLE don_demote(id INT, k INT, g INT, v INT);
+INSERT INTO don_demote VALUES (1, 1, 10, 5), (2, 1, 30, 9), (3, 2, 20, 7);
+CREATE VIEW q_don_demote AS
+SELECT g, COUNT(*) AS n, SUM(v) AS s
+FROM (SELECT DISTINCT ON (k) k, g, v FROM don_demote ORDER BY k, id DESC)
+GROUP BY g;
+CREATE MATERIALIZED VIEW m_don_demote AS
+SELECT g, COUNT(*) AS n, SUM(v) AS s
+FROM (SELECT DISTINCT ON (k) k, g, v FROM don_demote ORDER BY k, id DESC)
+GROUP BY g;
+
+statement ok
+DELETE FROM don_demote WHERE id = 2;
+
+statement ok
+PRAGMA refresh('m_don_demote');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_don_demote EXCEPT ALL FROM q_don_demote)),
+       (SELECT COUNT(*) FROM (FROM q_don_demote EXCEPT ALL FROM m_don_demote));
+----
+0	0
+
+# Control: grouping by a DISTINCT ON key keeps every affected group in the delta.
+statement ok
+CREATE TABLE don_on_key(id INT, k INT, sub INT, g INT, v INT);
+INSERT INTO don_on_key VALUES (1, 1, 1, 10, 5), (2, 1, 2, 10, 6), (3, 2, 1, 20, 7);
+CREATE VIEW q_don_on_key AS
+SELECT k, COUNT(*) AS n, SUM(v) AS s
+FROM (SELECT DISTINCT ON (k, sub) k, sub, g, v FROM don_on_key ORDER BY k, sub, id DESC)
+GROUP BY k;
+CREATE MATERIALIZED VIEW m_don_on_key AS
+SELECT k, COUNT(*) AS n, SUM(v) AS s
+FROM (SELECT DISTINCT ON (k, sub) k, sub, g, v FROM don_on_key ORDER BY k, sub, id DESC)
+GROUP BY k;
+
+statement ok
+INSERT INTO don_on_key VALUES (4, 1, 1, 30, 9);
+DELETE FROM don_on_key WHERE id = 3;
+
+statement ok
+PRAGMA refresh('m_don_on_key');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_don_on_key EXCEPT ALL FROM q_don_on_key)),
+       (SELECT COUNT(*) FROM (FROM q_don_on_key EXCEPT ALL FROM m_don_on_key));
+----
+0	0
+
+# Aggregate output as DISTINCT ON key: updating the sum moves the row to a new key.
+statement ok
+CREATE TABLE don_agg_key(k INT, v INT);
+INSERT INTO don_agg_key VALUES (1, 5), (2, 7);
+CREATE VIEW q_don_agg_key AS
+SELECT DISTINCT ON (s) s, k
+FROM (SELECT k, SUM(v) AS s FROM don_agg_key GROUP BY k)
+ORDER BY s, k;
+CREATE MATERIALIZED VIEW m_don_agg_key AS
+SELECT DISTINCT ON (s) s, k
+FROM (SELECT k, SUM(v) AS s FROM don_agg_key GROUP BY k)
+ORDER BY s, k;
+
+statement ok
+INSERT INTO don_agg_key VALUES (1, 10);
+
+statement ok
+PRAGMA refresh('m_don_agg_key');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_don_agg_key EXCEPT ALL FROM q_don_agg_key)),
+       (SELECT COUNT(*) FROM (FROM q_don_agg_key EXCEPT ALL FROM m_don_agg_key));
+----
+0	0
+
+# Nested DISTINCT ON: replacing an inner winner displaces its outer ON key.
+statement ok
+CREATE TABLE don_nested(id INT, k INT, g INT, v INT);
+INSERT INTO don_nested VALUES (1, 1, 10, 5), (2, 2, 20, 7);
+CREATE VIEW q_don_nested AS
+SELECT DISTINCT ON (g) g, k, v
+FROM (SELECT DISTINCT ON (k) k, g, v FROM don_nested ORDER BY k, id DESC)
+ORDER BY g, v DESC;
+CREATE MATERIALIZED VIEW m_don_nested AS
+SELECT DISTINCT ON (g) g, k, v
+FROM (SELECT DISTINCT ON (k) k, g, v FROM don_nested ORDER BY k, id DESC)
+ORDER BY g, v DESC;
+
+statement ok
+INSERT INTO don_nested VALUES (3, 1, 30, 9);
+
+statement ok
+PRAGMA refresh('m_don_nested');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_don_nested EXCEPT ALL FROM q_don_nested)),
+       (SELECT COUNT(*) FROM (FROM q_don_nested EXCEPT ALL FROM m_don_nested));
+----
+0	0
+
+# LIMIT below DISTINCT ON: deleting a top row admits an untouched key into the window.
+statement ok
+CREATE TABLE don_limit(k INT, v INT);
+INSERT INTO don_limit VALUES (1, 100), (2, 90), (3, 80);
+CREATE VIEW q_don_limit AS
+SELECT DISTINCT ON (k) k, v
+FROM (SELECT k, v FROM don_limit ORDER BY v DESC LIMIT 2)
+ORDER BY k, v DESC;
+CREATE MATERIALIZED VIEW m_don_limit AS
+SELECT DISTINCT ON (k) k, v
+FROM (SELECT k, v FROM don_limit ORDER BY v DESC LIMIT 2)
+ORDER BY k, v DESC;
+
+statement ok
+DELETE FROM don_limit WHERE k = 1;
+
+statement ok
+PRAGMA refresh('m_don_limit');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_don_limit EXCEPT ALL FROM q_don_limit)),
+       (SELECT COUNT(*) FROM (FROM q_don_limit EXCEPT ALL FROM m_don_limit));
+----
+0	0

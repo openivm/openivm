@@ -1,0 +1,176 @@
+# name: test/sql/transactional_refresh_clock.test
+# description: A caller's transaction time can predate the visible refresh. Scratch tables belong to their creator.
+# group: [sql]
+
+include test/sql/load_ducklake.test_template
+
+statement ok
+SET GLOBAL openivm_disable_daemon = true;
+SET GLOBAL openivm_cascade_refresh = 'off';
+ATTACH 'ducklake:{TEST_DIR}/refresh_clock.db' AS dl (DATA_PATH '{TEST_DIR}/refresh_clock_files');
+CREATE TABLE dl.t(i INT);
+CREATE TABLE dl.r(i INT, x INT);
+INSERT INTO dl.t VALUES (1), (2);
+INSERT INTO dl.r VALUES (1, 10);
+CREATE MATERIALIZED VIEW dl.j AS SELECT t.i, r.x FROM dl.t t LEFT JOIN dl.r r USING (i);
+SET GLOBAL openivm_snapshot_publication = true;
+CREATE MATERIALIZED VIEW dl.m AS SELECT * FROM dl.t;
+
+# BEGIN fixes now() without taking the lake snapshot. The writer publishes
+# a later watermark and then commits another change to each input.
+statement ok reader
+BEGIN;
+
+statement ok
+INSERT INTO dl.r VALUES (2, 20);
+INSERT INTO dl.t VALUES (0);
+PRAGMA refresh('dl.j');
+PRAGMA refresh('dl.m');
+
+include test/sql/check_refresh_clock.test_template
+
+statement ok
+UPDATE dl.r SET x = 21 WHERE i = 2;
+INSERT INTO dl.t VALUES (3), (4);
+
+statement ok reader
+PRAGMA refresh('dl.j');
+PRAGMA refresh('dl.m');
+COMMIT;
+
+# An already advanced checkpoint can mask missing rows on the second refresh.
+include test/sql/check_refresh_clock.test_template
+
+statement ok
+PRAGMA refresh('dl.j');
+PRAGMA refresh('dl.m');
+
+include test/sql/check_refresh_clock.test_template
+
+# Mixed deltas need scratch storage. Never replace a caller's table, even on COMMIT after an error.
+statement ok
+SET openivm_test_clock_offset = 3600;
+INSERT INTO dl.t VALUES (5);
+PRAGMA refresh('dl.m');
+
+query I
+(FROM dl.m EXCEPT ALL FROM dl.t) UNION ALL (FROM dl.t EXCEPT ALL FROM dl.m);
+----
+
+statement ok
+RESET openivm_test_clock_offset;
+UPDATE dl.t SET i = 6 WHERE i = 5;
+CREATE TEMP TABLE openivm_refresh_delta___openivm_mv_646c_6d61696e_6d_ AS SELECT 42 AS mine;
+CREATE TEMP TABLE prior AS SELECT last_snapshot_id, last_refresh_ts FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
+WHERE view_name = '__openivm_mv_646c_6d61696e_6d_';
+BEGIN;
+
+statement error
+PRAGMA refresh('dl.m');
+----
+already exists
+
+statement ok
+COMMIT;
+
+query I
+SELECT mine FROM openivm_refresh_delta___openivm_mv_646c_6d61696e_6d_;
+----
+42
+
+query I
+SELECT count(*) FROM prior JOIN __ducklake_metadata_dl.openivm.openivm_delta_tables USING (last_snapshot_id, last_refresh_ts)
+WHERE view_name = '__openivm_mv_646c_6d61696e_6d_';
+----
+1
+
+statement ok
+DROP TABLE openivm_refresh_delta___openivm_mv_646c_6d61696e_6d_;
+BEGIN;
+PRAGMA refresh('dl.m');
+
+query I
+(FROM dl.m EXCEPT ALL FROM dl.t) UNION ALL (FROM dl.t EXCEPT ALL FROM dl.m);
+----
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT i FROM dl.m WHERE i >= 5;
+----
+5
+
+statement ok
+PRAGMA refresh('dl.m');
+
+query I
+(FROM dl.m EXCEPT ALL FROM dl.t) UNION ALL (FROM dl.t EXCEPT ALL FROM dl.m);
+----
+
+query I
+SELECT d.last_refresh_ts > p.last_refresh_ts AND d.last_snapshot_id > p.last_snapshot_id
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables d, prior p WHERE d.view_name = '__openivm_mv_646c_6d61696e_6d_';
+----
+true
+
+# A skip still consumes unrelated lake snapshots. Its logical time must also
+# follow the previous refresh, even though the session clock is now behind.
+statement ok
+CREATE TEMP TABLE before_skip AS SELECT * FROM __ducklake_metadata_dl.openivm.openivm_delta_tables
+WHERE view_name = '__openivm_mv_646c_6d61696e_6d_';
+INSERT INTO dl.r VALUES (7, 70);
+PRAGMA refresh('dl.m');
+
+query I
+(FROM dl.m EXCEPT ALL FROM dl.t) UNION ALL (FROM dl.t EXCEPT ALL FROM dl.m);
+----
+
+query I
+SELECT d.last_refresh_ts > p.last_refresh_ts AND d.last_update = d.last_refresh_ts AND d.last_snapshot_id > p.last_snapshot_id
+FROM __ducklake_metadata_dl.openivm.openivm_delta_tables d JOIN before_skip p USING (view_name);
+----
+true
+
+# The hook sees the transaction clock. A late failure must undo its write and
+# the refresh. COMMIT must not publish the data or lose the pending batch.
+statement ok
+CREATE TEMP TABLE seen(t TIMESTAMP);
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks
+SELECT view_name, 'INSERT INTO seen SELECT make_timestamp(epoch_us(now())); SELECT error(''stop here'')', 'after'
+FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'm';
+INSERT INTO dl.t VALUES (7);
+BEGIN;
+
+statement error
+PRAGMA refresh('dl.m');
+----
+stop here
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM seen), (SELECT count(*) FROM dl.m WHERE i = 7);
+----
+0	0
+
+statement ok
+DELETE FROM __ducklake_metadata_dl.openivm.openivm_refresh_hooks;
+INSERT INTO __ducklake_metadata_dl.openivm.openivm_refresh_hooks
+SELECT view_name, 'INSERT INTO seen SELECT make_timestamp(epoch_us(now()))', 'after'
+FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name = 'm';
+BEGIN;
+PRAGMA refresh('dl.m');
+
+query I
+(FROM dl.m EXCEPT ALL FROM dl.t) UNION ALL (FROM dl.t EXCEPT ALL FROM dl.m);
+----
+
+query I
+SELECT t = make_timestamp(epoch_us(now())) FROM seen;
+----
+true
+
+statement ok
+COMMIT;

@@ -4,6 +4,10 @@
 
 require openivm
 
+# These assertions read the statements that maintain a window view's separate published table.
+statement ok
+SET openivm_shared_native_publication = false;
+
 statement ok
 SET openivm_files_path='__TEST_DIR__';
 
@@ -74,8 +78,8 @@ WHERE stmt_kind = 'data';
 # snapshots and publish the signed whole-view delta.
 query I
 SELECT CASE WHEN
-       string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE OR REPLACE TEMP TABLE openivm_old___openivm_mv_6d656d6f7279_6d61696e_7577645f64696d_ AS%'
-   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE OR REPLACE TEMP TABLE openivm_new___openivm_mv_6d656d6f7279_6d61696e_7577645f64696d_ AS%'
+       string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE TEMP TABLE openivm_old___openivm_mv_6d656d6f7279_6d61696e_7577645f64696d_ AS%'
+   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE TEMP TABLE openivm_new___openivm_mv_6d656d6f7279_6d61696e_7577645f64696d_ AS%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%DELETE FROM %openivm_data___openivm_mv_6d656d6f7279_6d61696e_7577645f64696d_%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%INSERT INTO %openivm_data___openivm_mv_6d656d6f7279_6d61696e_7577645f64696d_%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%INSERT INTO memory.main.openivm_delta___openivm_mv_6d656d6f7279_6d61696e_7577645f64696d_%'
@@ -139,8 +143,8 @@ WHERE stmt_kind = 'data';
 
 query I
 SELECT CASE WHEN
-       string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE OR REPLACE TEMP TABLE openivm_old___openivm_mv_6d656d6f7279_6d61696e_7577645f6f735f64696d_ AS%'
-   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE OR REPLACE TEMP TABLE openivm_new___openivm_mv_6d656d6f7279_6d61696e_7577645f6f735f64696d_ AS%'
+       string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE TEMP TABLE openivm_old___openivm_mv_6d656d6f7279_6d61696e_7577645f6f735f64696d_ AS%'
+   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE TEMP TABLE openivm_new___openivm_mv_6d656d6f7279_6d61696e_7577645f6f735f64696d_ AS%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%INSERT INTO memory.main.openivm_delta___openivm_mv_6d656d6f7279_6d61696e_7577645f6f735f64696d_%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CAST%-1%INTEGER%openivm_old___openivm_mv_6d656d6f7279_6d61696e_7577645f6f735f64696d_%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CAST%1%INTEGER%openivm_new___openivm_mv_6d656d6f7279_6d61696e_7577645f6f735f64696d_%'
@@ -189,8 +193,8 @@ LIMIT 1;
 
 query I
 SELECT CASE WHEN
-       string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE OR REPLACE TEMP TABLE openivm_old___openivm_mv_6d656d6f7279_6d61696e_7577645f746172676574_ AS%'
-   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE OR REPLACE TEMP TABLE openivm_new___openivm_mv_6d656d6f7279_6d61696e_7577645f746172676574_ AS%'
+       string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE TEMP TABLE openivm_old___openivm_mv_6d656d6f7279_6d61696e_7577645f746172676574_ AS%'
+   AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CREATE TEMP TABLE openivm_new___openivm_mv_6d656d6f7279_6d61696e_7577645f746172676574_ AS%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%INSERT INTO memory.main.openivm_delta___openivm_mv_6d656d6f7279_6d61696e_7577645f746172676574_%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CAST%-1%INTEGER%openivm_old___openivm_mv_6d656d6f7279_6d61696e_7577645f746172676574_%'
    AND string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%CAST%1%INTEGER%openivm_new___openivm_mv_6d656d6f7279_6d61696e_7577645f746172676574_%'
@@ -231,11 +235,11 @@ statement ok
 CREATE TABLE uwd_old_snapshot AS SELECT * FROM openivm_data___openivm_mv_6d656d6f7279_6d61696e_7577645f64696d_;
 
 statement ok
-CREATE OR REPLACE TEMP TABLE openivm_old___openivm_mv_6d656d6f7279_6d61696e_7577645f64696d_ AS
+CREATE TEMP TABLE openivm_old___openivm_mv_6d656d6f7279_6d61696e_7577645f64696d_ AS
 SELECT * FROM openivm_data___openivm_mv_6d656d6f7279_6d61696e_7577645f64696d_ openivm_old;
 
 statement ok
-CREATE OR REPLACE TEMP TABLE openivm_new___openivm_mv_6d656d6f7279_6d61696e_7577645f64696d_ AS
+CREATE TEMP TABLE openivm_new___openivm_mv_6d656d6f7279_6d61696e_7577645f64696d_ AS
 SELECT * FROM (
     SELECT CAST(ROW_NUMBER() OVER (ORDER BY grp, id) AS INT) AS dim_key, id, grp, val
     FROM uwd_src
@@ -424,11 +428,11 @@ statement ok
 CREATE TABLE uwd_bag_old AS SELECT * FROM openivm_data___openivm_mv_6d656d6f7279_6d61696e_7577645f6261675f6d76_;
 
 statement ok
-CREATE OR REPLACE TEMP TABLE openivm_old___openivm_mv_6d656d6f7279_6d61696e_7577645f6261675f6d76_ AS
+CREATE TEMP TABLE openivm_old___openivm_mv_6d656d6f7279_6d61696e_7577645f6261675f6d76_ AS
 SELECT * FROM openivm_data___openivm_mv_6d656d6f7279_6d61696e_7577645f6261675f6d76_ openivm_old;
 
 statement ok
-CREATE OR REPLACE TEMP TABLE openivm_new___openivm_mv_6d656d6f7279_6d61696e_7577645f6261675f6d76_ AS
+CREATE TEMP TABLE openivm_new___openivm_mv_6d656d6f7279_6d61696e_7577645f6261675f6d76_ AS
 SELECT * FROM (
     SELECT grp, val, CAST(SUM(val) OVER () AS INT) AS total FROM uwd_bag_src
 ) openivm_recompute;

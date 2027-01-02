@@ -209,7 +209,7 @@ CREATE MATERIALIZED VIEW dl.subquery_any AS
     WHERE score > ANY (SELECT score FROM dl.subquery_input WHERE category = 'B');
 
 query I
-SELECT COUNT(*) FROM openivm_views WHERE view_sql_name IN
+SELECT COUNT(*) FROM __ducklake_metadata_dl.openivm.openivm_views WHERE view_sql_name IN
     ('subquery_scalar', 'subquery_joined', 'subquery_any') AND type <> 3;
 ----
 3

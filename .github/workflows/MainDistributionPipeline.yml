@@ -38,6 +38,7 @@ jobs:
         with:
           fetch-depth: 0
       - run: python3 test/integration/test_check_refresh_bag_tests.py
+      - run: python3 test/integration/test_compare_generated_sql.py
       - run: python3 scripts/check_refresh_bag_tests.py "$BASE_COMMIT"
         env:
           BASE_COMMIT: ${{ github.event.pull_request.base.sha }}

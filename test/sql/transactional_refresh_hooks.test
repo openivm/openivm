@@ -1,0 +1,831 @@
+# name: test/sql/transactional_refresh_hooks.test
+# description: Hooks, upgrades and staged refreshes commit and roll back with the refresh they belong to
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+CREATE TABLE t(i INT);
+INSERT INTO t VALUES (1);
+CREATE MATERIALIZED VIEW m AS SELECT count(*) AS n FROM t;
+CREATE TABLE audit(i INT);
+
+# A hook that fails to bind rolls the refresh back like one that fails to run, and owes nothing afterwards.
+foreach tx auto explicit
+
+foreach err runtime bind late_bind
+
+onlyif err=runtime
+statement ok
+INSERT INTO t VALUES (2);
+DELETE FROM openivm_refresh_hooks;
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'SELECT error(''stop'')', 'after' FROM openivm_views WHERE view_sql_name = 'm';
+
+onlyif err=bind
+statement ok
+INSERT INTO t VALUES (2);
+DELETE FROM openivm_refresh_hooks;
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'SELECT * FROM missing', 'after' FROM openivm_views WHERE view_sql_name = 'm';
+
+onlyif err=late_bind
+statement ok
+INSERT INTO t VALUES (2);
+DELETE FROM openivm_refresh_hooks;
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO audit VALUES (1); SELECT * FROM missing', 'after' FROM openivm_views WHERE view_sql_name = 'm';
+
+onlyif tx=explicit
+statement ok
+BEGIN;
+
+onlyif err=runtime
+statement error
+PRAGMA refresh('m');
+----
+stop
+
+skipif err=runtime
+statement error
+PRAGMA refresh('m');
+----
+missing
+
+onlyif tx=explicit
+statement ok
+ROLLBACK;
+
+query III
+SELECT n = (SELECT count(*) FROM t), coalesce(pending_after_hook, false), (SELECT count(*) FROM audit)
+FROM m, openivm_views WHERE view_sql_name = 'm';
+----
+false	false	0
+
+endloop
+
+endloop
+
+# A failing hook of a child also undoes its parent.
+statement ok
+DELETE FROM openivm_refresh_hooks;
+CREATE MATERIALIZED VIEW child AS SELECT n FROM m;
+PRAGMA refresh('m');
+
+include test/sql/check_native_count.test_template
+
+statement ok
+INSERT INTO t VALUES (3);
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'SELECT * FROM missing', 'after' FROM openivm_views WHERE view_sql_name = 'child';
+
+statement error
+PRAGMA refresh('m');
+----
+missing
+
+query II
+SELECT m.n = child.n, m.n = (SELECT count(*) FROM t) FROM m, child;
+----
+true	false
+
+statement ok
+DELETE FROM openivm_refresh_hooks;
+PRAGMA refresh('m');
+
+include test/sql/check_native_count.test_template
+
+statement ok
+DROP MATERIALIZED VIEW child;
+
+# A hook uses the caller's temporary tables.
+statement ok
+CREATE TEMP TABLE temp_audit(i INT);
+INSERT INTO t VALUES (4);
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO temp_audit VALUES (1); CREATE TEMP TABLE hook_temp AS SELECT 1 AS i; DROP TABLE hook_temp', 'after' FROM openivm_views WHERE view_sql_name = 'm';
+PRAGMA refresh('m');
+
+include test/sql/check_native_count.test_template
+
+query II
+SELECT (SELECT count(*) FROM temp_audit), n = (SELECT count(*) FROM t) FROM m;
+----
+1	true
+
+# In autocommit a hook leaves the session's settings and variables alone, also when it fails.
+statement ok
+DELETE FROM openivm_refresh_hooks;
+SET VARIABLE v = 1;
+INSERT INTO t VALUES (5);
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'SET VARIABLE v = 42; SET ordered_aggregate_threshold = 3; SELECT error(''stop'')', 'after' FROM openivm_views WHERE view_sql_name = 'm';
+
+statement error
+PRAGMA refresh('m');
+----
+stop
+
+query II
+SELECT getvariable('v'), current_setting('ordered_aggregate_threshold') = 3;
+----
+1	false
+
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql = 'SET VARIABLE v = 42; SET ordered_aggregate_threshold = 3';
+PRAGMA refresh('m');
+
+include test/sql/check_native_count.test_template
+
+query III
+SELECT getvariable('v'), current_setting('ordered_aggregate_threshold') = 3, n = (SELECT count(*) FROM t) FROM m;
+----
+1	false	true
+
+# Lifecycle statements in a hook see what the hook did before, in autocommit too.
+statement ok
+DELETE FROM openivm_refresh_hooks;
+INSERT INTO t VALUES (6);
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'CREATE MATERIALIZED VIEW x AS SELECT sum(i) AS s FROM t; DROP MATERIALIZED VIEW x', 'before' FROM openivm_views WHERE view_sql_name = 'm';
+PRAGMA refresh('m');
+
+include test/sql/check_native_count.test_template
+
+query III
+SELECT (SELECT count(*) FROM openivm_views WHERE view_sql_name = 'x'),
+       (SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE '%\_78\_' ESCAPE '\'),
+       n = (SELECT count(*) FROM t) FROM m;
+----
+0	0	true
+
+statement ok
+DELETE FROM openivm_refresh_hooks;
+INSERT INTO t VALUES (6);
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'CREATE MATERIALIZED VIEW x AS SELECT sum(i) AS s FROM t; DROP MATERIALIZED VIEW x', 'before' FROM openivm_views WHERE view_sql_name = 'm';
+BEGIN;
+PRAGMA refresh('m');
+
+include test/sql/check_native_count.test_template
+
+statement ok
+COMMIT;
+
+query III
+SELECT (SELECT count(*) FROM openivm_views WHERE view_sql_name = 'x'),
+       (SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE '%\_78\_' ESCAPE '\'),
+       n = (SELECT count(*) FROM t) FROM m;
+----
+0	0	true
+
+# A hook can create a view over a new source, change that source and refresh the view.
+statement ok
+CREATE TABLE z(i INT);
+INSERT INTO z VALUES (1);
+INSERT INTO t VALUES (7);
+DELETE FROM openivm_refresh_hooks;
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'CREATE MATERIALIZED VIEW x AS SELECT sum(i) AS s FROM z; INSERT INTO z VALUES (5); PRAGMA refresh(''x''); SELECT error(''late'')', 'before' FROM openivm_views WHERE view_sql_name = 'm';
+
+statement error
+PRAGMA refresh('m');
+----
+late
+
+query III
+SELECT (SELECT count(*) FROM openivm_views WHERE view_sql_name = 'x'), (SELECT sum(i) FROM z),
+       n = (SELECT count(*) FROM t) FROM m;
+----
+0	1	false
+
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql = replace(hook_sql, '; SELECT error(''late'')', '');
+PRAGMA refresh('m');
+
+include test/sql/check_native_count.test_template
+
+statement ok
+DELETE FROM openivm_refresh_hooks;
+
+query I
+SELECT s FROM x;
+----
+6
+
+statement ok
+INSERT INTO z VALUES (10);
+PRAGMA refresh('x');
+
+query I
+(FROM x EXCEPT ALL SELECT sum(i) AS s FROM z) UNION ALL (SELECT sum(i) AS s FROM z EXCEPT ALL FROM x);
+----
+
+query I
+SELECT s FROM x;
+----
+16
+
+# The outer refresh still sees the transaction after a hook refreshed another view and changed its own sources.
+statement ok
+CREATE TABLE a(k INT, v INT);
+CREATE TABLE b(k INT, w INT);
+INSERT INTO a SELECT i % 5, i FROM range(50) r(i);
+INSERT INTO b SELECT i % 5, i FROM range(20) r(i);
+CREATE MATERIALIZED VIEW j AS SELECT a.k, sum(v * w) AS s, count(*) AS c FROM a JOIN b USING (k) GROUP BY a.k;
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'PRAGMA refresh(''m''); INSERT INTO a VALUES (3, 7); DELETE FROM b WHERE w = 4; UPDATE a SET k = 2 WHERE v = 9', 'before' FROM openivm_views WHERE view_sql_name = 'j';
+
+statement ok
+INSERT INTO t VALUES (8);
+INSERT INTO a VALUES (1, 100);
+INSERT INTO b VALUES (2, 200), (4, 4);
+PRAGMA refresh('j');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM j EXCEPT ALL SELECT * FROM (SELECT a.k, sum(v * w) AS s, count(*) AS c FROM a JOIN b USING (k) GROUP BY a.k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT a.k, sum(v * w) AS s, count(*) AS c FROM a JOIN b USING (k) GROUP BY a.k) q EXCEPT ALL SELECT * FROM j));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (
+    (FROM j EXCEPT ALL SELECT a.k, sum(v * w), count(*) FROM a JOIN b USING (k) GROUP BY a.k) UNION ALL
+    (SELECT a.k, sum(v * w), count(*) FROM a JOIN b USING (k) GROUP BY a.k EXCEPT ALL FROM j))),
+    n = (SELECT count(*) FROM t) FROM m;
+----
+0	true
+
+statement ok
+INSERT INTO t VALUES (8);
+INSERT INTO a VALUES (1, 100);
+INSERT INTO b VALUES (2, 200), (4, 4);
+BEGIN;
+PRAGMA refresh('j');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM j EXCEPT ALL SELECT * FROM (SELECT a.k, sum(v * w) AS s, count(*) AS c FROM a JOIN b USING (k) GROUP BY a.k) q)),
+       (SELECT count(*) FROM (SELECT * FROM (SELECT a.k, sum(v * w) AS s, count(*) AS c FROM a JOIN b USING (k) GROUP BY a.k) q EXCEPT ALL SELECT * FROM j));
+----
+0	0
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM (
+    (FROM j EXCEPT ALL SELECT a.k, sum(v * w), count(*) FROM a JOIN b USING (k) GROUP BY a.k) UNION ALL
+    (SELECT a.k, sum(v * w), count(*) FROM a JOIN b USING (k) GROUP BY a.k EXCEPT ALL FROM j))),
+    n = (SELECT count(*) FROM t) FROM m;
+----
+0	true
+
+# An owed after-hook is delivered once: the mark goes with what the hook writes.
+statement ok
+DELETE FROM openivm_refresh_hooks;
+INSERT INTO t VALUES (9);
+UPDATE openivm_views SET pending_after_hook = true WHERE view_sql_name = 'm';
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO audit VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'm';
+BEGIN;
+PRAGMA refresh('m');
+
+include test/sql/check_native_count.test_template
+
+statement ok
+ROLLBACK;
+
+query III
+SELECT (SELECT count(*) FROM audit), pending_after_hook, n = (SELECT count(*) FROM t)
+FROM openivm_views, m WHERE view_sql_name = 'm';
+----
+0	true	false
+
+statement ok
+BEGIN;
+PRAGMA refresh('m');
+
+include test/sql/check_native_count.test_template
+
+statement ok
+COMMIT;
+
+query III
+SELECT (SELECT count(*) FROM audit), pending_after_hook, n = (SELECT count(*) FROM t)
+FROM openivm_views, m WHERE view_sql_name = 'm';
+----
+1	false	true
+
+statement ok
+PRAGMA refresh('m');
+
+include test/sql/check_native_count.test_template
+
+query III
+SELECT (SELECT count(*) FROM audit), pending_after_hook, n = (SELECT count(*) FROM t)
+FROM openivm_views, m WHERE view_sql_name = 'm';
+----
+1	false	true
+
+statement ok
+UPDATE openivm_views SET pending_after_hook = true WHERE view_sql_name = 'm';
+PRAGMA refresh('m');
+
+include test/sql/check_native_count.test_template
+
+statement ok
+PRAGMA refresh('m');
+
+include test/sql/check_native_count.test_template
+
+query III
+SELECT (SELECT count(*) FROM audit), pending_after_hook, n = (SELECT count(*) FROM t)
+FROM openivm_views, m WHERE view_sql_name = 'm';
+----
+2	false	true
+
+# External writes fail in autocommit and BEGIN, including targets bound after earlier DDL.
+statement ok
+ATTACH ':memory:' AS other;
+CREATE TABLE other.log(i INT);
+INSERT INTO t VALUES (10);
+UPDATE openivm_refresh_hooks SET hook_sql = 'CREATE TEMP TABLE late AS SELECT 1 AS i; INSERT INTO other.log SELECT i FROM late';
+
+statement error
+PRAGMA refresh('m');
+----
+refresh hook cannot write to database
+
+query II
+SELECT (SELECT count(*) FROM other.log), n = (SELECT count(*) FROM t) FROM m;
+----
+0	false
+
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql = 'INSERT INTO other.log VALUES (1)';
+BEGIN;
+
+statement error
+PRAGMA refresh('m');
+----
+refresh hook cannot write to database
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT (SELECT count(*) FROM other.log), n = (SELECT count(*) FROM t) FROM m;
+----
+0	false
+
+statement error
+PRAGMA refresh('m');
+----
+refresh hook cannot write to database
+
+statement ok
+DELETE FROM openivm_refresh_hooks;
+PRAGMA refresh('m');
+
+include test/sql/check_native_count.test_template
+
+query II
+SELECT (SELECT count(*) FROM other.log), n = (SELECT count(*) FROM t) FROM m;
+----
+0	true
+
+# Naming the source catalog does not take a refresh out of the caller's transaction.
+statement ok
+INSERT INTO t VALUES (11);
+BEGIN;
+PRAGMA refresh_cross_system('memory', 'main', 'memory', 'main', 'm');
+
+query I
+SELECT n = (SELECT count(*) FROM t) FROM m;
+----
+true
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT n = (SELECT count(*) FROM t) FROM m;
+----
+false
+
+# A hook registry that cannot be read, or an unknown mode, fails the refresh instead of leaving the hook out.
+statement ok
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'SELECT 1', 'afterwards' FROM openivm_views WHERE view_sql_name = 'm';
+
+statement error
+PRAGMA refresh('m');
+----
+has mode 'afterwards'
+
+statement ok
+DELETE FROM openivm_refresh_hooks;
+ALTER TABLE openivm_refresh_hooks RENAME COLUMN mode TO moment;
+
+statement error
+PRAGMA refresh('m');
+----
+Could not read the refresh hooks
+
+statement ok
+BEGIN;
+
+statement error
+PRAGMA refresh('m');
+----
+Could not read the refresh hooks
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT n = (SELECT count(*) FROM t) FROM m;
+----
+false
+
+statement ok
+ALTER TABLE openivm_refresh_hooks RENAME COLUMN moment TO mode;
+
+# The refresh function runs once per statement, and an error of the query around it undoes the refresh.
+statement error
+SELECT * FROM openivm_execute_refresh(false, 'm') UNION ALL SELECT * FROM openivm_execute_refresh(false, 'j');
+----
+only one OpenIVM refresh
+
+query I
+SELECT n = (SELECT count(*) FROM t) FROM m;
+----
+false
+
+foreach policy ALL_ERRORS_INVALIDATE_TRANSACTION SYNTACTIC_ERRORS_DO_NOT_INVALIDATE
+
+statement ok
+SET default_transaction_invalidation_policy = '{policy}';
+BEGIN;
+
+statement error
+SELECT error('around') FROM openivm_execute_refresh(false, 'm');
+----
+around
+
+# DuckDB rolls an aborted transaction back on COMMIT.
+statement ok
+COMMIT;
+
+query I
+SELECT n = (SELECT count(*) FROM t) FROM m;
+----
+false
+
+endloop
+
+statement ok
+RESET default_transaction_invalidation_policy;
+PRAGMA refresh('m');
+
+include test/sql/check_native_count.test_template
+
+query I
+SELECT n = (SELECT count(*) FROM t) FROM m;
+----
+true
+
+# An upgrade from full refresh is part of the refresh: a failure at any later statement undoes it as well.
+statement ok
+CREATE TABLE s(k INT, v INT);
+INSERT INTO s VALUES (1, 10), (1, 11), (2, 20);
+CREATE MATERIALIZED VIEW p AS SELECT k, count(*) AS n FROM s WHERE random() < 1 GROUP BY k;
+CREATE MATERIALIZED VIEW c AS SELECT k, n FROM p;
+UPDATE openivm_views SET classification_version = 'previous',
+    reclassification_query = 'SELECT k, count(*) AS n FROM memory.main.s GROUP BY k' WHERE view_sql_name = 'p';
+DELETE FROM audit;
+INSERT INTO s VALUES (2, 21), (3, 30);
+DELETE FROM s WHERE v = 10;
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO audit VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'c';
+
+statement ok
+CREATE TEMP TABLE before_views AS SELECT * FROM openivm_views;
+CREATE TEMP TABLE before_sources AS SELECT * FROM openivm_delta_tables;
+CREATE TEMP TABLE before_tables AS SELECT table_name, table_oid, estimated_size FROM duckdb_tables() WHERE database_name = 'memory';
+CREATE TEMP TABLE before_p AS FROM p;
+CREATE TEMP TABLE before_c AS FROM c;
+
+# Every statement in turn. A refresh that comes to run fewer statements needs a lower bound here.
+loop n 1 38
+
+statement ok
+SET openivm_test_fail_point = 'program_statement_{n}';
+
+statement error
+PRAGMA refresh('p');
+----
+openivm_test_fail_point 'program_statement_
+
+query IIIIII
+SELECT (SELECT count(*) FROM (FROM openivm_views EXCEPT ALL FROM before_views)),
+       (SELECT count(*) FROM (FROM openivm_delta_tables EXCEPT ALL FROM before_sources)),
+       (SELECT count(*) FROM (SELECT table_name, table_oid FROM duckdb_tables() WHERE database_name = 'memory'
+                              EXCEPT ALL SELECT table_name, table_oid FROM before_tables)),
+       (SELECT count(*) FROM ((FROM p EXCEPT ALL FROM before_p) UNION ALL (FROM before_p EXCEPT ALL FROM p))),
+       (SELECT count(*) FROM ((FROM c EXCEPT ALL FROM before_c) UNION ALL (FROM before_c EXCEPT ALL FROM c))),
+       (SELECT count(*) FROM audit);
+----
+0	0	0	0	0	0
+
+endloop
+
+statement ok
+RESET openivm_test_fail_point;
+
+foreach calls 1 2
+
+onlyif calls=2
+statement ok
+INSERT INTO s VALUES (3, 31), (NULL, 5);
+DELETE FROM s WHERE k = 1;
+
+statement ok
+PRAGMA refresh('p');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM p EXCEPT ALL SELECT k, count(*) FROM s GROUP BY k)),
+       (SELECT count(*) FROM (SELECT k, count(*) FROM s GROUP BY k EXCEPT ALL FROM p)),
+       (SELECT count(*) FROM (FROM p EXCEPT ALL FROM c)),
+       (SELECT count(*) FROM (FROM c EXCEPT ALL FROM p));
+----
+0	0	0	0
+
+query II
+SELECT type, (SELECT count(*) FROM audit) = {calls} FROM openivm_views WHERE view_sql_name = 'p';
+----
+0	true
+
+endloop
+
+# The same for a refresh without an upgrade.
+statement ok
+INSERT INTO s VALUES (4, 40), (2, 22);
+DELETE FROM s WHERE v = 20;
+CREATE OR REPLACE TEMP TABLE before_views AS SELECT * FROM openivm_views;
+CREATE OR REPLACE TEMP TABLE before_sources AS SELECT * FROM openivm_delta_tables;
+CREATE OR REPLACE TEMP TABLE before_tables AS SELECT table_name, table_oid, estimated_size FROM duckdb_tables() WHERE database_name = 'memory';
+CREATE OR REPLACE TEMP TABLE before_p AS FROM p;
+CREATE OR REPLACE TEMP TABLE before_c AS FROM c;
+
+loop n 1 21
+
+statement ok
+SET openivm_test_fail_point = 'program_statement_{n}';
+
+statement error
+PRAGMA refresh('p');
+----
+openivm_test_fail_point 'program_statement_
+
+query IIIIII
+SELECT (SELECT count(*) FROM (FROM openivm_views EXCEPT ALL FROM before_views)),
+       (SELECT count(*) FROM (FROM openivm_delta_tables EXCEPT ALL FROM before_sources)),
+       (SELECT count(*) FROM (SELECT table_name, table_oid FROM duckdb_tables() WHERE database_name = 'memory'
+                              EXCEPT ALL SELECT table_name, table_oid FROM before_tables)),
+       (SELECT count(*) FROM ((FROM p EXCEPT ALL FROM before_p) UNION ALL (FROM before_p EXCEPT ALL FROM p))),
+       (SELECT count(*) FROM ((FROM c EXCEPT ALL FROM before_c) UNION ALL (FROM before_c EXCEPT ALL FROM c))),
+       (SELECT count(*) FROM audit);
+----
+0	0	0	0	0	2
+
+endloop
+
+statement ok
+RESET openivm_test_fail_point;
+PRAGMA refresh('p');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM p EXCEPT ALL SELECT k, count(*) FROM s GROUP BY k)),
+       (SELECT count(*) FROM (SELECT k, count(*) FROM s GROUP BY k EXCEPT ALL FROM p)),
+       (SELECT count(*) FROM (FROM p EXCEPT ALL FROM c)),
+       (SELECT count(*) FROM (FROM c EXCEPT ALL FROM p));
+----
+0	0	0	0
+
+query II
+SELECT type, (SELECT count(*) FROM audit) FROM openivm_views WHERE view_sql_name = 'p';
+----
+0	3
+
+# A hook can replace, or drop, a later view of the same refresh. An upgrade planned before must not undo that.
+statement ok
+DELETE FROM openivm_refresh_hooks;
+CREATE TABLE us(i INT);
+INSERT INTO us VALUES (1);
+CREATE MATERIALIZED VIEW first AS SELECT count(*) AS n FROM us;
+INSERT INTO us VALUES (2);
+CREATE MATERIALIZED VIEW later AS SELECT i FROM us WHERE random() < 1;
+UPDATE openivm_views SET classification_version = 'previous', reclassification_query = 'SELECT i FROM memory.main.us'
+WHERE view_sql_name = 'later';
+CREATE TABLE observed(i INT);
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'DROP MATERIALIZED VIEW later', 'before' FROM openivm_views WHERE view_sql_name = 'first';
+
+statement error
+PRAGMA refresh_pipeline('first', 'later');
+----
+does not exist
+
+query III
+SELECT (SELECT n FROM first), type, classification_version FROM openivm_views WHERE view_sql_name = 'later';
+----
+1	3	previous
+
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql =
+    'CREATE OR REPLACE MATERIALIZED VIEW later AS SELECT i FROM us WHERE i > 1; INSERT INTO observed SELECT * FROM later';
+BEGIN;
+PRAGMA refresh_pipeline('first', 'later');
+ROLLBACK;
+
+query II
+SELECT count(*), (SELECT count(*) FROM observed) FROM later;
+----
+2	0
+
+statement ok
+PRAGMA refresh_pipeline('first', 'later');
+
+query III
+SELECT (SELECT list(i) FROM observed), (SELECT list(i) FROM later), contains(sql_string, 'WHERE')
+FROM openivm_views WHERE view_sql_name = 'later';
+----
+[2]	[2]	true
+
+# Without a hook before it, the view is upgraded.
+statement ok
+DELETE FROM openivm_refresh_hooks;
+CREATE OR REPLACE MATERIALIZED VIEW later AS SELECT i FROM us WHERE random() < 1;
+UPDATE openivm_views SET classification_version = 'previous', reclassification_query = 'SELECT i FROM memory.main.us'
+WHERE view_sql_name = 'later';
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'ALTER TABLE us ADD COLUMN extra INT', 'before' FROM openivm_views WHERE view_sql_name = 'first';
+INSERT INTO us VALUES (3);
+PRAGMA refresh_pipeline('first', 'later');
+
+query II
+SELECT type, (SELECT count(*) FROM later) FROM openivm_views WHERE view_sql_name = 'later';
+----
+3	3
+
+statement ok
+PRAGMA refresh('later');
+
+query I
+(FROM later EXCEPT ALL SELECT i FROM us) UNION ALL (SELECT i FROM us EXCEPT ALL FROM later);
+----
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'later';
+----
+2
+
+# An external write after a local insert aborts the whole operation even if the caller tries COMMIT.
+statement ok
+DELETE FROM openivm_refresh_hooks;
+INSERT INTO us VALUES (4, 4);
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO observed VALUES (9); INSERT INTO other.log VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'first';
+
+foreach transaction auto explicit
+
+onlyif transaction=explicit
+statement ok
+BEGIN;
+
+statement error
+PRAGMA refresh('first');
+----
+refresh hook cannot write to database
+
+onlyif transaction=explicit
+statement ok
+COMMIT;
+
+query IIII
+SELECT (SELECT count(*) FROM other.log), (SELECT count(*) FROM observed WHERE i = 9), n, coalesce(pending_after_hook, false)
+FROM first, openivm_views WHERE view_sql_name = 'first';
+----
+0	0	3	false
+
+endloop
+
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql = 'INSERT INTO observed VALUES (9); COMMIT';
+
+statement error
+PRAGMA refresh('first');
+----
+cannot start or end a transaction
+
+query II
+SELECT (SELECT count(*) FROM observed WHERE i = 9), n FROM first;
+----
+0	3
+
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql = 'INSERT INTO observed VALUES (9)';
+PRAGMA refresh('first');
+PRAGMA refresh('first');
+
+query I
+(FROM first EXCEPT ALL SELECT count(*) FROM us) UNION ALL (SELECT count(*) FROM us EXCEPT ALL FROM first);
+----
+
+query II
+SELECT (SELECT count(*) FROM observed WHERE i = 9), n FROM first;
+----
+1	4
+
+statement ok
+INSERT INTO us VALUES (5, 5);
+
+# An invalid hook of another view does not matter, in either mode, also when a view is upgraded.
+statement ok
+DELETE FROM openivm_refresh_hooks;
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'SELECT 1', 'afterwards' FROM openivm_views WHERE view_sql_name = 'first';
+CREATE OR REPLACE MATERIALIZED VIEW later AS SELECT i FROM us WHERE random() < 1;
+UPDATE openivm_views SET classification_version = 'previous', reclassification_query = 'SELECT i FROM memory.main.us'
+WHERE view_sql_name = 'later';
+INSERT INTO us VALUES (6, 6);
+BEGIN;
+PRAGMA refresh('later');
+
+query I
+(FROM later EXCEPT ALL SELECT i FROM us) UNION ALL (SELECT i FROM us EXCEPT ALL FROM later);
+----
+
+statement ok
+ROLLBACK;
+PRAGMA refresh('later');
+
+query I
+(FROM later EXCEPT ALL SELECT i FROM us) UNION ALL (SELECT i FROM us EXCEPT ALL FROM later);
+----
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'later';
+----
+2
+
+statement error
+PRAGMA refresh('first');
+----
+has mode 'afterwards'
+
+statement error
+PRAGMA refresh_pipeline('later', 'first');
+----
+has mode 'afterwards'
+
+# Session changes cannot redirect the acknowledgement of a previously pending hook.
+statement ok
+ATTACH ':memory:' AS ext;
+CREATE TABLE memory.main.local_audit(i INT);
+CREATE TABLE src(i INT);
+INSERT INTO src VALUES (1);
+CREATE MATERIALIZED VIEW counted AS SELECT count(*) AS n FROM src;
+CREATE MATERIALIZED VIEW summed AS SELECT sum(i) AS n FROM src;
+INSERT INTO src VALUES (2);
+DELETE FROM openivm_refresh_hooks;
+UPDATE openivm_views SET pending_after_hook = true WHERE view_sql_name = 'counted';
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'USE ext; INSERT INTO memory.main.local_audit VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'counted';
+PRAGMA refresh('counted');
+
+query I
+(FROM counted EXCEPT ALL SELECT count(*) FROM src) UNION ALL (SELECT count(*) FROM src EXCEPT ALL FROM counted);
+----
+
+statement ok
+PRAGMA refresh('counted');
+
+query I
+(FROM counted EXCEPT ALL SELECT count(*) FROM src) UNION ALL (SELECT count(*) FROM src EXCEPT ALL FROM counted);
+----
+
+query II
+SELECT (SELECT count(*) FROM memory.main.local_audit), coalesce(pending_after_hook, false) FROM openivm_views WHERE view_sql_name = 'counted';
+----
+1	false
+
+# An autocommit hook's session variable does not reach the hook of another view.
+statement ok
+DELETE FROM memory.main.local_audit;
+DELETE FROM openivm_refresh_hooks;
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'SET VARIABLE a = 42; INSERT INTO memory.main.local_audit VALUES (1)', 'after' FROM openivm_views WHERE view_sql_name = 'counted';
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'INSERT INTO memory.main.local_audit VALUES (coalesce(getvariable(''a''), 0))', 'after' FROM openivm_views WHERE view_sql_name = 'summed';
+INSERT INTO src VALUES (3);
+PRAGMA refresh_pipeline('counted', 'summed');
+
+query I
+(FROM summed EXCEPT ALL SELECT sum(i) FROM src) UNION ALL (SELECT sum(i) FROM src EXCEPT ALL FROM summed);
+----
+
+query I
+(FROM counted EXCEPT ALL SELECT count(*) FROM src) UNION ALL (SELECT count(*) FROM src EXCEPT ALL FROM counted);
+----
+
+query I
+SELECT i FROM memory.main.local_audit ORDER BY i;
+----
+0
+1
+
+statement ok
+DELETE FROM openivm_refresh_hooks;

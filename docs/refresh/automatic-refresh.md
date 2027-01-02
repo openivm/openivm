@@ -39,11 +39,16 @@ pending changes. See [running scheduled refresh](../concurrency.md#scheduled-ref
 Each database that loads OpenIVM gets its own refresh daemon, a background `std::thread` started at extension load and owned by that database. Several databases in one process each keep their own schedule. Closing a database stops its daemon; if a scheduling cycle is running at that moment, its refreshes finish first (as long as the process keeps running) and the daemon then closes the database. Nothing waits for a daemon at process exit: exiting during a cycle can crash the process, and the unfinished refresh's deltas stay pending for the next refresh. The daemon:
 
 1. Wakes every `openivm_daemon_wake_seconds` seconds (default 30)
-2. Queries `openivm_views` in every attached catalog that has OpenIVM metadata for views with `refresh_interval IS NOT NULL`
+2. Queries `openivm_views` in every attached, writable catalog that has OpenIVM metadata for views with `refresh_interval IS NOT NULL`
 3. For each view where `now() - MIN(last_update)` over its sources is at least the (possibly backed-off) interval, or that has no source watermark, and the daemon has not refreshed it within that interval: calls `PRAGMA refresh_options('<catalog>', '<schema>', '<view>')`
 4. Waits for any active OpenIVM mutation, then refreshes the due view
 
 Views refreshed through a cascade earlier in the same cycle are not refreshed again. A failed refresh prints a warning and is retried on the next cycle.
+
+Scheduled [hooks](../refresh_hooks.md) run in the daemon's refresh transaction. They can write
+the view's own database and temporary tables on that connection. A cross-database write or a hook
+on a selected view in a staged refresh fails the request. Correct the registration before retrying.
+The daemon has no access to the scheduling user's prepared statements or temporary tables.
 
 The daemon reads settings through its own connection, so it sees global values only. Use `SET GLOBAL` for settings that should affect scheduled refreshes, for example `SET GLOBAL openivm_cascade_refresh = 'both'`.
 
@@ -90,24 +95,17 @@ SET GLOBAL openivm_adaptive_backoff = false;
 
 ## Crash safety
 
-If the process crashes mid-refresh (after the MERGE updates the MV but before `last_update` is advanced), the same deltas could be double-applied on restart. OpenIVM detects this via a `refresh_in_progress` flag in `openivm_views`:
-
-- Set to `true` before the IVM query starts
-- Cleared after `last_update` is set
-- If still `true` on the next refresh → automatic full recompute to recover
-
-```
-Warning: recovering 'mv_sales' from interrupted refresh via full recompute.
-```
-
-This adds two small UPDATE statements per refresh cycle (one before, one after the critical section). The flag is never visible to users during normal operation. Native refreshes write the flag, MV changes, and `last_update` in one transaction, so the recovery path matters mainly for DuckLake MVs, whose data and metadata commit separately.
+Direct native refresh commits the view and its watermarks together and omits the interruption marker.
+When metadata lives in another database, OpenIVM commits `refresh_in_progress` before changing the view.
+It clears the marker with the new watermarks. If a crash leaves the marker set, the next refresh recomputes
+the view in full to avoid applying changes twice.
 
 ## Concurrency
 
 Automatic refresh uses the same database-wide mutation gate as manual `PRAGMA refresh()`:
 
 - **Reads during refresh** see the previous or the new committed result of each native or DuckLake view.
-  DuckLake control metadata can commit separately. See [concurrency and operations](../concurrency.md).
+  Metadata in another database commits separately. See [concurrency and operations](../concurrency.md).
 - **Concurrent refreshes**: serialized by the mutation gate. The daemon and manual refreshes wait for the active mutation to finish.
 - **Tracked DML during refresh**: serialized by the same gate, preventing delta writes from racing with refresh bookkeeping.
 

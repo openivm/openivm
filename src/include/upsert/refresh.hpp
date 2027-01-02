@@ -10,10 +10,10 @@ namespace duckdb {
 
 string TransactionalRefreshQuery(ClientContext &context, const FunctionParameters &parameters);
 string RefreshPipelineQuery(ClientContext &context, const FunctionParameters &parameters);
-// SET openivm_internal_refresh_collation = id toggles a transactional refresh program's collation switch (a SET
-// is the one statement it can run between others that returns no rows and runs code).
-constexpr const char *REFRESH_COLLATION_SETTING = "openivm_internal_refresh_collation";
-void RefreshCollationSetting(ClientContext &context, SetScope scope, Value &parameter);
+// The table function a refresh pragma expands to: (pipeline, pragma arguments). It compiles and runs the refresh in the
+// transaction of the statement that calls it.
+constexpr const char *EXECUTE_REFRESH_FUNCTION = "openivm_execute_refresh";
+TableFunction ExecuteRefreshFunction();
 
 } // namespace duckdb
 

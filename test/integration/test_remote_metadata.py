@@ -365,7 +365,9 @@ def native_host_scenario(binary: Path, dsn: str, root: Path):
         archived = client.value(
             f"SELECT count(*),sum(committed_count) FROM control.{schema}.openivm_compiled_programs;"
         )
-        client.run(f"SET openivm_metadata_schema={sql_literal(moved_schema)};\nPRAGMA refresh('sales');\n")
+        client.run(
+            f"SET openivm_metadata_schema={sql_literal(moved_schema)};\nPRAGMA openivm_migrate_metadata('host');\nPRAGMA refresh('sales');\n"
+        )
         schema = moved_schema
         client = Client(binary, dsn, schema, host, configure=False)
         assert client.value(bag_difference("sales", base)) == "0"
@@ -453,6 +455,13 @@ def ducklake_concurrency_scenario(binary: Path, dsn: str, root: Path):
             ), f"round {round_index}: concurrent cascaded refresh diverged"
             assert checker.value(f"SELECT count(*) FROM control.{schema}.openivm_refresh_leases;") == "0"
             assert checker.value(f"SELECT bool_or(refresh_in_progress) FROM control.{schema}.openivm_views;") == "false"
+        # A client that once overran its lease raised the epoch for good. A refresh that only advances the snapshot of
+        # an unchanged source must not take that for another client that overruns its lease now.
+        client().run(
+            f"UPDATE control.{schema}.openivm_views SET refresh_epoch = 1;\n"
+            f"CREATE TABLE lake.main.unrelated (id INTEGER);\nPRAGMA refresh('{view}');\n"
+        )
+        assert client().value(bag_difference(view, base)) == "0"
         # Staged DuckLake CREATE and refreshes archive their programs in the remote schema.
         assert (
             client().value(
@@ -723,15 +732,17 @@ def ducklake_lifecycle_scenario(binary: Path, dsn: str, root: Path):
             assert client.value(bag_difference(name, base)) == "0", "winning MV no longer refreshes"
             assert client.value(f"SELECT count(*) FROM control.{schema}.openivm_refresh_leases;") == "0"
 
-        # Loss is not noticed locally: cleanup must check server ownership, not just
-        # whether the local heartbeat has reported a problem yet.
+        # This client does not notice the loss: the fence of the metadata transaction has to undo the CREATE.
         client.expect_error(
-            "SET openivm_test_fail_point='ddl_lease_lost_after_data';\n"
+            "SET openivm_test_fail_point='lease_lost_before_watermark';\n"
             f"CREATE MATERIALIZED VIEW lake.main.retained AS {base};\n",
-            "lifecycle lease was taken over after the data commit",
+            "lost the refresh lease",
         )
-        assert client.value(bag_difference("lake.main.retained", base)) == "0", "cleanup removed a new owner's objects"
-        client.run(f"CREATE OR REPLACE MATERIALIZED VIEW lake.main.retained AS {base};\n")
+        assert client.value("SELECT count(*) FROM duckdb_tables() WHERE contains(table_name, 'retained');") == "0"
+        assert (
+            client.value(f"SELECT count(*) FROM control.{schema}.openivm_views WHERE view_sql_name='retained';") == "0"
+        )
+        client.run(f"CREATE MATERIALIZED VIEW lake.main.retained AS {base};\n")
         assert client.value(bag_difference("lake.main.retained", base)) == "0"
         assert client.value(f"SELECT count(*) FROM control.{schema}.openivm_refresh_leases;") == "0"
         client.run("DROP VIEW lake.main.totals CASCADE;\n")

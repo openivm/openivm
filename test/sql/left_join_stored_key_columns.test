@@ -1,0 +1,87 @@
+# name: test/sql/left_join_stored_key_columns.test
+# description: A LEFT JOIN chain created by a build that stored hidden lookup key columns keeps refreshing
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+CREATE TABLE f AS SELECT i AS id, i % 5 AS pc, CASE WHEN i % 17 = 0 THEN NULL ELSE i % 100 END AS acct FROM range(2000) t(i);
+CREATE TABLE d1 AS SELECT i AS pc, 'p' || i AS pn FROM range(5) t(i);
+CREATE TABLE d4 AS SELECT i AS acct, 'g' || i AS gn, i % 9 AS tier FROM range(60) t(i);
+CREATE TABLE d6 AS SELECT i AS tier, 't' || i AS tn FROM range(8) t(i);
+CREATE VIEW q AS SELECT f.id, d1.pn, d4.gn, d6.tn FROM f LEFT JOIN d1 ON f.pc = d1.pc LEFT JOIN d4 ON f.acct = d4.acct LEFT JOIN d6 ON d4.tier = d6.tier;
+CREATE MATERIALIZED VIEW v AS SELECT f.id, d1.pn, d4.gn, d6.tn FROM f LEFT JOIN d1 ON f.pc = d1.pc LEFT JOIN d4 ON f.acct = d4.acct LEFT JOIN d6 ON d4.tier = d6.tier;
+CREATE VIEW cq AS SELECT gn, count(*) AS n FROM q GROUP BY gn;
+CREATE MATERIALIZED VIEW c AS SELECT gn, count(*) AS n FROM v GROUP BY gn;
+
+# That build's layout: the keys the view does not output, last in the stored query and in the table it
+# fills. The table of its changes follows the data table.
+statement ok
+ALTER TABLE openivm_data___openivm_mv_6d656d6f7279_6d61696e_76_ ADD COLUMN openivm_lookup_key_0 INTEGER;
+
+statement ok
+ALTER TABLE openivm_data___openivm_mv_6d656d6f7279_6d61696e_76_ ADD COLUMN openivm_lookup_key_1 INTEGER;
+
+statement ok
+ALTER TABLE openivm_data___openivm_mv_6d656d6f7279_6d61696e_76_ ADD COLUMN openivm_lookup_key_2 INTEGER;
+
+statement ok
+UPDATE openivm_views SET sql_string = replace(sql_string, 'openivm_scope_identity AS openivm_left_key',
+    'openivm_scope_identity AS openivm_left_key, t2_tier AS openivm_lookup_key_0, t0_acct AS openivm_lookup_key_1, t0_pc AS openivm_lookup_key_2'),
+    published_query = replace(published_query, 'openivm_left_key)',
+    'openivm_left_key, openivm_lookup_key_0, openivm_lookup_key_1, openivm_lookup_key_2)')
+WHERE view_sql_name = 'v';
+
+query I
+SELECT sql_string LIKE '%t0_pc AS openivm_lookup_key_2%' AND published_query LIKE '%openivm_lookup_key_2)%' FROM openivm_views WHERE view_sql_name = 'v';
+----
+true
+
+statement ok
+UPDATE d1 SET pn = 'P' || pc WHERE pc = 2;
+UPDATE d4 SET gn = 'G' || acct WHERE acct < 5;
+UPDATE d6 SET tn = 'T' WHERE tier = 3;
+PRAGMA refresh('v');
+PRAGMA refresh('c');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)), (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)),
+       (SELECT count(*) FROM (FROM c EXCEPT ALL FROM cq)), (SELECT count(*) FROM (FROM cq EXCEPT ALL FROM c));
+----
+0	0	0	0
+
+statement ok
+INSERT INTO f SELECT i, i % 5, i % 70 FROM range(2000, 2300) t(i);
+DELETE FROM f WHERE id % 11 = 0;
+UPDATE f SET acct = acct + 1 WHERE id % 13 = 0;
+DELETE FROM d4 WHERE acct = 7;
+INSERT INTO d4 VALUES (61, 'g61', 2);
+UPDATE d4 SET tier = 5 WHERE acct = 9;
+INSERT INTO d1 VALUES (2, 'dup');
+PRAGMA refresh('v');
+PRAGMA refresh('c');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)), (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)),
+       (SELECT count(*) FROM (FROM c EXCEPT ALL FROM cq)), (SELECT count(*) FROM (FROM cq EXCEPT ALL FROM c));
+----
+0	0	0	0
+
+# A refresh still fills the columns of the rows it writes.
+query I
+SELECT count(*) FROM openivm_data___openivm_mv_6d656d6f7279_6d61696e_76_ WHERE id >= 2000 AND openivm_lookup_key_2 IS DISTINCT FROM id % 5;
+----
+0
+
+statement ok
+SET openivm_refresh_mode = 'full';
+UPDATE f SET pc = 4 WHERE id < 50;
+PRAGMA refresh('v');
+PRAGMA refresh('c');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM v EXCEPT ALL FROM q)), (SELECT count(*) FROM (FROM q EXCEPT ALL FROM v)),
+       (SELECT count(*) FROM (FROM c EXCEPT ALL FROM cq)), (SELECT count(*) FROM (FROM cq EXCEPT ALL FROM c));
+----
+0	0	0	0

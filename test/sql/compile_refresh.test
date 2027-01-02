@@ -4,6 +4,10 @@
 
 require openivm
 
+# The statements matched below name the separate maintenance table (openivm_data_*).
+statement ok
+SET openivm_shared_native_publication = false;
+
 # Inspection must explain disabled output without creating any files.
 statement ok
 CREATE TABLE file_probe_source(k INTEGER);
@@ -54,12 +58,12 @@ statement ok
 CREATE MATERIALIZED VIEW mv_region AS
     SELECT region, SUM(amount) AS total, COUNT(*) AS cnt FROM sales GROUP BY region;
 
-# Reference files contain SQL, not internal profiler protocol records.
+# Reference files name the selected metadata registry and exclude internal profiler records.
 query I
 SELECT count(*) FROM read_text('__TEST_DIR__/openivm_system_tables.sql')
-WHERE content LIKE '%create table if not exists openivm_views%'
-AND content LIKE '%create table if not exists openivm_refresh_hooks%'
-AND content LIKE '%create table if not exists openivm_delta_tables%'
+WHERE content LIKE '%create table if not exists memory.main.openivm_views%'
+AND content LIKE '%create table if not exists memory.main.openivm_refresh_hooks%'
+AND content LIKE '%create table if not exists memory.main.openivm_delta_tables%'
 AND content NOT LIKE '%openivm_profile%';
 ----
 1

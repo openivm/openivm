@@ -1323,7 +1323,7 @@ WHERE sql LIKE '%g COLLATE%' OR sql LIKE '%unhex(%' OR sql LIKE '%openivm_intern
 
 query T
 SELECT count(*) > 0 FROM openivm_compile_with_facts('n2', '{"target_dialect":"duckdb","compile_only":true}')
-WHERE sql LIKE '%g COLLATE%' OR sql LIKE '%unhex(%' OR sql LIKE '%openivm_internal_value_key%';
+WHERE sql LIKE '%g COLLATE%' OR sql LIKE '%(g) COLLATE "binary"%' OR sql LIKE '%unhex(%' OR sql LIKE '%openivm_internal_value_key%';
 ----
 true
 
@@ -1338,23 +1338,6 @@ SELECT count(*) > 0 FROM openivm_compile_with_facts('n10', '{"target_dialect":"d
 WHERE sql LIKE '%g COLLATE%' OR sql LIKE '%unhex(%' OR sql LIKE '%openivm_internal_value_key%';
 ----
 true
-
-# The option a transactional program uses to return to its caller's collation is internal: hidden from
-# duckdb_settings() and rejected outside such a program.
-query I
-SELECT count(*) FROM duckdb_settings() WHERE name = 'openivm_internal_refresh_collation';
-----
-0
-
-statement error
-SET openivm_internal_refresh_collation = 0;
-----
-is internal to OpenIVM refresh programs
-
-query T
-SELECT current_setting('default_collation');
-----
-(empty)
 
 # Hooks are user SQL: before and after hooks run under the refreshing session's collation, in autocommit
 # and inside a transaction, whatever the view's collation.
