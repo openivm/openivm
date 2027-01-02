@@ -279,8 +279,10 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 		    !key_probes[i].empty()) {
 			for (auto &probe : key_probes[i]) {
 				size_t other = probe.other_leaf;
+				// Skipping a term is only safe on the snapshots the term itself reads, not on a later commit.
 				// A probe always targets another leaf, so > and >= differ only for an impossible self-probe.
-				int64_t other_snapshot = other > i ? old_snapshots[other] : -1; // mull-ignore: cxx_gt_to_ge
+				// mull-ignore-next: cxx_gt_to_ge
+				int64_t other_snapshot = other > i ? old_snapshots[other] : current_snapshots[other];
 				auto changes = SqlUtils::DuckLakeChangesSQL(
 				    SqlUtils::QuoteIdentifier(probe.delta_column) + " AS openivm_key", table_catalogs[i],
 				    table_schemas[i], table_names[i], old_snapshots[i], current_snapshots[i]);

@@ -428,3 +428,103 @@ SELECT (SELECT count(*) FROM (SELECT * FROM dl.main.totals
                               EXCEPT ALL SELECT * FROM dl.main.totals));
 ----
 0
+
+# The key probe may drop a join term only on evidence from the snapshot that the refresh stores.
+# The concurrent commit lands while a_first refreshes. join_totals compiles after it, in the same transaction.
+statement ok
+CREATE TABLE dl.main.probe_l (id INTEGER, v INTEGER);
+
+statement ok
+CREATE TABLE dl.main.probe_r (id INTEGER, g INTEGER);
+
+statement ok
+CREATE TABLE dl.main.probe_g (g INTEGER);
+
+statement ok
+INSERT INTO dl.main.probe_l VALUES (1, 10), (2, 20), (3, 30);
+
+statement ok
+INSERT INTO dl.main.probe_r VALUES (2, 2), (3, 1);
+
+statement ok
+INSERT INTO dl.main.probe_g VALUES (1), (2);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.main.a_first AS SELECT g FROM dl.main.probe_g;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.main.join_totals AS
+SELECT r.g, COUNT(*) AS n, SUM(l.v) AS s FROM dl.main.probe_l l JOIN dl.main.probe_r r ON r.id = l.id GROUP BY r.g;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.main.join_child AS
+SELECT t.g, t.n FROM dl.main.join_totals t JOIN dl.main.a_first f ON f.g = t.g;
+
+statement ok
+INSERT INTO dl.main.probe_r VALUES (1, 1);
+
+statement ok
+INSERT INTO dl.main.probe_g VALUES (3);
+
+statement ok
+CREATE TEMP TABLE join_before AS
+SELECT r.g, COUNT(*) AS n, SUM(l.v) AS s FROM dl.main.probe_l l JOIN dl.main.probe_r r ON r.id = l.id GROUP BY r.g;
+
+statement ok
+SET openivm_cascade_refresh = 'upstream';
+
+statement ok
+SET openivm_test_concurrent_sql = 'DELETE FROM dl.main.probe_l WHERE id = 1';
+
+statement ok
+SET openivm_test_fail_point = 'concurrent_commit_before_data';
+
+statement ok
+PRAGMA refresh('dl.main.join_child');
+
+# The refresh still sees the row that was deleted after its snapshot.
+query II
+WITH expected AS (SELECT g, n FROM join_before WHERE g IN (SELECT g FROM dl.main.probe_g))
+SELECT (SELECT count(*) FROM (FROM dl.main.join_child EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.main.join_child));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.main.join_totals EXCEPT ALL FROM join_before)),
+       (SELECT count(*) FROM (FROM join_before EXCEPT ALL FROM dl.main.join_totals));
+----
+0	0
+
+statement ok
+SET openivm_test_fail_point = '';
+
+statement ok
+SET openivm_test_concurrent_sql = '';
+
+query I
+SELECT count(*) FROM dl.main.probe_l WHERE id = 1;
+----
+0
+
+query III
+SELECT g, n, s FROM dl.main.join_totals ORDER BY g;
+----
+1	2	40
+2	1	20
+
+statement ok
+PRAGMA refresh('dl.main.join_totals');
+
+query II
+WITH expected AS (SELECT r.g, COUNT(*) AS n, SUM(l.v) AS s FROM dl.main.probe_l l JOIN dl.main.probe_r r ON r.id = l.id GROUP BY r.g)
+SELECT (SELECT count(*) FROM (FROM dl.main.join_totals EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.main.join_totals));
+----
+0	0
+
+query III
+SELECT g, n, s FROM dl.main.join_totals ORDER BY g;
+----
+1	1	30
+2	1	20
