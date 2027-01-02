@@ -34,13 +34,16 @@ public:
 	// Whether a table that a query reads as `read` is `source`: the parts of `source` are the last parts of `read`.
 	// So `t` names `s.t` and `c.s.t`, and `s.t` does not name `t`.
 	static bool NamesSource(const QualifiedName &read, const QualifiedName &source);
-	// The name the query first reads `source` by, or an empty name when it does not read it.
-	QualifiedName FindSource(const QualifiedName &source) const;
+	// The name the query reads `source` by in its read numbered `occurrence`, in the order the reads are found, or an
+	// empty name when it has no such read.
+	QualifiedName FindSource(const QualifiedName &source, idx_t occurrence = 0) const;
 	idx_t CountSource(const QualifiedName &source) const;
 	// Replaces every read of `source` with `relation`, a table name or a query in parentheses, and returns their
 	// number. The replacement keeps the alias of the read, or gets the table's name as its alias, so a column that
 	// is qualified with either still binds. A time travel clause goes: `relation` says which rows to read.
 	idx_t ReplaceSource(const QualifiedName &source, const string &relation);
+	// Replaces the read numbered `occurrence` alone, as ReplaceSource does. False when the query has no such read.
+	bool ReplaceSourceOccurrence(const QualifiedName &source, idx_t occurrence, const string &relation);
 	// One copy of the query for each read of `source`, in the order the reads are found, with `relation` in the
 	// place of that read alone. A self-join gets two copies, each with the other arm as it was.
 	vector<StoredQuery> ReplaceEachSource(const QualifiedName &source, const string &relation) const;

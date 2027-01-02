@@ -1287,10 +1287,9 @@ static string BuildFullOuterProjectionRefresh(RefreshMetadata &metadata, const s
 }
 
 static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const string &view_name,
-                                              const vector<string> &delta_table_names, const string &view_query_sql,
-                                              const StoredQuery &view_query, const string &affected_source,
-                                              const string &affected_alias, const string &lk,
-                                              const RefreshMetadata::LeftJoinKeySource &key_source,
+                                              const vector<string> &delta_table_names, const StoredQuery &view_query,
+                                              const string &affected_source, const string &affected_alias,
+                                              const string &lk, const RefreshMetadata::LeftJoinKeySource &key_source,
                                               bool require_complete_scope, const string &scoped_source = "",
                                               string *scoped_source_query = nullptr) {
 	// Filtering a source below a global limit can promote rows the view never selected.
@@ -1299,29 +1298,29 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
 		return "";
 	}
 	// Lineage stores either a raw table name or a qualified SQL identity. Use
-	// source metadata to disambiguate embedded dots/quotes, then quote only raw names.
+	// source metadata to disambiguate embedded dots/quotes.
 	auto delta_key = ResolveDeltaMetadataKey(metadata, view_name, key_source.table, delta_table_names);
 	auto source = metadata.GetSourceLocation(view_name, delta_key);
 	auto source_parts = ParseLineageSourceName(key_source.table, BaseTableNameFromDeltaKey(source.table_name));
-	auto source_table = source_parts.size() == 1 ? SqlUtils::QuoteIdentifier(source_parts[0]) : key_source.table;
-	string source_ref = SqlUtils::FindTableReferenceOccurrence(view_query_sql, source_table, key_source.occurrence);
+	auto source_table = QualifiedName::FromPath(vector<Identifier>(source_parts.begin(), source_parts.end()));
+	auto source_ref = view_query.FindSource(source_table, key_source.occurrence);
 	// A DuckLake parent records changes against its backing table, but the
 	// compiled SELECT reads the snapshot-pinned publication. Keep that pin
 	// and restrict the published rows before joining the other inputs.
-	if (source_ref.empty() && require_complete_scope && key_source.occurrence == 0 &&
+	if (source_ref.Path().empty() && require_complete_scope && key_source.occurrence == 0 &&
 	    !key_source.identity_columns.empty() && StringUtil::StartsWith(source.table_name, openivm::DATA_TABLE_PREFIX)) {
 		auto parent = PublishedSourceViewName(source.table_name);
 		auto loc = metadata.GetInternalLocation(parent, source.catalog_name, source.schema_name);
-		auto published = SqlUtils::FullName(loc.catalog_name, loc.schema_name, PublishedViewName(parent));
-		if (!metadata.GetPublishedQuery(parent).IsNull() &&
-		    SqlUtils::FindTableReferenceOccurrence(view_query_sql, published, 1).empty() &&
+		QualifiedName published(Identifier(loc.catalog_name), Identifier(loc.schema_name),
+		                        Identifier(PublishedViewName(parent)));
+		if (!metadata.GetPublishedQuery(parent).IsNull() && view_query.FindSource(published, 1).Path().empty() &&
 		    std::none_of(key_source.identity_columns.begin(), key_source.identity_columns.end(),
 		                 [](const string &column) { return IncrementalTableNames::IsInternalColumn(column); })) {
 			source_table = published;
-			source_ref = SqlUtils::FindTableReferenceOccurrence(view_query_sql, source_table, 0);
+			source_ref = view_query.FindSource(source_table);
 		}
 	}
-	if (source_ref.empty()) {
+	if (source_ref.Path().empty()) {
 		return "";
 	}
 
@@ -1334,7 +1333,7 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
 		                 [](const string &column) { return "openivm_lj_src." + SqlUtils::QuoteIdentifier(column); }) +
 		             ")";
 	}
-	string replacement = "SELECT openivm_lj_src.* FROM " + source_ref + " openivm_lj_src INNER JOIN " +
+	string replacement = "SELECT openivm_lj_src.* FROM " + source_ref.ToString() + " openivm_lj_src INNER JOIN " +
 	                     affected_source + " " + affected_alias + " ON " + source_key + " IS NOT DISTINCT FROM " +
 	                     affected_alias + "." + lk;
 	if (scoped_source_query) {
@@ -1344,12 +1343,11 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
 	} else {
 		replacement = "(" + replacement + ")";
 	}
-	bool replaced = false;
-	string pushed_query = SqlUtils::ReplaceTableReferenceOccurrence(view_query_sql, source_table, key_source.occurrence,
-	                                                                replacement, replaced);
-	if (!replaced || pushed_query == view_query_sql) {
+	auto pushed = view_query.Copy();
+	if (!pushed.ReplaceSourceOccurrence(source_table, key_source.occurrence, replacement)) {
 		return "";
 	}
+	auto pushed_query = pushed.ToSQL();
 	if (has_set_operation) {
 		// An arm can bypass the filtered scan. Keep the pushdown and scope its output as well.
 		return "SELECT openivm_lj_scoped.* FROM (" + pushed_query + ") openivm_lj_scoped WHERE EXISTS (SELECT 1 FROM " +
@@ -2159,8 +2157,8 @@ string CombineDuckLakeLookupScans(const string &query) {
 
 static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const string &view_name,
                                               const vector<string> &delta_table_names, const string &data_table,
-                                              const string &view_query_sql, const StoredQuery &view_query,
-                                              const string &qdv, const string &delta_ts_filter, const string &lk,
+                                              const StoredQuery &view_query, const string &qdv,
+                                              const string &delta_ts_filter, const string &lk,
                                               const string &negative_delta_guard, const vector<string> &column_names,
                                               RefreshPublicationScope *signed_scope, const RowIdentity &identity) {
 	bool all_ducklake = AllDuckLakeSources(metadata, view_name, delta_table_names);
@@ -2175,8 +2173,8 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 	auto scoped_source = SqlUtils::QuoteIdentifier("openivm_lj_src_" + view_name);
 	string scoped_source_query;
 	string pushed_query = BuildLeftJoinLineagePushedQuery(
-	    metadata, view_name, delta_table_names, view_query_sql, view_query, "openivm_affected", "openivm_lj_aff", lk,
-	    key_source, all_ducklake, scoped_source, retain_scope ? &scoped_source_query : nullptr);
+	    metadata, view_name, delta_table_names, view_query, "openivm_affected", "openivm_lj_aff", lk, key_source,
+	    all_ducklake, scoped_source, retain_scope ? &scoped_source_query : nullptr);
 	if (pushed_query.empty()) {
 		return "";
 	}
@@ -2233,8 +2231,8 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 static string BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, const string &view_name,
                                                    const vector<string> &column_names,
                                                    const vector<string> &delta_table_names, const string &data_table,
-                                                   const string &view_query_sql, const StoredQuery &view_query,
-                                                   const string &qdv, const string &delta_ts_filter, const string &lk,
+                                                   const StoredQuery &view_query, const string &qdv,
+                                                   const string &delta_ts_filter, const string &lk,
                                                    bool can_use_runtime_delta_shape, bool nullable_side_quiet,
                                                    const RowIdentity &identity) {
 	// The primary LEFT JOIN delta omits NULL-padding transition corrections. For a single outer join,
@@ -2256,9 +2254,8 @@ static string BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, co
 		if (!metadata.GetLeftJoinKeySource(view_name, key_source)) {
 			return "";
 		}
-		pushed_query =
-		    BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query_sql, view_query,
-		                                    affected_table, "openivm_lj_aff", lk, key_source, false);
+		pushed_query = BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query,
+		                                               affected_table, "openivm_lj_aff", lk, key_source, false);
 		if (pushed_query.empty() || !key_source.cardinality_transition_check_safe) {
 			return "";
 		}
@@ -2281,8 +2278,8 @@ static string BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, co
 	if (!nullable_side_quiet) {
 		string transition_source = "(SELECT " + lk + " FROM " + stats_table + " WHERE NOT openivm_safe)";
 		transition_query =
-		    BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query_sql, view_query,
-		                                    transition_source, "openivm_lj_transition", lk, key_source, true);
+		    BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query, transition_source,
+		                                    "openivm_lj_transition", lk, key_source, true);
 		if (transition_query.empty()) {
 			return "";
 		}
@@ -2397,8 +2394,8 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
 		                       "openivm_delta_shape." + mul + " < 0 LIMIT 1)";
 	}
 	string hybrid_refresh = BuildLeftJoinHybridProjectionRefresh(
-	    metadata, view_name, column_names, delta_table_names, data_table, view_query_sql, view_query, qdv,
-	    delta_ts_filter, lk, can_use_runtime_delta_shape, nullable_side_quiet, identity);
+	    metadata, view_name, column_names, delta_table_names, data_table, view_query, qdv, delta_ts_filter, lk,
+	    can_use_runtime_delta_shape, nullable_side_quiet, identity);
 	if (!hybrid_refresh.empty()) {
 		return hybrid_refresh;
 	}
@@ -2408,8 +2405,8 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
 	}
 	string affected = "EXISTS (SELECT 1 FROM " + qdv + " _d WHERE _d." + lk + " IS NOT DISTINCT FROM ";
 	auto pushed_refresh = TryBuildLeftJoinLineagePushdown(metadata, view_name, delta_table_names, data_table,
-	                                                      view_query_sql, view_query, qdv, delta_ts_filter, lk,
-	                                                      negative_delta_guard, column_names, signed_scope, identity);
+	                                                      view_query, qdv, delta_ts_filter, lk, negative_delta_guard,
+	                                                      column_names, signed_scope, identity);
 	if (pushed_refresh.empty()) {
 		pushed_refresh = BuildDeleteInsertRefreshSQL(data_table, view_query_sql, "openivm_lj",
 		                                             affected + data_table + "." + lk + delta_where + ")",

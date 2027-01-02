@@ -566,7 +566,7 @@ SELECT (SELECT count(*) FROM (FROM dl.repair EXCEPT ALL FROM expected)),
 0	0
 
 query I
-SELECT contains(content, 'openivm_data___openivm_mv_646c_6d61696e_647269766572_ openivm_lj_src INNER JOIN openivm_affected')
+SELECT contains(content, 'openivm_data___openivm_mv_646c_6d61696e_647269766572_ AS openivm_lj_src INNER JOIN openivm_affected')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_726570616972_.sql');
 ----
 true
@@ -601,7 +601,7 @@ SELECT (SELECT count(*) FROM (FROM dl.repair EXCEPT ALL FROM expected)),
 0	0
 
 query I
-SELECT contains(content, 'openivm_visible___openivm_mv_646c_6d61696e_647269766572_ openivm_lj_src INNER JOIN openivm_affected')
+SELECT contains(content, 'openivm_visible___openivm_mv_646c_6d61696e_647269766572_ AS openivm_lj_src INNER JOIN openivm_affected')
 FROM read_text('{TEST_DIR}/openivm_upsert_queries___openivm_mv_646c_6d61696e_726570616972_.sql');
 ----
 true
