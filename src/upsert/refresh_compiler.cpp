@@ -1105,7 +1105,7 @@ static ProjectionInput ReadProjectionInput(QueryNode &node, const ProjectionCteI
 	return result;
 }
 
-bool HasDerivedProjectionJoinInput(const string &sql, bool has_outer_join) {
+bool HasDerivedProjectionJoinInput(const string &sql, bool has_outer_join, optional_ptr<StoredQuery> parsed) {
 	auto lower = StringUtil::Lower(sql);
 	auto first_join = lower.find("join");
 	if (first_join == string::npos ||
@@ -1114,7 +1114,8 @@ bool HasDerivedProjectionJoinInput(const string &sql, bool has_outer_join) {
 	      (has_outer_join && lower.find("join", first_join + 4) != string::npos))) {
 		return false;
 	}
-	auto view = SqlUtils::TryParseSelect(sql);
+	auto own = parsed ? nullptr : SqlUtils::TryParseSelect(sql);
+	auto view = parsed && parsed->Valid() ? &parsed->Statement() : own.get();
 	return view && ReadProjectionInput(*view->node, {}) == ProjectionInput::JOINED_DERIVED;
 }
 

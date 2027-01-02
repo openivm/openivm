@@ -49,6 +49,9 @@ public:
 	bool TryAddSingleSourceFilter(const QualifiedName &source, const optional<QualifiedName> &public_source,
 	                              const std::function<string(const string &)> &predicate);
 	bool AddSourceFilters(const vector<SqlUtils::SourceFilter> &filters);
+	// Whether a query node has a LIMIT, OFFSET or LIMIT PERCENT. True for a query that is not Valid(): a caller
+	// asks before it narrows a source, and must not narrow one of a query it cannot read.
+	bool HasRowLimit(bool *has_set_operation = nullptr) const;
 
 	string ToSQL() const;
 

@@ -183,6 +183,21 @@ int main() {
 			      "no query takes no filter");
 		}
 
+		{
+			// A row limit counts wherever it is in the query. No query reads as limited.
+			bool set_operation = true;
+			Check(!StoredQuery(context, "SELECT k FROM t ORDER BY k").HasRowLimit(&set_operation) && !set_operation,
+			      "an ORDER BY is no row limit");
+			Check(StoredQuery(context, "WITH s AS (SELECT k FROM t LIMIT 3) SELECT k FROM s").HasRowLimit(),
+			      "a LIMIT in a CTE is a row limit");
+			Check(StoredQuery(context, "SELECT k FROM t OFFSET 1").HasRowLimit(), "an OFFSET is a row limit");
+			Check(!StoredQuery(context, "SELECT k FROM t UNION ALL SELECT k FROM u").HasRowLimit(&set_operation) &&
+			          set_operation,
+			      "a set operation is reported");
+			Check(StoredQuery(context, "SELECT (").HasRowLimit(&set_operation) && !set_operation,
+			      "no query reads as limited");
+		}
+
 		Check(!StoredQuery(context, "SELECT (").Valid(), "a syntax error is no query");
 		Check(!StoredQuery(context, "SELECT 1; SELECT 2").Valid(), "two statements are no query");
 		Check(!StoredQuery(context, "DELETE FROM t").Valid(), "a DELETE is no query");

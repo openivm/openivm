@@ -333,12 +333,14 @@ string BuildFullOuterAffectedGroupRefresh(RefreshMetadata &metadata, const strin
                                           const string &data_table, const string &view_query_sql,
                                           const string &delta_ts_filter, const string &catalog_prefix,
                                           const string &recompute_alias);
+// `view_query` is the parse of `view_query_sql`.
 string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_name,
                                 const vector<string> &delta_table_names, const string &data_table,
-                                const string &view_query_sql, const string &delta_ts_filter,
-                                const string &catalog_prefix, bool has_full_outer, bool has_left_join,
-                                bool skip_proj_delete, bool insert_only, const vector<string> &active_delta_table_names,
-                                bool can_use_runtime_delta_shape, string *appended_rows, const RowIdentity &identity,
+                                const string &view_query_sql, const StoredQuery &view_query,
+                                const string &delta_ts_filter, const string &catalog_prefix, bool has_full_outer,
+                                bool has_left_join, bool skip_proj_delete, bool insert_only,
+                                const vector<string> &active_delta_table_names, bool can_use_runtime_delta_shape,
+                                string *appended_rows, const RowIdentity &identity,
                                 RefreshPublicationScope *left_join_signed_scope, bool *scratch_keys_only);
 string CombineDuckLakeLookupScans(const string &query);
 void BindSharedDuckLakeLookups(ClientContext &caller, SQLStatement &statement, const DeltaActivityResult &activity,
