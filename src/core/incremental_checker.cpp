@@ -6,6 +6,8 @@
 
 #include "duckdb/catalog/catalog_entry/scalar_macro_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_macro_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/common/hash_functions.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
@@ -13,6 +15,7 @@
 #include "duckdb/common/enums/on_entry_not_found.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/scalar_macro_function.hpp"
+#include "duckdb/function/table_macro_function.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
@@ -68,7 +71,41 @@ static bool IsQueryDependentFunction(const FunctionExpression &function) {
 	                                             "now",
 	                                             "today",
 	                                             "transaction_timestamp"};
-	return kNames.find(StringUtil::Lower(function.FunctionName().GetIdentifierName())) != kNames.end();
+	const auto name = StringUtil::Lower(function.FunctionName().GetIdentifierName());
+	// age() with one argument subtracts it from the current date.
+	return kNames.find(name) != kNames.end() || (name == "age" && function.GetArguments().size() == 1);
+}
+
+static bool IsLocalTimestampType(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_SEC:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool IsTimestampTZType(const LogicalType &type) {
+	return type.id() == LogicalTypeId::TIMESTAMP_TZ || type.id() == LogicalTypeId::TIMESTAMP_TZ_NS;
+}
+
+// ICU's timezone(zone, value), also spelled AT TIME ZONE, is CONSISTENT_WITHIN_QUERY because it reads the session
+// Calendar, which a recorded TimeZone pins. TIME WITH TIME ZONE stays volatile: its offset depends on the date.
+static bool IsConstantZoneTimezone(const BoundFunctionExpression &bound) {
+	auto &children = bound.GetChildren();
+	if (bound.Function().GetStability() != FunctionStability::CONSISTENT_WITHIN_QUERY ||
+	    !StringUtil::CIEquals(bound.Function().GetName().GetIdentifierName(), "timezone") || children.size() != 2 ||
+	    children[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	auto &zone = children[0]->Cast<BoundConstantExpression>().GetValue();
+	auto &value_type = children[1]->GetReturnType();
+	return zone.type().id() == LogicalTypeId::VARCHAR && !zone.IsNull() &&
+	       (IsLocalTimestampType(value_type) || IsTimestampTZType(value_type));
 }
 
 class QueryDependentBindingDetector {
@@ -79,6 +116,28 @@ public:
 	bool HasQueryDependentValue(QueryNode &query) {
 		identifier_set_t parameters;
 		return HasQueryDependentValue(query, parameters, false);
+	}
+
+	// A plain view or table macro is bound from its own copy of the query, which the outer query text does not show.
+	bool BodyHasQueryDependentValue(CatalogEntry &entry) {
+		identifier_set_t parameters;
+		if (entry.type == CatalogType::VIEW_ENTRY) {
+			auto &query = entry.Cast<ViewCatalogEntry>().GetQuery();
+			return HasQueryDependentValue(*query.node, parameters, true);
+		}
+		if (entry.type != CatalogType::TABLE_MACRO_ENTRY) {
+			return false;
+		}
+		for (auto &macro : entry.Cast<TableMacroCatalogEntry>().macros) {
+			identifier_set_t macro_parameters;
+			for (auto &parameter : macro->parameters) {
+				macro_parameters.insert(parameter->Cast<ColumnRefExpression>().GetColumnName());
+			}
+			if (HasQueryDependentValue(*macro->Cast<TableMacroFunction>().query_node, macro_parameters, true)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 private:
@@ -182,8 +241,33 @@ private:
 	unordered_set<string> visited_macros;
 };
 
-bool HasQueryDependentBinding(QueryNode &query, LogicalOperator &plan, Binder &binder, bool always_require_rebind) {
-	return always_require_rebind && QueryDependentBindingDetector(plan, binder).HasQueryDependentValue(query);
+static bool HasConstantZoneTimezone(LogicalOperator &op) {
+	bool found = false;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) {
+		ExpressionIterator::EnumerateExpression(*root, [&](Expression &child) {
+			found = found || (child.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			                  IsConstantZoneTimezone(child.Cast<BoundFunctionExpression>()));
+		});
+	});
+	return found || std::any_of(op.children.begin(), op.children.end(),
+	                            [](const auto &child) { return HasConstantZoneTimezone(*child); });
+}
+
+bool HasQueryDependentBinding(QueryNode &query, LogicalOperator &plan, Binder &binder, bool always_require_rebind,
+                              const vector<reference<CatalogEntry>> &bound_entries) {
+	// A constant-zone timezone() makes a view incremental, so a current-date value folded into its plan would be
+	// kept. Look for one even without a rebind flag (age() sets none) and inside view and table macro bodies.
+	const bool constant_zone = HasConstantZoneTimezone(plan);
+	if (!always_require_rebind && !constant_zone) {
+		return false;
+	}
+	QueryDependentBindingDetector detector(plan, binder);
+	if (detector.HasQueryDependentValue(query)) {
+		return true;
+	}
+	return constant_zone && std::any_of(bound_entries.begin(), bound_entries.end(), [&](CatalogEntry &entry) {
+		       return !entry.internal && detector.BodyHasQueryDependentValue(entry);
+	       });
 }
 
 static bool WindowColumn(const Expression &expr, string &name) {
@@ -281,23 +365,6 @@ static optional<bool> TimestampLiteralVolatility(const BoundFunctionExpression &
 	return {};
 }
 
-static bool IsLocalTimestampType(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::DATE:
-	case LogicalTypeId::TIMESTAMP:
-	case LogicalTypeId::TIMESTAMP_MS:
-	case LogicalTypeId::TIMESTAMP_NS:
-	case LogicalTypeId::TIMESTAMP_SEC:
-		return true;
-	default:
-		return false;
-	}
-}
-
-static bool IsTimestampTZType(const LogicalType &type) {
-	return type.id() == LogicalTypeId::TIMESTAMP_TZ || type.id() == LogicalTypeId::TIMESTAMP_TZ_NS;
-}
-
 // ICU binds these casts to the session TimeZone, which lowers them to CONSISTENT_WITHIN_QUERY. A cast of the
 // result of now() or another volatile child is still volatile through that child.
 static bool IsTimeZoneCast(const BoundFunctionExpression &cast) {
@@ -309,21 +376,6 @@ static bool IsTimeZoneCast(const BoundFunctionExpression &cast) {
 	auto &target = BoundCastExpression::TargetType(cast);
 	return (IsLocalTimestampType(source) && IsTimestampTZType(target)) ||
 	       (IsTimestampTZType(source) && IsLocalTimestampType(target));
-}
-
-// ICU's timezone(zone, value), also spelled AT TIME ZONE, is CONSISTENT_WITHIN_QUERY because it reads the session
-// Calendar, which a recorded TimeZone pins. TIME WITH TIME ZONE stays volatile: its offset depends on the date.
-static bool IsConstantZoneTimezone(const BoundFunctionExpression &bound) {
-	auto &children = bound.GetChildren();
-	if (bound.Function().GetStability() != FunctionStability::CONSISTENT_WITHIN_QUERY ||
-	    !StringUtil::CIEquals(bound.Function().GetName().GetIdentifierName(), "timezone") || children.size() != 2 ||
-	    children[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-		return false;
-	}
-	auto &zone = children[0]->Cast<BoundConstantExpression>().GetValue();
-	auto &value_type = children[1]->GetReturnType();
-	return zone.type().id() == LogicalTypeId::VARCHAR && !zone.IsNull() &&
-	       (IsLocalTimestampType(value_type) || IsTimestampTZType(value_type));
 }
 
 bool IsVolatileExpression(const Expression &expr, bool pinned_timezone) {
