@@ -2026,7 +2026,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 			upsert_query = compile_join_recompute(SqlUtils::WithoutMultiplicity(column_names),
 			                                      GroupRecomputeAffectedMode::SOURCE_DELTA);
 		} else if (!has_full_outer && !has_left_join &&
-		           TryBuildDuckLakeProjectionKeyRefresh(metadata, target, delta_table_names, data_table, view_query_sql,
+		           TryBuildDuckLakeProjectionKeyRefresh(metadata, target, delta_table_names, data_table, view_query,
 		                                                upsert_query, refresh_delta_activity, publication_scope)) {
 			delta_skip_reason = "SIMPLE_PROJECTION_KEY";
 		} else {

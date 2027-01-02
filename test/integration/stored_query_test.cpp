@@ -109,6 +109,19 @@ int main() {
 		Check(query.FindSource(QualifiedName::Parse("u")).ToString() == "s.u", "the first read of u is s.u");
 		Check(query.FindSource(QualifiedName::Parse("c.s.u")).Path().empty(), "no read is named c.s.u");
 
+		{
+			// A read has a number: its place in the order the reads are found. It names that read and replaces it.
+			StoredQuery joined(context, "SELECT * FROM t a JOIN s.t b ON a.k = b.k JOIN u ON true");
+			auto t = QualifiedName::Parse("t");
+			Check(joined.FindSource(t, 0).ToString() == "t", "the first read of t is t");
+			Check(joined.FindSource(t, 1).ToString() == "s.t", "the second read of t is s.t");
+			Check(joined.FindSource(t, 2).Path().empty(), "t has no third read");
+			Check(!joined.ReplaceSourceOccurrence(t, 2, "d"), "no third read of t to replace");
+			CheckQuery(context, joined, "SELECT * FROM t a JOIN s.t b ON a.k = b.k JOIN u ON true");
+			Check(joined.ReplaceSourceOccurrence(t, 1, "(SELECT * FROM d)"), "the second read of t is replaced");
+			CheckQuery(context, joined, "SELECT * FROM t a JOIN (SELECT * FROM d) AS b ON a.k = b.k JOIN u ON true");
+		}
+
 		// A copy is a tree of its own.
 		auto copy = query.Copy();
 		Check(copy.ReplaceSource(QualifiedName::Parse("t"), "d") == 1, "the copy reads t once");
@@ -202,6 +215,8 @@ int main() {
 		Check(!StoredQuery(context, "SELECT 1; SELECT 2").Valid(), "two statements are no query");
 		Check(!StoredQuery(context, "DELETE FROM t").Valid(), "a DELETE is no query");
 		Check(!StoredQuery(context, "SELECT (").Copy().Valid(), "a copy of no query is no query");
+		Check(!StoredQuery(context, "SELECT (").ReplaceSourceOccurrence(QualifiedName::Parse("t"), 0, "d"),
+		      "no query has no read to replace");
 
 		// Read as the session does, `/` and `~` mean what its settings say. The builtin grammar ignores them.
 		for (auto setting : {"SET integer_division = true", "SET regex_match_operator_semantics = 'full'"}) {

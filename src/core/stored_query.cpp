@@ -31,10 +31,11 @@ bool StoredQuery::NamesSource(const QualifiedName &read, const QualifiedName &so
 	return !parts.empty() && path.size() >= parts.size() && std::equal(parts.rbegin(), parts.rend(), path.rbegin());
 }
 
-QualifiedName StoredQuery::FindSource(const QualifiedName &source) const {
+QualifiedName StoredQuery::FindSource(const QualifiedName &source, idx_t occurrence) const {
 	QualifiedName found;
+	idx_t reads = 0;
 	SqlUtils::VisitSourceReferences(*statement, [&](BaseTableRef &table) {
-		if (found.Path().empty() && NamesSource(table.GetQualifiedName(), source)) {
+		if (NamesSource(table.GetQualifiedName(), source) && reads++ == occurrence) {
 			found = table.GetQualifiedName();
 		}
 	});
@@ -79,6 +80,10 @@ idx_t StoredQuery::ReplaceReads(const QualifiedName &source, TableRef &relation,
 
 idx_t StoredQuery::ReplaceSource(const QualifiedName &source, const string &relation) {
 	return ReplaceReads(source, *ParseRelation(relation), optional_idx());
+}
+
+bool StoredQuery::ReplaceSourceOccurrence(const QualifiedName &source, idx_t occurrence, const string &relation) {
+	return statement && ReplaceReads(source, *ParseRelation(relation), occurrence) == 1;
 }
 
 vector<StoredQuery> StoredQuery::ReplaceEachSource(const QualifiedName &source, const string &relation) const {
