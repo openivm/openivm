@@ -1,0 +1,106 @@
+# name: test/sql/trigger_capture.test
+# description: Plan row triggers before capture and preserve duplicate firings, rollback and prepared writes
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_enable_view_matching = false;
+SET openivm_refresh_mode = 'incremental';
+
+foreach mode optimizer extension debug normal
+
+statement ok
+CREATE TABLE events_{mode}(k INTEGER);
+CREATE TABLE amounts_{mode}(k INTEGER CHECK (k > 0), v INTEGER DEFAULT 77);
+INSERT INTO amounts_{mode} VALUES (1, 10);
+CREATE TRIGGER add_amount_{mode} AFTER INSERT ON events_{mode}
+    FOR EACH ROW INSERT INTO amounts_{mode}(k) VALUES (NEW.k);
+CREATE MATERIALIZED VIEW sums_{mode} AS SELECT k, sum(v) AS s, count(*) AS n FROM amounts_{mode} GROUP BY k;
+CREATE MATERIALIZED VIEW counts_{mode} AS SELECT k, count(*) AS n FROM events_{mode} GROUP BY k;
+
+onlyif mode=optimizer
+statement ok
+PRAGMA disable_optimizer;
+
+onlyif mode=extension
+statement ok
+SET disabled_optimizers = 'extension';
+
+onlyif mode=debug
+statement ok
+SET debug_disable_optimizer = true;
+
+statement ok
+EXPLAIN INSERT INTO events_{mode} VALUES (9);
+BEGIN;
+INSERT INTO events_{mode} VALUES (8);
+
+query III
+SELECT k, v, openivm_multiplicity FROM openivm_delta_amounts_{mode};
+----
+8	77	1
+
+statement ok
+ROLLBACK;
+
+# A failed trigger must roll back the firing statement and both sets of deltas.
+statement error
+INSERT INTO events_{mode} VALUES (7), (-1);
+----
+CHECK constraint failed
+
+query IIII
+SELECT (SELECT count(*) FROM events_{mode}), (SELECT count(*) FROM amounts_{mode}),
+       (SELECT count(*) FROM openivm_delta_events_{mode}), (SELECT count(*) FROM openivm_delta_amounts_{mode});
+----
+0	1	0	0
+
+statement ok
+INSERT INTO events_{mode} VALUES (1), (1), (2);
+PREPARE fire AS INSERT INTO events_{mode} VALUES ($1::INTEGER);
+EXECUTE fire(3);
+CREATE TABLE force_rebind_{mode}(i INTEGER);
+EXPLAIN ANALYZE EXECUTE fire(4);
+DEALLOCATE fire;
+PRAGMA enable_optimizer;
+RESET disabled_optimizers;
+RESET debug_disable_optimizer;
+
+query III
+SELECT k, v, openivm_multiplicity FROM openivm_delta_amounts_{mode} ORDER BY ALL;
+----
+1	77	1
+1	77	1
+2	77	1
+3	77	1
+4	77	1
+
+statement ok
+PRAGMA refresh('counts_{mode}');
+
+query II
+(FROM counts_{mode} EXCEPT ALL SELECT k, count(*) FROM events_{mode} GROUP BY k)
+UNION ALL
+(SELECT k, count(*) FROM events_{mode} GROUP BY k EXCEPT ALL FROM counts_{mode});
+----
+
+statement ok
+PRAGMA refresh('sums_{mode}');
+
+query III
+(FROM sums_{mode} EXCEPT ALL SELECT k, sum(v), count(*) FROM amounts_{mode} GROUP BY k)
+UNION ALL
+(SELECT k, sum(v), count(*) FROM amounts_{mode} GROUP BY k EXCEPT ALL FROM sums_{mode});
+----
+
+query III
+FROM sums_{mode} ORDER BY k;
+----
+1	164	3
+2	77	1
+3	77	1
+4	77	1
+
+endloop
