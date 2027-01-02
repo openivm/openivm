@@ -1917,17 +1917,6 @@ string SqlUtils::ReplaceTableReferenceOccurrence(const string &sql, const string
 	return replaced ? ReplaceMatches(sql, {matches[occurrence]}, replacement) : sql;
 }
 
-vector<string> SqlUtils::ReplaceEachTableReference(const string &sql, const string &table_name,
-                                                   const string &replacement) {
-	vector<string> variants;
-	for (auto &match : CollectTableReferenceMatches(sql, table_name, false)) {
-		string variant = sql;
-		variant.replace(match.start, match.end - match.start, ReplacementFor(sql, match, replacement));
-		variants.push_back(std::move(variant));
-	}
-	return variants;
-}
-
 void SqlUtils::RequireNonNullArguments(const vector<Value> &values, const string &pragma_name) {
 	for (auto &value : values) {
 		if (value.IsNull()) {
