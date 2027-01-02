@@ -6,6 +6,8 @@
 
 namespace duckdb {
 
+class CatalogEntry;
+
 // pinned_timezone: the expression is evaluated under the view's recorded TimeZone, so a cast whose only session
 // input is TimeZone (TIMESTAMP/DATE <-> TIMESTAMPTZ, or a timestamp literal without an offset) is stable.
 bool IsVolatileExpression(const Expression &expr, bool pinned_timezone = false);
@@ -85,7 +87,9 @@ void MergeTopKInputAnalysis(PlanAnalysis &analysis, const PlanAnalysis &input_an
 /// Return whether DuckDB's rebind requirement comes from a query-dependent value rather than a source scan.
 /// The parsed query is needed because DuckDB can fold SQL value functions such as CURRENT_TIMESTAMP before
 /// logical-plan analysis. The bound plan distinguishes those values from same-named source columns.
-bool HasQueryDependentBinding(QueryNode &query, LogicalOperator &plan, Binder &binder, bool always_require_rebind);
+/// `bound_entries` are the catalog entries the binder looked up, whose view and table macro bodies the query hides.
+bool HasQueryDependentBinding(QueryNode &query, LogicalOperator &plan, Binder &binder, bool always_require_rebind,
+                              const vector<reference<CatalogEntry>> &bound_entries);
 
 } // namespace duckdb
 

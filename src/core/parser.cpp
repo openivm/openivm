@@ -626,13 +626,15 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	{
 		auto select_parse_plan_start = create_profile_now();
 		Planner select_planner(context);
+		vector<reference<CatalogEntry>> bound_entries;
+		select_planner.binder->SetCatalogLookupCallback([&](CatalogEntry &entry) { bound_entries.push_back(entry); });
 		PlanWithSourceColumns(select_planner, select_statement.Copy());
 		auto select_plan = std::move(select_planner.plan);
 		// DuckDB can fold query-dependent SQL values before plan analysis. Distinguish
 		// those bindings from DuckLake scans, which require rebind for an unrelated reason.
 		has_query_dependent_binding =
 		    HasQueryDependentBinding(*select_statement.node, *select_plan, *select_planner.binder,
-		                             select_planner.properties.always_require_rebind);
+		                             select_planner.properties.always_require_rebind, bound_entries);
 		auto select_output_names = IdentifiersToStrings(select_planner.names);
 		visible_output_count = select_output_names.size();
 		add_create_profile_step("create_compile_select_plan", select_parse_plan_start);

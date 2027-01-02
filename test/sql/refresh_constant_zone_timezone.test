@@ -1,0 +1,164 @@
+# name: test/sql/refresh_constant_zone_timezone.test
+# description: #383: views with a recorded TimeZone maintain timezone() with a constant zone incrementally
+# group: [sql]
+
+require openivm
+
+require icu
+
+statement ok
+SET openivm_disable_daemon = true;
+SET TimeZone = 'Europe/Amsterdam';
+CREATE TABLE czt(id INTEGER, ts TIMESTAMP, tz TIMESTAMPTZ, d DATE, zone VARCHAR, t TIMETZ);
+
+# 2026-03-08 and 2026-11-01 are the US daylight saving changes, so rows on both sides of each are covered.
+statement ok
+INSERT INTO czt
+SELECT i, TIMESTAMP '2026-03-07 22:00:00' + INTERVAL (i) HOUR,
+       TIMESTAMPTZ '2026-10-31 22:00:00+00' + INTERVAL (i) HOUR,
+       DATE '2026-03-01' + i::INTEGER, CASE WHEN i % 2 = 0 THEN 'US/Pacific' ELSE 'Asia/Kolkata' END, TIMETZ '10:00:00+05'
+FROM range(48) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW czt_utc AS SELECT id, timezone('UTC', timezone('US/Pacific', ts)) AS x FROM czt;
+CREATE MATERIALIZED VIEW czt_at AS SELECT id, tz AT TIME ZONE 'US/Pacific' AS x FROM czt;
+CREATE MATERIALIZED VIEW czt_date AS SELECT id, timezone('US/Pacific', d) AS x FROM czt;
+CREATE MATERIALIZED VIEW czt_day AS
+SELECT date_trunc('day', timezone('US/Pacific', tz)) AS day, count(*) AS n FROM czt GROUP BY 1;
+
+# A zone from a column, TIME WITH TIME ZONE, and reads of the current date stay on full refresh.
+statement ok
+CREATE MATERIALIZED VIEW czt_colzone AS SELECT id, timezone(zone, ts) AS x FROM czt;
+CREATE MATERIALIZED VIEW czt_timetz AS SELECT id, timezone('US/Pacific', t) AS x FROM czt;
+CREATE MATERIALIZED VIEW czt_today AS
+SELECT id, date_diff('day', (tz AT TIME ZONE 'US/Pacific')::DATE, today()) AS x FROM czt;
+CREATE MATERIALIZED VIEW czt_current_date AS
+SELECT id FROM czt WHERE (tz AT TIME ZONE 'US/Pacific')::DATE >= current_date() - 7;
+CREATE MATERIALIZED VIEW czt_age AS SELECT id, age(tz AT TIME ZONE 'US/Pacific') AS x FROM czt;
+
+# DuckDB folds these into the bound plan, some without a rebind flag or behind a view or table macro body.
+statement ok
+CREATE VIEW cv_today AS
+SELECT id, date_diff('day', (tz AT TIME ZONE 'US/Pacific')::DATE, today()) AS x FROM czt;
+CREATE VIEW cv_window AS SELECT id FROM czt WHERE (tz AT TIME ZONE 'US/Pacific')::DATE >= current_date - 7;
+CREATE VIEW cv_nested AS SELECT * FROM cv_today;
+CREATE MACRO tm_today() AS TABLE
+SELECT id, date_diff('day', (tz AT TIME ZONE 'US/Pacific')::DATE, today()) AS x FROM czt;
+CREATE VIEW cv_plain AS SELECT id, tz AT TIME ZONE 'US/Pacific' AS x FROM czt;
+CREATE MATERIALIZED VIEW czt_v_today AS SELECT * FROM cv_today;
+CREATE MATERIALIZED VIEW czt_v_window AS SELECT * FROM cv_window;
+CREATE MATERIALIZED VIEW czt_v_nested AS SELECT * FROM cv_nested;
+CREATE MATERIALIZED VIEW czt_v_macro AS SELECT * FROM tm_today();
+CREATE MATERIALIZED VIEW czt_v_age AS
+SELECT id, tz AT TIME ZONE 'US/Pacific' AS x, extract('year' FROM age(TIMESTAMP '1990-05-01')) AS y FROM czt;
+CREATE MATERIALIZED VIEW czt_v_plain AS SELECT * FROM cv_plain;
+
+query TI
+SELECT view_sql_name, type = 3 FROM openivm_views WHERE view_sql_name LIKE 'czt_%' ORDER BY 1;
+----
+czt_age	true
+czt_at	false
+czt_colzone	true
+czt_current_date	true
+czt_date	false
+czt_day	false
+czt_timetz	true
+czt_today	true
+czt_utc	false
+czt_v_age	true
+czt_v_macro	true
+czt_v_nested	true
+czt_v_plain	false
+czt_v_today	true
+czt_v_window	true
+
+# The stored definition still calls today(), so a later refresh reads that day's date.
+query I
+SELECT count(*) FROM openivm_views WHERE view_sql_name = 'czt_today' AND contains(sql_string, 'today()');
+----
+1
+
+statement ok
+INSERT INTO czt
+SELECT 100 + i, TIMESTAMP '2026-11-01 00:30:00' + INTERVAL (i * 30) MINUTE,
+       TIMESTAMPTZ '2026-03-08 09:00:00+00' + INTERVAL (i * 30) MINUTE,
+       DATE '2026-11-01', 'US/Pacific', TIMETZ '10:00:00+05'
+FROM range(8) r(i);
+DELETE FROM czt WHERE id IN (3, 4, 5);
+UPDATE czt SET ts = ts + INTERVAL 5 HOUR, tz = tz + INTERVAL 5 HOUR WHERE id = 10;
+
+# Neither the refreshing session's TimeZone nor its Calendar changes the result.
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+SET Calendar = 'buddhist';
+
+statement ok
+SET Calendar = 'buddhist';
+PRAGMA refresh('czt_utc');
+SET Calendar = 'gregorian';
+
+query I
+SELECT count(*) FROM (
+    (FROM czt_utc EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt EXCEPT ALL FROM czt_utc));
+----
+0
+
+statement ok
+SET Calendar = 'buddhist';
+PRAGMA refresh('czt_at');
+SET Calendar = 'gregorian';
+
+query I
+SELECT count(*) FROM (
+    (FROM czt_at EXCEPT ALL SELECT id, timezone('US/Pacific', tz) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('US/Pacific', tz) FROM czt EXCEPT ALL FROM czt_at));
+----
+0
+
+statement ok
+SET Calendar = 'buddhist';
+PRAGMA refresh('czt_date');
+SET Calendar = 'gregorian';
+
+query I
+SELECT count(*) FROM (
+    (FROM czt_date EXCEPT ALL SELECT id, timezone('US/Pacific', d) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('US/Pacific', d) FROM czt EXCEPT ALL FROM czt_date));
+----
+0
+
+# Remember the settings the refresh left behind, then compare under Gregorian.
+statement ok
+SET Calendar = 'buddhist';
+BEGIN;
+PRAGMA refresh('czt_day');
+COMMIT;
+SET VARIABLE left_behind = current_setting('TimeZone') || ' ' || current_setting('Calendar');
+SET Calendar = 'gregorian';
+
+query I
+SELECT count(*) FROM (
+    (FROM czt_day EXCEPT ALL SELECT date_trunc('day', timezone('US/Pacific', tz)), count(*) FROM czt GROUP BY 1)
+    UNION ALL
+    (SELECT date_trunc('day', timezone('US/Pacific', tz)), count(*) FROM czt GROUP BY 1 EXCEPT ALL FROM czt_day));
+----
+0
+
+query T
+SELECT getvariable('left_behind');
+----
+Asia/Tokyo buddhist
+
+# A view created under another Calendar records no TimeZone and stays on full refresh.
+statement ok
+SET Calendar = 'buddhist';
+CREATE MATERIALIZED VIEW czt_unpinned AS SELECT id, tz AT TIME ZONE 'US/Pacific' AS x FROM czt;
+
+query II
+SELECT type = 3, creation_timezone IS NULL FROM openivm_views WHERE view_sql_name = 'czt_unpinned';
+----
+true	true
