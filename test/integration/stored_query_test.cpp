@@ -47,6 +47,13 @@ static void CheckReplaceEach(ClientContext &context, const string &sql, const st
 	Check(query.ToSQL() == before, "replacing in copies changed the query itself: " + sql);
 }
 
+// Compares the query with `expected`, both as DuckDB prints them.
+static void CheckQuery(ClientContext &context, const StoredQuery &query, const string &expected) {
+	StoredQuery wanted(context, expected);
+	Check(wanted.Valid(), "cannot parse: " + expected);
+	Check(query.ToSQL() == wanted.ToSQL(), "   gave: " + query.ToSQL() + "\n wanted: " + wanted.ToSQL());
+}
+
 int main() {
 	try {
 		DuckDB db(nullptr);
@@ -126,6 +133,55 @@ int main() {
 		CheckReplaceEach(context, "WITH t AS (SELECT k FROM t) SELECT k FROM t", "t", "d",
 		                 {"WITH t AS (SELECT k FROM d AS t) SELECT k FROM t"});
 		CheckReplaceEach(context, "SELECT k FROM u", "t", "d", {});
+
+		// A filter on the one source of a chain of CTEs goes to the SELECT that reads it, under the read's alias.
+		auto in_keys = [](const string &alias) {
+			return alias + ".k IN (SELECT k FROM keys)";
+		};
+		auto t = QualifiedName::Parse("t");
+		{
+			StoredQuery query(context, "WITH s AS (SELECT k, v FROM t AS x WHERE v > 0) "
+			                           "SELECT k, sum(v) OVER (PARTITION BY k) FROM s");
+			Check(query.TryAddSingleSourceFilter(t, {}, in_keys), "one source in a chain of CTEs takes a filter");
+			CheckQuery(context, query,
+			           "WITH s AS (SELECT k, v FROM t AS x WHERE v > 0 AND x.k IN (SELECT k FROM keys)) "
+			           "SELECT k, sum(v) OVER (PARTITION BY k) FROM s");
+		}
+		{
+			// The source can be read by its public name.
+			StoredQuery query(context, "SELECT k FROM p.t");
+			Check(query.TryAddSingleSourceFilter(QualifiedName::Parse("i.t"), QualifiedName::Parse("p.t"), in_keys),
+			      "a read by the public name takes the filter");
+			CheckQuery(context, query, "SELECT k FROM p.t WHERE t.k IN (SELECT k FROM keys)");
+		}
+		// A second source, a second read, a subquery of an expression and a grouped source leave the query alone.
+		for (auto sql :
+		     {"SELECT k FROM t JOIN u USING (k)", "SELECT k FROM t UNION ALL SELECT k FROM t",
+		      "SELECT k, (SELECT max(k) FROM t) FROM t", "SELECT k, count(*) FROM t GROUP BY k", "SELECT k FROM u"}) {
+			StoredQuery query(context, sql);
+			auto before = query.ToSQL();
+			Check(!query.TryAddSingleSourceFilter(t, {}, in_keys), string("no single source to filter in: ") + sql);
+			Check(query.ToSQL() == before, string("a refused filter changed: ") + sql);
+		}
+		{
+			// Every SELECT that reads only the source takes its filter. A read inside a join keeps all its rows.
+			StoredQuery query(context, "SELECT k FROM t UNION ALL SELECT k FROM u AS o JOIN t USING (k) "
+			                           "UNION ALL SELECT k FROM u");
+			Check(query.AddSourceFilters({{t, {}, in_keys}, {QualifiedName::Parse("u"), {}, in_keys}}),
+			      "two reads take a filter");
+			CheckQuery(
+			    context, query,
+			    "SELECT k FROM t WHERE t.k IN (SELECT k FROM keys) UNION ALL SELECT k FROM u AS o JOIN t USING (k) "
+			    "UNION ALL SELECT k FROM u WHERE u.k IN (SELECT k FROM keys)");
+			auto before = query.ToSQL();
+			Check(!query.AddSourceFilters({{QualifiedName::Parse("w"), {}, in_keys}}), "no read of w to filter");
+			Check(query.ToSQL() == before, "a filter on a source the query does not read changed it");
+		}
+		{
+			StoredQuery none(context, "SELECT (");
+			Check(!none.TryAddSingleSourceFilter(t, {}, in_keys) && !none.AddSourceFilters({{t, {}, in_keys}}),
+			      "no query takes no filter");
+		}
 
 		Check(!StoredQuery(context, "SELECT (").Valid(), "a syntax error is no query");
 		Check(!StoredQuery(context, "SELECT 1; SELECT 2").Valid(), "two statements are no query");
