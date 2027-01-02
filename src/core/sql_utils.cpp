@@ -941,21 +941,17 @@ static bool HasRowSelection(SQLStatement &statement, bool include_windows, bool 
 	return found;
 }
 
-static bool HasRowSelection(const string &query_sql, bool include_windows, bool *has_set_operation = nullptr) {
+static bool HasRowSelection(const string &query_sql, bool include_windows) {
 	auto statement = SqlUtils::TryParseSelect(query_sql);
 	// Unknown shape: report a limit, which only disables optimizations.
-	return !statement || HasRowSelection(*statement, include_windows, has_set_operation);
+	return !statement || HasRowSelection(*statement, include_windows);
 }
 
-bool SqlUtils::HasRowLimit(SQLStatement &statement) {
-	return HasRowSelection(statement, false);
-}
-
-bool SqlUtils::HasRowLimit(const string &query_sql, bool *has_set_operation) {
+bool SqlUtils::HasRowLimit(SQLStatement &statement, bool *has_set_operation) {
 	if (has_set_operation) {
 		*has_set_operation = false;
 	}
-	return HasRowSelection(query_sql, false, has_set_operation);
+	return HasRowSelection(statement, false, has_set_operation);
 }
 
 bool SqlUtils::CanRetractOnInsert(const string &query_sql, bool projection) {

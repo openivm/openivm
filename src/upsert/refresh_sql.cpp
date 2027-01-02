@@ -2019,8 +2019,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 			break;
 		}
 		bool derived_input =
-		    split_shared_storage ||
-		    (metadata.HasJoin(view_name) && HasDerivedProjectionJoinInput(view_query_sql, source_has_left_join));
+		    split_shared_storage || (metadata.HasJoin(view_name) &&
+		                             HasDerivedProjectionJoinInput(view_query_sql, source_has_left_join, &view_query));
 		if (derived_input || (source_has_left_join && !has_left_join && !has_full_outer &&
 		                      !LeftJoinDeltaNullableQuiet(metadata, view_name, fast_paths.active_delta_table_names))) {
 			upsert_query = compile_join_recompute(SqlUtils::WithoutMultiplicity(column_names),
@@ -2068,7 +2068,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 				delta_ts_filter.clear();
 			}
 			upsert_query = CompileProjectionRefresh(
-			    metadata, view_name, delta_table_names, data_table, view_query_sql, delta_ts_filter,
+			    metadata, view_name, delta_table_names, data_table, view_query_sql, view_query, delta_ts_filter,
 			    internal_catalog_prefix, has_full_outer, has_left_join, skip_proj_delete, insert_only,
 			    fast_paths.active_delta_table_names,
 			    target_is_ducklake && !active_facts.compile_only &&

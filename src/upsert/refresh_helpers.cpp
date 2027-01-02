@@ -1288,13 +1288,14 @@ static string BuildFullOuterProjectionRefresh(RefreshMetadata &metadata, const s
 
 static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const string &view_name,
                                               const vector<string> &delta_table_names, const string &view_query_sql,
-                                              const string &affected_source, const string &affected_alias,
-                                              const string &lk, const RefreshMetadata::LeftJoinKeySource &key_source,
+                                              const StoredQuery &view_query, const string &affected_source,
+                                              const string &affected_alias, const string &lk,
+                                              const RefreshMetadata::LeftJoinKeySource &key_source,
                                               bool require_complete_scope, const string &scoped_source = "",
                                               string *scoped_source_query = nullptr) {
 	// Filtering a source below a global limit can promote rows the view never selected.
 	bool has_set_operation = false;
-	if (SqlUtils::HasRowLimit(view_query_sql, require_complete_scope ? &has_set_operation : nullptr)) {
+	if (view_query.HasRowLimit(require_complete_scope ? &has_set_operation : nullptr)) {
 		return "";
 	}
 	// Lineage stores either a raw table name or a qualified SQL identity. Use
@@ -2158,8 +2159,8 @@ string CombineDuckLakeLookupScans(const string &query) {
 
 static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const string &view_name,
                                               const vector<string> &delta_table_names, const string &data_table,
-                                              const string &view_query_sql, const string &qdv,
-                                              const string &delta_ts_filter, const string &lk,
+                                              const string &view_query_sql, const StoredQuery &view_query,
+                                              const string &qdv, const string &delta_ts_filter, const string &lk,
                                               const string &negative_delta_guard, const vector<string> &column_names,
                                               RefreshPublicationScope *signed_scope, const RowIdentity &identity) {
 	bool all_ducklake = AllDuckLakeSources(metadata, view_name, delta_table_names);
@@ -2174,8 +2175,8 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 	auto scoped_source = SqlUtils::QuoteIdentifier("openivm_lj_src_" + view_name);
 	string scoped_source_query;
 	string pushed_query = BuildLeftJoinLineagePushedQuery(
-	    metadata, view_name, delta_table_names, view_query_sql, "openivm_affected", "openivm_lj_aff", lk, key_source,
-	    all_ducklake, scoped_source, retain_scope ? &scoped_source_query : nullptr);
+	    metadata, view_name, delta_table_names, view_query_sql, view_query, "openivm_affected", "openivm_lj_aff", lk,
+	    key_source, all_ducklake, scoped_source, retain_scope ? &scoped_source_query : nullptr);
 	if (pushed_query.empty()) {
 		return "";
 	}
@@ -2232,8 +2233,8 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 static string BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, const string &view_name,
                                                    const vector<string> &column_names,
                                                    const vector<string> &delta_table_names, const string &data_table,
-                                                   const string &view_query_sql, const string &qdv,
-                                                   const string &delta_ts_filter, const string &lk,
+                                                   const string &view_query_sql, const StoredQuery &view_query,
+                                                   const string &qdv, const string &delta_ts_filter, const string &lk,
                                                    bool can_use_runtime_delta_shape, bool nullable_side_quiet,
                                                    const RowIdentity &identity) {
 	// The primary LEFT JOIN delta omits NULL-padding transition corrections. For a single outer join,
@@ -2255,8 +2256,9 @@ static string BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, co
 		if (!metadata.GetLeftJoinKeySource(view_name, key_source)) {
 			return "";
 		}
-		pushed_query = BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query_sql,
-		                                               affected_table, "openivm_lj_aff", lk, key_source, false);
+		pushed_query =
+		    BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query_sql, view_query,
+		                                    affected_table, "openivm_lj_aff", lk, key_source, false);
 		if (pushed_query.empty() || !key_source.cardinality_transition_check_safe) {
 			return "";
 		}
@@ -2279,8 +2281,8 @@ static string BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, co
 	if (!nullable_side_quiet) {
 		string transition_source = "(SELECT " + lk + " FROM " + stats_table + " WHERE NOT openivm_safe)";
 		transition_query =
-		    BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query_sql, transition_source,
-		                                    "openivm_lj_transition", lk, key_source, true);
+		    BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query_sql, view_query,
+		                                    transition_source, "openivm_lj_transition", lk, key_source, true);
 		if (transition_query.empty()) {
 			return "";
 		}
@@ -2378,10 +2380,11 @@ static string BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, co
 static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const string &view_name,
                                              const vector<string> &column_names,
                                              const vector<string> &delta_table_names, const string &data_table,
-                                             const string &view_query_sql, const string &delta_ts_filter,
-                                             const string &catalog_prefix, bool can_use_runtime_delta_shape,
-                                             bool nullable_side_quiet, const RowIdentity &identity,
-                                             RefreshPublicationScope *signed_scope, bool *scratch_keys_only) {
+                                             const string &view_query_sql, const StoredQuery &view_query,
+                                             const string &delta_ts_filter, const string &catalog_prefix,
+                                             bool can_use_runtime_delta_shape, bool nullable_side_quiet,
+                                             const RowIdentity &identity, RefreshPublicationScope *signed_scope,
+                                             bool *scratch_keys_only) {
 	string qdv = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string lk = SqlUtils::QuoteIdentifier(string(openivm::LEFT_KEY_COL));
 	string mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
@@ -2394,8 +2397,8 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
 		                       "openivm_delta_shape." + mul + " < 0 LIMIT 1)";
 	}
 	string hybrid_refresh = BuildLeftJoinHybridProjectionRefresh(
-	    metadata, view_name, column_names, delta_table_names, data_table, view_query_sql, qdv, delta_ts_filter, lk,
-	    can_use_runtime_delta_shape, nullable_side_quiet, identity);
+	    metadata, view_name, column_names, delta_table_names, data_table, view_query_sql, view_query, qdv,
+	    delta_ts_filter, lk, can_use_runtime_delta_shape, nullable_side_quiet, identity);
 	if (!hybrid_refresh.empty()) {
 		return hybrid_refresh;
 	}
@@ -2405,7 +2408,7 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
 	}
 	string affected = "EXISTS (SELECT 1 FROM " + qdv + " _d WHERE _d." + lk + " IS NOT DISTINCT FROM ";
 	auto pushed_refresh = TryBuildLeftJoinLineagePushdown(metadata, view_name, delta_table_names, data_table,
-	                                                      view_query_sql, qdv, delta_ts_filter, lk,
+	                                                      view_query_sql, view_query, qdv, delta_ts_filter, lk,
 	                                                      negative_delta_guard, column_names, signed_scope, identity);
 	if (pushed_refresh.empty()) {
 		pushed_refresh = BuildDeleteInsertRefreshSQL(data_table, view_query_sql, "openivm_lj",
@@ -2461,10 +2464,11 @@ bool LeftJoinDeltaNullableQuiet(RefreshMetadata &metadata, const string &view_na
 
 string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_name,
                                 const vector<string> &delta_table_names, const string &data_table,
-                                const string &view_query_sql, const string &delta_ts_filter,
-                                const string &catalog_prefix, bool has_full_outer, bool has_left_join,
-                                bool skip_proj_delete, bool insert_only, const vector<string> &active_delta_table_names,
-                                bool can_use_runtime_delta_shape, string *appended_rows, const RowIdentity &identity,
+                                const string &view_query_sql, const StoredQuery &view_query,
+                                const string &delta_ts_filter, const string &catalog_prefix, bool has_full_outer,
+                                bool has_left_join, bool skip_proj_delete, bool insert_only,
+                                const vector<string> &active_delta_table_names, bool can_use_runtime_delta_shape,
+                                string *appended_rows, const RowIdentity &identity,
                                 RefreshPublicationScope *left_join_signed_scope, bool *scratch_keys_only) {
 	if (has_full_outer) {
 		return BuildFullOuterProjectionRefresh(metadata, view_name, delta_table_names, data_table, view_query_sql,
@@ -2474,7 +2478,7 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
 		bool nullable_side_quiet = LeftJoinDeltaNullableQuiet(metadata, view_name, active_delta_table_names);
 		if (!insert_only || !nullable_side_quiet) {
 			return BuildLeftJoinProjectionRefresh(metadata, view_name, identity.columns, delta_table_names, data_table,
-			                                      view_query_sql, delta_ts_filter, catalog_prefix,
+			                                      view_query_sql, view_query, delta_ts_filter, catalog_prefix,
 			                                      can_use_runtime_delta_shape, nullable_side_quiet, identity,
 			                                      left_join_signed_scope, scratch_keys_only);
 		}

@@ -102,6 +102,16 @@ bool StoredQuery::AddSourceFilters(const vector<SqlUtils::SourceFilter> &filters
 	return statement && SqlUtils::AddSourceFilters(*statement, filters);
 }
 
+bool StoredQuery::HasRowLimit(bool *has_set_operation) const {
+	if (statement) {
+		return SqlUtils::HasRowLimit(*statement, has_set_operation);
+	}
+	if (has_set_operation) {
+		*has_set_operation = false;
+	}
+	return true;
+}
+
 string StoredQuery::ToSQL() const {
 	return statement->ToString();
 }

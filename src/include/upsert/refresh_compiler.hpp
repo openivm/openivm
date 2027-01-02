@@ -184,7 +184,8 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 
 //! Whether an inner join reads a grouped, deduplicated, windowed, or LEFT/RIGHT JOIN input.
 //! ORDER BY/LIMIT inputs already provide signed row changes through CompileTopKDelta.
-bool HasDerivedProjectionJoinInput(const string &sql, bool has_outer_join);
+//! `parsed` is the parse of `sql`, from a caller that has one.
+bool HasDerivedProjectionJoinInput(const string &sql, bool has_outer_join, optional_ptr<StoredQuery> parsed = nullptr);
 
 /// Aux-state DBSP-correct DISTINCT pipeline. v0: single-source view, single SUM
 /// aggregate. Generates a multi-statement SQL batch:

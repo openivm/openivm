@@ -80,7 +80,7 @@ string, a comment or an expression is no source, and a replaced read keeps its a
 It also checks the copies that replace one read each, which a self-join needs, and that
 a query read as the session reads it follows the session's settings for `/` and `~`.
 For a filter on a source it checks which reads take it, and that a refused filter leaves
-the query as it was.
+the query as it was. It checks where a row limit counts.
 
 ## Deterministic concurrency checks
 
