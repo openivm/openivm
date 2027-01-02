@@ -887,7 +887,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 	                     "; target_ducklake=" + string(target_is_ducklake ? "true" : "false"));
 	bool adaptive_refresh = SqlUtils::GetBoolSetting(context, "openivm_adaptive_refresh", false);
 	auto qualify_start = profile_now();
-	auto view_time_travel_pins = PrepareViewQuerySources(context, target, view_query_sql, delta_sources);
+	// The one parse of the view in a refresh, as the session reads it. A compiler that changes the tree copies it.
+	auto view_query = StoredQuery::ParseAsSession(context, view_query_sql);
+	auto view_time_travel_pins = PrepareViewQuerySources(context, target, view_query, view_query_sql, delta_sources);
 	// Zero-sign state is partly DuckDB-only: only the native program repairs nested keys from the nested counts, and
 	// only DuckDB evaluates the openivm_neg_sign witness. Every other target starts from a stored query whose nested
 	// zero-sign counts count nothing and whose witness is the target's own expression (in the bound plan, not by
@@ -900,7 +902,11 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 		return RenderStoredViewQueryForDialect(context, query, {}, SqlDialect::DUCKDB, view_time_travel_pins,
 		                                       creation_search_path, false, "", target_dialect);
 	};
-	view_query_sql = target_view_query(view_query_sql);
+	auto target_query = target_view_query(view_query_sql);
+	if (target_query != view_query_sql) {
+		view_query_sql = std::move(target_query);
+		view_query = StoredQuery::ParseAsSession(context, view_query_sql);
+	}
 	// Text-only refresh paths still need restoration. Plan-based paths already carry typed snapshots;
 	// DuckDB output uses the unpinned local source query and must not acquire foreign pins.
 	// A direct native refresh executes this program at once, under the mutation gate and in one
@@ -1639,7 +1645,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 	};
 	auto compile_group_recompute = [&](vector<string> keys, GroupRecomputeAffectedMode affected_mode,
 	                                   const string &affected_query, bool emit_cascade,
-	                                   const GroupRecomputeOutputOptions &output = {}) -> string {
+	                                   GroupRecomputeOutputOptions output) -> string {
 		if (group_recompute_sources.empty() && !active_facts.compile_only) {
 			OPENIVM_DEBUG_PRINT("[UPSERT] GROUP_RECOMPUTE has no active deltas after filtering\n");
 			return "";
@@ -1679,6 +1685,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 		OPENIVM_DEBUG_PRINT("[UPSERT] GROUP_RECOMPUTE (%zu group cols, %zu sources, affected_mode=%s)\n", keys.size(),
 		                    delta_specs.size(), GroupRecomputeAffectedModeName(affected_mode));
 		ScopedViewSearchPath binding_path(context, creation_search_path);
+		output.view_query = &view_query;
 		return CompileGroupRecompute(context, view_name, view_query_sql, keys, delta_specs, internal_catalog_prefix,
 		                             emit_cascade, affected_mode, affected_query, has_source_deletes, row_identity,
 		                             output);
@@ -1727,7 +1734,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 		if (target_dialect == SqlDialect::SPARK) {
 			output.render_query = render_spark_group_query;
 		}
-		return compile_group_recompute(keys, affected_mode, "", emit_cascade_delta_for_recompute, output);
+		return compile_group_recompute(keys, affected_mode, "", emit_cascade_delta_for_recompute, std::move(output));
 	};
 	AggregateGroupsOutcome aggregate_outcome;
 	vector<GroupRecomputeDeltaSpec> aggregate_recompute_delta_specs;
@@ -2418,7 +2425,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 		if (caller_transaction && refresh_delta_activity && !active_facts.compile_only &&
 		    !refresh_delta_activity->current_source_query.empty()) {
 			output.union_source_query = refresh_delta_activity->current_source_query;
-			PrepareViewQuerySources(context, target, output.union_source_query, delta_sources);
+			auto union_source = StoredQuery::ParseAsSession(context, output.union_source_query);
+			PrepareViewQuerySources(context, target, union_source, output.union_source_query, delta_sources);
 		}
 		// Every Spark query text is the target's own rendering of the stored plan: DIRECT_SOURCE_KEYS guards its
 		// source scans in the rendered AST, since its affected-key table cannot be bound at compile time.
@@ -2437,7 +2445,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target,
 		}
 		upsert_query = compile_group_recompute(group_cols, affected_mode,
 		                                       target_view_query(metadata.GetGroupRecomputeAffectedQuery(view_name)),
-		                                       emit_cascade_delta_for_recompute, output);
+		                                       emit_cascade_delta_for_recompute, std::move(output));
 		break;
 	}
 	case RefreshType::TOP_K:

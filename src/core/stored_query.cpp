@@ -1,6 +1,7 @@
 #include "core/stored_query.hpp"
 
 #include "core/sql_utils.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 
@@ -10,12 +11,18 @@ StoredQuery::StoredQuery(ClientContext &context, const string &sql) : options(Sq
 	statement = SqlUtils::TryParseSelect(sql, options);
 }
 
+StoredQuery StoredQuery::ParseAsSession(ClientContext &context, const string &sql) {
+	Parser parser(context);
+	return StoredQuery(SqlUtils::TryParseSelect(sql, parser), SqlUtils::BuiltinParserOptions(context));
+}
+
 StoredQuery::StoredQuery(unique_ptr<SelectStatement> statement_p, const ParserOptions &options)
     : statement(std::move(statement_p)), options(options) {
 }
 
 StoredQuery StoredQuery::Copy() const {
-	return StoredQuery(unique_ptr_cast<SQLStatement, SelectStatement>(statement->Copy()), options);
+	return StoredQuery(statement ? unique_ptr_cast<SQLStatement, SelectStatement>(statement->Copy()) : nullptr,
+	                   options);
 }
 
 bool StoredQuery::NamesSource(const QualifiedName &read, const QualifiedName &source) {
@@ -24,7 +31,7 @@ bool StoredQuery::NamesSource(const QualifiedName &read, const QualifiedName &so
 	return !parts.empty() && path.size() >= parts.size() && std::equal(parts.rbegin(), parts.rend(), path.rbegin());
 }
 
-QualifiedName StoredQuery::FindSource(const QualifiedName &source) {
+QualifiedName StoredQuery::FindSource(const QualifiedName &source) const {
 	QualifiedName found;
 	SqlUtils::VisitSourceReferences(*statement, [&](BaseTableRef &table) {
 		if (found.Path().empty() && NamesSource(table.GetQualifiedName(), source)) {
@@ -34,26 +41,33 @@ QualifiedName StoredQuery::FindSource(const QualifiedName &source) {
 	return found;
 }
 
-idx_t StoredQuery::CountSource(const QualifiedName &source) {
+idx_t StoredQuery::CountSource(const QualifiedName &source) const {
 	idx_t reads = 0;
 	SqlUtils::VisitSourceReferences(
 	    *statement, [&](BaseTableRef &table) { reads += NamesSource(table.GetQualifiedName(), source); });
 	return reads;
 }
 
-idx_t StoredQuery::ReplaceSource(const QualifiedName &source, const string &relation) {
+unique_ptr<TableRef> StoredQuery::ParseRelation(const string &relation) const {
 	auto parsed = SqlUtils::TryParseSelect("SELECT * FROM " + relation, options);
 	if (!parsed || parsed->node->type != QueryNodeType::SELECT_NODE) {
 		throw InternalException("OpenIVM cannot read a source from \"%s\"", relation);
 	}
-	auto &replacement = *parsed->node->Cast<SelectNode>().from_table;
+	return std::move(parsed->node->Cast<SelectNode>().from_table);
+}
+
+idx_t StoredQuery::ReplaceReads(const QualifiedName &source, TableRef &relation, optional_idx only) {
+	idx_t reads = 0;
 	idx_t replaced = 0;
 	SqlUtils::RewriteSourceReferences(*statement, [&](unique_ptr<TableRef> &ref) {
 		auto &table = ref->Cast<BaseTableRef>();
 		if (!NamesSource(table.GetQualifiedName(), source)) {
 			return;
 		}
-		auto read = replacement.Copy();
+		if (only.IsValid() && reads++ != only.GetIndex()) {
+			return;
+		}
+		auto read = relation.Copy();
 		read->alias = table.alias.empty() ? table.Table() : table.alias;
 		read->column_name_alias = std::move(table.column_name_alias);
 		read->sample = std::move(table.sample);
@@ -61,6 +75,22 @@ idx_t StoredQuery::ReplaceSource(const QualifiedName &source, const string &rela
 		replaced++;
 	});
 	return replaced;
+}
+
+idx_t StoredQuery::ReplaceSource(const QualifiedName &source, const string &relation) {
+	return ReplaceReads(source, *ParseRelation(relation), optional_idx());
+}
+
+vector<StoredQuery> StoredQuery::ReplaceEachSource(const QualifiedName &source, const string &relation) const {
+	auto replacement = ParseRelation(relation);
+	vector<StoredQuery> variants;
+	auto reads = CountSource(source);
+	variants.reserve(reads);
+	for (idx_t read = 0; read < reads; read++) {
+		variants.push_back(Copy());
+		variants.back().ReplaceReads(source, *replacement, read);
+	}
+	return variants;
 }
 
 string StoredQuery::ToSQL() const {

@@ -357,8 +357,10 @@ vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &m
                                                               optional_ptr<const DeltaActivityResult> activity);
 optional<QualifiedName> ResolvePublicRefreshSource(RefreshMetadata &metadata, const string &source_name,
                                                    const string &catalog_name, const string &schema_name);
+// Qualifies the sources of a view query and takes out its time travel pins. `view_query` is the parse of
+// `view_query_sql`, and both change together.
 openivm::TimeTravelPins PrepareViewQuerySources(ClientContext &context, const RefreshTarget &target,
-                                                string &view_query_sql,
+                                                StoredQuery &view_query, string &view_query_sql,
                                                 const vector<RefreshMetadata::DeltaSource> &delta_sources);
 
 DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMetadata &metadata,

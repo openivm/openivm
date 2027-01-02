@@ -18,6 +18,7 @@ namespace duckdb {
 
 class BaseTableRef;
 class CatalogSearchPath;
+class Parser;
 class SelectNode;
 class SelectStatement;
 class TableCatalogEntry;
@@ -104,6 +105,7 @@ public:
 	// Null for a parse error, multiple statements, or a statement other than SELECT.
 	static unique_ptr<SelectStatement> TryParseSelect(const string &sql);
 	static unique_ptr<SelectStatement> TryParseSelect(const string &sql, const ParserOptions &options);
+	static unique_ptr<SelectStatement> TryParseSelect(const string &sql, Parser &parser);
 	static void ForEachSelectExpression(SelectNode &node,
 	                                    const std::function<void(unique_ptr<ParsedExpression> &)> &visit);
 	static void VisitSubqueries(ParsedExpression &expr, const std::function<void(QueryNode &)> &visit);

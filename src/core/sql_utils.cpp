@@ -1192,6 +1192,10 @@ unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql) {
 
 unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql, const ParserOptions &options) {
 	Parser parser(options);
+	return TryParseSelect(sql, parser);
+}
+
+unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql, Parser &parser) {
 	try {
 		parser.ParseQuery(sql);
 	} catch (const ParserException &) {

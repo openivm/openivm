@@ -14,8 +14,12 @@ namespace duckdb {
 // comment or an expression is no source.
 class StoredQuery {
 public:
-	// Parses `sql` with the session's expression depth. Not Valid() when it is not one SELECT statement.
+	// Parses `sql` with the builtin grammar and the session's expression depth. Not Valid() when it is not one
+	// SELECT statement.
 	StoredQuery(ClientContext &context, const string &sql);
+	// Parses `sql` as the session does: its settings decide what `/` and `~` mean. A refresh reads its view this
+	// way, because it prints the tree as the view's query and the session then runs that text.
+	static StoredQuery ParseAsSession(ClientContext &context, const string &sql);
 
 	bool Valid() const {
 		return statement != nullptr;
@@ -30,17 +34,23 @@ public:
 	// So `t` names `s.t` and `c.s.t`, and `s.t` does not name `t`.
 	static bool NamesSource(const QualifiedName &read, const QualifiedName &source);
 	// The name the query first reads `source` by, or an empty name when it does not read it.
-	QualifiedName FindSource(const QualifiedName &source);
-	idx_t CountSource(const QualifiedName &source);
+	QualifiedName FindSource(const QualifiedName &source) const;
+	idx_t CountSource(const QualifiedName &source) const;
 	// Replaces every read of `source` with `relation`, a table name or a query in parentheses, and returns their
 	// number. The replacement keeps the alias of the read, or gets the table's name as its alias, so a column that
 	// is qualified with either still binds. A time travel clause goes: `relation` says which rows to read.
 	idx_t ReplaceSource(const QualifiedName &source, const string &relation);
+	// One copy of the query for each read of `source`, in the order the reads are found, with `relation` in the
+	// place of that read alone. A self-join gets two copies, each with the other arm as it was.
+	vector<StoredQuery> ReplaceEachSource(const QualifiedName &source, const string &relation) const;
 
 	string ToSQL() const;
 
 private:
 	StoredQuery(unique_ptr<SelectStatement> statement, const ParserOptions &options);
+	unique_ptr<TableRef> ParseRelation(const string &relation) const;
+	// Replaces the reads of `source` with copies of `relation`, or only the read numbered `only`.
+	idx_t ReplaceReads(const QualifiedName &source, TableRef &relation, optional_idx only);
 
 	unique_ptr<SelectStatement> statement;
 	// A replacement is parsed as the query was.

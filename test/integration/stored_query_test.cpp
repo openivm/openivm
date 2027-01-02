@@ -29,6 +29,24 @@ static void CheckReplace(ClientContext &context, const string &sql, const string
 	Check(query.CountSource(name) == 0, "a read of " + source + " remains in: " + query.ToSQL());
 }
 
+// Replaces each read of `source` in a copy of its own and compares the copies, in order, with `expected`.
+static void CheckReplaceEach(ClientContext &context, const string &sql, const string &source, const string &relation,
+                             const vector<string> &expected) {
+	StoredQuery query(context, sql);
+	Check(query.Valid(), "cannot parse: " + sql);
+	auto before = query.ToSQL();
+	auto variants = query.ReplaceEachSource(QualifiedName::Parse(source), relation);
+	Check(variants.size() == expected.size(),
+	      "expected " + to_string(expected.size()) + " variants of: " + sql + ", found " + to_string(variants.size()));
+	for (idx_t i = 0; i < expected.size(); i++) {
+		StoredQuery wanted(context, expected[i]);
+		Check(wanted.Valid(), "cannot parse: " + expected[i]);
+		Check(variants[i].ToSQL() == wanted.ToSQL(), "variant " + to_string(i) + " of: " + sql + "\n   gave: " +
+		                                                 variants[i].ToSQL() + "\n wanted: " + wanted.ToSQL());
+	}
+	Check(query.ToSQL() == before, "replacing in copies changed the query itself: " + sql);
+}
+
 int main() {
 	try {
 		DuckDB db(nullptr);
@@ -89,9 +107,44 @@ int main() {
 		Check(copy.ReplaceSource(QualifiedName::Parse("t"), "d") == 1, "the copy reads t once");
 		Check(query.CountSource(QualifiedName::Parse("t")) == 1, "the original still reads t");
 
+		// One copy for each read, with the other reads as they were: each arm of a self-join, a CTE and the
+		// query that follows it, a subquery of an expression.
+		CheckReplaceEach(context, "SELECT * FROM t a JOIN t b ON a.k = b.k", "t", "(SELECT * FROM d)",
+		                 {"SELECT * FROM (SELECT * FROM d) AS a JOIN t b ON a.k = b.k",
+		                  "SELECT * FROM t a JOIN (SELECT * FROM d) AS b ON a.k = b.k"});
+		CheckReplaceEach(context, "WITH c AS (SELECT k FROM t) SELECT k FROM c JOIN s.t AS o USING (k)", "t", "d",
+		                 {"WITH c AS (SELECT k FROM d AS t) SELECT k FROM c JOIN s.t AS o USING (k)",
+		                  "WITH c AS (SELECT k FROM t) SELECT k FROM c JOIN d AS o USING (k)"});
+		CheckReplaceEach(context, "SELECT k FROM t WHERE k IN (SELECT k FROM t AS i)", "t", "d",
+		                 {"SELECT k FROM d AS t WHERE k IN (SELECT k FROM t AS i)",
+		                  "SELECT k FROM t WHERE k IN (SELECT k FROM d AS i)"});
+		// Only the replaced read loses its time travel clause.
+		CheckReplaceEach(context, "SELECT * FROM t AT (VERSION => 3) JOIN t AS o AT (VERSION => 4) USING (k)", "t", "d",
+		                 {"SELECT * FROM d AS t JOIN t AS o AT (VERSION => 4) USING (k)",
+		                  "SELECT * FROM t AT (VERSION => 3) JOIN d AS o USING (k)"});
+		// A CTE that hides the table is read once, and a query that does not read the table has no variant.
+		CheckReplaceEach(context, "WITH t AS (SELECT k FROM t) SELECT k FROM t", "t", "d",
+		                 {"WITH t AS (SELECT k FROM d AS t) SELECT k FROM t"});
+		CheckReplaceEach(context, "SELECT k FROM u", "t", "d", {});
+
 		Check(!StoredQuery(context, "SELECT (").Valid(), "a syntax error is no query");
 		Check(!StoredQuery(context, "SELECT 1; SELECT 2").Valid(), "two statements are no query");
 		Check(!StoredQuery(context, "DELETE FROM t").Valid(), "a DELETE is no query");
+		Check(!StoredQuery(context, "SELECT (").Copy().Valid(), "a copy of no query is no query");
+
+		// Read as the session does, `/` and `~` mean what its settings say. The builtin grammar ignores them.
+		for (auto setting : {"SET integer_division = true", "SET regex_match_operator_semantics = 'full'"}) {
+			auto set = con.Query(setting);
+			Check(!set->HasError(), set->GetError());
+		}
+		string operators = "SELECT a / 2, b ~ 'x' FROM t";
+		auto as_session = StoredQuery::ParseAsSession(context, operators).ToSQL();
+		Check(StringUtil::Contains(as_session, "//") && StringUtil::Contains(as_session, "regexp_full_match"),
+		      "the session divides integers and matches the whole string: " + as_session);
+		auto builtin = StoredQuery(context, operators).ToSQL();
+		Check(!StringUtil::Contains(builtin, "//") && !StringUtil::Contains(builtin, "regexp_full_match"),
+		      "the builtin grammar ignores the session's settings: " + builtin);
+		Check(!StoredQuery::ParseAsSession(context, "SELECT (").Valid(), "a syntax error is no query for a session");
 	} catch (std::exception &ex) {
 		std::cerr << ErrorData(ex).Message() << "\n";
 		return 1;
