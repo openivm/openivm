@@ -1,6 +1,4 @@
-#include "duckdb/transaction/duck_transaction.hpp"
-#include "duckdb/storage/table/scan_state.hpp"
-#include "duckdb/storage/data_table.hpp"
+#include "core/metadata_rows.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "core/lake_transaction.hpp"
@@ -50,26 +48,14 @@ Value ViewListValue(const vector<string> &values, bool window_columns, optional<
 // Read the caller's snapshot, including metadata inserted earlier in this
 // transaction. A helper SQL connection would miss uncommitted stale rows.
 static bool HasViewMetadata(ClientContext &context, TableCatalogEntry &table, const string &view_name) {
-	auto &transaction = DuckTransaction::Get(context, table.catalog);
-	auto &storage = table.GetStorage();
-	vector<StorageIndex> columns;
-	columns.emplace_back(table.GetColumn("view_name").StorageOid());
-	TableScanState scan;
-	storage.InitializeScan(context, transaction, scan, columns);
-	DataChunk rows;
-	rows.Initialize(Allocator::Get(context), {LogicalType::VARCHAR});
-	while (true) {
-		rows.Reset();
-		storage.Scan(transaction, rows, scan);
-		if (rows.size() == 0) {
-			return false;
-		}
+	return ScanNativeTableUntil(context, table, {"view_name"}, nullptr, [&](DataChunk &rows) {
 		for (idx_t row = 0; row < rows.size(); row++) {
 			if (rows.GetValue(0, row).ToString() == view_name) {
 				return true;
 			}
 		}
-	}
+		return false;
+	});
 }
 
 namespace {
@@ -100,8 +86,9 @@ struct MetadataColumn {
 } // namespace
 
 static const vector<std::pair<string, vector<MetadataColumn>>> &MetadataTableDefinitions() {
-	// Matcher metadata columns (signature_hash..nullified_columns_json) stay NULL unless
-	// openivm_enable_view_matching=true. Remote catalogs instead track a per-view refresh_epoch:
+	// Only signature_hash and canonical_plan_blob are matcher keys. They require
+	// opt-in at creation. Keep legacy JSON columns for BY NAME catalog migration.
+	// Remote catalogs instead track a per-view refresh_epoch:
 	// an epoch bump marks a view whose lease was overrun, so the next refresh recomputes it.
 	// Refresh hooks run custom SQL on MV refresh; mode: 'replace' (instead of ivm), 'before', 'after'.
 	// Refresh history stores execution stats for learned cost model calibration, per strategy.
@@ -182,10 +169,6 @@ static const vector<std::pair<string, vector<MetadataColumn>>> &MetadataTableDef
 	     {"refresh_id varchar, view_name varchar, profile_timestamp timestamp default current_timestamp, "
 	      "step_order integer, step_name varchar, duration_ms bigint, detail varchar",
 	      "primary key(refresh_id, step_order)"}},
-	    {openivm::MATCH_LOG_TABLE,
-	     {"query_hash UBIGINT, log_timestamp TIMESTAMP, matched_view VARCHAR, chosen_strategy VARCHAR, "
-	      "bypass_cost_est DOUBLE, chosen_cost_est DOUBLE, actual_duration_ms BIGINT",
-	      "PRIMARY KEY (query_hash, log_timestamp)"}},
 	    {openivm::COMPILED_PROGRAMS_TABLE,
 	     {"view_name varchar, view_catalog varchar, view_schema varchar, view_sql_name varchar, operation varchar, "
 	      "version integer, statement_count integer, compilation_id varchar, compiled_at timestamp, "
@@ -250,8 +233,6 @@ void AppendMetadataSchemaDDL(ClientContext &context, const string &catalog, cons
 	if (remote) {
 		// Clients sharing remote metadata serialize refreshes per view through a lease.
 		tables.push_back(openivm::REFRESH_LEASE_TABLE);
-	} else {
-		tables.push_back(openivm::MATCH_LOG_TABLE);
 	}
 	for (auto &table : tables) {
 		auto target = SqlUtils::FullName(catalog, schema, table);
@@ -344,12 +325,12 @@ void InitializeMVMetadata(ClientContext &context, Connection &con, const string 
 	    "v.creation_search_path, v.creation_timezone, d.source_table_id, "
 	    "d.delta_schema, d.delta_table_name, h.mode, r.strategy, p.step_order, dep.edge_kind, "
 	    "cp.last_outcome, cs.sql" +
-	    string(remote ? ", v.refresh_epoch, l.owner" : ", m.query_hash") + " FROM " + table(openivm::VIEWS_TABLE) +
+	    string(remote ? ", v.refresh_epoch, l.owner" : "") + " FROM " + table(openivm::VIEWS_TABLE) +
 	    " v, " + table(openivm::DELTA_TABLES_TABLE) + " d, " + table(openivm::REFRESH_HOOKS_TABLE) + " h, " +
 	    table(openivm::HISTORY_TABLE) + " r, " + table(openivm::PROFILE_TABLE) + " p, " +
 	    table(openivm::MV_DEPS_TABLE) + " dep, " + table(openivm::COMPILED_PROGRAMS_TABLE) + " cp, " +
-	    table(openivm::COMPILED_STATEMENTS_TABLE) + " cs, " +
-	    (remote ? table(openivm::REFRESH_LEASE_TABLE) + " l" : table(openivm::MATCH_LOG_TABLE) + " m") + " LIMIT 0";
+	    table(openivm::COMPILED_STATEMENTS_TABLE) + " cs" +
+	    (remote ? ", " + table(openivm::REFRESH_LEASE_TABLE) + " l" : "") + " LIMIT 0";
 	InitializeSharedDDL(
 	    context, con, probe,
 	    [&](vector<string> &ddl) { AppendMetadataSchemaDDL(*con.context, catalog, schema, ddl, remote); },

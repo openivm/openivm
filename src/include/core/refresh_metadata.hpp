@@ -78,6 +78,9 @@ public:
 	// openivm_metadata_schema, or main when it is unset. Explicit transactions retain their
 	// recorded or caller-visible registry even if the setting changes before commit/rollback.
 	static MetadataLocation ResolveLocation(ClientContext &context, Connection &con, const string &view_catalog = "");
+	// Resolve an existing registry in the caller's native catalog and snapshot. A separate metadata
+	// catalog cannot participate in this lookup. No helper connection or remote discovery.
+	static optional<MetadataLocation> ResolveLocalLocation(ClientContext &context, Catalog &catalog);
 	// The same for MetadataLocator::Owner.
 	static MetadataLocation OwnerLocation(ClientContext &context, Connection &con, const string &view_catalog);
 	static MetadataLocation UseCatalog(ClientContext &context, Connection &con, const string &view_catalog = "");
@@ -258,6 +261,11 @@ public:
 		int64_t total = 0;
 		int64_t deletes = 0;
 	};
+
+	// The caller's native snapshot, including its uncommitted changes. Refresh needs full counts.
+	// A read can stop at the first pending change and must decline on an unusable cursor or table.
+	static DeltaChangeStats GetNativeDeltaChangeStats(ClientContext &context, const DeltaSource &source);
+	static bool NativeDeltaHasNoPendingRows(ClientContext &context, TableCatalogEntry &delta, const Value &watermark);
 
 	DeltaChangeStats GetStandardDeltaChangeStats(const string &delta_table_sql, const string &last_update);
 	// The stats of several native deltas in one statement, in input order. An empty watermark, or a

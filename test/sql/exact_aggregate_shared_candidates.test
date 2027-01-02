@@ -1,0 +1,75 @@
+# name: test/sql/exact_aggregate_shared_candidates.test
+# description: Identical exact keys can have different native watermarks
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_enable_view_matching = true;
+CREATE TABLE amounts(k INTEGER, v INTEGER);
+INSERT INTO amounts VALUES (1,10);
+CREATE MATERIALIZED VIEW first_totals AS SELECT k, sum(v) AS s FROM amounts GROUP BY k;
+CREATE MATERIALIZED VIEW other_totals AS SELECT k, sum(v) AS revenue FROM amounts GROUP BY k;
+
+statement ok writer
+SET openivm_enable_view_matching = false;
+INSERT INTO amounts VALUES (1,77);
+PRAGMA refresh('other_totals');
+
+query II writer
+(FROM other_totals EXCEPT ALL SELECT k, sum(v) FROM amounts GROUP BY k)
+UNION ALL
+(SELECT k, sum(v) FROM amounts GROUP BY k EXCEPT ALL FROM other_totals);
+----
+
+# Only the second candidate can answer. Returning the first one would give 10.
+
+query II
+FROM first_totals;
+----
+1	10
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*openivm_visible_[\s\S]*
+
+query II
+SELECT k, sum(v) FROM amounts GROUP BY k;
+----
+1	87
+
+# Even a single pending deletion among older retained rows blocks both views.
+
+statement ok writer
+DELETE FROM amounts WHERE v = 10;
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+query II
+SELECT k, sum(v) FROM amounts GROUP BY k;
+----
+1	77
+
+# A NULL timestamp cannot establish that the deletion was already consumed.
+# Inject this fault only in the disposable registry at the end of the test.
+
+statement ok writer
+UPDATE openivm_delta_amounts SET openivm_timestamp = NULL WHERE openivm_multiplicity < 0;
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+query II
+SELECT k, sum(v) FROM amounts GROUP BY k;
+----
+1	77
+
+statement ok
+RESET openivm_enable_view_matching;

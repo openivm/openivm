@@ -37,6 +37,18 @@ void AppendMetadataKeys(const vector<pair<string, string>> &keys, vector<string>
 void ScanNativeTable(ClientContext &context, TableCatalogEntry &table, const vector<string> &columns,
                      optional_ptr<TableFilterSet> filters, const std::function<void(DataChunk &)> &consume,
                      bool append_row_id) {
+	ScanNativeTableUntil(
+	    context, table, columns, filters,
+	    [&](DataChunk &chunk) {
+		    consume(chunk);
+		    return false;
+	    },
+	    append_row_id);
+}
+
+bool ScanNativeTableUntil(ClientContext &context, TableCatalogEntry &table, const vector<string> &columns,
+                          optional_ptr<TableFilterSet> filters, const std::function<bool(DataChunk &)> &matches,
+                          bool append_row_id) {
 	vector<StorageIndex> column_ids;
 	vector<LogicalType> types;
 	for (auto &name : columns) {
@@ -58,9 +70,11 @@ void ScanNativeTable(ClientContext &context, TableCatalogEntry &table, const vec
 		rows.Reset();
 		storage.Scan(transaction, rows, scan);
 		if (rows.size() == 0) {
-			return;
+			return false;
 		}
-		consume(rows);
+		if (matches(rows)) {
+			return true;
+		}
 	}
 }
 
@@ -101,6 +115,16 @@ static bool TryScanMetadata(ClientContext &context, const QualifiedName &name, c
 		}
 	});
 	return true;
+}
+
+MetadataRows ReadMetadata(ClientContext &context, const MetadataRead &read) {
+	if (!read.location || !read.location->IsNative()) {
+		throw InternalException("A transaction-local metadata read requires a native location");
+	}
+	QualifiedName name(Identifier(read.location->catalog), Identifier(read.location->schema), Identifier(read.table));
+	MetadataRows result;
+	TryScanMetadata(context, name, read, result);
+	return result;
 }
 
 static MetadataRows QueryMetadata(Connection &con, const QualifiedName &name, const MetadataRead &read) {

@@ -188,6 +188,74 @@ VARIANT, or nested floating inputs), and the ordinary representative-state path,
 currently require native DuckDB execution and report an unsupported error for
 other dialects.
 
+## Experimental view matching
+
+To try exact matching, enable it before creating the materialized view and when
+querying its source. The default is off. Use a native in-memory database.
+
+```sql
+SET openivm_enable_view_matching = true;
+CREATE TABLE sales(region INTEGER, cents INTEGER);
+INSERT INTO sales VALUES (1, 20), (1, NULL), (2, 34);
+CREATE MATERIALIZED VIEW totals AS
+    SELECT region, SUM(cents) AS revenue, COUNT(*) AS n FROM sales GROUP BY region;
+
+EXPLAIN SELECT region, revenue FROM (
+    SELECT region, SUM(cents) AS revenue, COUNT(*) AS n FROM sales GROUP BY region
+) q WHERE n > 1;
+RESET openivm_enable_view_matching;
+```
+
+Look for a scan of `openivm_visible_…` in the physical plan. The outer filter
+still runs. A filter on `sales` before aggregation changes the input and prevents
+matching. Matching adds planning work and can slow down small queries.
+
+- Use autocommit and include `tier1` or `all` in `openivm_match_strategies`.
+  Matching runs before DuckDB's built-in optimizations on read-only queries.
+  Disabling the optimizer or extension rules disables matching. Writes, view
+  compilation, refresh programs and prepared statements keep their source plans.
+- The source, its delta and the publication must be in `main` in the default
+  native in-memory database. OpenIVM resolves the metadata schema in that same
+  database. A separate metadata catalog or an ambiguous registry prevents reuse.
+- CREATE records a hash and the exact versioned plan key. A hash hit must also
+  match the full key. Replacing the view with an unsupported definition or with
+  matching off clears both fields. Views without both fields require recreation
+  with matching enabled to become eligible.
+- The inner projection must list the integer grouping columns followed by
+  `SUM(INTEGER)`, `COUNT(INTEGER)` or `COUNT(*)` in the same order. Aliases can
+  differ. Joins, distinct aggregates and general expression equivalence are outside
+  this rule.
+- Matching checks each candidate in the reader's transaction snapshot. A visible
+  change with `openivm_timestamp >= last_update` for that view and source blocks
+  reuse. Older rows retained for another view can stay in the shared delta table.
+  For example, after refreshing only a sum, matching can use that sum while a
+  count over the same source still reads the source.
+- A refresh in progress, missing or inconsistent registration, an invalid
+  watermark or a NULL change timestamp rules out that candidate. If no exact
+  candidate is fresh, the original query runs. A read never triggers refresh.
+- [Change capture](internals/delta-tables.md#change-tracking) runs independently
+  of the writer's matching setting, including for trigger writes and writes with
+  optimization disabled. A rollback removes the corresponding deltas. After a
+  commit, refresh each affected view when you want it to become eligible again.
+- Load OpenIVM on every writer and keep change capture enabled. An empty delta
+  table cannot detect a write that bypassed capture. If a write was missed,
+  disable matching until a full refresh has rebuilt the affected views.
+  Do not modify OpenIVM's internal tables.
+
+### Upgrading experimental matcher settings
+
+Remove `openivm_predicate_oracle`, `openivm_match_estimate_ttl_ms`,
+`openivm_match_log_decisions` and `openivm_match_log_retention` from startup
+SQL before upgrading. These unused settings are no longer registered.
+The strategy list still accepts legacy tokens. Only `tier1` and `all` enable
+exact matching when the master switch is on.
+
+New catalogs omit `openivm_match_log`. An existing log stays in place and
+receives no writes. Legacy nullable JSON columns remain compatible with
+metadata migration by name. Creating or replacing a chained view now records
+its direct dependencies even with matching disabled. Existing views need no
+backfill for refresh ordering, which still uses registered delta sources.
+
 ## Other limitations
 
 - **CREATE MATERIALIZED VIEW IF NOT EXISTS** is not supported. `DROP MATERIALIZED VIEW

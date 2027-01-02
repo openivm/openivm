@@ -1,0 +1,119 @@
+# name: test/sql/exact_aggregate_freshness.test
+# description: A trigger or optimizer bypass blocks exact matching only while committed changes are outstanding
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_enable_view_matching = true;
+SET openivm_refresh_mode = 'incremental';
+CREATE TABLE amounts(k INTEGER, v INTEGER);
+INSERT INTO amounts VALUES (1,10);
+CREATE TABLE events(k INTEGER);
+CREATE TRIGGER fire AFTER INSERT ON events FOR EACH ROW INSERT INTO amounts VALUES (NEW.k,77);
+CREATE MATERIALIZED VIEW sums AS SELECT k, sum(v) AS s, count(*) AS n FROM amounts GROUP BY k;
+PREPARE read_sums AS SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+
+statement ok writer
+SET openivm_enable_view_matching = false;
+
+foreach mode normal optimizer extension debug
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*openivm_visible_[\s\S]*
+
+onlyif mode=optimizer
+statement ok writer
+PRAGMA disable_optimizer;
+
+onlyif mode=extension
+statement ok writer
+SET disabled_optimizers = 'extension';
+
+onlyif mode=debug
+statement ok writer
+SET debug_disable_optimizer = true;
+
+statement ok writer
+BEGIN;
+INSERT INTO events VALUES (8);
+ROLLBACK;
+INSERT INTO amounts VALUES (2,11);
+INSERT INTO events VALUES (1),(1);
+PRAGMA enable_optimizer;
+RESET disabled_optimizers;
+RESET debug_disable_optimizer;
+
+query III
+SELECT k, v, openivm_multiplicity FROM openivm_delta_amounts ORDER BY ALL;
+----
+1	77	1
+1	77	1
+2	11	1
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+query III rowsort
+EXECUTE read_sums;
+----
+1	164	3
+2	11	1
+
+statement ok
+SET openivm_enable_view_matching = false;
+PRAGMA refresh('sums');
+
+query III
+(FROM sums EXCEPT ALL SELECT k, sum(v), count(*) FROM amounts GROUP BY k)
+UNION ALL
+(SELECT k, sum(v), count(*) FROM amounts GROUP BY k EXCEPT ALL FROM sums);
+----
+
+query I
+SELECT count(*) FROM openivm_delta_amounts;
+----
+0
+
+statement ok
+SET openivm_enable_view_matching = true;
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*openivm_visible_[\s\S]*
+
+query III rowsort
+SELECT k, sum(v), count(*) FROM amounts GROUP BY k;
+----
+1	164	3
+2	11	1
+
+# Restore the same seed through normal captured writes for the next setting.
+statement ok writer
+DELETE FROM amounts WHERE v IN (77,11);
+
+statement ok
+SET openivm_enable_view_matching = false;
+PRAGMA refresh('sums');
+
+query III
+(FROM sums EXCEPT ALL SELECT k, sum(v), count(*) FROM amounts GROUP BY k)
+UNION ALL
+(SELECT k, sum(v), count(*) FROM amounts GROUP BY k EXCEPT ALL FROM sums);
+----
+
+statement ok
+SET openivm_enable_view_matching = true;
+
+query III
+EXECUTE read_sums;
+----
+1	10	1
+
+endloop

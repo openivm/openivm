@@ -1,0 +1,219 @@
+# name: test/sql/exact_aggregate_optimizer.test
+# description: Exact substitution is a read-only optimizer rule over the caller's native metadata
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+SET openivm_enable_view_matching = true;
+SET openivm_metadata_schema = 'Control Room';
+CREATE TABLE amounts(k INTEGER, v INTEGER);
+INSERT INTO amounts VALUES (1,10), (1,NULL), (2,NULL);
+CREATE MATERIALIZED VIEW sums AS SELECT k, SUM(v) AS s, COUNT(*) AS n FROM amounts GROUP BY k;
+RESET openivm_metadata_schema;
+
+# Discover the existing registry even when the reader has no placement setting.
+
+query I
+SELECT count(*) FROM "Control Room".openivm_views
+WHERE view_sql_name = 'sums' AND signature_hash IS NOT NULL AND canonical_plan_blob IS NOT NULL;
+----
+1
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, SUM(v) AS total, COUNT(*) AS rows FROM amounts GROUP BY k ORDER BY k;
+----
+physical_plan	<REGEX>:[\s\S]*openivm_visible_[\s\S]*
+
+query III
+SELECT k, SUM(v) AS total, COUNT(*) AS rows FROM amounts GROUP BY k ORDER BY k;
+----
+1	10	2
+2	NULL	1
+
+# Only descend through read wrappers. Neither an eligible input of a write nor
+# a reusable prepared plan may acquire a publication scan.
+
+statement ok
+CREATE TABLE sink(k INTEGER, s HUGEINT, n BIGINT);
+PREPARE read_sums AS SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k ORDER BY k;
+
+query TT
+EXPLAIN (FORMAT JSON) INSERT INTO sink SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+query TT
+EXPLAIN (FORMAT JSON) CREATE TABLE copy_sums AS SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+query TT
+EXPLAIN (FORMAT JSON) EXECUTE read_sums;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, SUM(DISTINCT v), COUNT(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+statement ok
+SET disabled_optimizers = 'extension';
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+statement ok
+RESET disabled_optimizers;
+SET openivm_match_strategies = 'tier2';
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+# Fault injection in this test database. A hash hit alone is insufficient.
+# Conversely, an old row without a signature cannot qualify by its blob alone.
+
+statement ok
+SET openivm_match_strategies = 'tier1';
+CREATE TEMP TABLE saved AS SELECT signature_hash, canonical_plan_blob FROM "Control Room".openivm_views;
+UPDATE "Control Room".openivm_views SET canonical_plan_blob = 'different'::BLOB;
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+statement ok
+UPDATE "Control Room".openivm_views SET canonical_plan_blob = (SELECT canonical_plan_blob FROM saved), signature_hash = NULL;
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+statement ok
+UPDATE "Control Room".openivm_views SET signature_hash = (SELECT signature_hash FROM saved), refresh_in_progress = true;
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+statement ok
+UPDATE "Control Room".openivm_views SET refresh_in_progress = false;
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*openivm_visible_[\s\S]*
+
+# The view and the prepared handle predate this write. Planning and reading
+# must leave the stored result and its pending delta alone.
+
+statement ok
+INSERT INTO amounts VALUES (1,77);
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+query III
+EXECUTE read_sums;
+----
+1	87	3
+2	NULL	1
+
+query III
+SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k ORDER BY k;
+----
+1	87	3
+2	NULL	1
+
+query II
+SELECT (SELECT s FROM sums WHERE k = 1), (SELECT count(*) FROM openivm_delta_amounts);
+----
+10	1
+
+# An empty table named only in control metadata cannot prove freshness.
+# Capture still writes into the source's actual delta.
+
+statement ok
+CREATE TABLE wrong_delta AS FROM openivm_delta_amounts WHERE false;
+UPDATE "Control Room".openivm_delta_tables SET delta_table_name = 'wrong_delta';
+
+query III
+SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k ORDER BY k;
+----
+1	87	3
+2	NULL	1
+
+statement ok
+UPDATE "Control Room".openivm_delta_tables SET delta_table_name = 'openivm_delta_amounts';
+SET openivm_enable_view_matching = false;
+PRAGMA refresh('sums');
+
+query II
+SELECT (SELECT count(*) FROM (FROM sums EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k)),
+       (SELECT count(*) FROM (SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k EXCEPT ALL FROM sums));
+----
+0	0
+
+statement ok
+SET openivm_enable_view_matching = true;
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*openivm_visible_[\s\S]*
+
+# INSERT OR REPLACE retains columns omitted from the replacement row. Reusing
+# an old key would silently read 89 instead of 87 for the original SUM(v).
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW sums AS SELECT k, SUM(v+1) AS s, COUNT(*) AS n FROM amounts GROUP BY k;
+
+query II
+SELECT signature_hash IS NULL, canonical_plan_blob IS NULL FROM "Control Room".openivm_views WHERE view_sql_name = 'sums';
+----
+true	true
+
+query III
+SELECT * FROM sums ORDER BY k;
+----
+1	89	3
+2	NULL	1
+
+query III
+SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k ORDER BY k;
+----
+1	87	3
+2	NULL	1
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW sums AS SELECT k, SUM(v) AS s, COUNT(*) AS n FROM amounts GROUP BY k;
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*openivm_visible_[\s\S]*
+
+# Even an exact, fresh publication requires a dependency on the tracked source.
+
+statement ok
+DELETE FROM "Control Room".openivm_delta_tables;
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT k, SUM(v), COUNT(*) FROM amounts GROUP BY k;
+----
+physical_plan	<REGEX>:[\s\S]*main[.]amounts[\s\S]*
+
+statement ok
+RESET openivm_enable_view_matching;
+RESET openivm_match_strategies;
