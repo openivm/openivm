@@ -25,6 +25,7 @@ set(EXTENSION_SOURCES
     src/core/parser_plan_helpers.cpp
     src/core/parser_sql_extractors.cpp
     src/core/sql_utils.cpp
+    src/core/stored_query.cpp
     src/core/time_travel_pins.cpp
     src/core/transaction_program.cpp
     src/core/lake_transaction.cpp
@@ -166,6 +167,9 @@ if(NOT EMSCRIPTEN)
 
   add_executable(daemon_lifetime_test test/integration/daemon_lifetime_test.cpp)
   target_link_libraries(daemon_lifetime_test ${OPENIVM_LINK_LIBS})
+
+  add_executable(stored_query_test test/integration/stored_query_test.cpp)
+  target_link_libraries(stored_query_test ${OPENIVM_LINK_LIBS})
 endif()
 
 # Benchmark tools are currently supported on Unix native platforms.
@@ -217,6 +221,7 @@ foreach(
   source_delta_publication_test
   concurrency_test
   daemon_lifetime_test
+  stored_query_test
   tpcc_setup
   rewriter_benchmark
   daemon_benchmark

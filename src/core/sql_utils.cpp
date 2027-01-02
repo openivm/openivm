@@ -1187,7 +1187,11 @@ ParserOptions SqlUtils::BuiltinParserOptions(ClientContext &context) {
 }
 
 unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql) {
-	auto parser = Parser::GetBuiltinParser();
+	return TryParseSelect(sql, ParserOptions::Builtin());
+}
+
+unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql, const ParserOptions &options) {
+	Parser parser(options);
 	try {
 		parser.ParseQuery(sql);
 	} catch (const ParserException &) {

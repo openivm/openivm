@@ -8,6 +8,7 @@
 #include "core/parser_plan_helpers.hpp"
 #include "core/plan_rewrite.hpp"
 #include "core/sql_utils.hpp"
+#include "core/stored_query.hpp"
 #include "core/transaction_program.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/settings.hpp"
@@ -254,10 +255,14 @@ BuildLinearAffectedKeysSQL(RefreshMetadata &metadata, ClientContext &context, co
 		OPENIVM_DEBUG_PRINT("[LINEAR WINDOW] affected keys declined for '%s': %s\n", view_name.c_str(), reason);
 		return result;
 	};
-	string scoped = view_query_sql;
+	auto view_query = make_shared_ptr<StoredQuery>(context, view_query_sql);
+	if (!view_query->Valid()) {
+		return decline(LineageAffectedKeysResult::UNSAFE, "expected one parseable SELECT");
+	}
+	auto scoped = view_query->Copy();
 	// Sources that scan the key itself: rows of other keys contribute nothing to an affected partition.
-	vector<std::pair<string, string>> keyed_sources;
-	case_insensitive_map_t<string> replaced_tables;
+	vector<std::pair<QualifiedName, string>> keyed_sources;
+	case_insensitive_set_t replaced_tables;
 	unordered_set<string> seen_sources;
 	unordered_set<string> covered_sources;
 	for (auto &op : key_ops) {
@@ -272,51 +277,25 @@ BuildLinearAffectedKeysSQL(RefreshMetadata &metadata, ClientContext &context, co
 		if (delta_table.empty() || base_table.empty()) {
 			return decline(LineageAffectedKeysResult::UNSAFE, "could not resolve tracked base or delta table");
 		}
-		string base_ref = SqlUtils::FindTableReference(scoped, base_table);
-		if (base_ref.empty()) {
+		// The name the table is tracked by can be shorter than the one the query reads it by.
+		auto base_ref = scoped.FindSource(QualifiedName::Parse(base_table));
+		if (base_ref.Path().empty()) {
 			return decline(LineageAffectedKeysResult::UNSAFE, "could not locate base table reference");
 		}
-		auto delta_rows = BuildStandardDeltaRowsSQL(delta_table, "", sources.Unread(op.source));
-		scoped = SqlUtils::ReplaceTableReferences(scoped, base_ref, delta_rows);
-		if (!op.source_col.empty()) {
-			keyed_sources.emplace_back(base_ref, op.source_col);
-		}
-		auto base_name = QualifiedName::Parse(base_table).Name().GetIdentifierName();
-		auto delta_name = QualifiedName::Parse(delta_table).Name().GetIdentifierName();
-		if (!replaced_tables.emplace(std::move(base_name), std::move(delta_name)).second) {
+		if (!replaced_tables.insert(base_ref.Name().GetIdentifierName()).second) {
 			return decline(LineageAffectedKeysResult::UNSAFE, "ambiguous source table names");
 		}
-		covered_sources.insert(ResolveDeltaMetadataKey(metadata, view_name, op.source, delta_table_names));
-	}
-	auto count_sources = [&](const string &sql, case_insensitive_map_t<idx_t> &counts) {
-		Parser parser(context);
-		try {
-			parser.ParseQuery(sql);
-		} catch (const ParserException &ex) {
-			OPENIVM_DEBUG_PRINT("[LINEAR WINDOW] could not parse scope: %s\n", ex.what());
-			return false;
-		}
-		if (parser.statements.size() != 1 || parser.statements.front()->type != StatementType::SELECT_STATEMENT) {
-			return false;
-		}
-		SqlUtils::VisitSourceReferences(*parser.statements.front(),
-		                                [&](BaseTableRef &ref) { counts[ref.Table().GetIdentifierName()]++; });
-		return true;
-	};
-	case_insensitive_map_t<idx_t> original_sources;
-	case_insensitive_map_t<idx_t> scoped_sources;
-	if (!count_sources(view_query_sql, original_sources) || !count_sources(scoped, scoped_sources)) {
-		return decline(LineageAffectedKeysResult::UNSAFE, "expected one parseable SELECT per scope");
-	}
-	for (auto &entry : replaced_tables) {
-		if (scoped_sources.count(entry.first)) {
-			return decline(LineageAffectedKeysResult::UNSAFE,
-			               "a base table reference remains after delta substitution");
-		}
-		if (original_sources[entry.first] == 0 || original_sources[entry.first] != scoped_sources[entry.second]) {
+		// A read of a table of this name that is written otherwise can be another table.
+		auto reads = scoped.CountSource(base_ref.Name());
+		auto delta_rows = BuildStandardDeltaRowsSQL(delta_table, "", sources.Unread(op.source));
+		if (scoped.ReplaceSource(base_ref, delta_rows) != reads) {
 			return decline(LineageAffectedKeysResult::UNSAFE,
 			               "delta substitution did not cover exactly the base references");
 		}
+		if (!op.source_col.empty()) {
+			keyed_sources.emplace_back(base_ref, op.source_col);
+		}
+		covered_sources.insert(ResolveDeltaMetadataKey(metadata, view_name, op.source, delta_table_names));
 	}
 	for (auto &dt : delta_table_names) {
 		if (!covered_sources.count(dt)) {
@@ -326,17 +305,17 @@ BuildLinearAffectedKeysSQL(RefreshMetadata &metadata, ClientContext &context, co
 	if (covered_sources.empty()) {
 		return decline(LineageAffectedKeysResult::UNAVAILABLE, "no covered sources");
 	}
-	affected_keys_sql = ChangedPartitionKeysSQL(SqlUtils::QuoteIdentifier(key_col), {scoped});
+	affected_keys_sql = ChangedPartitionKeysSQL(SqlUtils::QuoteIdentifier(key_col), {scoped.ToSQL()});
 	if (!keyed_sources.empty()) {
-		scoped_query = [view_query_sql, keyed_sources, key_collation](const string &affected_table) {
-			auto filtered = view_query_sql;
+		scoped_query = [view_query, keyed_sources, key_collation](const string &affected_table) {
+			auto filtered = view_query->Copy();
 			for (auto &source : keyed_sources) {
-				filtered = SqlUtils::ReplaceTableReferences(
-				    filtered, source.first,
-				    "(SELECT * FROM " + source.first + " AS openivm_source WHERE " +
+				filtered.ReplaceSource(
+				    source.first,
+				    "(SELECT * FROM " + source.first.ToString() + " AS openivm_source WHERE " +
 				        AffectedSourceKeyFilter("openivm_source", affected_table, source.second, key_collation) + ")");
 			}
-			return filtered;
+			return filtered.ToSQL();
 		};
 	}
 	return LineageAffectedKeysResult::AVAILABLE;
@@ -958,11 +937,11 @@ static string TryRankedSumRepair(ClientContext &context, const string &query, co
 	}
 	// The output must expose the complete group key, followed by direct
 	// TRY_CASTs of all the sums and the positive entity count.
-	auto statement = SqlUtils::TryParseSelect(query);
-	if (!statement || statement->node->type != QueryNodeType::SELECT_NODE) {
+	StoredQuery before(context, query);
+	if (!before.Valid() || before.Statement().node->type != QueryNodeType::SELECT_NODE) {
 		return "";
 	}
-	auto &root = statement->node->Cast<SelectNode>();
+	auto &root = before.Statement().node->Cast<SelectNode>();
 	if (root.select_list.size() != visible.size() || !root.from_table ||
 	    root.from_table->type != TableReferenceType::BASE_TABLE || !root.modifiers.empty() || root.qualify ||
 	    root.sample || root.having || !root.where_clause ||
@@ -1048,7 +1027,7 @@ static string TryRankedSumRepair(ClientContext &context, const string &query, co
 	root.select_list.clear();
 	root.select_list.push_back(make_uniq<StarExpression>());
 	root.where_clause.reset();
-	auto partial = statement->ToString();
+	auto after = before.Copy();
 	auto entity = SqlUtils::QuoteIdentifier(inputs.front());
 	auto id = NewCompilationId(rank.rank_col);
 	auto stage = [&](const string &prefix) {
@@ -1066,9 +1045,9 @@ static string TryRankedSumRepair(ClientContext &context, const string &query, co
 	// retractions first, including those cancelling intervening insertions.
 	auto prior = "((SELECT * FROM " + affected + " UNION ALL SELECT * FROM " + outgoing +
 	             ") EXCEPT ALL SELECT * FROM " + incoming + ")";
-	auto before = SqlUtils::ReplaceTableReferences(partial, table, prior);
-	auto after = SqlUtils::ReplaceTableReferences(partial, table, affected);
-	if (before == partial || after == partial) {
+	auto source_name = QualifiedName(Identifier(source.catalog_name), Identifier(source.schema_name),
+	                                 Identifier(source.source_table_name));
+	if (!before.ReplaceSource(source_name, prior) || !after.ReplaceSource(source_name, affected)) {
 		return "";
 	}
 	auto groups = SqlUtils::JoinQuotedColumns(order);
@@ -1078,9 +1057,9 @@ static string TryRankedSumRepair(ClientContext &context, const string &query, co
 	auto current = "WITH " + changed + " SELECT TRY_CAST(row_number() OVER (ORDER BY " + sort + ") AS INTEGER) AS " +
 	               SqlUtils::QuoteIdentifier(rank.rank_col) + ", " + groups + ", " + StringUtil::Join(totals, ", ") +
 	               " FROM (SELECT " + values + " FROM " + data + " UNION ALL SELECT " + groups + ", " +
-	               StringUtil::Join(reverse, ", ") + " FROM (" + before + ") UNION ALL SELECT " + values + " FROM (" +
-	               after + ")) adjusted GROUP BY " + groups + " HAVING sum(" + SqlUtils::QuoteIdentifier(count) +
-	               ") > 0";
+	               StringUtil::Join(reverse, ", ") + " FROM (" + before.ToSQL() + ") UNION ALL SELECT " + values +
+	               " FROM (" + after.ToSQL() + ")) adjusted GROUP BY " + groups + " HAVING sum(" +
+	               SqlUtils::QuoteIdentifier(count) + ") > 0";
 	return BuildDuckLakeWindowRowDiffRefreshSQL(id, data, current, "", {},
 	                                            {RefreshMetadata::SerializeWindowColumn(rank.rank_col, rank.rank_col)},
 	                                            output, true, publication_scope);
@@ -1352,11 +1331,14 @@ static string AppendedWinners(ClientContext &context, const string &query, const
 	if (newer.IsNull() || !newer.GetValue<bool>()) {
 		return "";
 	}
-	auto winners = SqlUtils::ReplaceTableReferences(query, table, "(SELECT * FROM " + incoming + ")");
-	if (output.lake_hints && winners != query) {
+	StoredQuery winners(context, query);
+	if (!winners.Valid() || !winners.ReplaceSource(QualifiedName::Parse(table), "(SELECT * FROM " + incoming + ")")) {
+		return "";
+	}
+	if (output.lake_hints) {
 		output.lake_hints->advanced_order = order;
 	}
-	return winners == query ? "" : winners;
+	return winners.ToSQL();
 }
 
 // Scopes a refresh by outputs that are functions of the partition columns of one linear source: the
@@ -1544,12 +1526,12 @@ static string AppendConstantRanks(ClientContext &context, const string &query, c
 	if (rank.empty()) {
 		return "";
 	}
-	auto arrivals = SqlUtils::ReplaceTableReferences(query, table, "(SELECT * FROM " + incoming + ")");
-	if (arrivals == query) {
+	StoredQuery arrivals(context, query);
+	if (!arrivals.Valid() || !arrivals.ReplaceSource(QualifiedName::Parse(table), "(SELECT * FROM " + incoming + ")")) {
 		return "";
 	}
 	auto key = SqlUtils::QuoteIdentifier(partition);
-	auto cte = "WITH arrivals AS MATERIALIZED (" + arrivals + ") ";
+	auto cte = "WITH arrivals AS MATERIALIZED (" + arrivals.ToSQL() + ") ";
 	auto current = stored + " s SEMI JOIN arrivals a ON s." + key + " IS NOT DISTINCT FROM a." + key;
 	auto proof = QueryRefreshTransaction(
 	    context, cte + "SELECT NOT EXISTS (SELECT " + key + " FROM (SELECT * EXCLUDE (" + rank + ") FROM " + current +
@@ -1616,25 +1598,22 @@ static string BuildSingleSourceDuckLakeWindowRefresh(RefreshMetadata &metadata, 
 			    LookupDuckLakeProjection(
 			        context, parent->single_change + ":partition:" + SqlUtils::QuoteIdentifier(key.second), "")
 			        .value_or(false)) {
-				auto statement = SqlUtils::TryParseSelect(view_query_sql);
+				StoredQuery input(context, view_query_sql);
 				idx_t references = 0;
 				bool direct = false;
-				if (statement) {
-					SqlUtils::VisitSourceReferences(*statement, [&](BaseTableRef &ref) {
+				if (input.Valid()) {
+					SqlUtils::VisitSourceReferences(input.Statement(), [&](BaseTableRef &ref) {
 						references++;
 						direct = ref.GetQualifiedName() == source && !ref.at_clause && !ref.sample &&
 						         ref.column_name_alias.empty();
 					});
 				}
 				auto replaced = DuckLakeInsertions(activity, spec, true);
-				if (direct && references == 1 && !replaced.empty()) {
-					auto input = SqlUtils::ReplaceTableReferences(view_query_sql, source.ToString(),
-					                                              "(SELECT * FROM " + replaced + ")");
-					if (input != view_query_sql) {
-						filtered_query = std::move(input);
-						affected_keys = ChangedPartitionKeysSQL(
-						    affected_cols, {"(SELECT " + affected_select + " FROM " + replaced + ")"});
-					}
+				if (direct && references == 1 && !replaced.empty() &&
+				    input.ReplaceSource(source, "(SELECT * FROM " + replaced + ")")) {
+					filtered_query = input.ToSQL();
+					affected_keys = ChangedPartitionKeysSQL(affected_cols,
+					                                        {"(SELECT " + affected_select + " FROM " + replaced + ")"});
 				}
 			}
 			if (filtered_query && !insertions.empty()) {

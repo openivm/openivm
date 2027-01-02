@@ -94,3 +94,11 @@ test_release_internal: test_daemon_lifetime
 test_daemon_lifetime:
 	cmake --build build/release --target daemon_lifetime_test
 	python3 test/integration/test_daemon_lifetime.py ./build/release/extension/openivm/daemon_lifetime_test
+
+.PHONY: test_stored_query
+
+test_release_internal: test_stored_query
+
+test_stored_query:
+	cmake --build build/release --target stored_query_test
+	./build/release/extension/openivm/stored_query_test | grep -qx PASS
