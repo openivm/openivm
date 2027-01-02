@@ -34,6 +34,10 @@ void AppendMetadataKeys(const vector<pair<string, string>> &keys, vector<string>
 void ScanNativeTable(ClientContext &context, TableCatalogEntry &table, const vector<string> &columns,
                      optional_ptr<TableFilterSet> filters, const std::function<void(DataChunk &)> &consume,
                      bool append_row_id = false);
+// Same snapshot, but stop as soon as a chunk satisfies the predicate.
+bool ScanNativeTableUntil(ClientContext &context, TableCatalogEntry &table, const vector<string> &columns,
+                          optional_ptr<TableFilterSet> filters, const std::function<bool(DataChunk &)> &matches,
+                          bool append_row_id = false);
 
 // Reads metadata tables in one snapshot. A connection that reads through another transaction
 // (RefreshMetadata::ReadThroughTransaction) scans native tables there; any other in its own. Native tables are scanned
