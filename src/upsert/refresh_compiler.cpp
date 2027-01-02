@@ -5,6 +5,7 @@
 #include "core/openivm_debug.hpp"
 #include "core/parser_plan_helpers.hpp"
 #include "core/sql_utils.hpp"
+#include "core/stored_query.hpp"
 #include "core/vector_utils.hpp"
 #include "rules/column_hider.hpp"
 #include "upsert/refresh_internal.hpp"
@@ -218,14 +219,6 @@ static constexpr const char *MARK_JOIN_MARKER = "__mark_join_marker";
 static constexpr const char *ANY_MARKER = "openivm_any_marker";
 static constexpr const char *MATCHED_FLAG = "openivm_matched";
 static constexpr const char *EXTEND_FLAG = "openivm_extend";
-// Whether a reference names a source: its trailing name parts match the source's case-insensitively,
-// as SqlUtils::ReplaceEachTableReference matches them.
-static bool MatchesSourceName(const QualifiedName &name, const QualifiedName &source) {
-	auto &path = name.Path();
-	auto &parts = source.Path();
-	return !parts.empty() && path.size() >= parts.size() && std::equal(parts.rbegin(), parts.rend(), path.rbegin());
-}
-
 // What a subtree reads of the substituted delta: nothing, only rows derived row by row from
 // changed rows, or values (aggregates, windows, LIMIT, null extension, set difference) that the
 // changed rows do not bound.
@@ -1211,7 +1204,7 @@ static vector<reference<unique_ptr<TableRef>>> CollectSourceOccurrences(SelectSt
 	bool time_travel = false;
 	SqlUtils::RewriteSourceReferences(statement, [&](unique_ptr<TableRef> &ref) {
 		auto &table = ref->Cast<BaseTableRef>();
-		if (MatchesSourceName(table.GetQualifiedName(), source)) {
+		if (StoredQuery::NamesSource(table.GetQualifiedName(), source)) {
 			time_travel = time_travel || table.at_clause;
 			occurrences.emplace_back(ref);
 		}

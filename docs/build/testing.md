@@ -68,6 +68,16 @@ before building the change, or build the two commits in separate worktrees and n
 the other binary with `--unittest`. Expected SQL is not checked in: every change to
 refresh would have to update it.
 
+## Sources of a stored query
+
+```sh
+make test_stored_query
+```
+
+`test/integration/stored_query_test.cpp` checks what `StoredQuery` takes for a source of a
+view's query and what it puts in its place: a CTE hides a table of its name, a name in a
+string, a comment or an expression is no source, and a replaced read keeps its alias.
+
 ## Deterministic concurrency checks
 
 ```sh

@@ -1,0 +1,52 @@
+#ifndef STORED_QUERY_HPP
+#define STORED_QUERY_HPP
+
+#include "duckdb.hpp"
+#include "duckdb/parser/parser_options.hpp"
+#include "duckdb/parser/qualified_name.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+
+namespace duckdb {
+
+// The query of a view as a parse tree. A refresh runs it over other rows than the view holds: the changes of a
+// source, its rows of some keys, or an earlier state of it. It gets there by replacing a source and printing the
+// result. A source is found as the binder finds it: a CTE hides a table of its name, and a name in a string, a
+// comment or an expression is no source.
+class StoredQuery {
+public:
+	// Parses `sql` with the session's expression depth. Not Valid() when it is not one SELECT statement.
+	StoredQuery(ClientContext &context, const string &sql);
+
+	bool Valid() const {
+		return statement != nullptr;
+	}
+	StoredQuery Copy() const;
+	// The tree, for a caller that inspects or changes more than a source.
+	SelectStatement &Statement() {
+		return *statement;
+	}
+
+	// Whether a table that a query reads as `read` is `source`: the parts of `source` are the last parts of `read`.
+	// So `t` names `s.t` and `c.s.t`, and `s.t` does not name `t`.
+	static bool NamesSource(const QualifiedName &read, const QualifiedName &source);
+	// The name the query first reads `source` by, or an empty name when it does not read it.
+	QualifiedName FindSource(const QualifiedName &source);
+	idx_t CountSource(const QualifiedName &source);
+	// Replaces every read of `source` with `relation`, a table name or a query in parentheses, and returns their
+	// number. The replacement keeps the alias of the read, or gets the table's name as its alias, so a column that
+	// is qualified with either still binds. A time travel clause goes: `relation` says which rows to read.
+	idx_t ReplaceSource(const QualifiedName &source, const string &relation);
+
+	string ToSQL() const;
+
+private:
+	StoredQuery(unique_ptr<SelectStatement> statement, const ParserOptions &options);
+
+	unique_ptr<SelectStatement> statement;
+	// A replacement is parsed as the query was.
+	ParserOptions options;
+};
+
+} // namespace duckdb
+
+#endif
