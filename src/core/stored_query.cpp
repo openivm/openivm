@@ -1,6 +1,7 @@
 #include "core/stored_query.hpp"
 
 #include "core/sql_utils.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 
@@ -10,12 +11,18 @@ StoredQuery::StoredQuery(ClientContext &context, const string &sql) : options(Sq
 	statement = SqlUtils::TryParseSelect(sql, options);
 }
 
+StoredQuery StoredQuery::ParseAsSession(ClientContext &context, const string &sql) {
+	Parser parser(context);
+	return StoredQuery(SqlUtils::TryParseSelect(sql, parser), SqlUtils::BuiltinParserOptions(context));
+}
+
 StoredQuery::StoredQuery(unique_ptr<SelectStatement> statement_p, const ParserOptions &options)
     : statement(std::move(statement_p)), options(options) {
 }
 
 StoredQuery StoredQuery::Copy() const {
-	return StoredQuery(unique_ptr_cast<SQLStatement, SelectStatement>(statement->Copy()), options);
+	return StoredQuery(statement ? unique_ptr_cast<SQLStatement, SelectStatement>(statement->Copy()) : nullptr,
+	                   options);
 }
 
 bool StoredQuery::NamesSource(const QualifiedName &read, const QualifiedName &source) {

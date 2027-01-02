@@ -14,8 +14,12 @@ namespace duckdb {
 // comment or an expression is no source.
 class StoredQuery {
 public:
-	// Parses `sql` with the session's expression depth. Not Valid() when it is not one SELECT statement.
+	// Parses `sql` with the builtin grammar and the session's expression depth. Not Valid() when it is not one
+	// SELECT statement.
 	StoredQuery(ClientContext &context, const string &sql);
+	// Parses `sql` as the session does: its settings decide what `/` and `~` mean. A refresh reads its view this
+	// way, because it prints the tree as the view's query and the session then runs that text.
+	static StoredQuery ParseAsSession(ClientContext &context, const string &sql);
 
 	bool Valid() const {
 		return statement != nullptr;

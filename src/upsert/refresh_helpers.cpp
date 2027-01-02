@@ -2686,12 +2686,15 @@ optional<QualifiedName> ResolvePublicRefreshSource(RefreshMetadata &metadata, co
 }
 
 openivm::TimeTravelPins PrepareViewQuerySources(ClientContext &context, const RefreshTarget &target,
-                                                string &view_query_sql,
+                                                StoredQuery &view_query, string &view_query_sql,
                                                 const vector<RefreshMetadata::DeltaSource> &delta_sources) {
 	const auto &view_name = target.view_name;
-	Parser parser(context);
-	parser.ParseQuery(view_query_sql);
-	auto &statement = *parser.statements.at(0);
+	if (!view_query.Valid()) {
+		// The parser reports a query that is too deep for the session's expression depth.
+		Parser(context).ParseQuery(view_query_sql);
+		throw InternalException("The query of '%s' is not one SELECT statement", view_name);
+	}
+	auto &statement = view_query.Statement();
 	auto unqualified = [](const BaseTableRef &ref) {
 		return ref.GetQualifiedName().Catalog().GetIdentifierName().empty() &&
 		       ref.GetQualifiedName().Schema().GetIdentifierName().empty();
@@ -2768,7 +2771,7 @@ openivm::TimeTravelPins PrepareViewQuerySources(ClientContext &context, const Re
 			}
 		});
 		if (qualified || !pins.Empty()) {
-			view_query_sql = parser.statements[0]->ToString();
+			view_query_sql = view_query.ToSQL();
 		}
 	});
 	return pins;

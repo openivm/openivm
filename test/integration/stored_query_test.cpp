@@ -130,6 +130,21 @@ int main() {
 		Check(!StoredQuery(context, "SELECT (").Valid(), "a syntax error is no query");
 		Check(!StoredQuery(context, "SELECT 1; SELECT 2").Valid(), "two statements are no query");
 		Check(!StoredQuery(context, "DELETE FROM t").Valid(), "a DELETE is no query");
+		Check(!StoredQuery(context, "SELECT (").Copy().Valid(), "a copy of no query is no query");
+
+		// Read as the session does, `/` and `~` mean what its settings say. The builtin grammar ignores them.
+		for (auto setting : {"SET integer_division = true", "SET regex_match_operator_semantics = 'full'"}) {
+			auto set = con.Query(setting);
+			Check(!set->HasError(), set->GetError());
+		}
+		string operators = "SELECT a / 2, b ~ 'x' FROM t";
+		auto as_session = StoredQuery::ParseAsSession(context, operators).ToSQL();
+		Check(StringUtil::Contains(as_session, "//") && StringUtil::Contains(as_session, "regexp_full_match"),
+		      "the session divides integers and matches the whole string: " + as_session);
+		auto builtin = StoredQuery(context, operators).ToSQL();
+		Check(!StringUtil::Contains(builtin, "//") && !StringUtil::Contains(builtin, "regexp_full_match"),
+		      "the builtin grammar ignores the session's settings: " + builtin);
+		Check(!StoredQuery::ParseAsSession(context, "SELECT (").Valid(), "a syntax error is no query for a session");
 	} catch (std::exception &ex) {
 		std::cerr << ErrorData(ex).Message() << "\n";
 		return 1;

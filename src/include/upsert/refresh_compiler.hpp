@@ -5,6 +5,7 @@
 #include "core/refresh_metadata.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/sql_utils.hpp"
+#include "core/stored_query.hpp"
 #include "sql_dialect.hpp"
 #include "duckdb.hpp"
 #include "duckdb/execution/index/art/art.hpp"
@@ -64,6 +65,8 @@ struct GroupRecomputeOutputOptions {
 	GroupRecomputeGuardedRenderer render_guarded_query;
 	// Bind current publications only for direct UNION key repair. Variant substitution needs the original references.
 	string union_source_query;
+	// The caller's parse of the view query, which the compiler copies. It parses the query itself without one.
+	optional_ptr<const StoredQuery> view_query;
 };
 
 struct WindowPartitionDeltaSpec {

@@ -2676,9 +2676,8 @@ string CompileFullRecompute(const string &view_name, const string &view_query_sq
 }
 
 // The keys of the view over the changed rows of every source, or empty when it does not read one of them.
-static string BuildUnionDeltaAffectedKeys(ClientContext &context, const string &view_query_sql, const string &group_csv,
+static string BuildUnionDeltaAffectedKeys(StoredQuery delta_query, const string &group_csv,
                                           const vector<GroupRecomputeDeltaSpec> &delta_table_specs) {
-	StoredQuery delta_query(context, view_query_sql);
 	if (!delta_query.Valid()) {
 		return "";
 	}
@@ -2712,6 +2711,10 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	}
 
 	string group_csv = SqlUtils::JoinQuotedColumns(group_columns);
+	// A tree of the view to change. A refresh parses the view once, and every use copies that tree.
+	auto view_tree = [&]() {
+		return output.view_query ? output.view_query->Copy() : StoredQuery(context, view_query_sql);
+	};
 	auto current_diff = [&]() {
 		string rendered;
 		const auto &query = output.render_query ? (rendered = output.render_query(view_query_sql, output.data_columns))
@@ -2734,7 +2737,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		// In a row-local UNION tree, any changed output key comes from an old or new delta image.
 		// Current rows of every arm still participate in repairing affected keys.
 		if (affected_query_sql.empty() && Settings::Get<DefaultCollationSetting>(context).empty()) {
-			auto affected_keys = BuildUnionDeltaAffectedKeys(context, view_query_sql, group_csv, delta_table_specs);
+			auto affected_keys = BuildUnionDeltaAffectedKeys(view_tree(), group_csv, delta_table_specs);
 			if (!affected_keys.empty()) {
 				if (emit_cascade_delta) {
 					render_queries(affected_keys);
@@ -2807,10 +2810,12 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	    EstimateGroupRecomputeAffectedVariants(delta_table_specs) > 1;
 	const bool check_variants = affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS &&
 	                            MayHaveAffectedVariantRewrite(affected_view_query_sql);
-	// Parsed once. Each affected-key variant is a copy of it with one read of a source over its changed rows.
+	// The view that yields the affected keys. Each variant is a copy of it with one read of a source over its
+	// changed rows.
 	unique_ptr<StoredQuery> affected_view;
 	if (affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS) {
-		affected_view = make_uniq<StoredQuery>(context, affected_view_query_sql);
+		affected_view = make_uniq<StoredQuery>(
+		    affected_view_query_sql == view_query_sql ? view_tree() : StoredQuery(context, affected_view_query_sql));
 		if (!affected_view->Valid()) {
 			return current_diff();
 		}
@@ -2924,7 +2929,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 				continue;
 			}
 			if (!restricted_view) {
-				restricted_view = make_uniq<StoredQuery>(context, view_query_sql);
+				restricted_view = make_uniq<StoredQuery>(view_tree());
 			}
 			// The view can read the table by a shorter name than the one it is tracked by.
 			QualifiedName source_ref;
