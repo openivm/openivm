@@ -37,6 +37,7 @@ public:
 	// The name the query reads `source` by in its read numbered `occurrence`, in the order the reads are found, or an
 	// empty name when it has no such read.
 	QualifiedName FindSource(const QualifiedName &source, idx_t occurrence = 0) const;
+	// The number of reads of `source`: none in a query that is not Valid().
 	idx_t CountSource(const QualifiedName &source) const;
 	// Replaces every read of `source` with `relation`, a table name or a query in parentheses, and returns their
 	// number. The replacement keeps the alias of the read, or gets the table's name as its alias, so a column that

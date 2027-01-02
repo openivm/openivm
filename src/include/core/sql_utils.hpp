@@ -247,8 +247,6 @@ public:
 	                                        const string &insert_columns);
 	static string ReplaceTableReferenceOccurrence(const string &sql, const string &table_name, idx_t occurrence,
 	                                              const string &replacement, bool &replaced);
-	static vector<string> ReplaceEachTableReference(const string &sql, const string &table_name,
-	                                                const string &replacement);
 	static bool RewriteColumnReferences(string &sql, const string &old_name, const string &new_name,
 	                                    const unordered_set<string> &qualifiers, bool allow_unqualified);
 	static string FindTableReference(const string &sql, const string &table_name);

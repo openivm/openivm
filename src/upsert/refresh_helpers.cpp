@@ -2619,6 +2619,7 @@ DuckLakeSourceLocation ResolveDuckLakeSourceLocation(RefreshMetadata &metadata, 
 }
 
 vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &metadata, const RefreshTarget &target,
+                                                              const StoredQuery &view_query,
                                                               const vector<string> &delta_table_names,
                                                               optional_ptr<const DeltaActivityResult> activity) {
 	auto &context = metadata.Context();
@@ -2648,14 +2649,14 @@ vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &m
 			// A view created over a parent that was published at a pinned snapshot names the publication, while the
 			// parent's changes are tracked on its maintenance table. Any other view names that table itself.
 			auto parent = PublishedSourceViewName(spec.base_table);
-			auto publication = SqlUtils::FullName(source.catalog_name, source.schema_name, PublishedViewName(parent));
+			auto published = PublishedViewName(parent);
 			if (StringUtil::StartsWith(spec.base_table, openivm::DATA_TABLE_PREFIX) &&
 			    IsSnapshotPublication(context, loc.catalog_name, loc.schema_name, parent) &&
-			    !SqlUtils::ReplaceEachTableReference(metadata.GetViewQuery(view_name), publication, publication)
-			         .empty()) {
+			    view_query.CountSource(QualifiedName(Identifier(source.catalog_name), Identifier(source.schema_name),
+			                                         Identifier(published))) > 0) {
 				auto published_query = metadata.GetPublishedQuery(parent);
 				if (!published_query.IsNull()) {
-					spec.source_sql = std::move(publication);
+					spec.source_sql = SqlUtils::FullName(source.catalog_name, source.schema_name, published);
 					spec.published_query = published_query.ToString();
 				}
 			}

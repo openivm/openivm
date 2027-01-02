@@ -355,6 +355,7 @@ DuckLakeSourceLocation ResolveDuckLakeSourceLocation(RefreshMetadata &metadata, 
                                                      const string &table_name);
 // Resolves each active source's delta rows; DuckLake sources read their snapshot range.
 vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &metadata, const RefreshTarget &target,
+                                                              const StoredQuery &view_query,
                                                               const vector<string> &delta_table_names,
                                                               optional_ptr<const DeltaActivityResult> activity);
 optional<QualifiedName> ResolvePublicRefreshSource(RefreshMetadata &metadata, const string &source_name,
