@@ -376,16 +376,14 @@ static void RewriteWindowGroupColumnSources(RefreshMetadata &metadata, const str
 	}
 }
 
-// Reads each dependent view's metadata, in its own location, through the caller's transaction.
+// Reads each dependent view's metadata, in its own location, in the caller's transaction.
 static void
 ForEachDependentView(ClientContext &context, const string &source_catalog, const string &source_schema,
                      const string &table_name,
                      const std::function<bool(RefreshMetadata &, const MetadataLocation &, const string &)> &visit) {
-	HelperConnection con(context);
-	RefreshMetadata::ReadThroughTransaction(context, con);
-	RefreshMetadata metadata(con);
-	for (auto &view : metadata.FindDependents({SqlUtils::DeltaName(table_name)}, source_catalog, source_schema)) {
-		RefreshMetadata::UseLocation(con, view.first);
+	for (auto &view :
+	     RefreshMetadata::FindDependents(context, {SqlUtils::DeltaName(table_name)}, source_catalog, source_schema)) {
+		RefreshMetadata metadata(context, view.first);
 		if (!visit(metadata, view.first, view.second)) {
 			return;
 		}
@@ -433,7 +431,8 @@ public:
 
 	void TransactionRollback(MetaTransaction &transaction, ClientContext &context) override {
 		OPENIVM_DEBUG_PRINT("[SCHEMA EVOLUTION] Restoring metadata of %zu views\n", statements.size());
-		// Transaction callbacks must always release the mutation gate.
+		// Transaction callbacks must always release the mutation gate. The transaction has ended, so the registries
+		// in other databases are restored on a connection of their own.
 		try {
 			HelperConnection con(context);
 			for (auto &sql : statements) {
@@ -490,17 +489,19 @@ static void RenameColumnInDependentViews(ClientContext &context, const string &s
 		                     }
 		                     return true;
 	                     });
+	// DuckDB writes one database in a transaction. A registry in another database than the renamed table changes on a
+	// connection of its own, and is restored there if the rename rolls back.
 	HelperConnection con(context);
 	for (auto &view : renamed) {
 		if (StringUtil::CIEquals(view.location.catalog, source_catalog)) {
 			view.updates.Apply(context, view.location);
 			continue;
 		}
-		MetadataRead read {openivm::VIEWS_TABLE, {}, {{"view_name", view.view_name}}, "", view.location};
+		MetadataRead read {openivm::VIEWS_TABLE, {}, {{"view_name", view.view_name}}};
 		for (auto &update : view.updates.assignments) {
 			read.columns.push_back(update.first);
 		}
-		auto before = ReadMetadata(con, read);
+		auto before = ReadMetadata(*con.context, view.location, read);
 		if (before.error.HasError() || before.rows.empty()) {
 			throw CatalogException("Cannot read the metadata of materialized view '%s' before a column rename",
 			                       RefreshMetadata::KeyDisplayName(view.view_name));

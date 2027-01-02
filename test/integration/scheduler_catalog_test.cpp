@@ -28,8 +28,7 @@ int main(int argc, char **argv) {
 		                 ".data'); "
 		                 "CREATE TABLE lake.source(i INTEGER); ATTACH ':memory:' AS other; "
 		                 "ATTACH ':memory:' AS configured; ATTACH ':memory:' AS empty_catalog;");
-		RefreshMetadata metadata(con);
-		if (!metadata.GetScheduledViews().empty()) {
+		if (!RefreshMetadata::GetScheduledViews(con).empty()) {
 			throw InvalidInputException("Expected no scheduled views");
 		}
 		// The last catalog separates control metadata and maintenance objects into quoted schemas.
@@ -66,7 +65,7 @@ int main(int argc, char **argv) {
 		string line;
 		std::getline(std::cin, line);
 		vector<string> catalogs;
-		for (auto &location : RefreshMetadata::MetadataLocations(con)) {
+		for (auto &location : MetadataLocator::All(*con.context)) {
 			catalogs.push_back(location.catalog);
 		}
 		std::sort(catalogs.begin(), catalogs.end());
@@ -74,7 +73,7 @@ int main(int argc, char **argv) {
 		if (catalogs != vector<string> {"configured", "memory", "other"}) {
 			throw InvalidInputException("Source metadata discovery did not find every native catalog");
 		}
-		auto views = metadata.GetScheduledViews();
+		auto views = RefreshMetadata::GetScheduledViews(con);
 		if (views.size() != 3 || views[0].metadata_catalog != "configured" || views[1].metadata_catalog != "memory" ||
 		    views[2].metadata_catalog != "other" ||
 		    views[0].view_name != "__openivm_mv_636f6e66696775726564_6d61696e_7363686564756c6564_" ||
@@ -97,8 +96,7 @@ int main(int argc, char **argv) {
 			                    "SET openivm_metadata_catalog = 'control'; SET openivm_metadata_schema = 'openivm'; "
 			                    "CREATE TABLE source(i INTEGER); INSERT INTO source VALUES (1), (2); "
 			                    "CREATE MATERIALIZED VIEW placed REFRESH EVERY '1 hour' AS SELECT * FROM source;");
-			RefreshMetadata placed_metadata(placed);
-			auto placed_views = placed_metadata.GetScheduledViews();
+			auto placed_views = RefreshMetadata::GetScheduledViews(placed);
 			if (placed_views.size() != 1 || placed_views[0].metadata_catalog != "control" ||
 			    placed_views[0].metadata_schema != "openivm" || placed_views[0].catalog_name != "memory") {
 				throw InvalidInputException("Scheduler did not discover the configured metadata location");
@@ -108,7 +106,7 @@ int main(int argc, char **argv) {
 				Execute(placed, "ALTER TABLE control.openivm." + edit);
 				string error;
 				try {
-					placed_metadata.GetScheduledViews();
+					RefreshMetadata::GetScheduledViews(placed);
 				} catch (const std::exception &e) {
 					error = e.what();
 				}
@@ -117,7 +115,7 @@ int main(int argc, char **argv) {
 					                            error.empty() ? "a successful query" : error);
 				}
 				Execute(placed, "ALTER TABLE control.openivm." + restore);
-				if (placed_metadata.GetScheduledViews().size() != 1) {
+				if (RefreshMetadata::GetScheduledViews(placed).size() != 1) {
 					throw InvalidInputException("Scheduler did not recover its inventory after metadata was restored");
 				}
 			};

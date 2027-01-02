@@ -630,7 +630,7 @@ static void ChildWorkerMain(int read_fd, int write_fd, const string &db_path, co
 			}
 			// Clean orphaned metadata rows. Views are keyed internally; match their SQL names as well as
 			// legacy keys equal to the SQL name.
-			for (auto &views : duckdb::RefreshMetadata::MetadataTables(con, "openivm_views")) {
+			for (auto &views : duckdb::RefreshMetadata::MetadataTables(*con.context, "openivm_views")) {
 				string orphans = " WHERE COALESCE(view_sql_name, view_name) LIKE 'mv_q%' OR view_name LIKE 'mv_q%'";
 				auto deltas = views.substr(0, views.rfind("openivm_views")) + "openivm_delta_tables";
 				con.Query("DELETE FROM " + deltas + " WHERE view_name IN (SELECT view_name FROM " + views + orphans +

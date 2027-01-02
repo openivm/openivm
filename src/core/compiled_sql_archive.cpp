@@ -230,11 +230,11 @@ string RecordCompiledProgram(ClientContext &context, const string &view_catalog,
 		return string();
 	}
 	try {
-		HelperConnection con(context);
 		// The archive belongs to the view's metadata location (openivm_metadata_catalog/_schema).
-		RefreshMetadata::UseCatalog(context, con, view_catalog);
-		auto location = RefreshMetadata::CurrentLocation(con);
-		// One metadata commit for the whole program, never one per statement.
+		auto location = RefreshMetadata::ResolveLocation(context, view_catalog);
+		// The archive also records a program whose refresh fails and rolls back, so it commits on a connection of its
+		// own: one metadata commit for the whole program, never one per statement.
+		HelperConnection con(context);
 		con.BeginTransaction();
 		auto error = WriteCompiledProgram(context, con, program, outcome, location.catalog, location.schema);
 		if (!error.empty()) {

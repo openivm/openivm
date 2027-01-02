@@ -266,6 +266,55 @@ static void TestDaemonHook(const string &path) {
 	CheckBag(con, "mv", "SELECT COUNT(*) FROM source");
 }
 
+// A hook cannot restart the daemon whose cycle runs it: that cycle would wait for itself to end. The hook fails its
+// refresh instead, and the daemon can still be stopped and started.
+static void TestDaemonHookRestart(const string &path) {
+	std::cerr << "CASE daemon hook restarts the daemon" << std::endl;
+	DuckDB db(nullptr);
+	Connection con(db);
+	Configure(con, path);
+	Execute(con, "CREATE TABLE source(id INTEGER); CREATE MATERIALIZED VIEW mv AS SELECT COUNT(*) n FROM source; "
+	             "INSERT INTO source VALUES (1),(2);");
+	Execute(con, "INSERT INTO openivm_refresh_hooks SELECT view_name, 'PRAGMA refresh_start_daemon', 'after' "
+	             "FROM openivm_views WHERE view_sql_name='mv'; "
+	             "UPDATE openivm_views SET refresh_interval=60 WHERE view_sql_name='mv'; "
+	             "UPDATE openivm_delta_tables SET last_update=" +
+	                 string(openivm::UTC_NOW_SQL) + " - INTERVAL '2 minutes';");
+	// Starts a cycle and waits until the view has the given status and `reached` holds.
+	auto wait_for = [&](const string &expected, const std::function<bool(DataChunk & status)> &reached) {
+		Execute(con, "PRAGMA refresh_start_daemon;");
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		while (true) {
+			auto status = con.Query("PRAGMA refresh_status('mv');");
+			if (status->HasError()) {
+				throw InvalidInputException(status->GetError());
+			}
+			auto row = status->Fetch();
+			if (row->GetValue(4, 0).ToString() == expected && reached(*row)) {
+				return;
+			}
+			if (std::chrono::steady_clock::now() >= deadline) {
+				throw InvalidInputException("Scheduled refresh did not become %s: it is %s with the error %s", expected,
+				                            row->GetValue(4, 0).ToString(), row->GetValue(7, 0).ToString());
+			}
+			std::this_thread::yield();
+		}
+	};
+	wait_for("failed", [](DataChunk &status) {
+		return StringUtil::Contains(status.GetValue(7, 0).ToString(), "cannot be restarted inside a transaction");
+	});
+	// The refresh that ran the hook left nothing behind.
+	CheckBag(con, "mv", "SELECT 0");
+	Execute(con, "DELETE FROM openivm_refresh_hooks;");
+	// Restarting joins the thread that ran the failed cycle. Without its hook the view is refreshed.
+	wait_for("idle", [&](DataChunk &) {
+		auto rows = con.Query("SELECT n FROM mv");
+		return !rows->HasError() && rows->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 2;
+	});
+	Execute(con, "UPDATE openivm_views SET refresh_interval=NULL WHERE view_sql_name='mv';");
+	CheckBag(con, "mv", "SELECT COUNT(*) FROM source");
+}
+
 // An interrupt while a step of the refresh runs on several threads undoes the whole refresh, and the connection stays
 // usable.
 static void TestInterruptedRefresh(const string &path, idx_t threads, const string &mode, bool explicit_transaction) {
@@ -355,6 +404,7 @@ int main(int argc, char **argv) {
 		}
 		TestRegistryMoveWaitsForHookEdit(argv[1]);
 		TestDaemonHook(argv[1]);
+		TestDaemonHookRestart(argv[1]);
 		if (argc == 3) {
 			for (auto sql :
 			     {"DROP MATERIALIZED VIEW dl.s.c;", "DROP VIEW IF EXISTS dl.s.c;", "DROP TABLE dl.s.u CASCADE;",

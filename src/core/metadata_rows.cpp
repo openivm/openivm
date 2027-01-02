@@ -1,12 +1,15 @@
 #include "core/metadata_rows.hpp"
 
 #include "core/lake_transaction.hpp"
+#include "core/metadata_location.hpp"
 #include "core/openivm_debug.hpp"
-#include "core/refresh_metadata.hpp"
+#include "core/refresh_locks.hpp"
 #include "core/sql_utils.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/storage/data_table.hpp"
@@ -138,52 +141,69 @@ static MetadataRows QueryMetadata(Connection &con, const QualifiedName &name, co
 	return result;
 }
 
-vector<MetadataRows> ReadMetadata(Connection &con, const vector<MetadataRead> &reads) {
+// Whether the tables of a catalog are in another system, which only a query can read. The attached database says so:
+// a location built from names alone does not know its type. A catalog that is not attached is left to the scan, which
+// reports it.
+static bool IsRemoteCatalog(ClientContext &context, const string &catalog) {
+	auto database = DatabaseManager::Get(context).GetDatabase(Identifier(catalog));
+	return database && !database->GetCatalog().IsDuckCatalog();
+}
+
+vector<MetadataRows> ReadMetadata(ClientContext &context, const MetadataLocation &location,
+                                  const vector<MetadataRead> &reads) {
 	vector<MetadataRows> results(reads.size());
-	auto transaction = RefreshMetadata::TransactionRead(con);
-	vector<QualifiedName> names;
-	bool native = true;
-	for (auto &read : reads) {
-		auto location = read.location ? *read.location : RefreshMetadata::CurrentLocation(con);
-		native = native && location.IsNative();
-		names.emplace_back(Identifier(location.catalog), Identifier(location.schema), Identifier(read.table));
-	}
-	if (transaction && native) {
+	auto name = [&](const MetadataRead &read) {
+		return QualifiedName(Identifier(location.catalog), Identifier(location.schema), Identifier(read.table));
+	};
+	if (IsRemoteCatalog(context, location.catalog)) {
+		// A query reads them on a connection of its own, because a statement cannot run inside the transaction of
+		// `context`.
+		OPENIVM_DEBUG_PRINT("[METADATA] Reading %s with a query\n", reads.empty() ? "" : reads[0].table.c_str());
+		HelperConnection con(context);
+		if (reads.size() > 1) {
+			con.BeginTransaction();
+		}
 		for (idx_t i = 0; i < reads.size(); i++) {
-			// An error stays an error: a query on `con` would see the committed table, not this transaction's.
-			auto &context = LakeTransaction::For(*transaction, names[i].Catalog().GetIdentifierName());
-			TryScanMetadata(context, names[i], reads[i], results[i]);
+			results[i] = QueryMetadata(con, name(reads[i]), reads[i]);
+		}
+		return results;
+	}
+	SqlUtils::RunInTransaction(context, [&](ClientContext &) {
+		auto &reader = LakeTransaction::For(context, location.catalog);
+		for (idx_t i = 0; i < reads.size(); i++) {
+			// An error stays an error: a query would plan a statement, and could not run in this transaction.
+			auto table = name(reads[i]);
+			TryScanMetadata(reader, table, reads[i], results[i]);
 			if (!results[i].error.HasError() || results[i].error.Type() == ExceptionType::CATALOG) {
-				LakeTransaction::RecordRead(*transaction, context, names[i]);
+				LakeTransaction::RecordRead(context, reader, table);
 			}
 		}
-		return results;
-	}
-	bool scanned = true;
-	con.context->RunFunctionInTransaction([&]() {
-		for (idx_t i = 0; i < reads.size() && scanned; i++) {
-			scanned = TryScanMetadata(*con.context, names[i], reads[i], results[i]);
-		}
 	});
-	if (scanned) {
-		return results;
-	}
-	OPENIVM_DEBUG_PRINT("[METADATA] Reading %s with a query\n", reads[0].table.c_str());
-	const bool own_transaction = reads.size() > 1 && con.IsAutoCommit() && !con.HasActiveTransaction();
-	if (own_transaction) {
-		con.BeginTransaction();
-	}
-	for (idx_t i = 0; i < reads.size(); i++) {
-		results[i] = QueryMetadata(con, names[i], reads[i]);
-	}
-	if (own_transaction) {
-		con.Rollback();
-	}
 	return results;
 }
 
-MetadataRows ReadMetadata(Connection &con, const MetadataRead &read) {
-	return std::move(ReadMetadata(con, vector<MetadataRead> {read})[0]);
+MetadataRows ReadMetadata(ClientContext &context, const MetadataLocation &location, const MetadataRead &read) {
+	return std::move(ReadMetadata(context, location, vector<MetadataRead> {read})[0]);
+}
+
+bool MetadataTableExists(ClientContext &context, const MetadataLocation &location, const string &table) {
+	if (IsRemoteCatalog(context, location.catalog)) {
+		// Asked on a connection of its own, as ReadMetadata does.
+		HelperConnection con(context);
+		return bool(con.TableInfo(Identifier(location.catalog), Identifier(location.schema), Identifier(table)));
+	}
+	bool exists = false;
+	try {
+		SqlUtils::RunInTransaction(context, [&](ClientContext &) {
+			// A lake that the transaction did not use yet stays unused.
+			auto entry = SqlUtils::TryGetEntry(LakeTransaction::For(context, location.catalog, false),
+			                                   CatalogType::TABLE_ENTRY, location.catalog, location.schema, table);
+			exists = entry && entry->type == CatalogType::TABLE_ENTRY;
+		});
+	} catch (std::exception &) {
+		// A location that cannot be reached has no table to read.
+	}
+	return exists;
 }
 
 } // namespace duckdb

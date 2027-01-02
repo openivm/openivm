@@ -313,7 +313,7 @@ DeltaPlanFragment CompileDelimJoinDelta(DeltaOperatorInput input) {
 			}
 			auto &leaf_ref = GetNodeAtPath(term, leaves[i].path);
 			auto leaf_bindings = leaf_ref->GetColumnBindings();
-			auto delta_i = CreateDeltaGetNode(context, input.context.metadata_con, binder, leaves[i].get,
+			auto delta_i = CreateDeltaGetNode(context, input.context.metadata, binder, leaves[i].get,
 			                                  input.context.view, &source_cache, true);
 			auto delta_bindings = delta_i.op->GetColumnBindings();
 			AddLeafBindingReplacements(leaf_bindings, delta_bindings, output_replacements, delta_i.mul_binding);

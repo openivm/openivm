@@ -16,12 +16,6 @@
 
 namespace duckdb {
 
-// The daemon whose cycle this thread runs. A cycle runs on a thread of its own, not the daemon thread.
-static const void *&CycleState() {
-	static thread_local const void *state = nullptr;
-	return state;
-}
-
 shared_ptr<RefreshDaemon> RefreshDaemon::Get(DatabaseInstance &db) {
 	return db.GetObjectCache().Get<RefreshDaemon>(ObjectType());
 }
@@ -65,11 +59,11 @@ void RefreshDaemon::StopThread() {
 	}
 	state_->Signal(true);
 	if (thread_.joinable()) {
-		if (thread_.get_id() == std::this_thread::get_id() || CycleState() == state_.get()) {
-			// We are on the daemon thread: either it dropped the last reference to its database, which
-			// is now being destroyed (with this handle), or a refresh hook its cycle runs restarted the daemon.
-			// A thread cannot join itself, so detach it. It finishes its current cycle, sees the shutdown
-			// flag and exits, touching only the State it co-owns, never this handle or a closed database.
+		if (thread_.get_id() == std::this_thread::get_id()) {
+			// We are on the daemon thread: it dropped the last reference to its database, which is now being
+			// destroyed (with this handle). A thread cannot join itself, so detach it. It sees the shutdown flag
+			// and exits, touching only the State it co-owns, never this handle or a closed database. A cycle never
+			// gets here: Run holds the database while one runs, and a refresh hook cannot restart the daemon.
 			thread_.detach();
 		} else {
 			thread_.join();
@@ -170,10 +164,7 @@ void RefreshDaemon::Run(shared_ptr<State> state) {
 		// Refreshes bind each view's SQL, as deep as the view's. RunCycle reports its own failures;
 		// a cycle that cannot get a thread is skipped and retried on the next wake.
 		try {
-			RunWithClientStack([&]() {
-				CycleState() = state.get();
-				RunCycle(*state, *db);
-			});
+			RunWithClientStack([&]() { RunCycle(*state, *db); });
 		} catch (std::exception &e) {
 			Printer::Print("Warning: OpenIVM skipped a scheduled refresh cycle: " + ErrorData(e).Message());
 		}
@@ -190,13 +181,13 @@ static string RegistryKey(const string &catalog, const string &schema, const str
 	return SqlUtils::FullName(catalog, schema, view_name);
 }
 
-static void OrderDueViews(RefreshMetadata &metadata, vector<DueView> &due, const string &cascade_mode) {
+static void OrderDueViews(ClientContext &context, vector<DueView> &due, const string &cascade_mode) {
 	vector<RefreshMetadata::RegisteredView> targets;
 	for (auto &entry : due) {
 		auto &view = *entry.schedule;
 		targets.emplace_back(MetadataLocation(view.metadata_catalog, view.metadata_schema), view.view_name);
 	}
-	auto order = metadata.RefreshOrder(targets, cascade_mode, true);
+	auto order = RefreshMetadata::RefreshOrder(context, targets, cascade_mode, true);
 	if (cascade_mode == "upstream") {
 		// Start at the leaves so their ancestors are handled in the same cascade.
 		std::reverse(order.begin(), order.end());
@@ -215,6 +206,8 @@ static void OrderDueViews(RefreshMetadata &metadata, vector<DueView> &due, const
 
 void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 	try {
+		// The daemon's thread has no session: it reads the schedule on a connection of its own, and each refresh
+		// below commits on another.
 		Connection con(db);
 		OPENIVM_DEBUG_PRINT("[REFRESH DAEMON] Woke up\n");
 		// Read on every cycle, so SET openivm_disable_daemon after LOAD also stops scheduled refresh.
@@ -235,8 +228,7 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			state.effective_intervals.clear();
 		}
 
-		RefreshMetadata metadata(con);
-		auto scheduled = metadata.GetScheduledViews();
+		auto scheduled = RefreshMetadata::GetScheduledViews(con);
 		OPENIVM_DEBUG_PRINT("[REFRESH DAEMON] Scheduled views: %lu\n", (unsigned long)scheduled.size());
 		{
 			std::lock_guard<std::mutex> guard(state.status_mutex);
@@ -285,7 +277,7 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			due.push_back({&sv, interval});
 		}
 		if (due.size() > 1 && (cascade_mode == "downstream" || cascade_mode == "upstream" || cascade_mode == "both")) {
-			OrderDueViews(metadata, due, cascade_mode);
+			OrderDueViews(*con.context, due, cascade_mode);
 		}
 
 		// View keys are unique within their metadata location.
@@ -304,7 +296,6 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			if (refreshed_this_cycle.count(RegistryKey(location.catalog, location.schema, sv.view_name))) {
 				continue;
 			}
-			RefreshMetadata::UseLocation(con, location);
 			auto view_key = SqlUtils::FullName(sv.catalog_name, sv.schema_name, sv.view_name);
 
 			{
@@ -347,7 +338,8 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			{
 				std::lock_guard<std::mutex> guard(state.backoff_mutex);
 				state.last_scheduled_refresh[view_key] = {started_at, before, sv.last_update};
-				for (auto &node : metadata.RefreshOrder({{location, sv.view_name}}, cascade_mode, false)) {
+				for (auto &node :
+				     RefreshMetadata::RefreshOrder(*con.context, {{location, sv.view_name}}, cascade_mode, false)) {
 					auto node_key = RegistryKey(node.first.catalog, node.first.schema, node.second);
 					refreshed_this_cycle.insert(node_key);
 					auto cascaded = scheduled_by_key.find(node_key);

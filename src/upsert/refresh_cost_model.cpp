@@ -8,13 +8,13 @@
 #include "core/refresh_metadata.hpp"
 #include "core/sql_utils.hpp"
 #include "core/time_travel_pins.hpp"
+#include "core/transaction_program.hpp"
 #include "core/openivm_debug.hpp"
 #include "rules/column_hider.hpp"
 #include "storage/ducklake_scan.hpp"
 #include "upsert/refresh_internal.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/main/connection.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/constraint.hpp"
@@ -28,13 +28,19 @@
 
 namespace duckdb {
 
-/// Get the row count of a table by name, returns 0 if table doesn't exist.
-static double GetTableRowCount(Connection &con, const string &table_sql) {
-	auto result = con.Query("SELECT COUNT(*) FROM " + table_sql + ";");
-	if (result->HasError() || result->RowCount() == 0 || result->Collection().GetValue(0, 0).IsNull()) {
+/// The row count of a table or view: in a refresh, as its transaction sees it; otherwise the committed one, because
+/// a pragma cannot run a query in its caller's transaction. Returns 0 if it doesn't exist.
+static double GetTableRowCount(ClientContext &context, const string &catalog, const string &schema,
+                               const string &table) {
+	// A failed query would end the program of a refresh.
+	if (!SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY, catalog, schema, table)) {
 		return 0;
 	}
-	return result->Collection().GetValue(0, 0).GetValue<double>();
+	auto rows = QueryRefreshTransaction(context, "SELECT COUNT(*) FROM " + SqlUtils::FullName(catalog, schema, table));
+	if (!rows || rows->Count() == 0 || rows->GetValue(0, 0).IsNull()) {
+		return 0;
+	}
+	return rows->GetValue(0, 0).GetValue<double>();
 }
 
 static const DeltaActivityResult::Source *
@@ -64,14 +70,13 @@ FindDeltaActivitySource(const DeltaActivityResult &activity, const string &delta
 
 /// Pending delta rows of a source. Native activity always counts its rows; a DuckLake source whose
 /// snapshot manifest reported changes is counted over the same snapshot range the refresh consumes.
-static double GetDeltaRowCount(Connection &con, const DeltaActivityResult::Source *source) {
+static double GetDeltaRowCount(RefreshMetadata &metadata, const DeltaActivityResult::Source *source) {
 	if (!source || (source->ok && !source->has_changes) || (source->ducklake && source->current_snapshot_id < 0)) {
 		return 0;
 	}
 	if (source->pending_rows >= 0 || !source->ducklake) {
 		return static_cast<double>(std::max<int64_t>(source->pending_rows, 0));
 	}
-	RefreshMetadata metadata(con);
 	auto stats =
 	    GetDuckLakeDeltaChangeStats(metadata, {source->catalog_name, source->schema_name, source->source_table_name},
 	                                source->last_snapshot_id, source->current_snapshot_id);
@@ -218,9 +223,9 @@ static JoinTermEstimate EstimateJoinTerms(const PlanStats &stats, bool nterm_ena
 }
 
 /// Walk the plan tree once, collecting table stats, join info, and aggregate presence.
-static void CollectPlanStatsRecursive(ClientContext &context, Connection &con, LogicalOperator &op,
-                                      const string &view_name, const DeltaActivityResult &delta_activity,
-                                      PlanStats &stats) {
+static void CollectPlanStatsRecursive(RefreshMetadata &metadata, LogicalOperator &op, const string &view_name,
+                                      const DeltaActivityResult &delta_activity, PlanStats &stats) {
+	auto &context = metadata.Context();
 	auto kind = NodeKindForOperator(op);
 	if (kind == DeltaModelNodeKind::JOIN || kind == DeltaModelNodeKind::ASOF_JOIN ||
 	    kind == DeltaModelNodeKind::POSITIONAL_JOIN) {
@@ -240,23 +245,21 @@ static void CollectPlanStatsRecursive(ClientContext &context, Connection &con, L
 			// actual_card / base_card gives us the filter selectivity ratio.
 			auto catalog_name = get.GetTable()->ParentCatalog().GetName().GetIdentifierName();
 			auto schema_name = get.GetTable()->schema.name.GetIdentifierName();
-			ts.actual_card =
-			    std::max(1.0, GetTableRowCount(con, SqlUtils::FullName(catalog_name, schema_name, ts.table_name)));
+			ts.actual_card = std::max(1.0, GetTableRowCount(context, catalog_name, schema_name, ts.table_name));
 
 			bool ducklake_source =
 			    get.function.GetName().GetIdentifierName() == "ducklake_scan" && get.function.function_info;
 			ts.delta_table_name = ducklake_source ? ts.table_name : SqlUtils::DeltaName(ts.table_name);
 			// Repeated source names have qualified metadata keys. Resolve the key by
 			// physical identity before looking up its watermark or cached activity.
-			auto key = RefreshMetadata(con).ReadSource(view_name, ts.delta_table_name, catalog_name, schema_name,
-			                                           {"table_name"});
+			auto key = metadata.ReadSource(view_name, ts.delta_table_name, catalog_name, schema_name, {"table_name"});
 			if (key.rows.size() == 1) {
 				ts.delta_table_name = key.rows[0][0].ToString();
 			}
 			stats.all_ducklake = stats.all_ducklake && ducklake_source;
 			auto source =
 			    FindDeltaActivitySource(delta_activity, ts.delta_table_name, ts.table_name, catalog_name, schema_name);
-			ts.delta_card = GetDeltaRowCount(con, source);
+			ts.delta_card = GetDeltaRowCount(metadata, source);
 			ts.has_deletes = source && source->has_deletes;
 
 			stats.table_stats.push_back(ts);
@@ -299,7 +302,7 @@ static void CollectPlanStatsRecursive(ClientContext &context, Connection &con, L
 		break;
 	}
 	for (auto &child : op.children) {
-		CollectPlanStatsRecursive(context, con, *child, view_name, delta_activity, stats);
+		CollectPlanStatsRecursive(metadata, *child, view_name, delta_activity, stats);
 	}
 }
 
@@ -433,20 +436,15 @@ static RegressionWeights FitRegression(const vector<RefreshMetadata::RefreshHist
 
 // ============================================================================
 
-static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOperator &plan, const string &view_name,
-                                               const DeltaActivityResult &delta_activity,
-                                               shared_ptr<const RefreshMetadata::ViewRecord> record) {
-	// Single connection for all cardinality queries, reading the caller's metadata schema
-	HelperConnection con(context);
-	RefreshMetadata::UseSameLocation(context, con);
+static RefreshCostEstimate EstimateRefreshCost(RefreshMetadata &view_meta, LogicalOperator &plan,
+                                               const string &view_name, const DeltaActivityResult &delta_activity) {
+	auto &context = view_meta.Context();
 
 	// Read operational flags — cost model reflects what actually happens at refresh time.
 	bool nterm_enabled = SqlUtils::GetBoolSetting(context, "openivm_ducklake_nterm", true);
 	bool fk_enabled = SqlUtils::GetBoolSetting(context, "openivm_fk_pruning", true);
 	bool skip_empty_enabled = SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true);
 
-	RefreshMetadata view_meta(con);
-	view_meta.UseView(std::move(record));
 	// PRAGMA refresh_cost can estimate a raw plan before its type has been registered.
 	auto view_type = RefreshType::AGGREGATE_GROUP;
 	try {
@@ -456,7 +454,7 @@ static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOp
 
 	// 1. Collect all plan statistics in one tree walk
 	PlanStats plan_stats;
-	CollectPlanStatsRecursive(context, con, plan, view_name, delta_activity, plan_stats);
+	CollectPlanStatsRecursive(view_meta, plan, view_name, delta_activity, plan_stats);
 
 	auto &table_stats = plan_stats.table_stats;
 	size_t N = table_stats.size();
@@ -476,9 +474,9 @@ static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOp
 	}
 
 	auto internal_location = view_meta.GetInternalLocation(view_name);
-	double mv_card = std::max(
-	    1.0, GetTableRowCount(con, SqlUtils::FullName(internal_location.catalog_name, internal_location.schema_name,
-	                                                  IncrementalTableNames::DataTableName(view_name))));
+	double mv_card =
+	    std::max(1.0, GetTableRowCount(context, internal_location.catalog_name, internal_location.schema_name,
+	                                   IncrementalTableNames::DataTableName(view_name)));
 
 	// 3. Estimate IVM cost from the query's operator classes. Linear plans scan
 	// pending deltas; product plans pay for active join terms; stateful operators
@@ -672,12 +670,11 @@ static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOp
 			}
 		}
 
-		RefreshMetadata metadata(con);
 		// Replace the prior with the regression learned from this method's history, once calibrated.
 		auto apply_regression = [&](const string &method, double compute, double upsert, double &predicted_ms) {
 			constexpr double RIDGE_LAMBDA = 1e-4;
 			constexpr idx_t MIN_SAMPLES = 3;
-			auto reg = FitRegression(metadata.GetRefreshHistory(view_name, method), decay, RIDGE_LAMBDA, MIN_SAMPLES);
+			auto reg = FitRegression(view_meta.GetRefreshHistory(view_name, method), decay, RIDGE_LAMBDA, MIN_SAMPLES);
 			if (!reg.calibrated) {
 				return;
 			}
@@ -715,10 +712,10 @@ static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOp
 	        calibrated,       std::move(strategy_label)};
 }
 
-RefreshCostEstimate EstimateViewRefreshCost(ClientContext &context, const string &view_query_sql,
+RefreshCostEstimate EstimateViewRefreshCost(RefreshMetadata &metadata, const string &view_query_sql,
                                             const string &view_name, const DeltaActivityResult &delta_activity,
-                                            const Value &creation_search_path,
-                                            shared_ptr<const RefreshMetadata::ViewRecord> record) {
+                                            const Value &creation_search_path) {
+	auto &context = metadata.Context();
 	Parser parser(SqlUtils::BuiltinParserOptions(context));
 	parser.ParseQuery(view_query_sql);
 	if (parser.statements.empty()) {
@@ -735,33 +732,27 @@ RefreshCostEstimate EstimateViewRefreshCost(ClientContext &context, const string
 	}
 	Optimizer optimizer(*planner.binder, context);
 	auto plan = optimizer.Optimize(std::move(planner.plan));
-	return EstimateRefreshCost(context, *plan, view_name, delta_activity, std::move(record));
+	return EstimateRefreshCost(metadata, *plan, view_name, delta_activity);
 }
 
 string RefreshCostQuery(ClientContext &context, const FunctionParameters &parameters) {
 	SqlUtils::RequireNonNullArguments(parameters.values, "refresh_cost");
 	auto view_name = StringValue::Get(parameters.values[0]);
 
-	auto &db = DatabaseInstance::GetDatabase(context);
-	Connection con(db);
-	auto resolved = ResolveViewCatalogFromContext(context, con, view_name);
+	auto resolved = ResolveViewCatalogFromContext(context, view_name);
 	view_name = resolved.view_name;
-	// The fresh connection starts from defaults; calibration and pruning follow the caller's session.
-	PropagateRefreshPlanningSettings(context, *con.context);
-	SqlUtils::CopyDefaultCollation(context, *con.context);
-
-	RefreshMetadata metadata(con);
+	RefreshMetadata metadata(context, resolved.location);
 	Value creation_search_path;
 	auto view_query = metadata.GetViewQuery(view_name, creation_search_path);
 	if (view_query.empty()) {
 		throw ParserException("View '" + view_name + "' not found in IVM metadata");
 	}
-	auto delta_activity = BuildDeltaActivityResult(metadata, con, resolved, metadata.GetDeltaTables(view_name));
+	auto delta_activity = BuildDeltaActivityResult(metadata, resolved, metadata.GetDeltaTables(view_name));
 	// The estimate binds the stored query as a refresh plans it, under the view's TimeZone.
-	ScopedTimeZone planning_timezone(*con.context, metadata.GetCreationTimeZone(view_name));
+	ScopedTimeZone planning_timezone(context, metadata.GetCreationTimeZone(view_name));
 	RefreshCostEstimate estimate;
-	con.context->RunFunctionInTransaction([&]() {
-		estimate = EstimateViewRefreshCost(*con.context, view_query, view_name, delta_activity, creation_search_path);
+	SqlUtils::RunInTransaction(context, [&](ClientContext &) {
+		estimate = EstimateViewRefreshCost(metadata, view_query, view_name, delta_activity, creation_search_path);
 	});
 
 	// `decision`: which strategy actually runs at refresh time.
@@ -779,14 +770,13 @@ string RefreshCostQuery(ClientContext &context, const FunctionParameters &parame
 string RefreshCostHistoryQuery(ClientContext &context, const FunctionParameters &parameters) {
 	SqlUtils::RequireNonNullArguments(parameters.values, "refresh_history");
 	auto view_name = StringValue::Get(parameters.values[0]);
-	HelperConnection con(context);
-	view_name = ResolveViewCatalogFromContext(context, con, view_name).view_name;
+	auto resolved = ResolveViewCatalogFromContext(context, view_name);
 	return "SELECT " + parameters.values[0].ToSQLString() +
 	       " AS view_name, refresh_timestamp, method, incremental_compute_est, incremental_upsert_est,"
 	       " recompute_compute_est, recompute_replace_est, actual_duration_ms"
 	       " FROM " +
-	       RefreshMetadata::MetadataTable(con, openivm::HISTORY_TABLE) + " WHERE view_name = '" +
-	       SqlUtils::EscapeValue(view_name) + "' ORDER BY refresh_timestamp DESC LIMIT 20";
+	       resolved.location.Table(openivm::HISTORY_TABLE) + " WHERE view_name = '" +
+	       SqlUtils::EscapeValue(resolved.view_name) + "' ORDER BY refresh_timestamp DESC LIMIT 20";
 }
 
 } // namespace duckdb

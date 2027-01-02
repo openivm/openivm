@@ -104,8 +104,8 @@ private:
 
 	void StartThread(DatabaseInstance &db, bool restart);
 	// Signal the thread and join it. Holds lifecycle_mutex_. On the daemon thread itself (the thread
-	// destroyed the database by dropping its last reference, or a refresh hook it runs restarted the
-	// daemon), detach instead: the thread exits after its current cycle and touches only its State.
+	// destroyed the database by dropping its last reference), detach instead: the thread exits and
+	// touches only its State.
 	void StopThread();
 	shared_ptr<State> CurrentState() const;
 	static void Run(shared_ptr<State> state);

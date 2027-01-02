@@ -15,9 +15,8 @@ namespace duckdb {
 struct RefreshCostEstimate;
 class TableCatalogEntry;
 
-// Centralized access to IVM metadata stored in system tables.
-// Wraps all raw SQL queries to openivm_views and openivm_delta_tables
-// behind typed methods. Takes a Connection reference — does NOT create its own.
+// Centralized access to the IVM metadata that one location stores in system tables, behind typed methods. It reads in
+// the transaction of the context it is given, including that transaction's own changes.
 class RefreshMetadata {
 public:
 	// One view's openivm_views row (without its canonical plan) and openivm_delta_tables rows, read with a
@@ -32,9 +31,8 @@ public:
 	};
 
 private:
-	Connection &con;
-	// Explicit refreshes plan using a helper but execute at the caller's DuckLake snapshot.
-	optional_ptr<ClientContext> snapshot_context;
+	ClientContext &context;
+	MetadataLocation location;
 	shared_ptr<const ViewRecord> view_record;
 	struct DuckLakeTableVersion {
 		int64_t table_id = -1;
@@ -61,11 +59,18 @@ private:
 	                                 optional<bool> *requires_result_diff = nullptr, bool *recovered = nullptr);
 
 public:
-	explicit RefreshMetadata(Connection &con, optional_ptr<ClientContext> snapshot_context = nullptr)
-	    : con(con), snapshot_context(snapshot_context) {
+	RefreshMetadata(ClientContext &context, MetadataLocation location)
+	    : context(context), location(std::move(location)) {
 	}
 
-	// Reads `view_name`'s record through this connection and serves later reads of that view from it.
+	ClientContext &Context() const {
+		return context;
+	}
+	const MetadataLocation &Location() const {
+		return location;
+	}
+
+	// Reads `view_name`'s record and serves later reads of that view from it.
 	// Returns null (reads keep going to SQL) when the view is not registered; throws when the read fails.
 	shared_ptr<ViewRecord> LoadView(const string &view_name);
 	// Serve reads of the record's view from `record` (read earlier in the same refresh); null clears it.
@@ -77,39 +82,22 @@ public:
 	// Within that catalog, metadata stays in the schema that already holds it. New metadata uses
 	// openivm_metadata_schema, or main when it is unset. Explicit transactions retain their
 	// recorded or caller-visible registry even if the setting changes before commit/rollback.
-	static MetadataLocation ResolveLocation(ClientContext &context, Connection &con, const string &view_catalog = "");
+	// `reader` is for a statement that committed a registry on a connection of its own, which its snapshot can predate.
+	static MetadataLocation ResolveLocation(ClientContext &context, const string &view_catalog = "",
+	                                        optional_ptr<ClientContext> reader = nullptr);
 	// The same for MetadataLocator::Owner.
-	static MetadataLocation OwnerLocation(ClientContext &context, Connection &con, const string &view_catalog);
-	static MetadataLocation UseCatalog(ClientContext &context, Connection &con, const string &view_catalog = "");
-	// Select the location already resolved for a helper context; resolve it for any other context.
-	static void UseSameLocation(ClientContext &context, Connection &con);
-	// Select an already resolved catalog/schema identity without rediscovering it.
-	static void UseLocation(Connection &con, const MetadataLocation &location);
-	// The metadata location selected for a helper connection.
-	static MetadataLocation CurrentLocation(Connection &con);
-	static string MetadataTable(Connection &con, const string &table);
+	static MetadataLocation OwnerLocation(ClientContext &context, const string &view_catalog);
 	// The explicitly configured metadata schema; empty means keep existing metadata where it is.
 	static string ConfiguredMetadataSchema(ClientContext &context);
-	// Schemas of a native catalog that contain `table`, in name order.
-	static vector<string> FindMetadataSchemas(Connection &con, const string &catalog, const string &table);
-	static string ResolveMetadataSchema(Connection &con, const string &catalog, const string &preferred);
+	// Schemas of a native catalog that contain `table`, in name order, as the transaction of `context` sees them.
+	static vector<string> FindMetadataSchemas(ClientContext &context, const string &catalog, const string &table);
+	static string ResolveMetadataSchema(ClientContext &context, const string &catalog, const string &preferred);
 	// The only operation that moves an existing registry: into its lake, and to openivm_metadata_schema.
 	static void MigrateMetadata(ClientContext &context, const FunctionParameters &parameters);
-	// Every native metadata location containing `table`; caller-snapshot discovery includes uncommitted schemas and
-	// registries.
-	static vector<MetadataLocation> MetadataLocations(ClientContext &context, const string &table,
-	                                                  bool only_attached = false);
-	static vector<string> MetadataTables(Connection &con, const string &table);
+	static vector<string> MetadataTables(ClientContext &context, const string &table);
 	// The statements that delete everything stored about a view.
 	static string ForgetViewSQL(const MetadataLocation &location, const string &view_name);
 
-	// From here on, `con` reads native metadata in the transaction of `context`, including its own changes.
-	static void ReadThroughTransaction(ClientContext &context, Connection &con);
-	static optional_ptr<ClientContext> TransactionRead(Connection &con);
-	// The catalog as `con` reads the metadata about it: as the transaction that ReadThroughTransaction named sees it,
-	// else as `con` does.
-	static ClientContext &CatalogContext(Connection &con);
-	static void ReadCatalog(Connection &con, const std::function<void(ClientContext &context)> &read);
 	string ResolveViewName(const string &view_name, const string &catalog = "", const string &schema = "");
 	struct StoredViewLocation {
 		string catalog_name;
@@ -161,8 +149,6 @@ public:
 	string GetLastUpdate(const string &view_name, const string &table_name);
 	Value GetLastUpdateValue(const string &view_name, const string &table_name);
 
-	// Every metadata location that may consume delta tables (see MetadataLocator::All).
-	static vector<MetadataLocation> MetadataLocations(Connection &con);
 	// Accept both legacy short keys and qualified keys for sources with colliding names.
 	static string SourceTableName(const string &key, const string &catalog, const string &schema);
 	static string SourcePredicate(const string &table, const string &catalog, const string &schema,
@@ -194,7 +180,8 @@ public:
 	// A materialized view: the metadata location that registers it, and its key there.
 	using RegisteredView = pair<MetadataLocation, string>;
 	// Whether a view other than `excluded` reads the source. Call under the mutation gate.
-	bool HasSourceDeltaConsumers(const DeltaSource &source, const vector<RegisteredView> &excluded = {});
+	static bool HasSourceDeltaConsumers(ClientContext &context, const DeltaSource &source,
+	                                    const vector<RegisteredView> &excluded = {});
 
 	// Physical source-delta naming. Internal-schema deltas encode the source schema so that
 	// same-named sources of different schemas have different preferred names. CREATE allocates
@@ -225,8 +212,8 @@ public:
 	                                const vector<string> &delta_tables, bool own_changes);
 	// The timestamp of a refresh or replacement of a view that starts now. It stamps the change rows the view emits, so
 	// it is not below a consumer's watermark, and it follows the view's previous refresh even if the clock was set
-	// back.
-	timestamp_t NextRefreshTimestamp(ClientContext &context, const string &view_name);
+	// back. `caller` is the statement whose transaction the refresh or replacement runs in.
+	timestamp_t NextRefreshTimestamp(ClientContext &caller, const string &view_name);
 	static optional_ptr<TableCatalogEntry> FindSourceDeltaForMutation(ClientContext &context, const string &catalog,
 	                                                                  const string &schema, const string &table);
 
@@ -247,7 +234,7 @@ public:
 	StoredViewLocation GetInternalLocation(const string &view_name, const string &fallback_catalog = "",
 	                                       const string &fallback_schema = "");
 	// MV companions remain owned without consumers, across metadata locations.
-	bool IsMaterializedViewDelta(const DeltaSource &source);
+	static bool IsMaterializedViewDelta(ClientContext &context, const DeltaSource &source);
 	vector<DeltaSource> GetDeltaSources(const string &view_name, const string &fallback_catalog = "",
 	                                    const string &fallback_schema = "");
 	string ResolveDeltaQualifiedName(const string &view_name, const string &delta_table_name,
@@ -272,21 +259,23 @@ public:
 	MetadataRows ReadSource(const string &view_name, const string &table, const string &catalog, const string &schema,
 	                        vector<string> columns);
 	// The views, in any metadata location, that read one of these tables of catalog.schema, ordered by key within a
-	// location. `ducklake` restricts them to DuckLake or native sources. When `con` reads through a transaction, this
-	// includes views that others committed after its snapshot, after the `visible` ones.
-	vector<RegisteredView> FindConsumers(const vector<string> &tables, const string &catalog, const string &schema,
-	                                     optional<bool> ducklake = optional<bool>(),
-	                                     optional_ptr<idx_t> visible = nullptr);
-	// The same, for a caller that must maintain or change these views: throws when the transaction `con` reads through
-	// cannot see one of them.
-	vector<RegisteredView> FindDependents(const vector<string> &tables, const string &catalog, const string &schema,
-	                                      optional<bool> ducklake = optional<bool>());
+	// location. `ducklake` restricts them to DuckLake or native sources. This includes views that others committed
+	// after the snapshot of the transaction of `context`, after the `visible` ones.
+	static vector<RegisteredView> FindConsumers(ClientContext &context, const vector<string> &tables,
+	                                            const string &catalog, const string &schema,
+	                                            optional<bool> ducklake = optional<bool>(),
+	                                            optional_ptr<idx_t> visible = nullptr);
+	// The same, for a caller that must maintain or change these views: throws when the transaction cannot see one of
+	// them.
+	static vector<RegisteredView> FindDependents(ClientContext &context, const vector<string> &tables,
+	                                             const string &catalog, const string &schema,
+	                                             optional<bool> ducklake = optional<bool>());
 
 	// The views that a refresh of `targets` includes under a cascade mode, whichever metadata location registers them,
 	// parents first. "both" selects the ancestors and the descendants of the targets, and with `co_parents` also the
 	// other ancestors of those descendants.
-	vector<RegisteredView> RefreshOrder(const vector<RegisteredView> &targets, const string &cascade_mode,
-	                                    bool co_parents);
+	static vector<RegisteredView> RefreshOrder(ClientContext &context, const vector<RegisteredView> &targets,
+	                                           const string &cascade_mode, bool co_parents);
 	bool HasDownstreamViews(const string &view_name, bool include_published = true);
 
 	// Get refresh_interval in seconds for a view. Returns -1 if not set (manual only).
@@ -305,7 +294,8 @@ public:
 		int64_t interval_seconds;
 		string last_update;
 	};
-	vector<ScheduledView> GetScheduledViews();
+	// The scheduled views of every registry, read in one statement on the daemon's own connection.
+	static vector<ScheduledView> GetScheduledViews(Connection &daemon);
 
 	// Watermarks of every consumer of this physical delta, across metadata locations.
 	// Publication and cleanup must use the same qualified source identity and inventory.
@@ -412,7 +402,7 @@ public:
 	                             int64_t snapshot_id);
 
 	// Return the attached SQLite metadata catalog, or an empty string for other DuckLake stores.
-	static string DuckLakeSQLiteCatalog(Connection &con, const string &catalog_name);
+	static string DuckLakeSQLiteCatalog(DatabaseInstance &db, const string &catalog_name);
 	static string BuildDuckLakeTableIdAtSQL(const string &catalog_name, const string &schema_name,
 	                                        const string &table_name, const string &snapshot_expr);
 	//! The stored keys are already canonical. Application collation must not alias metadata rows.

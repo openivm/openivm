@@ -27,8 +27,8 @@ struct ProgramStep {
 	Value search_path;
 	// Comma-separated optimizers disabled while the step is planned and runs.
 	string disabled_optimizers;
-	// Rephrases an error of the step for the user; its type stays.
-	std::function<string(const string &error)> describe_error;
+	// Rephrases an error of the step for the user, in the context that ran it; its type stays.
+	std::function<string(ClientContext &context, const string &error)> describe_error;
 	// Called when the step failed, before the transaction rolls back. Returns text to append to the error.
 	std::function<string(ClientContext &context)> failed;
 	// Called after each statement of generated SQL with its text and the time it started.
@@ -83,13 +83,18 @@ bool RunsTransactionProgram(ClientContext &context);
 // sees, uncommitted rows included. An error ends the program: the executor they share cannot continue after one.
 shared_ptr<ColumnDataCollection> QueryTransactionProgram(ClientContext &context, const string &sql);
 
+// Runs a query on a connection of its own, under the collation and time zone of `context`. It sees what is committed
+// and nothing that the transaction of `context` changed, so it is only for a read of committed state, such as the
+// history of a lake up to a snapshot, by code that cannot run a statement in that transaction: a binder, a pragma, or
+// the compiler of a refresh outside its program. Names in `sql` are fully qualified.
+unique_ptr<QueryResult> QueryCommitted(ClientContext &context, const string &sql);
+
 // Runs a query of the compiler of a refresh over data: in the transaction of the running program when there is one,
-// else on `con`, where an error returns null. Another connection does not see what the transaction, or an earlier view
-// of the same cascade, changed.
-shared_ptr<ColumnDataCollection> QueryRefreshTransaction(ClientContext &context, Connection &con, const string &sql);
+// else with QueryCommitted, where an error returns null.
+shared_ptr<ColumnDataCollection> QueryRefreshTransaction(ClientContext &context, const string &sql);
 
 // Whether such a query returns no row. An error is no proof.
-bool QueryFindsNoRow(ClientContext &context, Connection &con, const string &sql);
+bool QueryFindsNoRow(ClientContext &context, const string &sql);
 
 } // namespace duckdb
 

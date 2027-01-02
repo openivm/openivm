@@ -5,6 +5,7 @@
 #include "core/metadata_location.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/parser_ddl.hpp"
+#include "core/refresh_locks.hpp"
 #include "core/scoped_optimizer_settings.hpp"
 #include "core/sql_utils.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
@@ -367,7 +368,7 @@ private:
 				const bool describe = step.describe_error && error.Type() != ExceptionType::INTERRUPT &&
 				                      error.Type() != ExceptionType::INTERNAL &&
 				                      !Exception::InvalidatesDatabase(error.Type());
-				auto message = describe ? step.describe_error(error.RawMessage()) : error.RawMessage();
+				auto message = describe ? step.describe_error(client, error.RawMessage()) : error.RawMessage();
 				auto note = step.failed ? step.failed(client) : string();
 				if (describe || !note.empty()) {
 					GetStatementState(client).described_error = ErrorData(error.Type(), message + note);
@@ -663,16 +664,23 @@ shared_ptr<ColumnDataCollection> QueryTransactionProgram(ClientContext &context,
 	return PhysicalTransactionProgram::RunGenerated(context, *running, std::move(parser.statements[0]), "*");
 }
 
-shared_ptr<ColumnDataCollection> QueryRefreshTransaction(ClientContext &context, Connection &con, const string &sql) {
+unique_ptr<QueryResult> QueryCommitted(ClientContext &context, const string &sql) {
+	HelperConnection con(context);
+	SqlUtils::CopyDefaultCollation(context, *con.context);
+	SqlUtils::CopyTimeZone(context, *con.context);
+	return con.Query(sql);
+}
+
+shared_ptr<ColumnDataCollection> QueryRefreshTransaction(ClientContext &context, const string &sql) {
 	if (RunsTransactionProgram(context)) {
 		return QueryTransactionProgram(context, sql);
 	}
-	auto result = con.Query(sql);
+	auto result = QueryCommitted(context, sql);
 	return result->HasError() ? nullptr : shared_ptr<ColumnDataCollection>(result->TakeCollection());
 }
 
-bool QueryFindsNoRow(ClientContext &context, Connection &con, const string &sql) {
-	auto rows = QueryRefreshTransaction(context, con, sql);
+bool QueryFindsNoRow(ClientContext &context, const string &sql) {
+	auto rows = QueryRefreshTransaction(context, sql);
 	return rows && rows->Count() == 0;
 }
 

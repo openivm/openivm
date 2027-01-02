@@ -21,11 +21,12 @@ struct ViewTypeLookup {
 };
 
 // Resolves the MV named `sql_name` in the connection's current catalog/schema to its metadata key
-// via RefreshMetadata::FindViewKey, then reads its refresh type from the metadata location that
-// RefreshMetadata::UseCatalog selects for that catalog. `con` may point at a DuckLake catalog (USE dl.main).
+// via RefreshMetadata::FindViewKey, then reads its refresh type from the metadata location of that catalog.
+// `con` may point at a DuckLake catalog (USE dl.main).
 inline ViewTypeLookup LookupViewType(duckdb::DuckDB &db, duckdb::Connection &con, const std::string &sql_name) {
 	ViewTypeLookup out;
 	duckdb::Connection meta_con(db);
+	std::string views;
 	try {
 		auto loc = con.Query("SELECT current_database(), current_schema()");
 		if (!loc || loc->HasError() || loc->RowCount() == 0) {
@@ -33,8 +34,9 @@ inline ViewTypeLookup LookupViewType(duckdb::DuckDB &db, duckdb::Connection &con
 			return out;
 		}
 		auto catalog = loc->Collection().GetValue(0, 0).ToString();
-		duckdb::RefreshMetadata::UseCatalog(*meta_con.context, meta_con, catalog);
-		duckdb::RefreshMetadata metadata(meta_con);
+		auto location = duckdb::RefreshMetadata::ResolveLocation(*meta_con.context, catalog);
+		views = location.Table("openivm_views");
+		duckdb::RefreshMetadata metadata(*meta_con.context, location);
 		out.key = metadata.FindViewKey(catalog, loc->Collection().GetValue(1, 0).ToString(), sql_name);
 	} catch (std::exception &e) {
 		out.error = e.what();
@@ -44,7 +46,7 @@ inline ViewTypeLookup LookupViewType(duckdb::DuckDB &db, duckdb::Connection &con
 		return out;
 	}
 	auto result =
-	    meta_con.Query("SELECT type FROM openivm_views WHERE view_name = " + duckdb::Value(out.key).ToSQLString());
+	    meta_con.Query("SELECT type FROM " + views + " WHERE view_name = " + duckdb::Value(out.key).ToSQLString());
 	if (!result || result->HasError()) {
 		out.error = result ? result->GetError() : "no result";
 		return out;
@@ -66,10 +68,10 @@ struct LeftoverView {
 // catalog/schema that hold their data table. Must run before DROP VIEW removes the rows.
 inline std::vector<LeftoverView> ListLeftoverViews(duckdb::Connection &con, const std::string &sql_like) {
 	std::vector<LeftoverView> out;
-	for (auto &views_table : duckdb::RefreshMetadata::MetadataTables(con, "openivm_views")) {
-		auto meta = con.Query("SELECT view_name, view_catalog, COALESCE(view_schema, 'main') FROM " + views_table +
-		                      " WHERE COALESCE(view_sql_name, view_name) LIKE " +
-		                      duckdb::Value(sql_like).ToSQLString());
+	for (auto &views_table : duckdb::RefreshMetadata::MetadataTables(*con.context, "openivm_views")) {
+		auto meta =
+		    con.Query("SELECT view_name, view_catalog, COALESCE(view_schema, 'main') FROM " + views_table +
+		              " WHERE COALESCE(view_sql_name, view_name) LIKE " + duckdb::Value(sql_like).ToSQLString());
 		if (meta && !meta->HasError()) {
 			for (auto &row : meta->Collection().Rows()) {
 				out.push_back({row.GetValue(0).ToString(), row.GetValue(1).ToString(), row.GetValue(2).ToString()});

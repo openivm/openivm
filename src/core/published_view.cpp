@@ -57,9 +57,10 @@ string PublishedSourceViewName(string source_name) {
 	return source_name;
 }
 
-bool PublishedDeltaHasConsumers(Connection &con, const string &view_name, const string &catalog, const string &schema) {
-	return !RefreshMetadata(con)
-	            .FindDependents({SqlUtils::DeltaName(PublishedViewName(view_name))}, catalog, schema)
+bool PublishedDeltaHasConsumers(ClientContext &context, const string &view_name, const string &catalog,
+                                const string &schema) {
+	return !RefreshMetadata::FindDependents(context, {SqlUtils::DeltaName(PublishedViewName(view_name))}, catalog,
+	                                        schema)
 	            .empty();
 }
 

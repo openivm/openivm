@@ -406,12 +406,13 @@ string BuildFullOuterAffectedGroupRefresh(RefreshMetadata &metadata, const strin
 	                                   affected_where(recompute_alias));
 }
 
-string BuildDeltaTimestampFilter(Connection &con, const string &view_name, bool has_ts_col) {
+string BuildDeltaTimestampFilter(RefreshMetadata &metadata, const string &view_name, bool has_ts_col) {
 	if (!has_ts_col) {
 		return "";
 	}
 	auto sources = ReadMetadata(
-	    con, {openivm::DELTA_TABLES_TABLE, {"last_refresh_ts", "last_update"}, {{"view_name", view_name}}});
+	    metadata.Context(), metadata.Location(),
+	    MetadataRead {openivm::DELTA_TABLES_TABLE, {"last_refresh_ts", "last_update"}, {{"view_name", view_name}}});
 	if (sources.rows.empty()) {
 		return "";
 	}
@@ -659,7 +660,7 @@ bool BuildDuckLakeSourceSpecs(RefreshMetadata &metadata, const RefreshTarget &ta
 
 // A DOUBLE SUM is order independent only under a separate exactness proof:
 // integer terms with total absolute mass <= 2^53 have exact partial sums.
-bool CanRepairDuckLakeGroups(Connection &con, const DuckLakeSourceSpec &source, const string &exact_sum_input,
+bool CanRepairDuckLakeGroups(ClientContext &context, const DuckLakeSourceSpec &source, const string &exact_sum_input,
                              string check) {
 	auto table = SqlUtils::FullName(source.loc.catalog_name, source.loc.schema_name, source.loc.table_name);
 	if (!exact_sum_input.empty()) {
@@ -670,9 +671,8 @@ bool CanRepairDuckLakeGroups(Connection &con, const DuckLakeSourceSpec &source, 
 		         " AND COALESCE(SUM(ABS(TRY_CAST(" +
 		         value + " AS BIGINT)::HUGEINT)), 0) <= 9007199254740992";
 	}
-	auto result = QueryRefreshTransaction(RefreshMetadata::CatalogContext(con), con,
-	                                      "SELECT " + check + " FROM " + table + " AT (VERSION => " +
-	                                          to_string(source.current_snap) + ")");
+	auto result = QueryRefreshTransaction(context, "SELECT " + check + " FROM " + table + " AT (VERSION => " +
+	                                                   to_string(source.current_snap) + ")");
 	return result && result->Count() == 1 && result->GetValue(0, 0).GetValue<bool>();
 }
 
@@ -906,16 +906,16 @@ string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_vie
 	return sql;
 }
 
-static string ResolveDuckLakeCatalogName(Connection &con, const string &view_catalog_name,
+static string ResolveDuckLakeCatalogName(ClientContext &context, const string &view_catalog_name,
                                          const string &attached_db_catalog_name) {
 	if (!attached_db_catalog_name.empty()) {
 		return attached_db_catalog_name;
 	}
-	RefreshMetadata metadata(con);
-	if (!view_catalog_name.empty() && view_catalog_name != "memory" && metadata.IsDuckLakeCatalog(view_catalog_name)) {
+	if (!view_catalog_name.empty() && view_catalog_name != "memory" &&
+	    MetadataLocator::IsCatalogType(*context.db, view_catalog_name, "ducklake")) {
 		return view_catalog_name;
 	}
-	auto ducklake_catalogs = MetadataLocator::AttachedCatalogs(*con.context->db, "ducklake");
+	auto ducklake_catalogs = MetadataLocator::AttachedCatalogs(*context.db, "ducklake");
 	if (ducklake_catalogs.size() == 1) {
 		return ducklake_catalogs[0].name;
 	}
@@ -1379,7 +1379,7 @@ static string ChangedLookupKeys(const LeftJoinLookupPatch &lookup, const string 
 }
 
 vector<LeftJoinLookupPatch> VerifiedLeftJoinLookupPatches(ClientContext &context, RefreshMetadata &metadata,
-                                                          Connection &con, const string &view_name,
+                                                          const string &view_name,
                                                           const vector<string> &delta_table_names,
                                                           const DeltaActivityResult &activity) {
 	vector<LeftJoinLookupPatch> verified;
@@ -1414,7 +1414,7 @@ vector<LeftJoinLookupPatch> VerifiedLeftJoinLookupPatches(ClientContext &context
 			        [](const string &key) { return "openivm_changed." + SqlUtils::QuoteIdentifier(key); }) +
 			    ", openivm_changed.openivm_net HAVING COUNT(" + first_key + ") > 1 OR COUNT(" + first_key +
 			    ") - openivm_changed.openivm_net > 1 LIMIT 1";
-			if (QueryFindsNoRow(context, con, violation)) {
+			if (QueryFindsNoRow(context, violation)) {
 				verified.push_back(std::move(lookup));
 			}
 		}
@@ -2486,7 +2486,7 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
 	                              skip_proj_delete, appended_rows, identity);
 }
 
-RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &con, const string &view_name) {
+RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, const string &view_name) {
 	RefreshTarget resolved;
 	auto parts = SqlUtils::ParseQualifiedIdentifier(view_name);
 	if (parts.empty() || parts.size() > 3) {
@@ -2507,8 +2507,9 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 			resolved.view_schema_name = parts[0];
 		}
 	}
-	auto metadata_location = RefreshMetadata::UseCatalog(context, con, resolved.view_catalog_name);
-	RefreshMetadata metadata(con);
+	const auto session_location = RefreshMetadata::ResolveLocation(context, resolved.view_catalog_name);
+	resolved.location = session_location;
+	RefreshMetadata metadata(context, session_location);
 	// The successful registry lookup also gives the exact spelling of the
 	// catalog and schema. Only fallback resolution needs another lookup.
 	RefreshMetadata::StoredViewLocation location;
@@ -2516,7 +2517,8 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 	// Before the first materialized view there is no metadata to search or to point the user at. A missing
 	// view registry next to existing source metadata is damage, and keeps the detailed error below.
 	auto table_exists = [&](const char *table) {
-		return !ReadMetadata(con, MetadataRead {table, {"view_name"}, {{"view_name", ""}}}).error.HasError();
+		return !ReadMetadata(context, session_location, MetadataRead {table, {"view_name"}, {{"view_name", ""}}})
+		            .error.HasError();
 	};
 	const bool has_metadata =
 	    !key.empty() || table_exists(openivm::VIEWS_TABLE) || table_exists(openivm::DELTA_TABLES_TABLE);
@@ -2528,10 +2530,10 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 	}
 	if (key.empty() && parts.size() == 1) {
 		vector<pair<string, string>> candidates;
-		RefreshMetadata::ReadCatalog(con, [&](ClientContext &reader) {
-			for (auto &schema : Catalog::GetAllSchemas(reader)) {
+		SqlUtils::RunInTransaction(context, [&](ClientContext &) {
+			for (auto &schema : Catalog::GetAllSchemas(context)) {
 				auto entry =
-				    schema.get().LookupEntry(schema.get().GetCatalogTransaction(reader),
+				    schema.get().LookupEntry(schema.get().GetCatalogTransaction(context),
 				                             EntryLookupInfo(CatalogType::VIEW_ENTRY, QualifiedName(Identifier(name))));
 				if (entry && entry->type == CatalogType::VIEW_ENTRY) {
 					candidates.emplace_back(schema.get().catalog.GetName().GetIdentifierName(),
@@ -2539,26 +2541,27 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 				}
 			}
 		});
-		for (auto &location : candidates) {
-			RefreshMetadata::UseCatalog(context, con, location.first);
-			auto candidate = metadata.FindViewKey(location.first, location.second, name);
-			if (candidate.empty()) {
+		for (auto &candidate : candidates) {
+			auto registry = RefreshMetadata::ResolveLocation(context, candidate.first);
+			auto candidate_key =
+			    RefreshMetadata(context, registry).FindViewKey(candidate.first, candidate.second, name);
+			if (candidate_key.empty()) {
 				continue;
 			}
 			if (!key.empty()) {
 				throw CatalogException("Ambiguous materialized view '%s'; use catalog.schema.view", view_name);
 			}
-			key = candidate;
-			resolved.view_catalog_name = location.first;
-			resolved.view_schema_name = location.second;
+			key = candidate_key;
+			resolved.view_catalog_name = candidate.first;
+			resolved.view_schema_name = candidate.second;
+			resolved.location = registry;
 		}
-		RefreshMetadata::UseCatalog(context, con, resolved.view_catalog_name);
 	}
 
 	if (key.empty()) {
 		// Views registered in another metadata location (openivm_metadata_catalog changed after they were
 		// created) get the same explanation as CREATE gives.
-		MetadataLocator::ValidateExclusive(con, metadata_location);
+		MetadataLocator::ValidateExclusive(context, session_location);
 	}
 	if (key.empty() && !has_metadata) {
 		throw CatalogException("Materialized view '%s' does not exist", view_name);
@@ -2566,22 +2569,22 @@ RefreshTarget ResolveViewCatalogFromContext(ClientContext &context, Connection &
 	if (key.empty()) {
 		throw CatalogException("Materialized view '%s' does not exist in IVM metadata; check view_sql_name, "
 		                       "view_catalog and view_schema in %s",
-		                       view_name, RefreshMetadata::MetadataTable(con, openivm::VIEWS_TABLE));
+		                       view_name, resolved.location.Table(openivm::VIEWS_TABLE));
 	}
 	if (location.catalog_name.empty() || location.schema_name.empty()) {
-		location = metadata.GetStoredViewLocation(key, resolved.view_catalog_name, resolved.view_schema_name);
+		location = RefreshMetadata(context, resolved.location)
+		               .GetStoredViewLocation(key, resolved.view_catalog_name, resolved.view_schema_name);
 	}
 	resolved.view_catalog_name = location.catalog_name;
 	resolved.view_schema_name = location.schema_name;
 	resolved.view_name = key;
-	resolved.location = RefreshMetadata::CurrentLocation(con);
 	resolved.cross_system = MetadataLocator::SpansDatabases(resolved.location, resolved.view_catalog_name);
 	return resolved;
 }
 
-RefreshTarget RefreshTarget::ForView(Connection &con, const RefreshMetadata::RegisteredView &node) const {
-	RefreshMetadata::UseLocation(con, node.first);
-	auto location = RefreshMetadata(con).GetStoredViewLocation(node.second, view_catalog_name, view_schema_name);
+RefreshTarget RefreshTarget::ForView(ClientContext &context, const RefreshMetadata::RegisteredView &node) const {
+	auto location =
+	    RefreshMetadata(context, node.first).GetStoredViewLocation(node.second, view_catalog_name, view_schema_name);
 	auto result = *this;
 	result.view_name = node.second;
 	result.location = node.first;
@@ -2615,8 +2618,9 @@ DuckLakeSourceLocation ResolveDuckLakeSourceLocation(RefreshMetadata &metadata, 
 }
 
 vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &metadata, const RefreshTarget &target,
-                                                              Connection &con, const vector<string> &delta_table_names,
+                                                              const vector<string> &delta_table_names,
                                                               optional_ptr<const DeltaActivityResult> activity) {
+	auto &context = metadata.Context();
 	const auto &view_name = target.view_name;
 	vector<GroupRecomputeDeltaSpec> delta_specs;
 	string ducklake_catalog;
@@ -2631,7 +2635,7 @@ vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &m
 		if (spec.is_ducklake) {
 			if (ducklake_catalog.empty()) {
 				ducklake_catalog =
-				    ResolveDuckLakeCatalogName(con, target.view_catalog_name, target.attached_db_catalog_name);
+				    ResolveDuckLakeCatalogName(context, target.view_catalog_name, target.attached_db_catalog_name);
 			}
 			auto loc = ResolveDuckLakeSourceLocation(metadata, {view_name, ducklake_catalog, ducklake_schema}, dt);
 			spec.ducklake_catalog = loc.catalog_name;
@@ -2645,8 +2649,7 @@ vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &m
 			auto parent = PublishedSourceViewName(spec.base_table);
 			auto publication = SqlUtils::FullName(source.catalog_name, source.schema_name, PublishedViewName(parent));
 			if (StringUtil::StartsWith(spec.base_table, openivm::DATA_TABLE_PREFIX) &&
-			    IsSnapshotPublication(RefreshMetadata::CatalogContext(con), loc.catalog_name, loc.schema_name,
-			                          parent) &&
+			    IsSnapshotPublication(context, loc.catalog_name, loc.schema_name, parent) &&
 			    !SqlUtils::ReplaceEachTableReference(metadata.GetViewQuery(view_name), publication, publication)
 			         .empty()) {
 				auto published_query = metadata.GetPublishedQuery(parent);
@@ -2682,10 +2685,11 @@ optional<QualifiedName> ResolvePublicRefreshSource(RefreshMetadata &metadata, co
 	return WithSourceLocation(name->second, catalog_name, schema_name);
 }
 
-openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const RefreshTarget &target, string &view_query_sql,
+openivm::TimeTravelPins PrepareViewQuerySources(ClientContext &context, const RefreshTarget &target,
+                                                string &view_query_sql,
                                                 const vector<RefreshMetadata::DeltaSource> &delta_sources) {
 	const auto &view_name = target.view_name;
-	Parser parser(*con.context);
+	Parser parser(context);
 	parser.ParseQuery(view_query_sql);
 	auto &statement = *parser.statements.at(0);
 	auto unqualified = [](const BaseTableRef &ref) {
@@ -2697,7 +2701,7 @@ openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const RefreshTa
 	    statement, [&](BaseTableRef &ref) { needs_qualification = needs_qualification || unqualified(ref); });
 	case_insensitive_map_t<RefreshMetadata::SourceLocation> locations;
 	case_insensitive_set_t ambiguous_names;
-	RefreshMetadata metadata(con);
+	RefreshMetadata metadata(context, target.location);
 	auto add_location = [&](const string &name, const RefreshMetadata::SourceLocation &location) {
 		auto existing = locations.find(name);
 		if (existing != locations.end() &&
@@ -2748,7 +2752,7 @@ openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const RefreshTa
 	}
 	bool qualified = false;
 	openivm::TimeTravelPins pins;
-	RefreshMetadata::ReadCatalog(con, [&](ClientContext &context) {
+	SqlUtils::RunInTransaction(context, [&](ClientContext &) {
 		pins = openivm::TimeTravelPins::Peel(context, statement, [&](BaseTableRef &ref) {
 			auto location = locations.find(ref.Table().GetIdentifierName());
 			if (location != locations.end() && unqualified(ref)) {

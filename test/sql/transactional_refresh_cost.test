@@ -1,0 +1,90 @@
+# name: test/sql/transactional_refresh_cost.test
+# description: A refresh estimates its cost from the rows its own transaction sees
+# group: [sql]
+
+require openivm
+
+statement ok
+SET GLOBAL openivm_disable_daemon = true;
+
+statement ok
+SET openivm_adaptive_refresh = true;
+
+statement ok
+CREATE TABLE dim(id INTEGER, name VARCHAR);
+
+statement ok
+INSERT INTO dim SELECT i, 'n' || i FROM range(100) r(i);
+
+statement ok
+CREATE TABLE committed_fact(id INTEGER, v INTEGER);
+
+statement ok
+CREATE TABLE pending_fact(id INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO committed_fact SELECT i % 100, i FROM range(1000) r(i);
+
+statement ok
+INSERT INTO pending_fact SELECT i % 100, i FROM range(1000) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW committed_mv AS
+SELECT f.id, f.v, d.name FROM committed_fact f JOIN dim d ON f.id = d.id;
+
+statement ok
+CREATE MATERIALIZED VIEW pending_mv AS
+SELECT f.id, f.v, d.name FROM pending_fact f JOIN dim d ON f.id = d.id;
+
+# The same change to both sources. One commits before its refresh.
+statement ok
+INSERT INTO committed_fact SELECT i % 100, i FROM range(9000) r(i);
+
+statement ok
+PRAGMA refresh('committed_mv');
+
+query I
+SELECT count(*) FROM (SELECT * FROM committed_mv EXCEPT ALL
+                      SELECT f.id, f.v, d.name FROM committed_fact f JOIN dim d ON f.id = d.id);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT f.id, f.v, d.name FROM committed_fact f JOIN dim d ON f.id = d.id EXCEPT ALL
+                      SELECT * FROM committed_mv);
+----
+0
+
+# The other is refreshed in the transaction that changed it.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO pending_fact SELECT i % 100, i FROM range(9000) r(i);
+
+statement ok
+PRAGMA refresh('pending_mv');
+
+query I
+SELECT count(*) FROM (SELECT * FROM pending_mv EXCEPT ALL
+                      SELECT f.id, f.v, d.name FROM pending_fact f JOIN dim d ON f.id = d.id);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT f.id, f.v, d.name FROM pending_fact f JOIN dim d ON f.id = d.id EXCEPT ALL
+                      SELECT * FROM pending_mv);
+----
+0
+
+# A count of the committed rows alone would take the 9000 new rows for nine times the source, and estimate the
+# incremental refresh at ten times its cost.
+query II
+SELECT count(*), count(DISTINCT (method, incremental_compute_est, incremental_upsert_est, recompute_compute_est,
+                                 recompute_replace_est))
+FROM openivm_refresh_history;
+----
+2	1
+
+statement ok
+COMMIT;

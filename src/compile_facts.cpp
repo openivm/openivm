@@ -103,6 +103,8 @@ CompileFactsContextSlot::CompileFactsContextSlot(ClientContext &ctx_p, shared_pt
 	if (!facts) {
 		return;
 	}
+	// Insert keeps an entry that is already there, so a second slot on one context would be ignored.
+	D_ASSERT(!ctx.registered_state->Get<CompileFactsState>(SLOT_KEY));
 	auto state = make_shared_ptr<CompileFactsState>(std::move(facts));
 	ctx.registered_state->Insert(SLOT_KEY, std::move(state));
 	installed = true;
@@ -157,12 +159,11 @@ bool CompileFactsContextSlot::UsesStoredResultDelta() const {
 //          stmt_order INTEGER, stmt_kind VARCHAR, sql VARCHAR, default_collation VARCHAR)
 // `default_collation`: the view's creation collation the program must execute under (NULL for older views).
 //
-// The bind step parses the JSON into a `CompileFacts`, installs it onto
-// `ClientContext::registered_state` via `CompileFactsContextSlot`, then
-// invokes `GenerateRefreshSQL`. The resulting SQL is split into logical buckets
-// (meta_pre / data / meta_post) and each top-level statement becomes its own
-// output row. The slot is removed before bind returns so optimizer rules in
-// later refresh calls don't see stale facts.
+// The bind step parses the JSON into a `CompileFacts` and invokes
+// `GenerateRefreshSQL`, which installs the facts on the context for the
+// optimizer rules while it plans. The resulting SQL is split into logical
+// buckets (meta_pre / data / meta_post) and each top-level statement becomes
+// its own output row.
 //------------------------------------------------------------------------------
 
 namespace {
@@ -195,35 +196,30 @@ unique_ptr<FunctionData> OpenIvmCompileWithFactsBind(ClientContext &context, Tab
 		throw InvalidInputException("openivm_compile_with_facts(view_name, facts_json) requires exactly two arguments");
 	}
 	string view_name = StringValue::Get(input.inputs[0]);
-	auto facts_owned = make_shared_ptr<CompileFacts>(ParseFactsJson(StringValue::Get(input.inputs[1])));
+	auto facts = ParseFactsJson(StringValue::Get(input.inputs[1]));
 
-	HelperConnection con(context);
-	auto resolved = ResolveViewCatalogFromContext(context, con, view_name);
+	auto resolved = ResolveViewCatalogFromContext(context, view_name);
 	view_name = resolved.view_name;
-	RefreshMetadata metadata(con);
+	RefreshMetadata metadata(context, resolved.location);
 	auto view_record = metadata.LoadView(view_name);
 	RefreshType type = metadata.GetViewType(view_name);
 	auto default_collation = metadata.GetDefaultCollation(view_name);
 
-	string sql;
 	string out_pre_meta;
 	string out_post_meta;
-	{
-		CompileFactsContextSlot slot(context, facts_owned);
-		sql = GenerateRefreshSQL(context, resolved, *facts_owned, openivm::UTC_NOW_SQL, /*compile_profile=*/nullptr,
-		                         /*precomputed_delta_activity=*/nullptr,
-		                         /*out_adaptive_estimate=*/nullptr,
-		                         /*metadata_connection=*/nullptr, /*write_query_file=*/true,
-		                         /*deferred_cleanup=*/nullptr, view_record, /*guard_nonfinite_repair=*/false,
-		                         /*disable_row_group_pruner=*/nullptr, &out_pre_meta, &out_post_meta);
-	}
+	auto sql = GenerateRefreshSQL(context, resolved, facts, openivm::UTC_NOW_SQL, /*compile_profile=*/nullptr,
+	                              /*precomputed_delta_activity=*/nullptr,
+	                              /*out_adaptive_estimate=*/nullptr,
+	                              /*caller_transaction=*/false, /*write_query_file=*/true,
+	                              /*deferred_cleanup=*/nullptr, view_record, /*guard_nonfinite_repair=*/false,
+	                              /*disable_row_group_pruner=*/nullptr, &out_pre_meta, &out_post_meta);
 
 	auto result = make_uniq<CompileWithFactsBindData>();
 	result->refresh_type_int = static_cast<int32_t>(type);
 	result->refresh_type_name = string(RefreshTypeName(type));
 	result->default_collation = default_collation;
 
-	const auto dialect = facts_owned->target_dialect;
+	const auto dialect = facts.target_dialect;
 	PushBucket(*result, "meta_pre", out_pre_meta, dialect);
 	PushBucket(*result, "data", sql, dialect);
 	PushBucket(*result, "meta_post", out_post_meta, dialect);

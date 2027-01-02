@@ -1,0 +1,140 @@
+# name: test/sql/transactional_metadata_reads.test
+# description: What a statement asks about a view, it reads in its own transaction
+# group: [sql]
+
+require openivm
+
+statement ok
+SET GLOBAL openivm_disable_daemon = true;
+
+statement ok
+CREATE TABLE src(id INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO src VALUES (1, 10), (2, 20);
+
+# The transaction that created a view can ask about it. A failure here would abort the transaction.
+statement ok
+BEGIN;
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT id, sum(v) AS s FROM src GROUP BY id;
+
+statement ok
+PRAGMA refresh_status('mv');
+
+statement ok
+PRAGMA openivm_files('mv');
+
+query I
+SELECT count(*) > 0 FROM openivm_compile_with_facts('mv', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true
+
+query I
+SELECT count(*) > 0 FROM openivm_compile_with_facts('mv', '{"target_dialect":"spark","compile_only":true}');
+----
+true
+
+statement ok
+PRAGMA refresh_cost('mv');
+
+statement ok
+PRAGMA refresh_history('mv');
+
+# No other connection knows the view yet.
+statement error other
+PRAGMA refresh_status('mv');
+----
+Materialized view 'mv' does not exist
+
+statement error other
+PRAGMA refresh_cost('mv');
+----
+Materialized view 'mv' does not exist
+
+statement error other
+SELECT count(*) FROM openivm_compile_with_facts('mv', '{"target_dialect":"duckdb","compile_only":true}');
+----
+Materialized view 'mv' does not exist
+
+statement ok
+INSERT INTO src VALUES (3, 30), (1, 1);
+
+statement ok
+PRAGMA refresh('mv');
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT id, sum(v) AS s FROM src GROUP BY id
+    EXCEPT ALL
+    SELECT id, s FROM mv
+);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT id, s FROM mv
+    EXCEPT ALL
+    SELECT id, sum(v) AS s FROM src GROUP BY id
+);
+----
+0
+
+statement ok
+ROLLBACK;
+
+# The view went with its transaction.
+statement error
+PRAGMA refresh_status('mv');
+----
+Materialized view 'mv' does not exist
+
+statement error
+PRAGMA openivm_files('mv');
+----
+Materialized view 'mv' does not exist
+
+statement error
+SELECT count(*) FROM openivm_compile_with_facts('mv', '{"target_dialect":"duckdb","compile_only":true}');
+----
+Materialized view 'mv' does not exist
+
+# A committed view answers every connection.
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT id, sum(v) AS s FROM src GROUP BY id;
+
+statement ok other
+PRAGMA refresh_status('mv');
+
+query IIIIII other
+PRAGMA refresh_cost('mv');
+----
+incremental	0.000000	8.000000	0.000000	8.000000	0
+
+query I other
+SELECT count(*) > 0 FROM openivm_compile_with_facts('mv', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true
+
+# Dropped in a transaction, the view is gone for that transaction only.
+statement ok
+BEGIN;
+
+statement ok
+DROP MATERIALIZED VIEW mv;
+
+statement error
+PRAGMA refresh_status('mv');
+----
+Materialized view 'mv' does not exist
+
+statement ok other
+PRAGMA refresh_status('mv');
+
+statement ok
+ROLLBACK;
+
+statement ok
+PRAGMA refresh_status('mv');
